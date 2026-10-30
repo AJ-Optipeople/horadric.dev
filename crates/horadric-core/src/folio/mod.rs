@@ -19,12 +19,14 @@
 //! CLI asks, the last is [`Folio::todos`].
 
 mod edits;
+mod plain;
 mod send;
 mod session;
 mod tools;
 mod transcript;
 
 pub use edits::*;
+pub use plain::plain;
 pub use send::*;
 pub use session::*;
 pub use tools::*;

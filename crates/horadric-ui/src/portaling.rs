@@ -418,7 +418,7 @@ impl App {
                 .project_dir(&key)
                 .ok_or_else(|| format!("{project} is not there any more."))?;
             trust_for_phone(&dir);
-            return self.start(None, dir, Vec::new());
+            return self.start_claude(dir);
         }
         let offered = self
             .portal_folders()
@@ -430,7 +430,7 @@ impl App {
         }
         let dir = PathBuf::from(project);
         trust_for_phone(&dir);
-        self.start(None, dir, Vec::new())
+        self.start_claude(dir)
     }
 
     /// The folders projects live in, each with its subfolders: the
@@ -511,7 +511,7 @@ impl App {
         git_init(&dir);
         trust_for_phone(&dir);
         let project = dir.to_string_lossy().into_owned();
-        let id = self.start(None, dir, Vec::new())?;
+        let id = self.start_claude(dir)?;
         Ok((project, id))
     }
 }
@@ -700,6 +700,8 @@ impl Serve for Here<'_> {
         }
         if let Some(c) = self.0.consoles.get(id) {
             Running::Here(Arc::as_ptr(c) as usize as u64)
+        } else if let Some(c) = self.0.folios.get(id).filter(|_| crate::folio::running(id)) {
+            Running::Here(Arc::as_ptr(c) as usize as u64)
         } else if self.0.paused.contains_key(id) {
             Running::Paused
         } else {
@@ -711,10 +713,18 @@ impl Serve for Here<'_> {
         if let Some(c) = self.0.consoles.get(id) {
             c.note_typed_from_afar();
             c.write(data.as_bytes().to_vec());
+        } else if self.0.folios.contains_key(id) {
+            crate::folio::keys(id, data.as_bytes());
         }
     }
 
     fn screen(&self, id: &str) -> Option<Value> {
+        if self.0.folios.contains_key(id) {
+            let (_, text) = crate::folio::portal_text(id)?;
+            let screen = portal::Screen::plain(&text);
+            let (cols, rows) = FOLIO_SIZE;
+            return Some(portal::screen_message(id, cols as usize, rows as usize, &screen));
+        }
         let console = self.0.consoles.get(id)?;
         let s = console.screen.lock().ok()?;
         let screen = portal::screen_text(&s.term);
@@ -729,15 +739,28 @@ impl Serve for Here<'_> {
     }
 
     fn size(&self, id: &str) -> Option<(u16, u16)> {
+        if self.0.folios.contains_key(id) {
+            return Some(FOLIO_SIZE);
+        }
         let size = self.0.consoles.get(id)?.size();
         Some((size.cols, size.rows))
     }
 
     fn output_since(&self, id: &str, at: u64) -> Option<(Vec<u8>, u64)> {
+        if self.0.folios.contains_key(id) {
+            // Unchanged, nothing more; changed, the whole text again.
+            let (start, text) = crate::folio::portal_text(id)?;
+            let end = start + folio_stream(&text).len() as u64;
+            return (at == end).then_some((Vec::new(), end));
+        }
         self.0.consoles.get(id)?.raw_since(at)
     }
 
     fn output_replay(&self, id: &str) -> (u64, Vec<u8>) {
+        if self.0.folios.contains_key(id) {
+            return crate::folio::portal_text(id)
+                .map_or((0, Vec::new()), |(start, text)| (start, folio_stream(&text)));
+        }
         self.0
             .consoles
             .get(id)
@@ -1099,4 +1122,12 @@ fn git_init(dir: &Path) {
         .current_dir(dir)
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+}
+
+/// The size a Folio has for a terminal viewer: its text wraps there.
+const FOLIO_SIZE: (u16, u16) = (80, 40);
+
+/// A Folio's text as a terminal stream that draws it from a clean screen.
+fn folio_stream(text: &str) -> Vec<u8> {
+    format!("\x1b[H\x1b[2J\x1b[3J{text}").into_bytes()
 }

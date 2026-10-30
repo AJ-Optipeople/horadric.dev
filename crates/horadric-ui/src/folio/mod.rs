@@ -154,6 +154,8 @@ struct Chat {
     tr: transcript::Ui,
     /// The prompt it was started with, a quest's, sent once Claude is up.
     first: Option<String>,
+    /// What a terminal viewer was last given of it, see [`portal_text`].
+    portal: (u64, String),
 }
 
 /// What the app hears of a Folio, for its tile's phase.
@@ -207,6 +209,7 @@ impl Chat {
             to_terminal: false,
             tr: transcript::Ui::default(),
             first: None,
+            portal: (0, String::new()),
         }
     }
 
@@ -559,6 +562,20 @@ pub fn running(id: &str) -> bool {
         !c.ended && c.hosted.as_ref().is_some_and(Hosted::running)
     })
     .unwrap_or(false)
+}
+
+/// Session `id`'s conversation as terminal text for a viewer that only
+/// draws a terminal, the phone, with where it starts in a stream that
+/// starts over whenever the text changes.
+pub fn portal_text(id: &str) -> Option<(u64, String)> {
+    with(id, |c| {
+        let text = horadric_core::folio::plain(&c.folio, &c.input.ed.expanded());
+        if text != c.portal.1 {
+            c.portal.0 += c.portal.1.len() as u64 + 1;
+            c.portal.1 = text;
+        }
+        c.portal.clone()
+    })
 }
 
 /// The Claude Code conversation session `id` holds, once its init said.

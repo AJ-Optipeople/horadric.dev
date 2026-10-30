@@ -177,6 +177,35 @@ pub struct Screen {
     pub cursor: (usize, usize),
 }
 
+impl Screen {
+    /// Text with terminal colours in it as an uncoloured screen, the
+    /// cursor at its end: a Folio's, which has no terminal of its own.
+    pub fn plain(text: &str) -> Screen {
+        let mut bare = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                // A CSI sequence ends at its first letter.
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else if c != '\r' {
+                bare.push(c);
+            }
+        }
+        let lines: Vec<String> = bare.split('\n').map(String::from).collect();
+        let last = lines.len().saturating_sub(1);
+        let col = lines.last().map_or(0, |l| l.chars().count());
+        Screen {
+            styles: vec![Vec::new(); lines.len()],
+            lines,
+            cursor: (last, col),
+        }
+    }
+}
+
 /// A terminal's text: up to [`HISTORY`] lines of scrollback, then the
 /// screen, each without trailing spaces, their colours, and the cursor as
 /// (row, col) counted from the first line given.
