@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW, CS_DBLCLKS, GA_ROOT,
     GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOACTIVATE, SWP_NOZORDER,
     WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
     WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows_numerics::Vector2;
@@ -1155,6 +1155,12 @@ impl View {
                         let _ = ReleaseCapture();
                     }
                 }
+                Some(LRESULT(0))
+            }
+            // As Shift+right click in a terminal: what is selected can be
+            // handed to another agent on the stage.
+            WM_RBUTTONUP if !self.bar && select::selection(&self.key).is_some() => {
+                app::push(Input::PaneAsk(self.key.clone(), app::PaneAsk::Hand));
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {

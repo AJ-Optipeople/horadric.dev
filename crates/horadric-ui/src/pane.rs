@@ -1648,7 +1648,11 @@ impl Pane {
 
     /// Something picked elsewhere on the stage, pasted into this session.
     pub fn hand(&self, text: &str) {
-        self.paste_text(text);
+        match &self.console.folio {
+            // Typed at the composer's caret, as dictation is.
+            Some(key) => folio::dictated(key, text),
+            None => self.paste_text(text),
+        }
     }
 
     fn paste_text(&self, text: &str) {

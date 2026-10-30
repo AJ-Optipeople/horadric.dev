@@ -2044,7 +2044,11 @@ fn hand_menu(id: &str) {
     let mut items = vec![Item::action(COPY, "Copy"), Item::Separator];
     items.extend(hand_items(&agents, "Hand to", HAND));
     let picked = menu::popup(&items);
-    let text = console.selection_text().unwrap_or_default();
+    let text = match &console.folio {
+        Some(_) => crate::folio::selection(id),
+        None => console.selection_text(),
+    }
+    .unwrap_or_default();
     match picked {
         Some(COPY) if !text.is_empty() => crate::clipboard::set_text(&text),
         Some(n) if n >= HAND && !text.is_empty() => {
@@ -5549,10 +5553,9 @@ impl App {
         if self.login(agent).account.as_ref() == Some(&to) {
             return;
         }
-        let running: Vec<String> = self
-            .consoles
-            .keys()
+        let running: Vec<String> = (self.consoles.keys())
             .filter(|id| self.runs(id, agent))
+            .chain((self.folios.keys()).filter(|id| agent == Agent::Claude && self.is_running(id)))
             .cloned()
             .collect();
         if let (true, false, Some(a)) = (say, running.is_empty(), self.accounts.get(&to)) {
@@ -5647,20 +5650,28 @@ impl App {
         let Some(mut s) = self.login(agent).switch.take() else {
             return;
         };
+        let mut chats = Vec::new();
         if let Ok(r) = self.shared.registry.lock() {
             let consoles = &self.consoles;
+            let folios = &self.folios;
             let stopped = &mut s.stopped;
             let limited = &mut s.limited;
             let now = s.now;
             s.running.retain(|id| {
-                let Some(c) = consoles.get(id).filter(|c| c.exit_code().is_none()) else {
+                let typed = match consoles.get(id).filter(|c| c.exit_code().is_none()) {
+                    Some(c) => c.typed_at(),
+                    // A Folio's draft is kept for it across the restart.
+                    None if folios.contains_key(id) && crate::folio::running(id) => None,
                     // Gone on its own, ended or crashed: nothing to carry.
-                    return false;
+                    None => return false,
                 };
                 let session = r.get(id);
-                let free = now || session.is_some_and(|x| x.free_to_restart(c.typed_at()));
+                let free = now || session.is_some_and(|x| x.free_to_restart(typed));
                 if free {
-                    c.kill();
+                    match consoles.get(id) {
+                        Some(c) => c.kill(),
+                        None => chats.push(id.clone()),
+                    }
                     stopped.push(id.clone());
                     if session.is_some_and(|x| x.limited()) {
                         limited.push(id.clone());
@@ -5668,6 +5679,9 @@ impl App {
                 }
                 !free
             });
+        }
+        for id in chats {
+            self.pause_folio(&id);
         }
         let stopping = s.stopped.iter().any(|id| {
             self.consoles
@@ -5708,6 +5722,26 @@ impl App {
         if let Some(id) = on_stage.filter(|id| s.stopped.contains(id)) {
             if self.consoles.contains_key(&id) {
                 self.reveal(&id, false);
+            }
+        }
+    }
+
+    /// Ends Folio `id`'s claude.exe and keeps it as a paused chat, as a
+    /// terminal that exits is kept, so [`App::resume`] brings it back.
+    fn pause_folio(&mut self, id: &str) {
+        if self.folios.remove(id).is_none() {
+            return;
+        }
+        crate::folio::close(id);
+        let args = self.folio_args.remove(id).unwrap_or_default();
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get(id) {
+                let saved = SavedSession {
+                    chat: true,
+                    ..SavedSession::from_session(s, args, false)
+                };
+                self.paused.insert(id.to_string(), saved);
+                r.apply(id, &HookEvent::synthetic(HookEvent::PAUSE), SystemTime::now());
             }
         }
     }
@@ -8022,7 +8056,7 @@ impl App {
             .map(|r| {
                 r.waiting()
                     .iter()
-                    .filter(|s| self.consoles.contains_key(&s.id))
+                    .filter(|s| self.consoles.contains_key(&s.id) || self.folios.contains_key(&s.id))
                     .map(|s| s.id.clone())
                     .collect()
             })

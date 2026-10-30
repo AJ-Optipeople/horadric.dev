@@ -831,9 +831,9 @@ impl Console {
     }
 
     /// An agent's session, which a pick can be handed to: not a shell, a
-    /// file view or a page.
+    /// file view or a page. A Folio is one.
     pub fn is_agent(&self) -> bool {
-        self.remote.is_some() && !self.shell
+        (self.remote.is_some() && !self.shell) || self.folio.is_some()
     }
 
     /// A console with no program for the browser pane of project `key`.
