@@ -156,6 +156,11 @@ struct Chat {
     first: Option<String>,
     /// What a terminal viewer was last given of it, see [`portal_text`].
     portal: (u64, String),
+    /// A fresh worktree's setup commands, run before Claude starts.
+    setup: Vec<String>,
+    /// What starts Claude once the setup has run, and whether it has.
+    starting: Option<(Tag, Options)>,
+    set_up: Arc<AtomicBool>,
 }
 
 /// What the app hears of a Folio, for its tile's phase.
@@ -216,6 +221,9 @@ impl Chat {
             tr: transcript::Ui::default(),
             first: None,
             portal: (0, String::new()),
+            setup: Vec::new(),
+            starting: None,
+            set_up: Arc::default(),
         }
     }
 
@@ -416,21 +424,24 @@ fn load_history(chat: &mut Chat, path: PathBuf, limit: u64) {
 
 /// Starts session `id`, a headless Claude in `dir` in a host of its own,
 /// resuming the conversation `tag.resume` when it names one. `options`
-/// carry the flags and the environment its hooks find it by, and `first`
-/// is its first prompt. In a folder Claude Code has not been told to
-/// trust, it waits for the human to say so in its pane first.
+/// carry the flags and the environment its hooks find it by, `first` is
+/// its first prompt and `setup` a fresh worktree's commands to run first.
+/// In a folder Claude Code has not been told to trust, it waits for the
+/// human to say so in its pane first.
 pub fn open(
     id: &str,
     dir: &Path,
     mut tag: Tag,
     options: &Options,
     first: Option<String>,
+    setup: Vec<String>,
 ) -> Result<(), String> {
     if CHATS.with(|c| c.borrow().contains_key(id)) {
         return Ok(());
     }
     let mut chat = Chat::new(&tag.key, dir);
     chat.first = first;
+    chat.setup = setup;
     if let Some(conversation) = tag.resume.clone() {
         // `--resume` streams only the new turns: what came before is read
         // from the transcript, and how much there was goes in the tag.
@@ -444,9 +455,64 @@ pub fn open(
         CHATS.with(|c| c.borrow_mut().insert(id.to_string(), chat));
         return Ok(());
     }
-    start_host(id, &mut chat, &tag, options)?;
+    begin(id, &mut chat, tag, options.clone())?;
     CHATS.with(|c| c.borrow_mut().insert(id.to_string(), chat));
     Ok(())
+}
+
+/// Starts `chat`'s Claude, or first runs its setup, which starts it once
+/// done.
+fn begin(id: &str, chat: &mut Chat, tag: Tag, options: Options) -> Result<(), String> {
+    if chat.setup.is_empty() {
+        return start_host(id, chat, &tag, &options);
+    }
+    let commands = std::mem::take(&mut chat.setup);
+    let events = on_event(Arc::clone(&chat.inbox), Arc::clone(&chat.posted));
+    let done = Arc::clone(&chat.set_up);
+    let (dir, env) = (chat.dir.clone(), options.env_set.clone());
+    chat.starting = Some((tag, options));
+    std::thread::spawn(move || run_setup(&commands, &dir, &env, done, events));
+    Ok(())
+}
+
+/// Runs a fresh worktree's setup commands in turn, each shown as a shell
+/// step. One that fails does not stop the rest or Claude: Claude can read
+/// what went wrong and put it right, as in a terminal.
+fn run_setup(
+    commands: &[String],
+    dir: &Path,
+    env: &[(String, String)],
+    done: Arc<AtomicBool>,
+    mut events: impl FnMut(Event),
+) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+    for (i, c) in commands.iter().enumerate() {
+        let step = format!("setup-{i}");
+        events(Event::Out(horadric_core::folio::setup_started(&step, c)));
+        // As `horadric setup` runs it: `/s` keeps the command's own quotes.
+        let out = std::process::Command::new(&comspec)
+            .raw_arg(format!("/d /s /c \"{c}\""))
+            .current_dir(dir)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let (text, ok) = match out {
+            Ok(o) => {
+                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&o.stderr));
+                (text, o.status.success())
+            }
+            Err(e) => (format!("cannot run it: {e}"), false),
+        };
+        // Before the last step's end, so the drain it wakes starts Claude.
+        if i + 1 == commands.len() {
+            done.store(true, Ordering::Release);
+        }
+        events(Event::Out(horadric_core::folio::setup_ended(&step, &text, ok)));
+    }
 }
 
 /// Starts the host that runs `chat`'s claude.exe.
@@ -481,7 +547,7 @@ fn trust_folder(id: &str) {
             c.pending = Some((tag, options));
             return;
         }
-        if let Err(e) = start_host(id, c, &tag, &options) {
+        if let Err(e) = begin(id, c, tag, options) {
             c.error = Some(e);
             c.ended = true;
         }
@@ -748,6 +814,14 @@ fn drain() {
                         if chat.to_terminal {
                             tell.push(Input::FolioHandedOver(id.clone()));
                         }
+                    }
+                }
+            }
+            if chat.set_up.load(Ordering::Acquire) {
+                if let Some((tag, options)) = chat.starting.take() {
+                    if let Err(e) = start_host(id, chat, &tag, &options) {
+                        chat.error = Some(e);
+                        chat.ended = true;
                     }
                 }
             }

@@ -7685,8 +7685,7 @@ impl App {
 
     /// Starts Claude as session `id` named `name` in `cwd` for a quest: a
     /// Folio when Settings says new sessions open as a chat, a terminal
-    /// otherwise. A fresh worktree with setup commands gets a terminal,
-    /// where they run before Claude and can be read.
+    /// otherwise.
     pub(crate) fn launch_claude(
         &mut self,
         id: &str,
@@ -7694,8 +7693,7 @@ impl App {
         cwd: PathBuf,
         show: bool,
     ) -> Result<(), String> {
-        let setup = (self.new_trees.get(id)).is_some_and(|(_, setup)| !setup.is_empty());
-        if self.chat_sessions && !setup {
+        if self.chat_sessions {
             return (self.start_folio_named(Some(id.to_string()), Some(name), cwd, None, &[], show))
                 .map(|_| ());
         }
@@ -7791,7 +7789,8 @@ impl App {
             resume,
             history: 0,
         };
-        if let Err(e) = crate::folio::open(&id, &dir, tag, &options, first) {
+        let setup = fresh.map(|(_, setup)| setup).unwrap_or_default();
+        if let Err(e) = crate::folio::open(&id, &dir, tag, &options, first, setup) {
             // A tile that was there before, a terminal going on as a chat or
             // a paused one resuming, stays, paused, for a click to try again.
             if let Ok(mut r) = self.shared.registry.lock() {

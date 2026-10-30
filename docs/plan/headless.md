@@ -208,8 +208,8 @@ Runetome and hand-off line to either kind, and a keystroke answers a
 Folio's oldest ask as the CLI's numbered menu would. Quests and the
 phone start Folios when the setting is on, with the terminal launch's
 flags, system prompt and MCP config. The phone sees a Folio as terminal
-text. A quest in a fresh worktree with setup commands still gets a
-terminal, where they run.
+text. A fresh worktree's setup commands run in the Folio before Claude
+starts, each shown as a shell step.
 
 1. **Spike.** A host that starts headless `claude.exe`, a hidden debug
    command that sends a prompt and prints the stream. Confirm: no `-p`

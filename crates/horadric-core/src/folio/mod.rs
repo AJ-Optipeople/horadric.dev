@@ -1973,6 +1973,24 @@ pub fn control_error(request_id: &str, error: &str) -> String {
     .to_string()
 }
 
+/// A worktree's setup command `command` as the CLI would say it starts a
+/// Bash step, so a Folio shows its setup as it shows Claude's own shell
+/// work, before Claude starts. `id` names the step.
+pub fn setup_started(id: &str, command: &str) -> String {
+    serde_json::json!({"type": "assistant", "message": {"id": format!("setup-{id}"),
+        "role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash",
+        "input": {"command": command, "description": "Worktree setup"}}]}})
+    .to_string()
+}
+
+/// How setup step `id` ended, with what it printed, as the CLI would say
+/// it: the line that closes the step [`setup_started`] opened.
+pub fn setup_ended(id: &str, output: &str, ok: bool) -> String {
+    serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+        {"tool_use_id": id, "type": "tool_result", "content": output, "is_error": !ok}]}})
+    .to_string()
+}
+
 /// The `control_response` to a `can_use_tool`. An allow echoes the input
 /// back as `updatedInput`, which the CLI requires.
 pub fn control_response(request_id: &str, allow: bool, input: Value) -> String {
@@ -2516,6 +2534,21 @@ mod tests {
         f.push_prompt("again");
         f.feed(said);
         assert_eq!(notices(&f), [&Notice::Login, &Notice::Login]);
+    }
+
+    #[test]
+    fn setup_commands_show_as_shell_steps() {
+        let mut f = Folio::new();
+        f.feed(&setup_started("s0", "npm install"));
+        f.feed(&setup_ended("s0", "added 12 packages", true));
+        f.feed(&setup_started("s1", "make db"));
+        f.feed(&setup_ended("s1", "no rule", false));
+        let all = steps(&f);
+        assert_eq!(all.len(), 2, "{:#?}", f.blocks);
+        assert_eq!((all[0].tool.as_str(), all[0].state), ("Bash", StepState::Done));
+        assert!(all[0].output.contains("added 12"));
+        assert_eq!(all[1].state, StepState::Failed);
+        assert!(!f.busy, "no turn runs");
     }
 
     #[test]
