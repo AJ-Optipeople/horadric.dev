@@ -673,6 +673,9 @@ impl Pane {
     pub fn refont(&self) {
         self.fit_grid();
         self.invalidate();
+        if let Some(key) = &self.console.folio {
+            folio::refont(key);
+        }
     }
 
     pub fn focus(&self) {
@@ -1817,7 +1820,13 @@ impl Pane {
                 Chord::Zoom => self.tell_stage(WM_PANE_ZOOM),
                 Chord::Focus(dir) => self.move_focus(dir),
                 Chord::Font(step) => app::push(Input::Font(step)),
-                Chord::Find if self.console.sky.is_some() || self.console.folio.is_some() => {}
+                Chord::Find if self.console.sky.is_some() => {}
+                // The conversation's own find bar, Ctrl+F's.
+                Chord::Find if self.console.folio.is_some() => {
+                    if let Some(key) = &self.console.folio {
+                        folio::char(key, '\u{6}', Mods::default());
+                    }
+                }
                 Chord::Find => self.open_search(),
             }
             return true;

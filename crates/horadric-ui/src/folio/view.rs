@@ -48,7 +48,7 @@ use super::{answer, interrupt, redraw, select, transcript, with, Chat, CHATS};
 use crate::app::{self, Input};
 use crate::clipboard;
 use crate::folio_look as look;
-use crate::keys::Mods;
+use crate::keys::{self, Mods};
 use crate::layout::Rect;
 use crate::motion;
 use crate::render::{self, color, Gpu};
@@ -325,6 +325,8 @@ pub(super) struct Gfx {
     pub(super) shade: ID2D1LinearGradientBrush,
     pub(super) round: ID2D1StrokeStyle,
     pub(super) accent: Color,
+    /// The text scale its formats were made at.
+    pub(super) scale: f32,
     pub(super) text: IDWriteTextFormat,
     pub(super) line: IDWriteTextFormat,
     pub(super) italic: IDWriteTextFormat,
@@ -378,7 +380,30 @@ pub(super) fn view_of(key: &str) -> Option<&'static View> {
     }
 }
 
+thread_local! {
+    /// How much bigger than at the default the Folios' text is drawn: the
+    /// stage's font size, Ctrl+Plus and Ctrl+Minus, sizes them as it does
+    /// the terminals. One for all, as the stage has one font.
+    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+fn scale() -> f32 {
+    SCALE.with(Cell::get)
+}
+
+/// A format at `size` as the stage's font size scales it.
 pub(super) unsafe fn text_format(
+    gpu: &Gpu,
+    family: PCWSTR,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    italic: bool,
+    one_line: bool,
+) -> Result<IDWriteTextFormat> {
+    exact_format(gpu, family, size * scale(), weight, italic, one_line)
+}
+
+unsafe fn exact_format(
     gpu: &Gpu,
     family: PCWSTR,
     size: f32,
@@ -421,7 +446,8 @@ pub(super) unsafe fn reading(
     size: f32,
     weight: DWRITE_FONT_WEIGHT,
 ) -> Result<IDWriteTextFormat> {
-    let f = text_format(gpu, FONT, size, weight, false, false)?;
+    let size = size * scale();
+    let f = exact_format(gpu, FONT, size, weight, false, false)?;
     // Segoe UI's ascent and descent, as fractions of its size.
     let (ascent, descent) = (1.079, 0.251);
     let line = (size * LEADING).round();
@@ -505,6 +531,7 @@ impl Gfx {
             shade,
             round,
             accent,
+            scale: scale(),
             text: reading(gpu, READ, normal)?,
             line: text_format(gpu, FONT, 14.0, normal, false, true)?,
             italic: text_format(gpu, FONT, 14.0, normal, true, false)?,
@@ -699,6 +726,13 @@ impl View {
         // The session's id is the key here; its colour is its project's.
         let project = with(&self.key, |c| c.key.clone()).unwrap_or_default();
         let accent = theme::accent(&project);
+        let scale = self.shared.font.size() / keys::FONT_DEFAULT;
+        SCALE.with(|s| s.set(scale));
+        if slot.as_ref().is_some_and(|g| g.scale != scale) {
+            // The laid out text and its formats were made at the old size.
+            with(&self.key, |c| c.tr.cache = Default::default());
+            *slot = None;
+        }
         if slot.as_ref().is_some_and(|g| g.accent != accent) {
             *slot = None;
         }

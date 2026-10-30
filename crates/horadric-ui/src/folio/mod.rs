@@ -174,6 +174,12 @@ pub struct State {
     /// The agents among them, by id with their type, once the CLI has
     /// said: the tile's sparks where the mod's roster is silent.
     pub agents: Option<Vec<(String, String)>>,
+    /// The tool the oldest waiting ask is about, with its input, for the
+    /// tile's "waiting on" line. Headless posts no hook for an ask.
+    pub ask: Option<(String, serde_json::Value)>,
+    /// How full the context window is, in percent, for the tile's bar:
+    /// headless runs no status line to say so.
+    pub context: Option<u32>,
 }
 
 impl Chat {
@@ -260,7 +266,31 @@ impl Chat {
                     .map(|t| (t.task_id.clone(), t.agent_type.clone()))
                     .collect()
             }),
+            ask: self.oldest_ask(),
+            context: (self.folio.context.as_ref())
+                .filter(|c| c.limit > 0)
+                .map(|c| (c.used.saturating_mul(100) / c.limit) as u32),
         }
+    }
+
+    fn oldest_ask(&self) -> Option<(String, serde_json::Value)> {
+        use horadric_core::folio::Block;
+        let id = *self.folio.pending_asks().first()?;
+        self.folio.blocks.iter().find_map(|b| match b {
+            Block::Ask {
+                request_id,
+                tool,
+                input,
+                ..
+            } if request_id == id => Some((tool.clone(), input.clone())),
+            Block::Question { request_id, .. } if request_id == id => {
+                Some(("AskUserQuestion".to_string(), serde_json::Value::Null))
+            }
+            Block::Plan { request_id, .. } if request_id == id => {
+                Some(("ExitPlanMode".to_string(), serde_json::Value::Null))
+            }
+            _ => None,
+        })
     }
 
     fn detail(&self) -> String {
@@ -784,6 +814,12 @@ fn refresh(view: HWND, header: bool) {
             }
         }
     }
+}
+
+/// The stage's font size changed: session `id`'s conversation draws
+/// again, its text made at the new size as it paints.
+pub fn refont(id: &str) {
+    redraw(id);
 }
 
 fn redraw(id: &str) {

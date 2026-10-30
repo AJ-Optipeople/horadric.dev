@@ -7869,6 +7869,10 @@ impl App {
             session.loot.outstanding.clear();
         }
         session.stream_agents = state.agents.clone();
+        if let Some(pct) = state.context {
+            let status = session.status.get_or_insert_with(Default::default);
+            status.context = Some(pct as f32);
+        }
         let phase = session.phase.clone();
         let now = SystemTime::now();
         // A reattached tile starts Idle; once its replay is in, a turn that
@@ -7886,7 +7890,18 @@ impl App {
             matches!(phase, Phase::Working | Phase::Waiting(_)).then_some("Stop")
         };
         if let Some(name) = event {
-            r.apply(id, &HookEvent::synthetic(name), now);
+            let (tool_name, tool_input) = match (name, &state.ask) {
+                ("PermissionRequest", Some((tool, input))) => {
+                    (Some(tool.clone()), Some(input.clone()).filter(|i| !i.is_null()))
+                }
+                _ => (None, None),
+            };
+            let event = HookEvent {
+                tool_name,
+                tool_input,
+                ..HookEvent::synthetic(name)
+            };
+            r.apply(id, &event, now);
         }
         drop(r);
         self.reconcile(false);
