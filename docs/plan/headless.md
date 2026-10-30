@@ -202,6 +202,15 @@ on the Folio and "Open as chat" on a Claude terminal's tile hand one
 session between the two in the same tile. The confirmed protocol is in
 the lore.
 
+Horadric's own features reach a Folio as a terminal (2026-10-30): one
+route, `say_to` and `keys_to` on the app, carries every quest, Warriv,
+Runetome and hand-off line to either kind, and a keystroke answers a
+Folio's oldest ask as the CLI's numbered menu would. Quests and the
+phone start Folios when the setting is on, with the terminal launch's
+flags, system prompt and MCP config. The phone sees a Folio as terminal
+text. A quest in a fresh worktree with setup commands still gets a
+terminal, where they run.
+
 1. **Spike.** A host that starts headless `claude.exe`, a hidden debug
    command that sends a prompt and prints the stream. Confirm: no `-p`
    needed or the flag it does need, subscription login with
