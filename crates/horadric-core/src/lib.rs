@@ -11,7 +11,6 @@ pub mod agent;
 pub mod aim;
 pub mod ask;
 pub mod background;
-pub mod bench;
 pub mod brotherhood;
 #[cfg(test)]
 mod brotherhood_sim;
@@ -73,7 +72,6 @@ pub mod ssh;
 pub mod standing;
 pub mod tasks;
 pub mod title;
-pub mod tombs;
 pub mod trust;
 pub mod usage;
 pub mod warriv;
