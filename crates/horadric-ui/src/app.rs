@@ -3947,23 +3947,43 @@ impl App {
         self.stage.as_deref().filter(|s| s.shows(serial))
     }
 
+    /// Types `bytes` at session `id` as keystrokes, a terminal's or a
+    /// Folio's (see [`crate::folio::keys`]). False when neither runs.
+    fn keys_to(&self, id: &str, bytes: Vec<u8>) -> bool {
+        if let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) {
+            c.write(bytes);
+            return true;
+        }
+        self.folios.contains_key(id) && crate::folio::keys(id, &bytes)
+    }
+
+    /// Whether session `id` runs here, in a terminal or a Folio.
+    fn is_running(&self, id: &str) -> bool {
+        self.consoles
+            .get(id)
+            .is_some_and(|c| c.exit_code().is_none())
+            || (self.folios.contains_key(id) && crate::folio::running(id))
+    }
+
     /// Running agents and running plain terminals.
     fn live_counts(&self) -> (usize, usize) {
         let live = self.consoles.values().filter(|c| c.exit_code().is_none());
         let shells = live.clone().filter(|c| c.shell).count();
-        (live.count() - shells, shells)
+        let chats = (self.folios.keys())
+            .filter(|id| crate::folio::running(id))
+            .count();
+        (live.count() - shells + chats, shells)
     }
 
-    /// Sessions in a Horadric terminal that are in the middle of a turn.
+    /// Sessions in a Horadric terminal or a Folio that are in the middle
+    /// of a turn.
     fn mid_turn_count(&self) -> usize {
+        let ids: Vec<&String> = self.consoles.keys().chain(self.folios.keys()).collect();
         let Ok(r) = self.shared.registry.lock() else {
             return 0;
         };
-        self.consoles
-            .iter()
-            .filter(|(id, c)| {
-                c.exit_code().is_none() && r.get(id).is_some_and(|s| s.phase.mid_turn())
-            })
+        ids.into_iter()
+            .filter(|id| self.is_running(id) && r.get(id).is_some_and(|s| s.phase.mid_turn()))
             .count()
     }
 
@@ -7609,6 +7629,25 @@ impl App {
         }
     }
 
+    /// Starts Claude as session `id` named `name` in `cwd` for a quest: a
+    /// Folio when Settings says new sessions open as a chat, a terminal
+    /// otherwise. A fresh worktree with setup commands gets a terminal,
+    /// where they run before Claude and can be read.
+    pub(crate) fn launch_claude(
+        &mut self,
+        id: &str,
+        name: &str,
+        cwd: PathBuf,
+        show: bool,
+    ) -> Result<(), String> {
+        let setup = (self.new_trees.get(id)).is_some_and(|(_, setup)| !setup.is_empty());
+        if self.chat_sessions && !setup {
+            return (self.start_folio_named(Some(id.to_string()), Some(name), cwd, None, &[], show))
+                .map(|_| ());
+        }
+        self.launch(id, name, cwd, Vec::new(), Run::Agent(Agent::Claude), show)
+    }
+
     /// Starts a Folio in `dir` in a host of its own, carrying on the
     /// conversation `resume` when given, as session `id` or a new one, with
     /// the session's own `args` (a terminal's or a saved chat's), and with
@@ -7623,6 +7662,20 @@ impl App {
         args: &[String],
         show: bool,
     ) -> Result<String, String> {
+        self.start_folio_named(id, None, dir, resume, args, show)
+    }
+
+    /// [`App::start_folio`] with the tile's name, where it is not the
+    /// folder's: a quest's title.
+    fn start_folio_named(
+        &mut self,
+        id: Option<String>,
+        named: Option<&str>,
+        dir: PathBuf,
+        resume: Option<String>,
+        args: &[String],
+        show: bool,
+    ) -> Result<String, String> {
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
         }
@@ -7631,22 +7684,43 @@ impl App {
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
-        let name = known.unwrap_or(folder);
+        let name = (named.map(String::from)).or(known).unwrap_or(folder);
         let own = chat_args(args);
-        recent::remember(&mut self.recent, &dir.to_string_lossy());
+        let fresh = self.new_trees.remove(&id);
+        if fresh.is_none() {
+            recent::remember(&mut self.recent, &dir.to_string_lossy());
+        }
         self.register_folio(&id, &dir, &name, resume.as_deref());
+        let own_tree = (self.shared.registry.lock().ok()).and_then(|mut r| {
+            let s = r.get_mut(&id)?;
+            if let Some((w, _)) = &fresh {
+                s.worktree = Some(w.clone());
+            }
+            s.worktree.clone()
+        });
         let key = self.project_of(&id).unwrap_or_default();
-        let defaults = self.shared.defaults_of(Agent::Claude);
         let mut env_set = vec![
             (horadric_hooks::SESSION_ENV.to_string(), id.clone()),
             (
                 horadric_hooks::OWNER_ENV.to_string(),
                 horadric_hooks::port().to_string(),
             ),
-            (TASKS_ENV.to_string(), String::new()),
         ];
-        env_set.extend(defaults.env(Agent::Claude));
-        let mut flags = defaults.flags_for(Agent::Claude, &own, false);
+        // As a terminal's launch sets them: `horadric quest` finds the list
+        // in the main tree, and a worktree's ports reach its servers.
+        match &own_tree {
+            Some(w) => {
+                env_set.extend(w.ports.map(tree::env).unwrap_or_default());
+                env_set.push((TASKS_ENV.into(), folder_key(&dir.to_string_lossy())));
+            }
+            None => env_set.push((TASKS_ENV.to_string(), String::new())),
+        }
+        env_set.extend(self.shared.defaults_of(Agent::Claude).env(Agent::Claude));
+        // A quest's first prompt goes in on stdin once Claude is up: a
+        // headless one takes no prompt on its command line.
+        let first = self.tasks.prompts.remove(&id);
+        let program = console::claude_program().unwrap_or_else(|| PathBuf::from("claude.exe"));
+        let mut flags = self.extra_args(&id, &program, &own, &dir);
         flags.extend(own.iter().cloned());
         let options = horadric_pty::headless::Options {
             args: flags,
@@ -7663,7 +7737,7 @@ impl App {
             resume,
             history: 0,
         };
-        if let Err(e) = crate::folio::open(&id, &dir, tag, &options) {
+        if let Err(e) = crate::folio::open(&id, &dir, tag, &options, first) {
             // A tile that was there before, a terminal going on as a chat or
             // a paused one resuming, stays, paused, for a click to try again.
             if let Ok(mut r) = self.shared.registry.lock() {
@@ -7673,8 +7747,8 @@ impl App {
                         &HookEvent::synthetic(HookEvent::PAUSE),
                         SystemTime::now(),
                     );
-                } else {
-                    r.remove(&id);
+                } else if let Some(w) = r.remove(&id).and_then(|s| s.worktree) {
+                    worktree::remove(w);
                 }
             }
             self.start_failed = Some(e.clone());

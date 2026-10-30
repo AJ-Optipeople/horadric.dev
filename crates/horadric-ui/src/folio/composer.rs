@@ -417,6 +417,11 @@ pub(super) fn tend(id: &str, chat: &mut Chat) {
     if chat.folio.permission_mode() == "bypassPermissions" {
         chat.input.bypass = true;
     }
+    if !chat.folio.busy {
+        if let Some(first) = chat.first.take() {
+            deliver(chat, &first, &[]);
+        }
+    }
     let busy = chat.folio.busy;
     if chat.input.restored && chat.live && chat.loading.is_none() {
         // A turn that ended while no one listened would not send it, and
@@ -1087,6 +1092,94 @@ pub fn dictated(key: &str, text: &str) {
         follow_menu(chat);
     });
     redraw(key);
+}
+
+/// Says `text` to session `id` from outside its composer (a Runetome
+/// stone, a quest, Warriv, a hand-off): a turn starts with it, or while
+/// Claude works it goes into the turn at its next step. What the human
+/// has typed stays where it is. False when the session cannot take it.
+pub fn say(id: &str, text: &str) -> bool {
+    let said = with(id, |chat| {
+        if chat.ended || chat.to_terminal || chat.hosted.is_none() || chat.loading.is_some() {
+            return false;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if !chat.folio.busy {
+            deliver(chat, text, &[]);
+        } else {
+            let line = chat.folio.queue_prompt(text, &[], Priority::Next);
+            if !write(chat, &line) {
+                return false;
+            }
+            chat.follow = true;
+        }
+        true
+    })
+    .unwrap_or(false);
+    redraw(id);
+    said
+}
+
+/// Keys typed at session `id` as a terminal gets them, from a Runetome
+/// stone or the phone. Text goes into the composer and Enter sends it.
+/// With the composer empty and an ask waiting, Enter and the digits
+/// answer it as the terminal's numbered menu does. Esc and Ctrl+C stop
+/// Claude, Shift+Tab moves the mode on. False when it is not running.
+pub fn keys(id: &str, bytes: &[u8]) -> bool {
+    if !super::running(id) {
+        return false;
+    }
+    let plain = Mods::default();
+    match bytes {
+        b"\x1b" | b"\x03" => {
+            with(id, |chat| {
+                if chat.folio.busy {
+                    hold(chat);
+                    if let Some(h) = &chat.hosted {
+                        let _ = h.interrupt();
+                    }
+                }
+            });
+            return true;
+        }
+        b"\x1b[Z" => {
+            on_char(
+                id,
+                '\t',
+                Mods {
+                    shift: true,
+                    ..plain
+                },
+            );
+            return true;
+        }
+        // Arrows and the rest of the escapes move a terminal's cursor;
+        // here they would only type their letters.
+        [0x1b, ..] => return true,
+        _ => {}
+    }
+    for c in String::from_utf8_lossy(bytes).chars() {
+        let empty = with(id, |chat| chat.input.ed.expanded().trim().is_empty()).unwrap_or(false);
+        let pick = match c {
+            '\r' | '\n' => Some(1),
+            '1'..='9' => c.to_digit(10).map(|d| d as usize),
+            _ => None,
+        };
+        if let Some(pick) = pick.filter(|_| empty) {
+            if super::pick_oldest(id, pick) {
+                continue;
+            }
+        }
+        match c {
+            '\n' => on_char(id, '\r', plain),
+            c if (c as u32) < 0x20 && c != '\r' => {}
+            c => on_char(id, c, plain),
+        }
+    }
+    true
 }
 
 /// What dictation says above the composer while it listens, None once

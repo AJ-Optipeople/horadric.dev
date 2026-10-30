@@ -698,10 +698,23 @@ impl App {
     }
 
     pub(super) fn live(&self, id: &str) -> bool {
-        self.consoles
-            .get(id)
-            .is_some_and(|c| c.exit_code().is_none())
+        self.is_running(id)
     }
+
+    /// Says one line to session `id` as if typed and sent: a terminal gets
+    /// it typed with its Enter a moment later, so the agent takes it as
+    /// typed, and a Folio gets it as a prompt. Every quest, Warriv and
+    /// Runetome line goes this way, so neither kind of session is left
+    /// out. False when the session runs in neither.
+    pub(super) fn say_to(&mut self, id: &str, text: &str) -> bool {
+        if let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) {
+            c.write(text.as_bytes().to_vec());
+            self.tasks.enters.push((id.to_string(), Instant::now()));
+            return true;
+        }
+        self.folios.contains_key(id) && crate::folio::say(id, text)
+    }
+
 
     /// Whether session `id` holds an item of a list, alone or in a tomb.
     pub(super) fn holds_quest(&self, id: &str) -> bool {
@@ -968,14 +981,7 @@ impl App {
         } else {
             dir.clone()
         };
-        if let Err(e) = self.launch(
-            &id,
-            title,
-            cwd,
-            Vec::new(),
-            Run::Agent(horadric_core::Agent::Claude),
-            false,
-        ) {
+        if let Err(e) = self.launch_claude(&id, title, cwd, false) {
             // A worktree the session never started in holds nothing.
             if let Some((w, _)) = self.new_trees.remove(&id) {
                 crate::worktree::remove(w);
@@ -1228,11 +1234,7 @@ impl App {
                     return;
                 }
                 self.set_task(key, t.line, &t.title, Mark::Working);
-                let Some(c) = self.consoles.get(&h) else {
-                    return;
-                };
-                c.write(tasks::waited(&horadric_command(), t).into_bytes());
-                self.tasks.enters.push((h.clone(), Instant::now()));
+                self.say_to(&h, &tasks::waited(&horadric_command(), t));
                 self.tasks.nudged.remove(&h);
             }
         }
@@ -1601,11 +1603,9 @@ impl App {
             .map(|(h, _)| h.clone())
             .collect();
         for h in due {
-            let Some(c) = self.consoles.get(&h).filter(|c| c.exit_code().is_none()) else {
+            if !self.say_to(&h, &tasks::go_on(&horadric_command())) {
                 continue;
-            };
-            c.write(tasks::go_on(&horadric_command()).into_bytes());
-            self.tasks.enters.push((h.clone(), Instant::now()));
+            }
             if let Some(r) = self.tasks.refused.get_mut(&h) {
                 r.told = true;
             }
@@ -1746,11 +1746,9 @@ impl App {
                 {
                     continue;
                 }
-                let Some(c) = self.consoles.get(&h).filter(|c| c.exit_code().is_none()) else {
+                if !self.say_to(&h, &tasks::nudge(&horadric_command())) {
                     continue;
-                };
-                c.write(tasks::nudge(&horadric_command()).into_bytes());
-                self.tasks.enters.push((h.clone(), Instant::now()));
+                }
                 self.tasks.nudged.insert(h, SystemTime::now());
             }
         }
@@ -2350,9 +2348,7 @@ impl App {
                 self.tasks.drift_waiting.push(d);
                 continue;
             }
-            if let Some(c) = self.consoles.get(&d.session) {
-                c.write(d.text.into_bytes());
-                self.tasks.enters.push((d.session.clone(), Instant::now()));
+            if self.say_to(&d.session, &d.text) {
                 self.tasks.nudged.remove(&d.session);
             }
         }
@@ -2436,10 +2432,7 @@ impl App {
         if let Err(e) = reopened {
             eprintln!("horadric: cannot hand \"{}\" back: {e}", l.title);
         }
-        if let Some(c) = self.consoles.get(h) {
-            c.write(said.into_bytes());
-            self.tasks.enters.push((h.to_string(), Instant::now()));
-        }
+        self.say_to(h, &said);
         self.tasks.nudged.remove(h);
         self.toasts.show(
             Kind::Failed,

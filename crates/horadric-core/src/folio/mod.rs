@@ -762,6 +762,53 @@ impl Folio {
         ))
     }
 
+    /// Answers the oldest ask as a terminal's numbered menu would: `pick`
+    /// 1 is yes (Enter), 2 is yes and don't ask again, 3 is no. A plan
+    /// reads 2 as approve with edits accepted; a question takes option
+    /// `pick` of each of its questions, the last where it has fewer. So a
+    /// keystroke from a Runetome stone, Warriv or the phone answers a
+    /// Folio as it would a terminal. None when nothing waits.
+    pub fn pick_oldest(&mut self, pick: usize) -> Option<String> {
+        let id = self.pending_asks().first()?.to_string();
+        enum Kind {
+            Ask,
+            Question,
+            Plan,
+        }
+        let kind = self.blocks.iter().find_map(|b| match b {
+            Block::Ask { request_id, .. } if *request_id == id => Some(Kind::Ask),
+            Block::Question { request_id, .. } if *request_id == id => Some(Kind::Question),
+            Block::Plan { request_id, .. } if *request_id == id => Some(Kind::Plan),
+            _ => None,
+        })?;
+        match (kind, pick) {
+            (Kind::Ask, 1) => self.reply(&id, Reply::Allow),
+            (Kind::Ask, 2) => self.reply(&id, Reply::Always),
+            (Kind::Ask, _) => self.reply(&id, Reply::Deny("")),
+            (Kind::Plan, 1) => self.approve_plan(&id, None),
+            (Kind::Plan, 2) => self.approve_plan(&id, Some("acceptEdits")),
+            (Kind::Plan, _) => self.keep_planning(&id, ""),
+            (Kind::Question, _) => {
+                let picks: Vec<Vec<String>> = (self.blocks.iter())
+                    .find_map(|b| match b {
+                        Block::Question {
+                            request_id,
+                            questions,
+                            ..
+                        } if *request_id == id => Some(questions),
+                        _ => None,
+                    })?
+                    .iter()
+                    .map(|q| {
+                        let at = pick.max(1).min(q.options.len()).saturating_sub(1);
+                        q.options.get(at).map(|o| o.label.clone()).into_iter().collect()
+                    })
+                    .collect();
+                self.answer_question(&id, &picks)
+            }
+        }
+    }
+
     fn settle_plan(&mut self, request_id: &str, to: AskState, said: &str) -> Option<()> {
         self.blocks.iter_mut().find_map(|b| match b {
             Block::Plan {
@@ -2319,6 +2366,36 @@ mod tests {
         let out = f.approve_plan("p1", None).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["response"]["response"]["updatedInput"]["plan"], "Do it.");
+    }
+
+    #[test]
+    fn a_keystroke_answers_the_oldest_ask_as_a_terminal_menu_would() {
+        let ask = |f: &mut Folio, id: &str, tool: &str, input: Value| {
+            let line = serde_json::json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input}});
+            f.feed(&line.to_string());
+        };
+        let behavior = |line: Option<String>| {
+            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            v["response"]["response"].clone()
+        };
+        let mut f = Folio::new();
+        f.push_prompt("p");
+        assert!(f.pick_oldest(1).is_none(), "nothing waits");
+        ask(&mut f, "b1", "Bash", serde_json::json!({"command": "ls"}));
+        let q = serde_json::json!({"questions": [
+            {"question": "Q?", "options": [{"label": "A"}, {"label": "B"}]},
+            {"question": "R?", "options": [{"label": "C"}]}]});
+        ask(&mut f, "q1", "AskUserQuestion", q);
+        ask(&mut f, "p1", "ExitPlanMode", serde_json::json!({"plan": "Do it."}));
+
+        assert_eq!(behavior(f.pick_oldest(3))["behavior"], "deny");
+        let answered = behavior(f.pick_oldest(2));
+        assert_eq!(answered["updatedInput"]["answers"]["Q?"], "B");
+        assert_eq!(answered["updatedInput"]["answers"]["R?"], "C");
+        let plan = behavior(f.pick_oldest(2));
+        assert_eq!(plan["updatedPermissions"][0]["mode"], "acceptEdits");
+        assert!(f.pending_asks().is_empty());
     }
 
     #[test]

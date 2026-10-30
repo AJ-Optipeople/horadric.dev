@@ -428,9 +428,7 @@ impl App {
             if bytes.is_empty() {
                 continue;
             }
-            if let Some(c) = self.consoles.get(&id).filter(|c| c.exit_code().is_none()) {
-                c.write(bytes);
-            }
+            self.keys_to(&id, bytes);
         }
         // The hidden commands that ended, so their children are not kept.
         self.tome
@@ -478,7 +476,7 @@ impl App {
                     if self.type_keys(&s.id, pieces) {
                         self.change_on(on, &w.name, |w| w.step = Step::Typing)
                     } else {
-                        stop(self, "its terminal is not running")
+                        stop(self, "its session is not running")
                     }
                 }
                 Err(e) => stop(self, &e),
@@ -505,15 +503,15 @@ impl App {
 
     /// Writes the first piece of a `keys` step now and the rest a moment
     /// apart, and a last moment after them, so a step after it lands once
-    /// the agent has taken them. False without a terminal to write to.
+    /// the agent has taken them. False when the session is not running.
     fn type_keys(&mut self, id: &str, pieces: Vec<Vec<u8>>) -> bool {
-        let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) else {
+        if !self.is_running(id) {
             return false;
-        };
+        }
         let now = Instant::now();
         let mut pieces = pieces.into_iter();
         if let Some(first) = pieces.next() {
-            c.write(first);
+            self.keys_to(id, first);
         }
         let mut at = now;
         for piece in pieces.chain([Vec::new()]) {
@@ -615,15 +613,9 @@ impl App {
         Some((reviewer, file))
     }
 
-    /// Types one line to a live session, its Enter a moment after so the
-    /// agent takes it as typed. False when there is no console to type to.
+    /// Says one line to a live session. False when it is not running.
     fn tell(&mut self, id: &str, text: &str) -> bool {
-        let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) else {
-            return false;
-        };
-        c.write(one_line(text).into_bytes());
-        self.tasks.enters.push((id.to_string(), Instant::now()));
-        true
+        self.say_to(id, &one_line(text))
     }
 
     /// What a toast calls what a runeword was cast on.

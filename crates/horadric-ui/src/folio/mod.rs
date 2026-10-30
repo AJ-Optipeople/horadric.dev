@@ -63,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{self, Input};
 use crate::folio_look as look;
 
-pub use composer::{dictated, dictation};
+pub use composer::{dictated, dictation, keys, say};
 pub use view::{attach, char, key, keyboard_moved, place, place_bar, register_class, wheel};
 /// Posted to the pane a Folio is in when what its header says may have
 /// changed.
@@ -151,6 +151,8 @@ struct Chat {
     loading: Option<Arc<Mutex<Option<Folio>>>>,
     /// The transcript's own state and what it keeps between frames.
     tr: transcript::Ui,
+    /// The prompt it was started with, a quest's, sent once Claude is up.
+    first: Option<String>,
 }
 
 /// What the app hears of a Folio, for its tile's phase.
@@ -203,6 +205,7 @@ impl Chat {
             loading: None,
             to_terminal: false,
             tr: transcript::Ui::default(),
+            first: None,
         }
     }
 
@@ -379,14 +382,21 @@ fn load_history(chat: &mut Chat, path: PathBuf, limit: u64) {
 
 /// Starts session `id`, a headless Claude in `dir` in a host of its own,
 /// resuming the conversation `tag.resume` when it names one. `options`
-/// carry the flags and the environment its hooks find it by. In a folder
-/// Claude Code has not been told to trust, it waits for the human to say
-/// so in its pane first.
-pub fn open(id: &str, dir: &Path, mut tag: Tag, options: &Options) -> Result<(), String> {
+/// carry the flags and the environment its hooks find it by, and `first`
+/// is its first prompt. In a folder Claude Code has not been told to
+/// trust, it waits for the human to say so in its pane first.
+pub fn open(
+    id: &str,
+    dir: &Path,
+    mut tag: Tag,
+    options: &Options,
+    first: Option<String>,
+) -> Result<(), String> {
     if CHATS.with(|c| c.borrow().contains_key(id)) {
         return Ok(());
     }
     let mut chat = Chat::new(&tag.key, dir);
+    chat.first = first;
     if let Some(conversation) = tag.resume.clone() {
         // `--resume` streams only the new turns: what came before is read
         // from the transcript, and how much there was goes in the tag.
@@ -788,6 +798,18 @@ fn answer_with(id: &str, make: impl FnOnce(&mut Folio) -> Option<String>) {
         select::release_lapsed(c);
     });
     redraw(id);
+}
+
+/// Answers the oldest ask of session `id` as a keystroke would, see
+/// [`horadric_core::folio::Folio::pick_oldest`]. False when none waits.
+fn pick_oldest(id: &str, pick: usize) -> bool {
+    let mut picked = false;
+    answer_with(id, |f| {
+        let line = f.pick_oldest(pick);
+        picked = line.is_some();
+        line
+    });
+    picked
 }
 
 fn interrupt(id: &str) {
