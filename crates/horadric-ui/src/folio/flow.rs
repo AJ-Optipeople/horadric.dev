@@ -6,6 +6,7 @@
 //! and [`super::transcript`]; everything here is tested.
 
 use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use horadric_core::folio::{
     line_diff, DiffLine, Ending, FileEdit, Lane, Notice, Todo, TodoStatus, TurnUsage,
@@ -467,6 +468,49 @@ pub fn notice(n: &Notice) -> String {
         Notice::CommandOutput(s) => s.trim().to_string(),
         Notice::Refused(s) => format!("Claude refused: {}", s.trim()),
         Notice::Info(s) => s.trim().to_string(),
+        Notice::Limit {
+            kind,
+            status,
+            resets_at,
+        } => {
+            let which = kind.replace('_', " ");
+            let what = if status == "rejected" {
+                format!("The {which} usage limit is reached")
+            } else {
+                format!("Close to the {which} usage limit")
+            };
+            let now = (SystemTime::now().duration_since(UNIX_EPOCH))
+                .map_or(0, |d| d.as_secs());
+            match resets_at.filter(|at| *at > now) {
+                Some(at) => format!("{what}, it resets in {}", wait(at - now)),
+                None => what,
+            }
+        }
+        Notice::Failed(why) => format!("The turn failed: {}", why.trim()),
+        Notice::Login => {
+            "Claude is not logged in: open this session in the terminal and run /login"
+                .to_string()
+        }
+    }
+}
+
+/// Whether a notice is trouble the human should see, drawn in the error
+/// colour rather than quietly.
+pub fn urgent(n: &Notice) -> bool {
+    match n {
+        Notice::Failed(_) | Notice::Login => true,
+        Notice::Limit { status, .. } => status == "rejected",
+        _ => false,
+    }
+}
+
+/// How long until a limit resets, as "2 h 10 min" or "12 min".
+fn wait(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -651,6 +695,21 @@ pub fn lane_line(lane: &Lane, running: bool) -> String {
         s.push_str(&format!(" \u{b7} {}", lane.progress.trim()));
     }
     s
+}
+
+/// Which todos show when the list is open and longer than `max`: a run
+/// with the one in hand near its top, so what was just done and what
+/// comes next stay in view.
+pub fn todo_window(todos: &[Todo], max: usize) -> Range<usize> {
+    if todos.len() <= max {
+        return 0..todos.len();
+    }
+    let now = (todos.iter())
+        .position(|t| t.status == TodoStatus::InProgress)
+        .or_else(|| todos.iter().position(|t| t.status == TodoStatus::Pending))
+        .unwrap_or(todos.len() - 1);
+    let start = now.saturating_sub(2).min(todos.len() - max);
+    start..start + max
 }
 
 /// The todo list folded to a line: how many are done, and what is being
@@ -1068,6 +1127,28 @@ mod tests {
             "Explore \u{b7} 3 tool uses \u{b7} Reading files"
         );
         assert_eq!(lane_line(&lane, false), "Explore \u{b7} 3 tool uses");
+    }
+
+    #[test]
+    fn a_long_todo_list_shows_a_run_around_the_one_in_hand() {
+        let list = |now: usize, n: usize| -> Vec<Todo> {
+            (0..n)
+                .map(|i| Todo {
+                    content: i.to_string(),
+                    active_form: String::new(),
+                    status: match i.cmp(&now) {
+                        std::cmp::Ordering::Less => TodoStatus::Completed,
+                        std::cmp::Ordering::Equal => TodoStatus::InProgress,
+                        std::cmp::Ordering::Greater => TodoStatus::Pending,
+                    },
+                })
+                .collect()
+        };
+        assert_eq!(todo_window(&list(1, 4), 6), 0..4);
+        assert_eq!(todo_window(&list(0, 10), 6), 0..6);
+        assert_eq!(todo_window(&list(5, 10), 6), 3..9);
+        assert_eq!(todo_window(&list(9, 10), 6), 4..10);
+        assert_eq!(todo_window(&list(10, 10), 6), 4..10, "all done shows the end");
     }
 
     #[test]

@@ -112,6 +112,11 @@ pub fn plain(folio: &Folio, draft: &str) -> String {
                         format!("Retrying ({attempt}): {error}")
                     }
                     Notice::CommandOutput(t) | Notice::Refused(t) | Notice::Info(t) => t.clone(),
+                    Notice::Limit { kind, status, .. } => {
+                        format!("Usage limit {}: {}", kind.replace('_', " "), status.replace('_', " "))
+                    }
+                    Notice::Failed(why) => format!("{RED}{why}{OFF}"),
+                    Notice::Login => "Not logged in: open it in the terminal and run /login".into(),
                 };
                 out.push(format!("{DIM}{text}{OFF}"));
             }

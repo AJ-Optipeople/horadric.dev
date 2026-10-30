@@ -1,7 +1,7 @@
 //! The conversation's blocks: each built once into a [`Scene`] and kept
 //! until it changes, measured from those, and only the ones in view
 //! drawn. Over them the selection, what a find matched and the hover;
-//! above them the todo list and the find bar.
+//! above them the find bar, and the todo list on the composer.
 //!
 //! A reply is markdown ([`flow`], [`rich`]); a run of tool steps folds to
 //! one line and opens to a line a step, each opening to its command and
@@ -34,6 +34,11 @@ use crate::layout::Rect;
 use crate::render::{self, color};
 use crate::theme::{self, Color};
 
+/// The todo list's line, and each of its items, open.
+const TODO_HEAD: f32 = 28.0;
+const TODO_ROW: f32 = 20.0;
+/// At most this many items show open; the rest scroll with the work.
+const TODO_ROWS: usize = 6;
 const TOP: f32 = 18.0;
 const GAP: f32 = 18.0;
 const LINE_H: f32 = 26.0;
@@ -935,7 +940,10 @@ impl Ctx<'_> {
         let tw = tw.min(cw - 80.0);
         let _ = l.SetMaxWidth(tw);
         let x = (cw - tw) / 2.0;
-        let ink = self.pal.faint;
+        let ink = match flow::urgent(n) {
+            true => theme::error().with_alpha(0.85),
+            false => self.pal.faint,
+        };
         s.fill(
             Rect::new(0.0, 11.0, x - 12.0, 1.0),
             0.0,
@@ -1084,19 +1092,21 @@ impl View {
             dir: &chat.dir,
         };
 
-        // The todo list stays at the top, the conversation scrolling under.
+        // The todo list sits on the composer, as the CLI's does, where
+        // the eye is while Claude works; the conversation ends above it.
         let mut area = *area;
-        let todo_h = if chat.folio.todos.is_empty() {
+        let todos = &chat.folio.todos;
+        let todo_h = if todos.is_empty() {
             0.0
         } else if st.todos_open {
-            34.0 + chat.folio.todos.len() as f32 * 22.0 + 8.0
+            let rows = flow::todo_window(todos, TODO_ROWS).len();
+            TODO_HEAD + rows as f32 * TODO_ROW + 6.0
         } else {
-            34.0
+            TODO_HEAD
         };
-        let todo_r = Rect::new(cx - 8.0, area.y + 10.0, cw + 16.0, todo_h);
+        let todo_r = Rect::new(cx - 8.0, area.bottom() - todo_h, cw + 16.0, todo_h);
         if todo_h > 0.0 {
-            area.y += todo_h + 14.0;
-            area.h -= todo_h + 14.0;
+            area.h = (area.h - todo_h - 8.0).max(0.0);
         }
 
         // Build what changed, of what shows.
@@ -1332,7 +1342,8 @@ impl View {
         }
     }
 
-    /// The todo list, pinned over the top of the conversation.
+    /// The todo list on top of the composer: one line saying how far it
+    /// is, and open, a run of items, the one in hand lit.
     unsafe fn todos(
         &self,
         gfx: &Gfx,
@@ -1344,7 +1355,7 @@ impl View {
     ) {
         gfx.fill_round(r, 10.0, pal.bg.mix(pal.fg, 0.06));
         gfx.stroke_round(r, 10.0, pal.fg.with_alpha(0.1), 1.0);
-        let head = Rect::new(r.x + 12.0, r.y + 2.0, r.w - 24.0, 30.0);
+        let head = Rect::new(r.x + 12.0, r.y, r.w - 24.0, TODO_HEAD);
         gfx.text_in(
             "\u{E9D5}",
             &gfx.icon,
@@ -1353,25 +1364,26 @@ impl View {
         );
         gfx.text_in(
             &flow::todo_line(todos),
-            &gfx.line,
+            &gfx.small,
             &Rect::new(head.x + 24.0, head.y, head.w - 48.0, head.h),
             pal.dim,
         );
-        let chevron = if open { "\u{E70E}" } else { "\u{E70D}" };
+        let chevron = if open { "\u{E70D}" } else { "\u{E70E}" };
         gfx.text_in(
             chevron,
             &gfx.icon,
             &Rect::new(head.right() - 16.0, head.y, 16.0, head.h),
             pal.faint,
         );
-        hits.push((Rect::new(r.x, r.y, r.w, 34.0), Hit::Tr(Act::Todos)));
+        hits.push((Rect::new(r.x, r.y, r.w, TODO_HEAD), Hit::Tr(Act::Todos)));
         if !open {
             return;
         }
-        for (k, t) in todos.iter().enumerate() {
-            let y = r.y + 34.0 + k as f32 * 22.0;
+        let shown = flow::todo_window(todos, TODO_ROWS);
+        for (k, t) in todos[shown.clone()].iter().enumerate() {
+            let y = r.y + TODO_HEAD + k as f32 * TODO_ROW;
             let (icon, ink, text) = match t.status {
-                TodoStatus::Completed => ("\u{E73A}", pal.faint, &t.content),
+                TodoStatus::Completed => ("\u{E73E}", pal.faint, &t.content),
                 TodoStatus::InProgress => (
                     "\u{E7C3}",
                     pal.fg,
@@ -1383,11 +1395,15 @@ impl View {
                 ),
                 TodoStatus::Pending => ("\u{E739}", pal.dim, &t.content),
             };
-            gfx.text_in(icon, &gfx.icon, &Rect::new(head.x, y, 16.0, 22.0), ink);
+            if t.status == TodoStatus::InProgress {
+                let lit = Rect::new(r.x + 4.0, y, r.w - 8.0, TODO_ROW);
+                gfx.fill_round(&lit, 6.0, pal.accent.with_alpha(0.14));
+            }
+            gfx.text_in(icon, &gfx.icon, &Rect::new(head.x, y, 16.0, TODO_ROW), ink);
             gfx.text_in(
                 text,
                 &gfx.small,
-                &Rect::new(head.x + 24.0, y, head.w - 24.0, 22.0),
+                &Rect::new(head.x + 24.0, y, head.w - 24.0, TODO_ROW),
                 ink,
             );
         }

@@ -142,6 +142,22 @@ pub enum Notice {
     /// A line the CLI wants the human to read, such as a notification, a
     /// warning or a model falling back.
     Info(String),
+    /// A usage limit is near or reached, from `rate_limit_event`. Said
+    /// only as its status moves off `allowed`, so a stream of them that
+    /// says nothing new shows nothing.
+    Limit {
+        /// Such as `five_hour` or `seven_day`.
+        kind: String,
+        /// Such as `allowed_warning` or `rejected`.
+        status: String,
+        /// When it resets, seconds since 1970, when the CLI says.
+        resets_at: Option<u64>,
+    },
+    /// Why a turn failed, from its `result`, just above its footer.
+    Failed(String),
+    /// The CLI is not logged in, or its login was refused: only the
+    /// terminal's `/login` mends that.
+    Login,
 }
 
 /// A task running in the background of a session.
@@ -301,6 +317,9 @@ pub struct Folio {
     /// What the CLI says it is doing, such as `requesting` or `compacting`;
     /// None when it says nothing.
     pub status: Option<String>,
+    /// Each usage limit's status as `rate_limit_event` last said, by its
+    /// type, so a notice comes only as one moves.
+    limits: HashMap<String, String>,
     /// Prompts sent while busy that have not started yet, oldest first.
     pub queued: Vec<QueuedPrompt>,
     /// Prompts the CLI dropped unstarted when the turn was stopped, for the
@@ -514,7 +533,12 @@ impl Folio {
         }
         match v["type"].as_str().unwrap_or_default() {
             "stream_event" => self.stream_event(&v["event"]),
-            "assistant" => self.assistant(&v["message"]),
+            "assistant" => {
+                let shown = self.assistant(&v["message"]);
+                let login = (v["error"].as_str()).is_some_and(|e| e.contains("authentication"))
+                    || needs_login(&text_of(&v["message"]["content"][0], "text"));
+                (login && self.login_notice()) || shown
+            }
             "user" => self.user(&v),
             "result" => self.result(&v),
             "control_request" => self.control_request(&v, line),
@@ -525,7 +549,7 @@ impl Folio {
                 self.todos.clear();
                 self.notice(Notice::Cleared)
             }
-            "rate_limit_event" => false,
+            "rate_limit_event" => self.rate_limit(&v["rate_limit_info"]),
             "system" => self.system(&v, line),
             _ => self.raw(line),
         }
@@ -961,6 +985,35 @@ impl Folio {
     fn notice(&mut self, n: Notice) -> bool {
         self.blocks.push(Block::Notice(n));
         true
+    }
+
+    /// Tells the human to log in, once in a row: a refused login fails
+    /// every turn the same way.
+    fn login_notice(&mut self) -> bool {
+        let said = (self.blocks.iter().rev())
+            .find_map(|b| match b {
+                Block::Notice(n) => Some(n == &Notice::Login),
+                Block::Prompt(_) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        !said && self.notice(Notice::Login)
+    }
+
+    /// A `rate_limit_event`: a notice once a limit's status moves off
+    /// `allowed` or changes again, nothing while it stays put.
+    fn rate_limit(&mut self, info: &Value) -> bool {
+        let kind = info["rateLimitType"].as_str().unwrap_or_default().to_string();
+        let status = info["status"].as_str().unwrap_or_default().to_string();
+        let was = self.limits.insert(kind.clone(), status.clone());
+        if status.is_empty() || status == "allowed" || was.as_deref() == Some(status.as_str()) {
+            return false;
+        }
+        self.notice(Notice::Limit {
+            kind,
+            status,
+            resets_at: info["resetsAt"].as_u64(),
+        })
     }
 
     fn system(&mut self, v: &Value, line: &str) -> bool {
@@ -1640,6 +1693,14 @@ impl Folio {
         }
         self.settle_turn();
         self.status = None;
+        if ending == Ending::Failed {
+            let why = failure(v);
+            if needs_login(&why) {
+                self.login_notice();
+            } else if !why.is_empty() {
+                self.notice(Notice::Failed(why));
+            }
+        }
         self.blocks.push(Block::Footer {
             duration_ms: v["duration_ms"].as_u64().unwrap_or_default(),
             ending,
@@ -1842,6 +1903,36 @@ fn command_output(s: &str) -> Option<String> {
             Some(s[start..end].trim().to_string())
         })?;
     (!inner.is_empty()).then_some(inner)
+}
+
+/// Why a failed `result` failed, in words: its errors, else its text,
+/// else what its subtype means. Empty when it says nothing.
+fn failure(v: &Value) -> String {
+    let errors: Vec<&str> = (v["errors"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    if !errors.is_empty() {
+        return errors.join(" ");
+    }
+    if let Some(text) = v["result"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        return text.to_string();
+    }
+    match v["subtype"].as_str().unwrap_or_default() {
+        "error_max_turns" => "It took as many turns as it may.".to_string(),
+        "error_max_budget_usd" => "It spent as much as it may.".to_string(),
+        "error_during_execution" => "Something went wrong while it ran.".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether what the CLI said means it must log in again.
+fn needs_login(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["/login", "invalid api key", "authentication_error", "oauth token has expired"]
+        .iter()
+        .any(|w| t.contains(w))
 }
 
 /// The line that sets the effort level. The CLI has no control request for
@@ -2368,6 +2459,63 @@ mod tests {
         let out = f.approve_plan("p1", None).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["response"]["response"]["updatedInput"]["plan"], "Do it.");
+    }
+
+    #[test]
+    fn a_limit_is_said_only_as_its_status_moves() {
+        let mut f = Folio::new();
+        let event = |status: &str| {
+            format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1793316000,"rateLimitType":"five_hour"}}}}"#
+            )
+        };
+        assert!(!f.feed(&event("allowed")), "allowed says nothing");
+        assert!(f.feed(&event("allowed_warning")));
+        assert!(!f.feed(&event("allowed_warning")), "the same again says nothing");
+        assert!(f.feed(&event("rejected")));
+        assert!(!f.feed(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#));
+        assert_eq!(
+            notices(&f).last(),
+            Some(&&Notice::Limit {
+                kind: "five_hour".into(),
+                status: "rejected".into(),
+                resets_at: Some(1793316000),
+            })
+        );
+        assert_eq!(notices(&f).len(), 2);
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_above_its_footer() {
+        let mut f = Folio::new();
+        f.push_prompt("p");
+        f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Tool crashed"]}"#);
+        assert_eq!(notices(&f), [&Notice::Failed("Tool crashed".into())]);
+        assert!(matches!(f.blocks.last(), Some(Block::Footer { ending: Ending::Failed, .. })));
+
+        f.push_prompt("again");
+        f.feed(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#);
+        assert_eq!(
+            notices(&f).last(),
+            Some(&&Notice::Failed("It took as many turns as it may.".into()))
+        );
+
+        f.push_prompt("fine");
+        f.feed(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#);
+        assert_eq!(notices(&f).len(), 2, "a turn that went well says nothing");
+    }
+
+    #[test]
+    fn a_refused_login_asks_for_login_once_a_turn() {
+        let mut f = Folio::new();
+        f.push_prompt("p");
+        let said = r#"{"type":"assistant","error":"authentication_failed","message":{"id":"m1","model":"<synthetic>","content":[{"type":"text","text":"Invalid API key · Please run /login"}]}}"#;
+        assert!(f.feed(said));
+        f.feed(r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login"}"#);
+        assert_eq!(notices(&f), [&Notice::Login]);
+        f.push_prompt("again");
+        f.feed(said);
+        assert_eq!(notices(&f), [&Notice::Login, &Notice::Login]);
     }
 
     #[test]
