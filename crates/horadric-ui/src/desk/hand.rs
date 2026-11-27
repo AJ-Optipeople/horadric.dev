@@ -74,8 +74,9 @@ pub fn in_desk() -> bool {
 }
 
 /// This process's Windows session, when it is not the console's. Inside
-/// a child session the console's id is the parent's, so the desk is told
-/// from the human's own session by this alone.
+/// a child session the console's id is the parent's. The human's own
+/// session is not the console's either when they work over Remote
+/// Desktop, so this alone never tells the desk: [`named`] does.
 fn other_session() -> Option<u32> {
     let mut own = 0u32;
     // SAFETY: `own` outlives the call, and the pid is this process's.
@@ -146,6 +147,12 @@ fn anywhere() -> bool {
 
 /// Serves the desk until its session ends. What `horadric desk hand` runs.
 pub fn run() -> Result<(), String> {
+    // The task, the user's own autostart and RunOnce may each start one,
+    // and the first is the hand. Asked before anything else, so a second
+    // one leaves before its console window is even noticed.
+    if answers_already() {
+        return Ok(());
+    }
     let session = wait_for_desk();
     if session.is_none() && !anywhere() {
         return Err(
@@ -180,6 +187,13 @@ pub fn run() -> Result<(), String> {
         // A closed desk shows and takes nothing, see [`closed`].
         gate: Some(closed),
     })
+}
+
+/// Whether a hand of this instance answers already, in any session: the
+/// port is on 127.0.0.1, which every session shares.
+fn answers_already() -> bool {
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], desk::port(horadric_hooks::dev())));
+    std::net::TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok()
 }
 
 const ROUTES: &[Route] = &[

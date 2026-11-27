@@ -292,9 +292,10 @@ fn main() -> ExitCode {
         )),
         // The user's autostart programs start in the agent's desk too,
         // and a second Horadric there would take the first one's
-        // sessions for its own: it leaves before it touches anything.
+        // sessions for its own: it becomes the desk's hand instead,
+        // before it touches anything, and leaves when one runs already.
         #[cfg(windows)]
-        None | Some("app") if horadric_ui::desk::hand::in_desk() => Ok(()),
+        None | Some("app") if horadric_ui::desk::hand::in_desk() => horadric_ui::desk::hand::run(),
         #[cfg(not(target_os = "linux"))]
         None => std::env::current_exe()
             .map_err(|e| e.to_string())

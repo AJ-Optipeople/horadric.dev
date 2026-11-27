@@ -33,8 +33,8 @@ pub(crate) const CLOSED: &str = "The agent's desk is not open, and this call cou
      it. The human can open it from Horadric's tray menu (Agent's desk).";
 
 /// The longest a call waits for a desk it asked the app to open. A fresh
-/// sign-in starts the hand through RunOnce about half a minute later; a
-/// slow one takes longer.
+/// sign-in starts the hand by its task seconds later. RunOnce, the
+/// fallback, waits for every startup program and can take minutes.
 const WAKE_MOST: Duration = Duration::from_secs(90);
 
 /// How often a call that opened the desk looks for its hand.
@@ -151,8 +151,11 @@ fn late(status: &str) -> String {
         format!(" Its window says: {status}")
     };
     format!(
-        "The agent's desk was opened but was not ready within {} seconds.{says} Try the call \
-         again in a moment.",
+        "The agent's desk was opened, but Horadric's helper inside it did not answer within {} \
+         seconds.{says} Windows may still be signing the desk in or starting its startup \
+         programs, and the helper starts with them: try the call again in a minute or two. If \
+         it keeps failing, ask the human to end the desk from Horadric's tray menu (Agent's \
+         desk, End the desk) and open it again.",
         WAKE_MOST.as_secs()
     )
 }
@@ -1281,7 +1284,7 @@ mod tests {
         assert!(
             matches!(step(Err("no op desk.open".into())), Step::Stop(w) if w.contains("no op"))
         );
-        assert!(late("").contains("90 seconds. Try"), "{}", late(""));
+        assert!(late("").contains("90 seconds. Windows"), "{}", late(""));
         assert!(late("Signing in.").contains("says: Signing in."));
     }
 

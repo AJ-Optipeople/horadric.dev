@@ -31,8 +31,11 @@ mod windows_only {
     fn run() -> Result<(), String> {
         // Put in Startup, this runs at the sign-in of the agent's desk
         // too, where no second Horadric is to start or be asked anything.
+        // It starts the desk's hand there instead: the task the desk's
+        // window sets may not have been made, and this comes long before
+        // RunOnce, which Explorer runs after every startup program.
         if horadric_ui::desk::hand::in_desk() {
-            return Ok(());
+            return start_hand();
         }
         let port = horadric_hooks::port();
         // Explorer quotes the path, and a drive root's trailing backslash then
@@ -74,6 +77,22 @@ mod windows_only {
             Ok((status, _)) => Err(format!("Horadric answered {status}.")),
             Err(e) => Err(format!("Could not reach Horadric: {e}")),
         }
+    }
+
+    /// Starts `horadric desk hand` beside this program, without a
+    /// console window. A hand already running makes the new one leave.
+    fn start_hand() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let horadric = exe.with_file_name("horadric.exe");
+        Command::new(&horadric)
+            .args(["desk", "hand"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("could not start the desk's hand: {e}"))
     }
 
     fn listening(port: u16) -> bool {

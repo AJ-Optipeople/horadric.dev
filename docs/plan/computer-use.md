@@ -59,8 +59,19 @@ Tested on Windows 11 Home, build 26200, on 2026-11-26 (lore #799 and
 - A background process can not take focus there: click a window before
   typing into it.
 - The user's autostart programs all start in the child session too.
-- A scheduled task starts in the human's session, not the child's. An
-  HKCU RunOnce value runs at the child's sign-in.
+- A scheduled task started on demand runs in the human's session, not
+  the child's. A task with a logon trigger for the user's own account
+  fires in the session that signs in, the child's too, seconds after
+  the sign-in, and can be made without admin rights. An HKCU RunOnce
+  value runs at the child's sign-in, but last: Explorer runs it after
+  every Run key and startup task. On a Windows 11 Pro machine with an
+  Entra account and twenty startup programs that was six and a half
+  minutes after the sign-in (2026-11-27).
+- On that machine the child session showed a black screen without a
+  taskbar, and Windows' own packaged apps (Click to Do, Cross Device
+  Resume, AIXHost) failed to start in it with "access denied". Explorer
+  itself ran, and ran the startup programs. Not Horadric's to fix; the
+  hand does not need the shell.
 - With "only allow Windows Hello sign-in" on, every password is refused
   (reason 2055). The user name that works for a Microsoft account is
   the plain email.
@@ -87,16 +98,25 @@ connects it to the child session.
   the Windows Hello setting among the reasons.
 - Child sessions are switched on by `horadric desk enable`, which the
   window starts elevated when they are off.
-- Before connecting it sets the RunOnce value `desk::RUN_ONCE` to
-  `"<this exe>" desk hand`, so the hand starts at the desk's sign-in.
-  When a hand already answers, the session is still signed in and
-  nothing is set. A value nobody ran is taken back, and one left by a
-  Horadric that died is removed at the next start.
-- A desk that shows but has no hand is told to the human, with "End
-  the desk" as the way to a new one: 10 seconds after coming back to a
-  session that was signed in, 2 minutes after a fresh sign-in. The
-  window never signs the session out by itself, the agent's apps may
-  be open there.
+- Before connecting it makes the scheduled task `desk::hand_task`, a
+  logon trigger for the user's own account that runs `"<this exe>"
+  desk hand`, so the hand starts seconds after the desk's sign-in. It
+  also sets the RunOnce value `desk::RUN_ONCE` to the same, the
+  fallback, which Explorer runs only after every startup program. When
+  a hand already answers, the session is still signed in and nothing
+  is set. Both are taken back once the hand answers or the desk
+  disconnects, and ones left by a Horadric that died are removed at the
+  next start outside the desk.
+- The user's own autostart of Horadric, which runs in the desk too,
+  becomes the hand there rather than a second Horadric. Whichever
+  starts first is the hand; the others see it answer and leave.
+- The window asks for the hand every 3 seconds until it answers. A
+  desk that shows but has no hand is told to the human, with "End the
+  desk" as the way to a new one: 10 seconds after coming back to a
+  session that was signed in, 2 minutes after a fresh sign-in. It is
+  still asked for after that, since a late start is a start. The window
+  never signs the session out by itself, the agent's apps may be open
+  there.
 - Once connected it writes the child session's id to
   `desk::SESSION_FILE` in the state folder, and removes the file when
   the desk is closed.
@@ -138,7 +158,8 @@ Horadric's helper inside the desk. It has no window.
   and not a second copy of the human's tray. It stops for good at the
   first start asked of it and at the first key or mouse input on the
   desk, and never stops an app of the twin table.
-- A full Horadric that autostarts inside the desk exits quietly.
+- A full Horadric that autostarts inside the desk becomes its hand, or
+  leaves quietly when a hand runs already.
 
 ### The tools (`desk_` in `horadric mcp`)
 

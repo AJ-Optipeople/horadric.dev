@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -35,9 +37,8 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSEnableChildSessions, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW,
-    WTSUserName,
+    ProcessIdToSessionId, WTSEnableChildSessions, WTSFreeMemory, WTSGetChildSessionId,
+    WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -85,22 +86,26 @@ const T_SESSION: usize = 1;
 const T_CLOSE: usize = 2;
 /// A sign-in that neither works nor fails is given up on.
 const T_PATIENCE: usize = 3;
-/// The hand should answer by now: a RunOnce line nobody ran is taken
-/// back, and a desk without a hand is told to the human.
+/// Asks for the hand until it answers. Then what was armed to start it is
+/// taken back; a desk still without one when its time is up is told to
+/// the human, and asked for on, since a late start is still a start.
 const T_HAND: usize = 4;
 
 /// The close is through: the desk that was asked for meanwhile opens.
 const T_AGAIN: usize = 5;
 
-/// RunOnce runs about half a minute after a fresh sign-in, a slow one
-/// later.
-const HAND_AFTER_SIGN_IN: u32 = 120_000;
+/// How often the hand is asked for while it is awaited.
+const HAND_EVERY: u32 = 3000;
+/// The hand's task starts it seconds after a fresh sign-in. RunOnce, the
+/// fallback, waits for every startup program Explorer runs, which was
+/// seen take six minutes. This long without a hand is told.
+const HAND_AFTER_SIGN_IN: Duration = Duration::from_secs(120);
 /// How long the session is given to let an old connection go before a
 /// new one is made.
 const AGAIN_AFTER: u32 = 1000;
-/// A session that was signed in already runs no RunOnce: its hand
-/// answers at once or is gone.
-const HAND_AFTER_RETURN: u32 = 10_000;
+/// A session that was signed in already starts nothing at sign-in: its
+/// hand answers at once or is gone.
+const HAND_AFTER_RETURN: Duration = Duration::from_secs(10);
 
 /// The file in the state folder that holds the chosen screen's name.
 const SCREEN_FILE: &str = "desk-screen";
@@ -168,8 +173,16 @@ fn filled<'a>(screens: &'a [Screen], chosen: Option<&str>) -> Option<&'a str> {
 /// What RunOnce runs at the desk's sign-in. RunOnce carries no
 /// environment, so a dev instance says what it is on the command line.
 fn hand_command(exe: &str, dev: bool) -> String {
-    let dev = if dev { " --dev" } else { "" };
-    format!("\"{exe}\" desk hand{dev}")
+    format!("\"{exe}\" {}", hand_args(dev))
+}
+
+/// The hand's arguments, for RunOnce and the task alike.
+fn hand_args(dev: bool) -> &'static str {
+    if dev {
+        "desk hand --dev"
+    } else {
+        "desk hand"
+    }
 }
 
 /// The name to sign in with: a Microsoft account's email as it is (with
@@ -293,7 +306,8 @@ struct Desk {
     typed: Option<(String, Vec<u8>)>,
     /// The sign-in came from Credential Manager, so a refusal drops it.
     stored: bool,
-    /// The RunOnce line is this window's to take back.
+    /// The RunOnce line and the hand's task are this window's to take
+    /// back.
     armed: bool,
     /// Where the sign-in's thread answers, while one is out.
     answer: Option<Answer>,
@@ -310,6 +324,9 @@ struct Desk {
     sizing: bool,
     /// The desk shows but its hand never answered, see [`hand_asked`].
     handless: bool,
+    /// Since when the hand is awaited, and how long it is given before a
+    /// desk without one is told.
+    awaited: Option<(Instant, Duration)>,
 }
 
 thread_local! {
@@ -378,19 +395,23 @@ pub(crate) fn startup() {
     if named.is_some() && named != Some(mine) {
         forget_session();
     }
-    // A Horadric that died while its RunOnce line was set left it for
-    // the human's own next sign-in, where the hand would refuse and
-    // flash a console. No desk of this instance is connecting now, so a
-    // line of its own is a leftover. Another instance's line is left
-    // alone, and so is every line seen from inside the desk, where
-    // Windows may be about to run it.
+    // A Horadric that died while its RunOnce line or task was set left
+    // them for the human's own next sign-in, where the hand would refuse
+    // and flash a console. No desk of this instance is connecting now, so
+    // a line of its own is a leftover. Another instance's line is left
+    // alone, and so is everything seen from inside the desk, where
+    // Windows may be about to run it. The human's own session is not
+    // always the console's: signed in over Remote Desktop it is not.
+    let in_desk = named == Some(mine);
     let own_line = std::env::current_exe()
         .ok()
         .map(|exe| hand_command(&exe.to_string_lossy(), horadric_hooks::dev()));
-    let in_console = mine == unsafe { WTSGetActiveConsoleSessionId() };
-    if in_console && own_line.is_some() && run_once_line() == own_line {
-        debug("a RunOnce line was left behind");
-        disarm_hand();
+    if !in_desk {
+        if own_line.is_some() && run_once_line() == own_line {
+            debug("a RunOnce line was left behind");
+            disarm_run_once();
+        }
+        hand_task(false);
     }
     // For trying it from a script, which has no hand to click the tray.
     if let Some(how) = std::env::var_os("HORADRIC_DESK_OPEN").filter(|_| horadric_hooks::dev()) {
@@ -648,6 +669,7 @@ fn create(activate: bool) -> Result<(), String> {
             polls: 0,
             sizing: false,
             handless: false,
+            awaited: None,
         })
     });
     stand(hwnd);
@@ -879,6 +901,7 @@ fn connect(hwnd: HWND, mut ready: Ready) {
                 d.returning = ready.returning;
                 d.polls = 0;
                 d.handless = false;
+                d.awaited = None;
             });
             unsafe {
                 SetTimer(Some(hwnd), T_PATIENCE, 60_000, None);
@@ -1095,15 +1118,18 @@ fn run_once_line() -> Option<String> {
     })
 }
 
-/// Has the hand start at the desk's sign-in. True when the line was
-/// written.
+/// Has the hand start at the desk's sign-in: by its task, seconds after
+/// the sign-in, and by RunOnce in case the task could not be made. True
+/// when something was set that [`disarm_hand`] is to take back; the task
+/// is made on a thread of its own and may still be on its way.
 fn arm_hand() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    hand_task(true);
     let command = hand_command(&exe.to_string_lossy(), horadric_hooks::dev());
     let data: Vec<u16> = command.encode_utf16().chain([0]).collect();
-    unsafe {
+    let written = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             RUN_ONCE_KEY,
@@ -1112,13 +1138,23 @@ fn arm_hand() -> bool {
             Some(data.as_ptr() as *const c_void),
             (data.len() * 2) as u32,
         ) == ERROR_SUCCESS
+    };
+    if !written {
+        debug("the RunOnce line was not written");
     }
+    true
+}
+
+/// Takes back what [`arm_hand`] set. Either would otherwise start a
+/// hand at the human's own next sign-in, or a second one on the desk.
+fn disarm_hand() {
+    hand_task(false);
+    disarm_run_once();
 }
 
 /// Takes the RunOnce line back. Windows removes it when it runs it, so
-/// one still there was never run, and would start a hand at the human's
-/// own next sign-in.
-fn disarm_hand() {
+/// one still there was never run.
+fn disarm_run_once() {
     unsafe {
         let _ = RegDeleteKeyValueW(
             HKEY_CURRENT_USER,
@@ -1126,6 +1162,85 @@ fn disarm_hand() {
             &HSTRING::from(desk::RUN_ONCE),
         );
     }
+}
+
+/// Makes the hand's task (`true`) or removes it (`false`). Task
+/// Scheduler's own tool does it, which takes a few hundred milliseconds,
+/// so one thread does them all, in the order they were asked for.
+fn hand_task(made: bool) {
+    static WORKER: OnceLock<Mutex<Sender<bool>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            for made in rx {
+                let done = if made { make_task() } else { remove_task() };
+                if let Err(e) = done {
+                    debug(&format!("the hand's task: {e}"));
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = worker.lock() {
+        let _ = tx.send(made);
+    }
+}
+
+fn task_name() -> String {
+    desk::hand_task(horadric_hooks::state_name())
+}
+
+/// The account the task runs for, as Task Scheduler names it.
+fn task_user() -> Option<String> {
+    let name = std::env::var("USERNAME").ok().filter(|n| !n.is_empty())?;
+    Some(match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() => format!("{domain}\\{name}"),
+        _ => name,
+    })
+}
+
+fn make_task() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let user = task_user().ok_or("no user name in the environment")?;
+    let xml = desk::hand_task_xml(
+        &user,
+        &exe.to_string_lossy(),
+        hand_args(horadric_hooks::dev()),
+    );
+    // Task Scheduler reads the file as UTF-16, as the XML says.
+    let bytes: Vec<u8> = [0xFEFFu16]
+        .into_iter()
+        .chain(xml.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let file = std::env::temp_dir().join(format!("horadric-desk-hand-{}.xml", std::process::id()));
+    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    let made = schtasks(&[
+        "/create",
+        "/tn",
+        &task_name(),
+        "/xml",
+        &file.to_string_lossy(),
+        "/f",
+    ]);
+    let _ = std::fs::remove_file(&file);
+    made
+}
+
+fn remove_task() -> Result<(), String> {
+    schtasks(&["/delete", "/tn", &task_name(), "/f"])
+}
+
+fn schtasks(args: &[&str]) -> Result<(), String> {
+    let out = horadric_hooks::no_window(&mut std::process::Command::new("schtasks.exe"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
 fn on_event(hwnd: HWND, id: usize, mark: u16, number: i32) {
@@ -1276,13 +1391,17 @@ fn on_timer(hwnd: HWND, timer: usize) {
                 debug(&format!("session {id}"));
             }
             if id.is_some() || polls > 60 {
-                let wait = match with(|d| d.returning) {
-                    Some(true) => HAND_AFTER_RETURN,
-                    _ => HAND_AFTER_SIGN_IN,
-                };
+                with(|d| {
+                    let wait = if d.returning {
+                        HAND_AFTER_RETURN
+                    } else {
+                        HAND_AFTER_SIGN_IN
+                    };
+                    d.awaited = Some((Instant::now(), wait));
+                });
                 unsafe {
                     let _ = KillTimer(Some(hwnd), T_SESSION);
-                    SetTimer(Some(hwnd), T_HAND, wait, None);
+                    SetTimer(Some(hwnd), T_HAND, HAND_EVERY, None);
                 }
             }
         }
@@ -1341,12 +1460,6 @@ fn on_timer(hwnd: HWND, timer: usize) {
             }
         }
         T_HAND => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), T_HAND);
-            }
-            if with(|d| std::mem::take(&mut d.armed)) == Some(true) {
-                disarm_hand();
-            }
             if let Some(mark) = with(|d| d.mark) {
                 ask_hand(hwnd, mark);
             }
@@ -1370,28 +1483,59 @@ fn let_go(hwnd: HWND) -> Option<Rc<Rdp>> {
     .flatten()
 }
 
-/// The hand was asked for when it should be up. A desk that shows but
-/// has no hand is closed to every `desk_` tool, and only a new sign-in
-/// starts one. That is the human's to choose: signing out closes the
+/// The hand was asked for. Once it answers, what was armed to start it
+/// is taken back and the asking stops. A desk that shows but has had no
+/// hand for its whole wait is closed to every `desk_` tool and told to
+/// the human, and still asked for: the RunOnce line may start one late.
+/// Ending the desk is the human's to choose, since signing out closes the
 /// agent's apps.
-fn hand_asked(answers: bool, mark: u16) {
+fn hand_asked(hwnd: HWND, answers: bool, mark: u16) {
     let shown = with(|d| d.mark == mark && d.phase == Phase::Connected) == Some(true);
-    if answers || !shown {
+    if !shown {
         return;
     }
-    with(|d| d.handless = true);
+    if answers {
+        let armed = with(|d| {
+            d.handless = false;
+            d.awaited = None;
+            std::mem::take(&mut d.armed)
+        });
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_HAND);
+        }
+        if armed == Some(true) {
+            disarm_hand();
+        }
+        return debug("the hand answers");
+    }
+    let overdue = with(|d| {
+        let late = !d.handless
+            && d.awaited
+                .is_some_and(|(since, wait)| since.elapsed() >= wait);
+        if late {
+            d.handless = true;
+        }
+        late
+    });
+    if overdue != Some(true) {
+        return;
+    }
     tell(
         "The desk's helper is not running",
-        "The agent can not see or use the desk without it. \"End the desk\" in the tray \
-         menu and opening the desk again starts it. Ending the desk closes the apps open \
-         on it.",
+        "The agent can not see or use the desk without it. It may still start, late, when \
+         Windows runs the desk's startup programs. If it does not, \"End the desk\" in the \
+         tray menu and opening the desk again starts it. Ending the desk closes the apps \
+         open on it.",
     );
 }
 
 /// What an agent hears of a desk that shows without its hand.
-const HANDLESS: &str = "The desk is open but its helper is not running, and only a new \
-     sign-in starts one. The human can end the desk from Horadric's tray menu (Agent's desk, \
-     End the desk), which closes the apps open on it; the next desk_ call opens it again.";
+const HANDLESS: &str = "The desk is signed in and shows, but Horadric's helper inside it has \
+     not started, so no desk_ tool can reach it. Windows starts the helper as the desk signs \
+     in, and as a fallback after all of the account's startup programs, which can take \
+     minutes: try again in a minute or two. If it still fails, the human can end the desk from \
+     Horadric's tray menu (Agent's desk, End the desk), which closes the apps open on it; the \
+     next desk_ call opens it again.";
 
 fn paint(hwnd: HWND) {
     let status = with(|d| d.status.clone()).unwrap_or_default();
@@ -1486,7 +1630,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESK_HAND => {
-            hand_asked(wp.0 != 0, lp.0 as u16);
+            hand_asked(hwnd, wp.0 != 0, lp.0 as u16);
             LRESULT(0)
         }
         WM_TIMER => {
