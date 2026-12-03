@@ -38,6 +38,8 @@ use serde_json::{json, Value};
 
 #[path = "mcp_forge.rs"]
 mod forge;
+#[path = "mcp_terminal.rs"]
+mod terminal;
 
 #[cfg(windows)]
 use crate::takeover::Takeover;
@@ -393,6 +395,9 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             return answer.map(|t| vec![text(t)]);
         }
         if let Some(answer) = forge::call(name, args, &mut self.app) {
+            return answer;
+        }
+        if let Some(answer) = terminal::call(name, args, &mut self.app) {
             return answer;
         }
         if crate::remote::is_tool(name) {
@@ -988,6 +993,7 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .into_iter()
         .chain(takeover)
         .chain(forge::tools())
+        .chain(terminal::tools())
         .chain(crate::remote::tools())
         .chain(crate::desk::tools())
         .chain(crate::trail::tools())
@@ -1740,6 +1746,7 @@ B.";
             #[cfg(windows)]
             takeover_tools(),
             forge::tools(),
+            terminal::tools(),
             crate::remote::tools(),
             crate::desk::tools(),
             crate::trail::tools(),
@@ -1753,6 +1760,7 @@ B.";
                     "browser_",
                     "takeover_",
                     "forge_",
+                    "terminal_",
                     "remote_",
                     "desk_",
                     "trail_",

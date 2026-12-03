@@ -151,6 +151,9 @@ mod drive;
 #[path = "forge_tools.rs"]
 mod forge_tools;
 
+#[path = "shell_tools.rs"]
+mod shell_tools;
+
 #[path = "takeover.rs"]
 mod takeover;
 
@@ -5485,25 +5488,43 @@ impl App {
     /// Opens a plain terminal in the project with this key, on the stage
     /// beside its sessions, with the keyboard.
     fn open_shell(&mut self, key: &str) {
-        let Some(dir) = self.project_dir(key) else {
-            return;
+        let id = match self.start_shell(key, "terminal", None, None) {
+            Ok(id) => id,
+            Err(e) => return eprintln!("horadric: cannot open a terminal: {e}"),
         };
+        if self.fill_stage(key) {
+            if let Some(stage) = &self.stage {
+                stage.focus_session(&id);
+            }
+        }
+    }
+
+    /// Starts a plain terminal in the project with this key and answers
+    /// its id, made from `base`. A `command` is typed into the shell, which
+    /// stays open after it; `name` is the tile's, the command's without
+    /// one. The stage is left as it is.
+    fn start_shell(
+        &mut self,
+        key: &str,
+        base: &str,
+        name: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<String, String> {
+        let dir = (self.project_dir(key)).ok_or("this project has no folder")?;
         let n = self
             .shared
             .registry
             .lock()
             .map(|r| r.all().filter(|s| s.shell && project_key(s) == key).count())
             .unwrap_or(0);
-        let id = self.unique_id("terminal");
-        if let Err(e) = self.launch(&id, &shell::name(n), dir, Vec::new(), Run::Shell, false) {
-            eprintln!("horadric: cannot open a terminal: {e}");
-            return;
+        let id = self.unique_id(base);
+        let name = shell::label(name, command, n);
+        self.launch(&id, &name, dir, Vec::new(), Run::Shell, false)?;
+        // The console keeps what is typed until the shell reads it.
+        if let (Some(command), Some(console)) = (command, self.consoles.get(&id)) {
+            console.write(shell::typed(command));
         }
-        if self.fill_stage(key) {
-            if let Some(stage) = &self.stage {
-                stage.focus_session(&id);
-            }
-        }
+        Ok(id)
     }
 
     /// Opens an SSH terminal on `host` in the project with this key, the

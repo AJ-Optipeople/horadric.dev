@@ -85,9 +85,10 @@ impl Host for App {
     fn browser_prompt(&self) -> Option<String> {
         (self.mcp_config.is_some()).then(|| {
             format!(
-                "{} {}",
+                "{} {} {}",
                 crate::web::AGENT_PROMPT,
-                crate::forge::tools::PROMPT
+                crate::forge::tools::PROMPT,
+                crate::shell::PROMPT
             )
         })
     }
