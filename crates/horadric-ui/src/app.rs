@@ -10775,6 +10775,9 @@ impl App {
         let bottom = g.top + g.height;
         let mut bounds = HashMap::new();
         let mut bands = Vec::new();
+        // The column before, by its right edge and span, for the strip to
+        // the next one once that one's span is known too.
+        let mut left_of: Option<(i32, Option<(i32, i32)>)> = None;
         let mut scrolls = Vec::new();
         let mut seen = HashSet::new();
         for (i, (model, keys)) in shown.iter().enumerate() {
@@ -10811,8 +10814,12 @@ impl App {
                     bounds.get(&id).copied(),
                 );
             }
-            let next = (i + 1 < shown.len()).then(|| g.x(i + 1));
-            bands.extend(gap_bands(&stood, pinned, &g, x, next, below));
+            let (inside, span) = gap_bands(&stood, pinned, &g, x, below);
+            bands.extend(inside);
+            if let Some((right, was)) = left_of.take() {
+                bands.extend(gap_strip(right, x, was, span));
+            }
+            left_of = Some((x + g.width, span));
         }
         if shown.is_empty() {
             if let Some(s) = self.start_window.as_deref() {
@@ -10832,7 +10839,10 @@ impl App {
             self.columns.cols[model].scroll = scroll;
         }
         self.column_bounds = bounds;
-        if let Some(gw) = self.gaps {
+        // Reshaping on every arrange, drags included, costs a region per
+        // band each time for nothing. Showing and hiding goes through
+        // `set_tiles_shown`, which covers again on its own.
+        if let Some(gw) = self.gaps.filter(|_| bands != self.gap_bands) {
             gaps::cover(gw, &bands, !self.tiles_away);
         }
         self.gap_bands = bands;
@@ -11185,16 +11195,15 @@ impl Tile<'_> {
 
 /// The bands on screen between the windows of the column at `x`, given top
 /// to bottom as (top, bottom) with the first `pinned` held at the top and
-/// the rest scrolling from `below` down, and beside them the strip over to
-/// `next`, the next column's left edge.
+/// the rest scrolling from `below` down, and the span the column's windows
+/// take, for [`gap_strip`] to the next column.
 fn gap_bands(
     stood: &[(i32, i32)],
     pinned: usize,
     g: &Grid,
     x: i32,
-    next: Option<i32>,
     below: i32,
-) -> Vec<RECT> {
+) -> (Vec<RECT>, Option<(i32, i32)>) {
     let bottom = g.top + g.height;
     let (held, rest) = stood.split_at(pinned.min(stood.len()));
     // The scrolling part counts as one window under the pinned ones, so
@@ -11211,13 +11220,29 @@ fn gap_bands(
         bottom,
     };
     let right = x + g.width;
-    let mut out: Vec<RECT> = ys.into_iter().map(|y| band(x, right, y)).collect();
-    if let (Some(next), Some(y)) = (next, columns::span(&outline, g.top, bottom)) {
-        if next > right {
-            out.push(band(right, next, y));
-        }
-    }
-    out
+    let out = ys.into_iter().map(|y| band(x, right, y)).collect();
+    (out, columns::span(&outline, g.top, bottom))
+}
+
+/// The strip between a column ending at `right` and the next starting at
+/// `next`, as tall as both their spans together: beside a taller right
+/// column a strip cut to the left one left the wheel falling through below.
+fn gap_strip(
+    right: i32,
+    next: i32,
+    left: Option<(i32, i32)>,
+    beside: Option<(i32, i32)>,
+) -> Option<RECT> {
+    let (top, bottom) = match (left, beside) {
+        (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+        (a, b) => a.or(b)?,
+    };
+    (next > right).then_some(RECT {
+        left: right,
+        top,
+        right: next,
+        bottom,
+    })
 }
 
 /// The cut of each window in the columns by its handle, with the width it
@@ -11492,15 +11517,16 @@ mod tests {
     fn the_gaps_of_a_column_are_caught_and_the_strip_to_the_next() {
         let g = grid();
         let stood = [(12, 100), (112, 300)];
+        let (inside, span) = gap_bands(&stood, 0, &g, 12, 12);
+        assert_eq!(inside, vec![rect(12, 100, 312, 112)]);
+        assert_eq!(span, Some((12, 300)));
+        assert_eq!(gap_strip(312, 324, span, None), Some(rect(312, 12, 324, 300)));
+        // Beside a taller column the strip reaches down as far as it does.
         assert_eq!(
-            gap_bands(&stood, 0, &g, 12, Some(324), 12),
-            vec![rect(12, 100, 312, 112), rect(312, 12, 324, 300)]
+            gap_strip(312, 324, span, Some((12, 500))),
+            Some(rect(312, 12, 324, 500))
         );
-        // The last column has nothing beside it to reach.
-        assert_eq!(
-            gap_bands(&stood, 0, &g, 12, None, 12),
-            vec![rect(12, 100, 312, 112)]
-        );
+        assert_eq!(gap_strip(312, 312, span, span), None);
     }
 
     #[test]
@@ -11510,7 +11536,7 @@ mod tests {
         // window wholly above that and its gap with it.
         let stood = [(12, 100), (-50, 60), (72, 200), (212, 400)];
         assert_eq!(
-            gap_bands(&stood, 1, &g, 12, None, 112),
+            gap_bands(&stood, 1, &g, 12, 112).0,
             vec![rect(12, 100, 312, 112), rect(12, 200, 312, 212)]
         );
     }
