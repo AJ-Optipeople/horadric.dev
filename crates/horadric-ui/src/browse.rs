@@ -153,6 +153,9 @@ pub enum Step {
     Back,
     Forward,
     Reload,
+    /// Stop the page loading. Not history, but it goes the same way: one
+    /// call on the tab's page from the bar or a key.
+    Stop,
 }
 
 /// What was typed into the address prompt, as an address: as it is with a

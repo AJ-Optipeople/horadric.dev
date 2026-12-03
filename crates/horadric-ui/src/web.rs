@@ -52,7 +52,8 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler,
     SourceChangedEventHandler, WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use webview2_com::{
@@ -128,6 +129,10 @@ struct Tab {
     waiting: Vec<Box<dyn FnOnce(Option<ICoreWebView2>)>>,
     /// Agents waiting for the page to finish loading, told whether it did.
     loading: Vec<Box<dyn FnOnce(bool)>>,
+    /// The navigation under way, by WebView2's id for it, for the bar to
+    /// show a page loading and offer to stop it. By id, since a navigation
+    /// cut short by the next one is told as ended after that one began.
+    busy: Option<u64>,
     /// Agents' DevTools calls still unanswered. A hidden page draws
     /// nothing, and a screenshot or a click waits for it to draw, so a
     /// page off the stage is shown on the app's hidden window meanwhile.
@@ -174,6 +179,7 @@ impl Tab {
             forward: false,
             waiting: Vec::new(),
             loading: Vec::new(),
+            busy: None,
             driven: 0,
             driver: None,
             called: None,
@@ -375,6 +381,54 @@ pub fn shows_start(key: &str) -> bool {
 
 fn starts(t: &Tab) -> bool {
     t.driver.is_none() && t.opener.is_none() && is_blank(&t.url, t.pending.as_deref())
+}
+
+/// Whether the shown tab's page is loading, for the bar's reload button to
+/// turn into a stop button. The pane is told to draw again (as for a title)
+/// whenever this changes.
+pub fn is_loading(key: &str) -> bool {
+    loading_of(key, None)
+}
+
+/// Whether the tab `id`, or the shown one with None, is loading a page.
+pub fn loading_of(key: &str, id: Option<u64>) -> bool {
+    read_tab(key, id, loads).unwrap_or(false)
+}
+
+/// Whether each of the project's tabs is loading, in the strip's order.
+pub fn loadings(key: &str) -> Vec<bool> {
+    WEBS.with(|w| {
+        w.borrow()
+            .get(key)
+            .map(|web| web.tabs.iter().map(loads).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Stops the shown page loading, as Escape or the stop button does.
+pub fn stop(key: &str) {
+    go(key, Step::Stop);
+}
+
+/// A tab still being made with somewhere to go is loading too: its page
+/// is on its way, WebView2 has only not said so yet.
+fn loads(t: &Tab) -> bool {
+    t.busy.is_some() || (t.webview.is_none() && !is_blank("", t.pending.as_deref()))
+}
+
+/// Sets which navigation the tab `id` is in, None when it ended, and has
+/// the bar drawn again when that starts or ends its loading.
+fn set_busy(key: &str, id: u64, set: impl FnOnce(&mut Option<u64>)) {
+    let flipped = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        let was = loads(tab);
+        set(&mut tab.busy);
+        Some(loads(tab) != was)
+    });
+    if flipped == Some(true) {
+        changed(key, Some(id), |_| {});
+    }
 }
 
 /// Where a page not on the stage waits: the app's hidden window.
@@ -1730,12 +1784,13 @@ pub fn edit(key: &str) -> bool {
     })
 }
 
-/// Back, forward or reload, from the header's buttons or the keys.
+/// Back, forward, reload or stop, from the header's buttons or the keys.
 pub fn go(key: &str, step: Step) {
     go_in(key, None, step);
 }
 
-/// Back, forward or reload in the tab `id`, its agent's, or the shown one.
+/// Back, forward, reload or stop in the tab `id`, its agent's, or the shown
+/// one.
 pub fn go_in(key: &str, id: Option<u64>, step: Step) {
     let Some(view) = read_tab(key, id, |t| t.webview.clone()).flatten() else {
         return;
@@ -1752,6 +1807,7 @@ pub fn go_in(key: &str, id: Option<u64>, step: Step) {
             Step::Back => view.GoBack(),
             Step::Forward => view.GoForward(),
             Step::Reload => view.Reload(),
+            Step::Stop => view.Stop(),
         }
     };
 }
@@ -2077,11 +2133,30 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         Ok(())
     }));
     let owned = key.to_string();
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let mut nav = 0u64;
+        if let Some(a) = args {
+            let _ = unsafe { a.NavigationId(&mut nav) };
+        }
+        set_busy(&owned, id, |busy| *busy = Some(nav));
+        Ok(())
+    }));
+    let owned = key.to_string();
     let done = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
         let mut ok = BOOL(0);
+        let mut nav = None;
         if let Some(a) = args {
             let _ = unsafe { a.IsSuccess(&mut ok) };
+            let mut n = 0u64;
+            nav = unsafe { a.NavigationId(&mut n) }.ok().map(|()| n);
         }
+        // One that could not say which it was ends whatever is under way,
+        // so the bar never spins for good.
+        set_busy(&owned, id, |busy| {
+            if nav.is_none() || *busy == nav {
+                *busy = None;
+            }
+        });
         if ok.as_bool() {
             visited(&owned, id, false);
         }
@@ -2185,6 +2260,7 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         let _ = view.add_DocumentTitleChanged(&title, &mut token);
         let _ = view.add_SourceChanged(&source, &mut token);
         let _ = view.add_HistoryChanged(&history, &mut token);
+        let _ = view.add_NavigationStarting(&starting, &mut token);
         let _ = view.add_NavigationCompleted(&done, &mut token);
         let _ = view.add_NewWindowRequested(&popup, &mut token);
         let _ = view.add_WindowCloseRequested(&closing, &mut token);
