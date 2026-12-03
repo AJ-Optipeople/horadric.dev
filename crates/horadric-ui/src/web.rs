@@ -174,6 +174,11 @@ const LEAVE_AFTER_CALL: Duration = Duration::from_secs(5);
 /// would die the next time too.
 const CRASH_LOOP: Duration = Duration::from_secs(10);
 
+/// A browser process that dies a third time within this long of being
+/// started again twice would die the next time too.
+const REBUILD_SPAN: Duration = Duration::from_secs(60);
+const REBUILDS: usize = 2;
+
 /// The size a page that was never on the stage lays out at while an agent
 /// drives it, in CSS pixels: a laptop's.
 const PARKED: (i32, i32) = (1280, 800);
@@ -309,6 +314,8 @@ thread_local! {
     static PARK: Cell<isize> = const { Cell::new(0) };
     /// The pages the user went to, read from its file when first needed.
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
+    /// When the browser process was last started again after it died.
+    static REBUILT: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the history, saving it when `f` says it changed it.
@@ -1405,6 +1412,9 @@ fn reopen(key: &str, saved: Option<SavedPages>) {
 /// The browser process went, and every page and the environment with it:
 /// each project's tabs are made again at their addresses in a new one, in
 /// the panes they were in. `ENV` was let go when the first page said so.
+/// A browser that keeps dying is not started for ever: its pages close,
+/// as when it cannot start at all (`env_failed`), so the agents waiting on
+/// them hear at once and the next page opened tries again.
 pub fn rebuild() {
     // The cookie helpers were pages of that browser too.
     let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
@@ -1416,12 +1426,32 @@ pub fn rebuild() {
             }
         }
     }
+    let again = REBUILT.with(|r| may_rebuild(&mut r.borrow_mut(), Instant::now()));
     let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
+    if !again {
+        eprintln!("horadric: the browser process keeps dying, its pages are closed");
+        for key in keys {
+            app::push(Input::CloseWeb(key));
+        }
+        return;
+    }
     for key in keys {
         if let Some(saved) = retab(&key) {
             reopen(&key, saved);
         }
     }
+}
+
+/// Whether a browser process that died at `now` is started again, given
+/// when it `recent`ly was: not a third time within [`REBUILD_SPAN`]. A
+/// start it allows is noted.
+fn may_rebuild(recent: &mut Vec<Instant>, now: Instant) -> bool {
+    recent.retain(|at| now.duration_since(*at) < REBUILD_SPAN);
+    if recent.len() >= REBUILDS {
+        return false;
+    }
+    recent.push(now);
+    true
 }
 
 /// The tab `id`'s renderer died, which leaves its page blank: it is loaded
@@ -3340,6 +3370,26 @@ mod tests {
         assert_eq!(zoom_step(5.0, FontStep::Bigger), 5.0);
         assert_eq!(zoom_step(0.25, FontStep::Smaller), 0.25);
         assert_eq!(zoom_step(2.5, FontStep::Reset), 1.0);
+    }
+
+    #[test]
+    fn a_browser_that_keeps_dying_is_started_twice_a_minute_and_no_more() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut recent = Vec::new();
+        assert!(may_rebuild(&mut recent, at(0)));
+        assert!(may_rebuild(&mut recent, at(5)));
+        assert!(!may_rebuild(&mut recent, at(10)));
+        // Refused ones are not counted, so the wait is from the starts.
+        assert!(!may_rebuild(&mut recent, at(59)));
+        // The first start is a minute old: one more is allowed, not two.
+        assert!(may_rebuild(&mut recent, at(61)));
+        assert!(!may_rebuild(&mut recent, at(62)));
+        // Crashes far apart are each mended.
+        let mut recent = Vec::new();
+        for n in 0..5 {
+            assert!(may_rebuild(&mut recent, at(n * 40)));
+        }
     }
 
     #[test]
