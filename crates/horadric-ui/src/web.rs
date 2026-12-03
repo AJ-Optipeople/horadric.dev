@@ -404,19 +404,9 @@ fn starts(t: &Tab) -> bool {
     t.driver.is_none() && t.opener.is_none() && is_blank(&t.url, t.pending.as_deref())
 }
 
-/// Whether the shown tab's page is loading, for the bar's reload button to
-/// turn into a stop button. The pane is told to draw again (as for a title)
-/// whenever this changes.
-pub fn is_loading(key: &str) -> bool {
-    loading_of(key, None)
-}
-
-/// Whether the tab `id`, or the shown one with None, is loading a page.
-pub fn loading_of(key: &str, id: Option<u64>) -> bool {
-    read_tab(key, id, loads).unwrap_or(false)
-}
-
-/// Whether each of the project's tabs is loading, in the strip's order.
+/// Whether each of the project's tabs is loading, in the strip's order,
+/// for the strip's loading runes. The pane is told to draw again (as for
+/// a title) whenever one of them changes.
 pub fn loadings(key: &str) -> Vec<bool> {
     WEBS.with(|w| {
         w.borrow()
@@ -424,6 +414,18 @@ pub fn loadings(key: &str) -> Vec<bool> {
             .map(|web| web.tabs.iter().map(loads).collect())
             .unwrap_or_default()
     })
+}
+
+/// Whether the shown tab has a load that stopping would end, for the
+/// bar's reload button to turn into a stop button: a tab still
+/// being made is loading too, but has no page yet to tell so, and a stop
+/// offered there would take the click or the key and do nothing.
+pub fn can_stop(key: &str) -> bool {
+    read_tab(key, None, stoppable).unwrap_or(false)
+}
+
+fn stoppable(t: &Tab) -> bool {
+    t.busy.is_some() && t.webview.is_some()
 }
 
 /// Stops the shown page loading, as Escape or the stop button does.
@@ -2217,7 +2219,7 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
         let _ = controller.SetIsVisible(false);
     }
     listen(key, id, &view);
-    keys(key, &controller);
+    keys(key, id, &controller);
     zooms(key, id, &controller);
     // Its folder, its scripts and its messages, before the first page.
     crate::forge::ready(key, id, &view);
@@ -2642,9 +2644,9 @@ fn loaded(key: &str, id: u64, ok: bool) {
 /// The page has the keyboard, so the stage's own keys are caught before
 /// it sees them: Ctrl+L, Alt+D and F6 for the address and the tab keys, as
 /// in a browser, Ctrl+Shift+T for a terminal, as in any pane, and
-/// Ctrl+Shift+O for the Forge. Esc stops a page that is loading, and is the
-/// page's own key the rest of the time.
-fn keys(key: &str, controller: &ICoreWebView2Controller) {
+/// Ctrl+Shift+O for the Forge. Esc stops the tab's page when it is loading,
+/// and is the page's own key all the same.
+fn keys(key: &str, id: u64, controller: &ICoreWebView2Controller) {
     let owned = key.to_string();
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
@@ -2665,10 +2667,15 @@ fn keys(key: &str, controller: &ICoreWebView2Controller) {
         let plain = !ctrl && !shift && !alt;
         if plain && vk == VK_ESCAPE.0 as u32 {
             // Esc belongs to the page, which closes its own dialogs and
-            // menus with it: taken only while there is a load to stop.
-            if is_loading(&owned) {
-                unsafe { args.SetHandled(true)? };
-                stop(&owned);
+            // menus with it, so it is never marked handled: a page that
+            // loads for ever (a stream, a long poll) would lose the key
+            // for good. The tab that got the key, which is not always the
+            // one shown: an agent's page can hold the keyboard too.
+            let loading = read_tab(&owned, Some(id), |t| {
+                stoppable(t).then(|| t.webview.clone()).flatten()
+            });
+            if let Some(view) = loading.flatten() {
+                let _ = unsafe { view.Stop() };
             }
             return Ok(());
         }

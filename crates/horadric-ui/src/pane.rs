@@ -1333,7 +1333,7 @@ impl Pane {
                 pressed: self.pressed.get(),
                 tab_scroll: self.tab_scroll.get(),
                 loading: &loading,
-                stops: web::is_loading(key),
+                stops: web::can_stop(key),
                 clock,
                 text: &shown,
                 edit: edit.as_ref().map(|f| {
@@ -2784,8 +2784,8 @@ impl Pane {
             }
             Some(BarHit::Back) => web::Step::Back,
             Some(BarHit::Forward) => web::Step::Forward,
-            // The button is a cross while the page loads.
-            Some(BarHit::Reload) if web::is_loading(key) => {
+            // The button is a cross while there is a load to stop.
+            Some(BarHit::Reload) if web::can_stop(key) => {
                 web::stop(key);
                 return true;
             }
@@ -3082,9 +3082,11 @@ impl Pane {
         };
         let Mods { shift, ctrl, alt } = mods;
         // Esc stops a page that is loading, as in any browser, once the
-        // suggestions it closes first are gone.
+        // suggestions it closes first are gone. Only a load that can be
+        // stopped takes the key: with a tab still being made Esc leaves
+        // the address field as ever.
         let esc = vk == VK_ESCAPE && !shift && !ctrl && !alt;
-        if esc && self.suggest.borrow().is_none() && web::is_loading(key) {
+        if esc && self.suggest.borrow().is_none() && web::can_stop(key) {
             self.drop_char();
             web::stop(key);
             return true;
@@ -3461,7 +3463,7 @@ impl Pane {
         }
         if let Some(hit) = self.bar_at(lparam) {
             let key = self.console.web.as_deref();
-            if hit == BarHit::Reload && key.is_some_and(web::is_loading) {
+            if hit == BarHit::Reload && key.is_some_and(web::can_stop) {
                 return Some(tip::STOP_LOADING);
             }
             if self.console.web.as_deref().is_some_and(web::is_popped) {
