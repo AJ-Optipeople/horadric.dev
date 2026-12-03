@@ -775,6 +775,17 @@ pub fn drives(key: &str, id: u64, session: &str) -> bool {
     read_tab(key, Some(id), |t| t.driver.as_deref() == Some(session)).unwrap_or(false)
 }
 
+/// The ids of the project's tabs, in the strip's order: a place in the
+/// strip is another tab's as soon as one closes or moves, an id never.
+pub fn tab_ids(key: &str) -> Vec<u64> {
+    WEBS.with(|w| {
+        w.borrow()
+            .get(key)
+            .map(|web| web.tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    })
+}
+
 /// Where the tab `id` is among its browser's, how many there are, and
 /// whether it is the one shown.
 pub fn place_of(key: &str, id: u64) -> Option<(usize, usize, bool)> {

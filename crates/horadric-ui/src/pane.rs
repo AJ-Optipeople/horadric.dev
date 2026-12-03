@@ -3064,8 +3064,10 @@ impl Pane {
         if header || start {
             return self.field_menu(header);
         }
+        // By its id: the menu comes up later, off the app's queue, and
+        // stays up while agents open and close tabs.
         let tab = match self.tab_at(lparam) {
-            Some(TabHit::Tab(i) | TabHit::Close(i)) => Some(i),
+            Some(TabHit::Tab(i) | TabHit::Close(i)) => web::tab_ids(key).get(i).copied(),
             _ => None,
         };
         app::push(Input::WebAsk(key.clone(), app::WebAsk::Menu(tab)));

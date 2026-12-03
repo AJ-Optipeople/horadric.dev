@@ -357,9 +357,9 @@ pub enum PaneAsk {
 pub enum WebAsk {
     /// Where to go.
     Address,
-    /// The browser's menu, or with the place of the tab right clicked,
+    /// The browser's menu, or with the id of the tab right clicked,
     /// that tab's.
-    Menu(Option<usize>),
+    Menu(Option<u64>),
     /// The size the page lays out at.
     Size,
     /// The list of downloads.
@@ -2817,18 +2817,18 @@ fn ask_size(key: &str) {
     }
 }
 
-/// What can be done with the tab at place `at` in the project's browser,
-/// the one right clicked, which need not be the one shown.
-fn tab_menu(key: &str, at: usize) {
+/// What can be done with the tab `id` of the project's browser, the one
+/// right clicked, which need not be the one shown. By id: the menu stays
+/// up while agents open, close and move tabs, and a place in the strip
+/// would be another tab's by the time something is picked.
+fn tab_menu(key: &str, id: u64) {
     const NEW: usize = 1;
     const DUPLICATE: usize = 2;
     const CLOSE: usize = 3;
     const OTHERS: usize = 4;
-    let count = || web::tabs(key).map_or(0, |(t, _)| t.len());
-    let tabs = count();
-    if at >= tabs {
+    let Some((_, tabs, _)) = web::place_of(key, id) else {
         return;
-    }
+    };
     let others = "Close other tabs";
     let items = [
         Item::action(NEW, "New tab\tCtrl+T"),
@@ -2842,18 +2842,19 @@ fn tab_menu(key: &str, at: usize) {
         },
     ];
     let picked = menu::popup(&items);
-    // An agent opened or closed a tab while the menu was up: the place
-    // may be another tab's now.
-    if count() != tabs {
+    // Closed while the menu was up: nothing is left to act on.
+    let Some((at, _, _)) = web::place_of(key, id) else {
         return;
-    }
+    };
     match picked {
         Some(NEW) => web::tab(key, web::TabStep::New),
-        Some(CLOSE) => web::tab(key, web::TabStep::Close(Some(at))),
-        // From the end, so the places still to close stay what they were.
+        Some(CLOSE) => {
+            web::close_tab(key, id);
+        }
+        // The ones there are now, which may not be the ones there were.
         Some(OTHERS) => {
-            for i in (0..tabs).rev().filter(|i| *i != at) {
-                web::tab(key, web::TabStep::Close(Some(i)));
+            for other in web::tab_ids(key).into_iter().filter(|other| *other != id) {
+                web::close_tab(key, other);
             }
         }
         // Shown first: the shown tab is the one whose address can be read.
@@ -2871,11 +2872,11 @@ fn tab_menu(key: &str, at: usize) {
     }
 }
 
-/// What can be done with the project's browser pane, or with the tab at
-/// the place `tab` when that is what was right clicked.
-fn web_menu(key: &str, tab: Option<usize>) {
-    if let Some(at) = tab {
-        return tab_menu(key, at);
+/// What can be done with the project's browser pane, or with the tab
+/// `tab` when that is what was right clicked.
+fn web_menu(key: &str, tab: Option<u64>) {
+    if let Some(id) = tab {
+        return tab_menu(key, id);
     }
     const ADDRESS: usize = 1;
     const BACK: usize = 2;
