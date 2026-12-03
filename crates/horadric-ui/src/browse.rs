@@ -71,11 +71,14 @@ pub enum Pick {
 /// their work the moment the agent opens a page of its own. So, as with
 /// another agent's tab, to open a page it gets a tab of its own, and to
 /// read or act on one it looks at the shown tab without taking it, which
-/// is what "look at this page" means.
+/// is what "look at this page" means. A blank tab the user is `typing` an
+/// address into is theirs as well: taken, their Enter would send the
+/// agent's tab somewhere, or the agent's page would open under their keys.
 pub fn pick_tab(
     drivers: &[Option<&str>],
     active: usize,
     shown_blank: bool,
+    typing: bool,
     session: &str,
     make: bool,
 ) -> Pick {
@@ -83,10 +86,109 @@ pub fn pick_tab(
         return Pick::At(i);
     }
     match drivers.get(active) {
-        Some(None) if shown_blank => Pick::Claim(active),
+        Some(None) if shown_blank && !typing => Pick::Claim(active),
         _ if make => Pick::New,
         Some(_) => Pick::At(active),
         None => Pick::Nothing,
+    }
+}
+
+/// Which document a session's refs are of: the tab, which of its documents
+/// (a navigation or a reload makes another), and which snapshot of it (the
+/// next one numbers the refs anew, whoever takes it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub tab: u64,
+    pub doc: u64,
+    pub snap: u64,
+}
+
+/// What a DevTools call from `horadric mcp` aims at, for [`same_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Aim {
+    /// It takes the snapshot the refs come from.
+    Snapshot,
+    /// It names an element by a ref from a snapshot.
+    Ref,
+    /// The mouse or the keyboard, which go wherever the tab's page is.
+    Input,
+    Other,
+}
+
+/// What a DevTools call aims at. The page functions are known by the text
+/// `page::call` makes of them, as `page::known` knows them.
+pub fn aim(method: &str, params: &Value) -> Aim {
+    use horadric_core::vault::web::page;
+    if method.starts_with("Input.") {
+        return Aim::Input;
+    }
+    let Some(expression) = (method == "Runtime.evaluate")
+        .then(|| params.get("expression").and_then(Value::as_str))
+        .flatten()
+    else {
+        return Aim::Other;
+    };
+    if expression == page::snapshot() {
+        return Aim::Snapshot;
+    }
+    // Not FIND, whose first argument is a text to look for.
+    let by_ref = [
+        page::POINT,
+        page::FOCUS,
+        page::SELECT,
+        page::RECT,
+        page::INTO_VIEW,
+    ]
+    .iter()
+    .any(|fun| {
+        let head = page::call(fun, &[]);
+        let head = head.strip_suffix(");\n})()").unwrap_or(&head);
+        expression
+            .strip_prefix(head)
+            .is_some_and(|args| !args.trim_start().starts_with("null"))
+    });
+    if by_ref {
+        Aim::Ref
+    } else {
+        Aim::Other
+    }
+}
+
+/// Whether a call may go to the page the session's tab is `now`, given
+/// the page it last took a snapshot of (`seen`), or what the agent is told.
+/// The tab is found again for every call, and a session without a tab of
+/// its `own` is lent the shown one, so after the user shows another tab a
+/// ref (a number into the page's own list) would name whatever has that
+/// number on the new page, and a key or a click would land there.
+pub fn same_page(aim: &Aim, seen: Option<Seen>, now: Seen, own: bool) -> Result<(), String> {
+    match (aim, seen) {
+        (Aim::Ref, None) => Err(
+            "refs come from browser_snapshot, and this session has taken none of this \
+             page: take a browser_snapshot first"
+                .into(),
+        ),
+        (Aim::Ref, Some(seen)) if seen.tab != now.tab => Err(
+            "the page changed: your refs are of another tab than the one this call would \
+             act on. Nothing was done; take a new browser_snapshot"
+                .into(),
+        ),
+        (Aim::Ref, Some(seen)) if seen.doc != now.doc => Err(
+            "the page changed: it navigated or reloaded since your browser_snapshot, so its \
+             refs are gone. Nothing was done; take a new browser_snapshot"
+                .into(),
+        ),
+        (Aim::Ref, Some(seen)) if seen.snap != now.snap => Err(
+            "the page changed: another browser_snapshot of it was taken since yours, which \
+             numbered the refs anew. Nothing was done; take a new browser_snapshot"
+                .into(),
+        ),
+        (Aim::Input, Some(seen)) if !own && seen.tab != now.tab => Err(
+            "the page changed: the user shows another tab than the one you took a \
+             browser_snapshot of, and this would act on it. Nothing was done; take a new \
+             browser_snapshot"
+                .into(),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -810,35 +912,101 @@ mod tests {
     fn an_agent_keeps_to_its_own_tab() {
         // Its own tab, though the user shows another.
         assert_eq!(
-            pick_tab(&[Some("a"), None], 1, false, "a", true),
+            pick_tab(&[Some("a"), None], 1, false, false, "a", true),
             Pick::At(0)
         );
         // None of its own: the blank shown tab no agent has becomes its.
         assert_eq!(
-            pick_tab(&[Some("b"), None], 1, true, "a", true),
+            pick_tab(&[Some("b"), None], 1, true, false, "a", true),
             Pick::Claim(1)
         );
         assert_eq!(
-            pick_tab(&[Some("b"), None], 1, true, "a", false),
+            pick_tab(&[Some("b"), None], 1, true, false, "a", false),
             Pick::Claim(1)
         );
         // The shown tab is another agent's: a tab of its own to open a
         // page, a look at the shown one to read.
-        assert_eq!(pick_tab(&[Some("b"), None], 0, false, "a", true), Pick::New);
         assert_eq!(
-            pick_tab(&[Some("b"), None], 0, false, "a", false),
+            pick_tab(&[Some("b"), None], 0, false, false, "a", true),
+            Pick::New
+        );
+        assert_eq!(
+            pick_tab(&[Some("b"), None], 0, false, false, "a", false),
             Pick::At(0)
         );
         // No page at all.
-        assert_eq!(pick_tab(&[], 0, true, "a", true), Pick::New);
-        assert_eq!(pick_tab(&[], 0, true, "a", false), Pick::Nothing);
+        assert_eq!(pick_tab(&[], 0, true, false, "a", true), Pick::New);
+        assert_eq!(pick_tab(&[], 0, true, false, "a", false), Pick::Nothing);
+    }
+
+    #[test]
+    fn an_agent_leaves_a_blank_tab_the_user_types_in() {
+        // Not taken: a tab of its own to open a page, a look to read.
+        assert_eq!(pick_tab(&[None], 0, true, true, "a", true), Pick::New);
+        assert_eq!(pick_tab(&[None], 0, true, true, "a", false), Pick::At(0));
+        // Its own tab is its own whatever the user types.
+        assert_eq!(pick_tab(&[Some("a")], 0, true, true, "a", true), Pick::At(0));
+    }
+
+    #[test]
+    fn a_call_is_known_by_what_it_aims_at() {
+        use horadric_core::vault::web::page;
+        let run = |expression: String| json!({ "expression": expression, "returnByValue": true });
+        let of = |expression: String| aim("Runtime.evaluate", &run(expression));
+        assert_eq!(of(page::snapshot()), Aim::Snapshot);
+        for fun in [
+            page::POINT,
+            page::FOCUS,
+            page::SELECT,
+            page::RECT,
+            page::INTO_VIEW,
+        ] {
+            assert_eq!(of(page::call(fun, &[json!("e3"), Value::Null])), Aim::Ref);
+            // By selector: no ref to be stale.
+            assert_eq!(
+                of(page::call(fun, &[Value::Null, json!("#go")])),
+                Aim::Other
+            );
+        }
+        // A text to wait for is no ref, and neither is the agent's own code.
+        assert_eq!(
+            of(page::call(page::FIND, &[json!("e3"), Value::Null])),
+            Aim::Other
+        );
+        assert_eq!(of("document.title".into()), Aim::Other);
+        assert_eq!(
+            aim("Input.dispatchKeyEvent", &json!({ "type": "keyDown" })),
+            Aim::Input
+        );
+        assert_eq!(aim("Page.captureScreenshot", &json!({})), Aim::Other);
+    }
+
+    #[test]
+    fn a_ref_works_only_on_the_page_it_was_taken_from() {
+        let at = |tab, doc, snap| Seen { tab, doc, snap };
+        let now = at(4, 2, 7);
+        assert!(same_page(&Aim::Ref, Some(now), now, false).is_ok());
+        // No snapshot, another tab shown, a navigation, a later snapshot.
+        for seen in [None, Some(at(5, 2, 7)), Some(at(4, 1, 7)), Some(at(4, 2, 6))] {
+            let said = same_page(&Aim::Ref, seen, now, true).unwrap_err();
+            assert!(said.contains("browser_snapshot"), "{said}");
+        }
+        // A key or a click goes to the session's own tab whatever it saw,
+        // and to a lent one only while it is the one it saw.
+        assert!(same_page(&Aim::Input, Some(at(5, 0, 0)), now, true).is_ok());
+        assert!(same_page(&Aim::Input, Some(at(5, 0, 0)), now, false).is_err());
+        assert!(same_page(&Aim::Input, Some(at(4, 0, 0)), now, false).is_ok());
+        assert!(same_page(&Aim::Input, None, now, false).is_ok());
+        // Reading is never held back.
+        assert!(same_page(&Aim::Snapshot, Some(at(5, 0, 0)), now, false).is_ok());
+        assert!(same_page(&Aim::Other, None, now, false).is_ok());
     }
 
     #[test]
     fn an_agent_leaves_the_users_page_alone() {
         // The user's page: looked at in place, never taken.
-        assert_eq!(pick_tab(&[None], 0, false, "a", false), Pick::At(0));
-        assert_eq!(pick_tab(&[None], 0, false, "a", true), Pick::New);
+        assert_eq!(pick_tab(&[None], 0, false, false, "a", false), Pick::At(0));
+        assert_eq!(pick_tab(&[None], 0, false, false, "a", true), Pick::New);
     }
 
     #[test]

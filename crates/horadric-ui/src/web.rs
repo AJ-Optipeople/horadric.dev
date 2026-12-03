@@ -51,7 +51,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -67,7 +68,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetParent, PostMessageW, GA_ROOT,
@@ -79,7 +80,7 @@ use crate::app::{self, Input, WebAsk};
 pub use crate::browse::{
     address, after_close, after_move, cycled, pick_tab, tab_name, Pick, Step, AGENT_PROMPT,
 };
-use crate::browse::{is_blank, KEEP_CONSOLE};
+use crate::browse::{is_blank, Seen, KEEP_CONSOLE};
 use crate::favicon::{self, Favicon};
 use crate::store;
 use crate::terminal::WM_STAGE_LAYOUT;
@@ -138,6 +139,12 @@ struct Tab {
     /// When its renderer last died and the page was loaded again, so a
     /// page that kills its renderer every time is not loaded for ever.
     crashed: Option<Instant>,
+    /// Which document it shows, counted from its first: an agent's refs
+    /// are of one document and mean something else in the next.
+    doc: u64,
+    /// How many snapshots agents took of it, since each numbers the
+    /// page's refs anew.
+    snap: u64,
     /// Agents' DevTools calls still unanswered. A hidden page draws
     /// nothing, and a screenshot or a click waits for it to draw, so a
     /// page off the stage is shown on the app's hidden window meanwhile.
@@ -190,6 +197,8 @@ impl Tab {
             loading: Vec::new(),
             busy: None,
             crashed: None,
+            doc: 0,
+            snap: 0,
             driven: 0,
             driver: None,
             called: None,
@@ -629,7 +638,11 @@ pub fn agent_tab(key: &str, session: &str, live: impl Fn(&str) -> bool, make: bo
             .tabs
             .get(web.active)
             .is_some_and(|t| is_blank(&t.url, t.pending.as_deref()));
-        match pick_tab(&drivers, web.active, shown_blank, session, make) {
+        // The pane draws a blank tab's page itself and its address field
+        // takes the keys, so the pane having the keyboard is the user
+        // typing there.
+        let typing = web.pane.is_some_and(|p| unsafe { GetFocus() } == p);
+        match pick_tab(&drivers, web.active, shown_blank, typing, session, make) {
             Pick::At(i) => Ok(Some((web.tabs[i].id, false))),
             Pick::Claim(i) => {
                 web.tabs[i].driver = Some(session.to_string());
@@ -682,6 +695,30 @@ pub fn close_tab(key: &str, id: u64) -> bool {
         tab(key, TabStep::Close(Some(at)));
     }
     at.is_some()
+}
+
+/// Which document the tab `id` shows now, for an agent's refs to be held
+/// to (see `browse::same_page`). With `snapshot` it is being taken a
+/// snapshot of, which is counted first.
+pub fn seen(key: &str, id: u64, snapshot: bool) -> Option<Seen> {
+    WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        if snapshot {
+            tab.snap += 1;
+        }
+        Some(Seen {
+            tab: id,
+            doc: tab.doc,
+            snap: tab.snap,
+        })
+    })
+}
+
+/// Whether `session`'s agent works in the tab `id`, rather than being
+/// lent it while it is shown.
+pub fn drives(key: &str, id: u64, session: &str) -> bool {
+    read_tab(key, Some(id), |t| t.driver.as_deref() == Some(session)).unwrap_or(false)
 }
 
 /// Where the tab `id` is among its browser's, how many there are, and
@@ -1398,7 +1435,13 @@ pub fn reload_crashed(key: &str, id: u64) {
             let _ = unsafe { view.Reload() };
         }
         Some(None) => {
+            // What it showed is gone, and with it what refs named.
             set_busy(key, id, |busy| *busy = None);
+            WEBS.with(|w| {
+                if let Some(tab) = w.borrow_mut().get_mut(key).and_then(|w| w.by_id(id)) {
+                    tab.doc += 1;
+                }
+            });
             loaded(key, id, false);
         }
         None => {}
@@ -2215,6 +2258,24 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         }
         Ok(())
     }));
+    // Another document from here on, a reload's too, which changes no
+    // address: the refs an agent holds are of the one before.
+    let owned = key.to_string();
+    let content = ContentLoadingEventHandler::create(Box::new(move |_, args| {
+        let mut n = 0u64;
+        let nav = args.and_then(|a| unsafe { a.NavigationId(&mut n) }.ok().map(|()| n));
+        WEBS.with(|w| {
+            if let Some(tab) = w.borrow_mut().get_mut(&owned).and_then(|w| w.by_id(id)) {
+                // Only the page's own navigation, the one under way: were
+                // a frame's content ever told of here, every advert that
+                // loads would cost the agent its refs.
+                if nav.is_none() || tab.busy == nav {
+                    tab.doc += 1;
+                }
+            }
+        });
+        Ok(())
+    }));
     let owned = key.to_string();
     let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         let mut nav = 0u64;
@@ -2372,6 +2433,7 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         let _ = view.add_SourceChanged(&source, &mut token);
         let _ = view.add_HistoryChanged(&history, &mut token);
         let _ = view.add_NavigationStarting(&starting, &mut token);
+        let _ = view.add_ContentLoading(&content, &mut token);
         let _ = view.add_NavigationCompleted(&done, &mut token);
         let _ = view.add_NewWindowRequested(&popup, &mut token);
         let _ = view.add_WindowCloseRequested(&closing, &mut token);
