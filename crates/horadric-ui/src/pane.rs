@@ -3074,8 +3074,8 @@ impl Pane {
     /// The browser's own keys while its address field has the keyboard,
     /// which would otherwise be lost or go to the stage: reload, back and
     /// forward, find and the downloads, and the address field's own keys.
-    /// The page's zoom keys are kept from the stage, where they would
-    /// size every terminal's font. False for any other key.
+    /// The zoom keys zoom the page, not the stage, where they would size
+    /// every terminal's font. False for any other key.
     fn page_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
         let Some(key) = &self.console.web else {
             return false;
@@ -3123,8 +3123,11 @@ impl Pane {
         } else if (plain && vk == VK_F6) || (only_alt && letter(b'D')) {
             self.drop_char();
             self.edit_address();
-        } else if matches!(keys::chord(vk.0, mods), Some(Chord::Font(_))) {
+        } else if let Some(Chord::Font(step)) = keys::chord(vk.0, mods) {
             self.drop_char();
+            if page {
+                web::zoom(key, step);
+            }
         } else {
             return false;
         }

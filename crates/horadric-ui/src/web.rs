@@ -42,7 +42,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Profile8,
@@ -68,7 +69,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F6, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetParent, PostMessageW, GA_ROOT,
@@ -82,6 +84,7 @@ pub use crate::browse::{
 };
 use crate::browse::{is_blank, Seen, KEEP_CONSOLE};
 use crate::favicon::{self, Favicon};
+use crate::keys::FontStep;
 use crate::store;
 use crate::terminal::WM_STAGE_LAYOUT;
 use crate::viewport;
@@ -1871,6 +1874,60 @@ fn percent(factor: f64) -> Option<u32> {
     (p != 100).then_some(p)
 }
 
+/// The zoom factors a step goes through, the ones Chromium has for its
+/// own keys, so a zoom from the address field lands where one from the
+/// page would.
+const ZOOM_STEPS: [f64; 17] = [
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    0.75,
+    0.8,
+    0.9,
+    1.0,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
+];
+
+/// The zoom factor a step from `now` gives. It stays at either end.
+fn zoom_step(now: f64, step: FontStep) -> f64 {
+    let mut steps = ZOOM_STEPS.iter().copied();
+    let next = match step {
+        FontStep::Bigger => steps.find(|z| *z > now + 1e-3),
+        FontStep::Smaller => steps.rev().find(|z| *z < now - 1e-3),
+        FontStep::Reset => Some(1.0),
+    };
+    next.unwrap_or(now)
+}
+
+/// Zooms the shown page a step in or out, or back to 100, for the zoom
+/// keys while the address field has the keyboard. It is set as the user's
+/// own, not Horadric's, so `zooms` hears it and keeps it for the site as
+/// it does a zoom made in the page. A sized page keeps its zoom, as it
+/// does from the page's own keys.
+pub fn zoom(key: &str, step: FontStep) {
+    if size(key).is_some() {
+        return;
+    }
+    let Some(c) = read_tab(key, None, |t| t.controller.clone()).flatten() else {
+        return;
+    };
+    let mut now = 1.0;
+    unsafe {
+        if c.ZoomFactor(&mut now).is_ok() {
+            let _ = c.SetZoomFactor(zoom_step(now, step));
+        }
+    }
+}
+
 /// Whether the shown page has somewhere to go back and forward to.
 pub fn history(key: &str) -> (bool, bool) {
     history_of(key, None)
@@ -2583,9 +2640,10 @@ fn loaded(key: &str, id: u64, ok: bool) {
 }
 
 /// The page has the keyboard, so the stage's own keys are caught before
-/// it sees them: Ctrl+L for the address and the tab keys, as in a browser,
-/// Ctrl+Shift+T for a terminal, as in any pane, and Ctrl+Shift+O for the
-/// Forge.
+/// it sees them: Ctrl+L, Alt+D and F6 for the address and the tab keys, as
+/// in a browser, Ctrl+Shift+T for a terminal, as in any pane, and
+/// Ctrl+Shift+O for the Forge. Esc stops a page that is loading, and is the
+/// page's own key the rest of the time.
 fn keys(key: &str, controller: &ICoreWebView2Controller) {
     let owned = key.to_string();
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -2596,13 +2654,28 @@ fn keys(key: &str, controller: &ICoreWebView2Controller) {
             args.KeyEventKind(&mut kind)?;
             args.VirtualKey(&mut vk)?;
         }
-        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+        // A key with Alt comes as a system key. Only Alt+D is taken of
+        // those, so the rest stay the page's and the window's.
+        let system = kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && vk == b'D' as u32;
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && !system {
             return Ok(());
         }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+        let plain = !ctrl && !shift && !alt;
+        if plain && vk == VK_ESCAPE.0 as u32 {
+            // Esc belongs to the page, which closes its own dialogs and
+            // menus with it: taken only while there is a load to stop.
+            if is_loading(&owned) {
+                unsafe { args.SetHandled(true)? };
+                stop(&owned);
+            }
+            return Ok(());
+        }
         let input = match (vk as u8, ctrl, shift, alt) {
             (b'L', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Address),
+            (b'D', false, false, true) => Input::WebAsk(owned.clone(), WebAsk::Address),
+            _ if plain && vk == VK_F6.0 as u32 => Input::WebAsk(owned.clone(), WebAsk::Address),
             (b'T', true, true, false) => Input::Shell(None),
             (b'J', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Downloads),
             (b'P', true, true, false) => Input::WebAsk(owned.clone(), WebAsk::Pin),
@@ -3245,6 +3318,21 @@ mod tests {
         assert_eq!(percent(1.0000001), None);
         assert_eq!(percent(1.25), Some(125));
         assert_eq!(percent(0.6667), Some(67));
+    }
+
+    #[test]
+    fn a_zoom_step_goes_to_the_next_stop_and_stays_at_the_ends() {
+        assert_eq!(zoom_step(1.0, FontStep::Bigger), 1.1);
+        assert_eq!(zoom_step(1.0, FontStep::Smaller), 0.9);
+        assert_eq!(zoom_step(1.1, FontStep::Smaller), 1.0);
+        // A zoom between two stops, as the wheel leaves it.
+        assert_eq!(zoom_step(1.2, FontStep::Bigger), 1.25);
+        assert_eq!(zoom_step(1.2, FontStep::Smaller), 1.1);
+        // What WebView2 hands back is not the stop to the last digit.
+        assert_eq!(zoom_step(1.2500001, FontStep::Bigger), 1.5);
+        assert_eq!(zoom_step(5.0, FontStep::Bigger), 5.0);
+        assert_eq!(zoom_step(0.25, FontStep::Smaller), 0.25);
+        assert_eq!(zoom_step(2.5, FontStep::Reset), 1.0);
     }
 
     #[test]
