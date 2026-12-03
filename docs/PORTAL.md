@@ -500,14 +500,17 @@ Both sides say they know it, and only then is it used:
   - `queued`: prompts sent while busy and not yet taken up, oldest
     first, at most 10, `text` cut to 200 characters, `images` a count.
 - Sent on `watch` and `folio_sync` (every block from `first`), then
-  whenever anything changed, at most 4 times a second, as `screen` is.
+  whenever anything changed, at most once per 240 ms (about 4 times a
+  second), as `screen` is.
   On the first message after a `watch` or `folio_sync`, `first` is the
   lowest index whose blocks, newest first, fit in 256 KB of JSON and
   number at most 200.
 
 Each block is an object with `i` and `type`. Strings are cut at a char
 boundary, at most the bytes named, and say `"cut":true` when they were
-(the field is left out otherwise). `state` of anything that asks is
+(the field is left out otherwise). Strings without a cap named here may
+be cut at 2 KB (a step's `line`, a lane's `progress`, a notice's `line`)
+or 16 KB (a shell's `cmd`). `state` of anything that asks is
 `waiting`, `allowed`, `denied` or `not_needed`.
 
 - `prompt`: `{"text"}` the human's words, cut to 16 KB.
@@ -562,6 +565,8 @@ boundary, at most the bytes named, and say `"cut":true` when they were
   `retrying`, `output`, `info`, `refused`, `api_error` or `other`.
   `line` is the one line the 0.39 screen shows for it (without its
   `─ `), `text` more for `output` and `info` (cut to 8 KB) or `null`.
+  An MCP card's servers go as one `line`, joined by "; ", and a card
+  with none to show is a `none`.
   Signing in, MCP status and an MCP server's form are `other`, saying
   they are on the PC.
 - `none`: a line the Folio did not understand. Draws nothing; it is
@@ -609,7 +614,9 @@ All of these name the session as `id`. Every one but `folio_sync` and
   `data` under 700 KB. The PC drops an image whose first bytes are not
   the type it says and answers `error`.
 - `{"t":"folio_stop","id"}`: stops the turn that runs, as Escape on
-  the desktop does. Not `stop`, which ends the session.
+  the desktop does. Not `stop`, which ends the session. With no turn
+  running it does nothing and is answered `folio_done`, as a
+  `folio_send` with no text and no pictures is.
 
 The PC answers each of the five with `{"t":"folio_done","id","for":"<t>"}`
 once it went to the CLI, or `{"t":"error","id","for":"<t>","text"}`:

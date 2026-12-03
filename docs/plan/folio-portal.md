@@ -42,7 +42,12 @@ its request id instead of guessing from keys.
 The section in PORTAL.md. Message shapes, block JSON, caps, the hello
 handshake, resync.
 
-### 1. The PC side
+### 1. The PC side (done 2026-12-03, but for thumbnails)
+
+The JSON, the diff and the commands are `horadric-core/src/folio/wire.rs`,
+the lines `folio/look.rs`; serving is `serving.rs` (`Serve::folio`,
+`Serve::folio_act`), the UI side `horadric-ui/src/folio/afar.rs` (`view`,
+`act`). Not yet tried against a page through a relay.
 
 In this repo, alongside `horadric-core/src/folio/afar.rs` (the 0.39
 screen rules) and `horadric-ui/src/folio/afar.rs` (what each Folio
@@ -111,4 +116,5 @@ instance through a local relay. Deploy only when the human says.
 
 ## Left
 
-Phases 1 and 2.
+Phase 2, thumbnails for `images` (phase 1 sends `thumb: null`), and
+trying phase 1 against the page through a local relay.
