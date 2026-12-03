@@ -2894,7 +2894,8 @@ impl Painter<'_> {
             None => self.draw_layout(f.text, theme::text(), Rect::new(ox, oy, inner.w, inner.h)),
         }
         if let Some(c) = f.caret {
-            let r = Rect::new((ox + c.x).round() - 0.5, oy + c.y, 1.5, c.h);
+            let (left, right) = caret_edges(ox + c.x);
+            let r = Rect::new(left, oy + c.y, right - left, c.h);
             self.fill_rounded(&r, 0.0, theme::text());
         }
         self.rt.PopAxisAlignedClip();
@@ -4961,6 +4962,18 @@ pub fn caret_at(l: &IDWriteTextLayout, at: u32) -> Rect {
     let mut hit = DWRITE_HIT_TEST_METRICS::default();
     let _ = unsafe { l.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit) };
     Rect::new(x, hit.top, 1.0, hit.height.max(FIELD_LINE_H - 2.0))
+}
+
+/// The left and right edge of the drawn caret for a caret at `x`. It
+/// starts a little right of `x`, because a line flush with (or centred on)
+/// the edge of the glyph before it reads as part of that glyph, and the
+/// last letter typed is the one people check. Mid-text the gap falls in
+/// the next glyph's side bearing, so it still reads as between the two.
+pub fn caret_edges(x: f32) -> (f32, f32) {
+    const GAP: f32 = 1.5;
+    const WIDTH: f32 = 1.5;
+    let left = x.round() + GAP;
+    (left, left + WIDTH)
 }
 
 /// The UTF-16 offset nearest a point.

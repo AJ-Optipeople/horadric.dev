@@ -2683,12 +2683,13 @@ impl GridTarget {
                 _ => None,
             };
             if let Some(cx) = caret {
+                let (left, right) = render::caret_edges(cx);
                 self.brush.SetColor(&render::color(theme::text()));
                 self.rt.FillRectangle(
                     &D2D_RECT_F {
-                        left: cx.round() - 0.5,
+                        left,
                         top: field.top + 4.0,
-                        right: cx.round() + 1.0,
+                        right,
                         bottom: field.bottom - 4.0,
                     },
                     &self.brush,

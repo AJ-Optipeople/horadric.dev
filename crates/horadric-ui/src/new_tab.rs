@@ -398,12 +398,13 @@ unsafe fn field(rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, gpu: &
             _ => None,
         };
         if let Some(cx) = caret {
+            let (left, right) = render::caret_edges(cx);
             brush.SetColor(&render::color(theme::text()));
             rt.FillRectangle(
                 &D2D_RECT_F {
-                    left: cx.round() - 0.5,
+                    left,
                     top: f.top + 10.0,
-                    right: cx.round() + 1.0,
+                    right,
                     bottom: f.bottom - 10.0,
                 },
                 brush,
