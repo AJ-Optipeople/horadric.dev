@@ -3288,13 +3288,11 @@ impl Pane {
             f.insert(c.encode_utf8(&mut [0; 4]));
             let typed = f.text.clone();
             // An address gone to before is finished inline, the rest of it
-            // selected so the next letter types over it.
+            // selected so the next letter types over it. An offer, not an
+            // edit: Ctrl+Z undoes what was typed, not each completion.
             if f.caret == f.text.len() {
                 if let Some(rest) = web::completion(&f.text) {
-                    let end = f.text.len();
-                    f.insert(&rest);
-                    f.anchor = f.text.len();
-                    f.caret = end;
+                    f.complete(&rest);
                 }
             }
             typed

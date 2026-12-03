@@ -56,6 +56,19 @@ struct Edit {
     /// The caret and anchor before it, where an undo puts them back.
     caret: usize,
     anchor: usize,
+    offer: Offer,
+}
+
+/// Whether a change was an offer put after what was typed
+/// ([`Field::complete`]) rather than the human's own.
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    No,
+    /// Not taken yet: no step of theirs, so no step to undo.
+    Made,
+    /// Kept by going on after it: a step of its own, which what is typed
+    /// next does not run into.
+    Kept,
 }
 
 const UNDO_DEPTH: usize = 500;
@@ -70,6 +83,7 @@ impl History {
             let typed = |x: &Edit| x.removed.is_empty() && x.inserted.chars().count() == 1;
             let erased = |x: &Edit| x.inserted.is_empty() && !x.removed.is_empty();
             let merged = if typed(&e)
+                && last.offer == Offer::No
                 && !last.inserted.is_empty()
                 && last.removed.is_empty()
                 && e.at == last.at + last.inserted.len()
@@ -231,6 +245,7 @@ impl Field {
     /// that never grows and then moves into the history, which
     /// [`Field::wipe`] reaches: no other copy is left behind.
     pub fn insert(&mut self, s: &str) {
+        self.settle_offer();
         let (a, b) = self.selection();
         let room = self.room();
         let s = if self.verbatim.is_some() {
@@ -256,10 +271,72 @@ impl Field {
             inserted: s,
             caret: self.caret,
             anchor: self.anchor,
+            offer: Offer::No,
         });
         self.caret = end;
         self.anchor = end;
         self.changes += 1;
+    }
+
+    /// Puts `rest` after the text as an offer to finish what is being
+    /// typed, selected so the next letter types over it. Only with the
+    /// caret at the end and nothing selected. It is no edit of the
+    /// human's: typing or erasing over it takes it out again without a
+    /// trace, so Ctrl+Z steps through what was typed, not through every
+    /// offer made on the way.
+    pub fn complete(&mut self, rest: &str) {
+        let at = self.text.len();
+        if self.verbatim.is_some() || self.caret != at || self.anchor != at {
+            return;
+        }
+        let rest = clean(rest, self.multiline, self.room());
+        if rest.is_empty() {
+            return;
+        }
+        for mut dropped in self.history.redo.drain(..) {
+            dropped.wipe();
+        }
+        reserve_zeroed(&mut self.text, rest.len());
+        self.text.push_str(&rest);
+        self.history.undo.push(Edit {
+            at,
+            removed: String::new(),
+            inserted: rest,
+            caret: at,
+            anchor: at,
+            offer: Offer::Made,
+        });
+        self.anchor = self.text.len();
+        self.changes += 1;
+    }
+
+    /// Whether the last change is an offer still standing as it was made:
+    /// at the end of the text and selected.
+    fn offer_stands(&self) -> bool {
+        self.history.undo.last().is_some_and(|e| {
+            e.offer == Offer::Made
+                && self.selection() == (e.at, self.text.len())
+                && self.text.get(e.at..) == Some(e.inserted.as_str())
+        })
+    }
+
+    /// Before a change: an offer about to be typed or erased over goes as
+    /// if it had never been made, and one the human kept (the caret moved
+    /// off it) is theirs from here on, a step like any other.
+    fn settle_offer(&mut self) {
+        if self.offer_stands() {
+            if let Some(mut e) = self.history.undo.pop() {
+                self.text.truncate(e.at);
+                self.caret = e.at;
+                self.anchor = e.at;
+                self.changes += 1;
+                e.wipe();
+            }
+        } else if let Some(e) = self.history.undo.last_mut() {
+            if e.offer == Offer::Made {
+                e.offer = Offer::Kept;
+            }
+        }
     }
 
     /// Counts the changes to the text made through the field, so a caller
@@ -271,6 +348,8 @@ impl Field {
 
     /// Ctrl+Z. False when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
+        // An offer still standing goes with the typing that brought it.
+        self.settle_offer();
         let Some(e) = self.history.undo.pop() else {
             return false;
         };
@@ -291,6 +370,7 @@ impl Field {
 
     /// Ctrl+Y. False when there is nothing to redo.
     pub fn redo(&mut self) -> bool {
+        self.settle_offer();
         let Some(e) = self.history.redo.pop() else {
             return false;
         };
@@ -765,6 +845,51 @@ mod tests {
         f.text = String::from("other");
         assert!(!f.undo());
         assert_eq!(f.text, "other");
+    }
+
+    #[test]
+    fn an_offer_to_finish_is_no_step_to_undo() {
+        let mut f = Field::new("", false, 100);
+        // Each letter typed brings an offer, as the address field does.
+        for (c, rest) in [("g", "ithub.com"), ("i", "thub.com"), ("t", "hub.com")] {
+            f.insert(c);
+            f.complete(rest);
+            assert_eq!(f.text, "github.com");
+            assert_eq!(f.selected(), rest);
+        }
+        // The offer goes with the run of typing, in one step.
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+        assert!(!f.undo());
+        assert!(f.redo());
+        assert_eq!(f.text, "git");
+        assert_eq!(f.selection(), (3, 3));
+
+        // Erasing over an offer takes only the offer, and leaves no step.
+        f.complete("hub.com");
+        f.backspace(false);
+        assert_eq!(f.text, "git");
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+
+        // An offer kept is a step of its own from then on.
+        let mut f = Field::new("", false, 100);
+        f.insert("g");
+        f.complete("ithub.com");
+        f.end(false, false);
+        f.insert("/");
+        assert_eq!(f.text, "github.com/");
+        assert!(f.undo());
+        assert_eq!(f.text, "github.com");
+        assert!(f.undo());
+        assert_eq!(f.text, "g");
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+
+        // Only at the end with nothing selected is there an offer.
+        let mut f = Field::new("abc", false, 100);
+        f.complete("def");
+        assert_eq!(f.text, "abc");
     }
 
     #[test]
