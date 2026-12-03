@@ -571,6 +571,17 @@ impl Cluster {
         }
     }
 
+    /// How the cluster and its tiles are folded, as saved.
+    pub fn place(&self) -> horadric_core::SavedCluster {
+        horadric_core::SavedCluster {
+            key: self.key.clone(),
+            collapsed: self.collapsed,
+            files_collapsed: self.files_collapsed(),
+            tasks_collapsed: self.tasks_collapsed(),
+            tome_collapsed: self.tome_collapsed(),
+        }
+    }
+
     pub fn files_collapsed(&self) -> bool {
         self.files.borrow().collapsed
     }
@@ -1892,18 +1903,18 @@ impl Cluster {
                         f.collapsed = true;
                     }
                 }
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
             }
             Hit::File(i) => self.file_clicked(i),
             Hit::TasksHeader => {
                 let collapsed = !self.tasks_collapsed();
                 self.set_tasks_collapsed(collapsed);
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
             }
             Hit::TomeHeader => {
                 let collapsed = !self.tome_collapsed();
                 self.set_tome_collapsed(collapsed);
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
             }
             Hit::Stone(i) => {
                 if let Some(s) = self.stones().and_then(|s| s.into_iter().nth(i)) {

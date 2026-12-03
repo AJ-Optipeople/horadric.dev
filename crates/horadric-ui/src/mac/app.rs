@@ -307,10 +307,10 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
         run: Default::default(),
         views: HashMap::new(),
         quests: questing::Quests::new(&saved),
-        files: super::files::Files::folded(
-            (saved.clusters.iter())
-                .filter(|c| c.files_collapsed)
-                .map(|c| c.key.clone())
+        files: super::files::Files::opened(
+            (saved.places().into_values())
+                .filter(|c| !c.files_collapsed)
+                .map(|c| c.key)
                 .collect(),
         ),
         defaults: {
@@ -1586,7 +1586,13 @@ impl App {
             }
             Hit::New => self.pick_and_start(),
             Hit::FilesHeader | Hit::File(_) => match self.files.click(key, hit) {
-                super::files::Click::Redraw => self.reconcile(),
+                super::files::Click::Redraw => {
+                    self.reconcile();
+                    // Folded or opened, it starts that way next time too.
+                    if hit == Hit::FilesHeader {
+                        self.save();
+                    }
+                }
                 super::files::Click::Open(path) => self.open_file(key, path),
                 super::files::Click::Nothing => {}
             },
@@ -2214,11 +2220,9 @@ impl App {
                 .clusters
                 .iter()
                 .map(|c| horadric_core::SavedCluster {
-                    key: c.key.clone(),
                     collapsed: c.collapsed,
-                    files_collapsed: self.files.folded.contains(&c.key),
-                    tasks_collapsed: false,
-                    tome_collapsed: false,
+                    files_collapsed: !self.files.opened.contains(&c.key),
+                    ..horadric_core::SavedCluster::fresh(&c.key)
                 })
                 .collect(),
             columns: vec![self.order.clone()],

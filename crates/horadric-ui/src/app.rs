@@ -578,6 +578,9 @@ pub(crate) enum Input {
     /// the usage window was folded, or a window moved to a screen of
     /// another scale: lay the columns out again.
     Arrange,
+    /// A cluster's files, quests or Runetome folded or opened by a click:
+    /// lay out again and save, so it starts that way next time too.
+    Folded,
     /// Another pane on the stage has the keyboard: its tile latches down.
     Spotlight,
     /// A list setting in the usage window clicked: drop its list under its
@@ -1163,11 +1166,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
                 .iter()
                 .map(|s| (s.id.clone(), s.clone()))
                 .collect(),
-            cluster_places: saved
-                .clusters
-                .iter()
-                .map(|c| (c.key.clone(), c.clone()))
-                .collect(),
+            cluster_places: saved.places(),
             open: saved.clusters.iter().map(|c| c.key.clone()).collect(),
             closed: saved.closed.iter().cloned().collect(),
             far_hidden: saved.far_hidden.clone(),
@@ -9618,26 +9617,20 @@ impl App {
                 }
             }
         }
-        let clusters = self
-            .clusters
-            .iter()
-            .map(|c| SavedCluster {
-                key: c.key.clone(),
-                collapsed: c.collapsed,
-                files_collapsed: c.files_collapsed(),
-                tasks_collapsed: c.tasks_collapsed(),
-                tome_collapsed: c.tome_collapsed(),
-            })
-            .collect();
+        let clusters: Vec<SavedCluster> = self.clusters.iter().map(|c| c.place()).collect();
         // A project closed for good does not keep a place forever: only
         // one still in the recent list does.
         let mut columns = self.columns.clone();
         let recent: HashSet<String> = self.recent.iter().map(|p| folder_key(p)).collect();
+        let folds = horadric_core::folds_kept(&clusters, self.cluster_places.values(), |k| {
+            recent.contains(k)
+        });
         columns.forget(|k| {
             k == columns::USAGE || recent.contains(k) || self.clusters.iter().any(|c| c.key == k)
         });
         SavedState {
             clusters,
+            folds,
             columns: columns.keys(),
             recent: self.recent.clone(),
             closed: {
@@ -9884,6 +9877,8 @@ impl App {
                 i += 1;
             } else {
                 let c = self.clusters.remove(i);
+                // Opened again later, it comes back folded as it was left.
+                self.cluster_places.insert(c.key.clone(), c.place());
                 self.glides.borrow_mut().forget(c.hwnd.0 as isize);
                 c.destroy();
             }
@@ -9907,12 +9902,12 @@ impl App {
                 -10_000,
             ) {
                 Ok(mut c) => {
-                    if let Some(place) = self.cluster_places.get(key) {
-                        c.collapsed = place.collapsed;
-                        c.set_files_collapsed(place.files_collapsed);
-                        c.set_tasks_collapsed(place.tasks_collapsed);
-                        c.set_tome_collapsed(place.tome_collapsed);
-                    }
+                    let place = (self.cluster_places.get(key).cloned())
+                        .unwrap_or_else(|| SavedCluster::fresh(key));
+                    c.collapsed = place.collapsed;
+                    c.set_files_collapsed(place.files_collapsed);
+                    c.set_tasks_collapsed(place.tasks_collapsed);
+                    c.set_tome_collapsed(place.tome_collapsed);
                     if self.tiles_away {
                         c.set_shown(false);
                     }
@@ -10251,6 +10246,7 @@ impl App {
         self.companion_start();
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         let mut relayout = false;
+        let mut folded = false;
         for input in inputs {
             match input {
                 Input::Toggle(hwnd) => {
@@ -10260,6 +10256,7 @@ impl App {
                         c.collapsed = !c.collapsed;
                         c.fit();
                         relayout = true;
+                        folded = true;
                     }
                 }
                 Input::Drop(key, x, y) => {
@@ -10457,6 +10454,10 @@ impl App {
                 Input::Font(step) => self.set_font(step),
                 Input::FilesChanged(key) => self.files_changed(&key),
                 Input::Arrange => relayout = true,
+                Input::Folded => {
+                    relayout = true;
+                    folded = true;
+                }
                 Input::Spotlight => {
                     self.identify();
                     for c in &self.clusters {
@@ -10558,6 +10559,9 @@ impl App {
         }
         if relayout {
             self.arrange();
+        }
+        if folded {
+            self.save();
         }
     }
 

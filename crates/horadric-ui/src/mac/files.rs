@@ -67,8 +67,9 @@ pub enum Click {
 #[derive(Default)]
 pub struct Files {
     projects: HashMap<String, Project>,
-    /// The projects whose tile is folded to its header, saved.
-    pub folded: HashSet<String>,
+    /// The projects whose tile is open, saved. Any other is folded to its
+    /// header, so a new project starts small.
+    pub opened: HashSet<String>,
 }
 
 struct Project {
@@ -112,11 +113,11 @@ pub struct FilesView {
 }
 
 impl Files {
-    /// No tiles yet, the projects in `folded` folded as saved.
-    pub fn folded(folded: HashSet<String>) -> Files {
+    /// No tiles yet, the projects in `opened` open as saved.
+    pub fn opened(opened: HashSet<String>) -> Files {
         Files {
             projects: HashMap::new(),
-            folded,
+            opened,
         }
     }
 
@@ -156,7 +157,7 @@ impl Files {
     pub fn body(&self, key: &str, m: &Metrics) -> Option<f32> {
         let p = self.projects.get(key)?;
         let tree = p.tree.as_ref()?;
-        if self.folded.contains(key) {
+        if !self.opened.contains(key) {
             return Some(0.0);
         }
         let rows = tree.rows(&p.open).len().clamp(1, MOST_ROWS);
@@ -165,7 +166,7 @@ impl Files {
 
     /// What the tile shows with `shown` rows of room.
     pub fn view(&mut self, key: &str, shown: usize) -> Option<FilesView> {
-        let folded = self.folded.contains(key);
+        let folded = !self.opened.contains(key);
         let p = self.projects.get_mut(key)?;
         let tree = p.tree.as_ref()?;
         let rows = tree.rows(&p.open);
@@ -200,8 +201,8 @@ impl Files {
     pub fn click(&mut self, key: &str, hit: layout::Hit) -> Click {
         match hit {
             layout::Hit::FilesHeader => {
-                if !self.folded.remove(key) {
-                    self.folded.insert(key.to_string());
+                if !self.opened.remove(key) {
+                    self.opened.insert(key.to_string());
                 }
                 Click::Redraw
             }
