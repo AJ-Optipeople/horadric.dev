@@ -23,6 +23,7 @@ pub mod backlog;
 pub mod compaction;
 mod edits;
 mod launch;
+pub mod look;
 mod map;
 mod mcp;
 mod results;
