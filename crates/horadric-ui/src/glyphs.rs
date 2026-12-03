@@ -175,6 +175,9 @@ pub struct Bar<'a> {
     /// The tab being carried to a new place and how far, in DIPs.
     pub carried: Option<(usize, f32)>,
     /// The file the shown tab shows, its name and the Forge's buttons,
+    /// which put the Forge's bar where the address would be. None for a
+    /// web page.
+    pub forge: Option<&'a crate::forge::bar::Shown>,
     /// What the mouse is over, drawn a little brighter.
     pub hot: Option<Hot>,
     /// The mouse's button is down on what it is over.
@@ -193,9 +196,6 @@ pub enum Hot {
 /// A button's ink under the mouse: most of the way to the text's.
 fn hot_ink(ink: Color) -> Color {
     ink.mix(theme::text(), 0.7)
-    /// which put the Forge's bar where the address would be. None for a
-    /// web page.
-    pub forge: Option<&'a crate::forge::bar::Shown>,
 }
 
 /// The mark on a tab an agent works in: its session's initial on a disc
@@ -1503,8 +1503,6 @@ impl GridTarget {
         };
         let offsets = match bar.carried {
             Some((from, dx)) => tab_offsets(&l, from, dx),
-            let over_cross = bar.hot == Some(Hot::Tab(TabHit::Close(i)));
-            let over = over_cross || bar.hot == Some(Hot::Tab(TabHit::Tab(i)));
             None => vec![0.0; l.tabs.len()],
         };
         // The carried tab last, so it rides over the ones making way.
@@ -1521,6 +1519,8 @@ impl GridTarget {
             };
             let (left, right) = (l.tabs[i].0 + offsets[i], l.tabs[i].1 + offsets[i]);
             let shown = i == bar.tab;
+            let over_cross = bar.hot == Some(Hot::Tab(TabHit::Close(i)));
+            let over = over_cross || bar.hot == Some(Hot::Tab(TabHit::Tab(i)));
             let key = D2D_RECT_F {
                 left,
                 top,
@@ -1584,22 +1584,6 @@ impl GridTarget {
                         &D2D1_ELLIPSE {
                             point: Vector2 {
                                 X: c + TAB_CROSS / 2.0,
-        // Under the mouse a round key's sign brightens, and pressed it
-        // sits level with the plate as a latched tab does.
-        let round = |hit: TabHit, r: &D2D_RECT_F, sign: &str| {
-            let over = bar.hot == Some(Hot::Tab(hit));
-            if over && bar.pressed {
-                self.latched_key(gpu, r, (r.right - r.left) / 2.0);
-            } else {
-                self.raised_key(gpu, r, (r.right - r.left) / 2.0);
-            }
-            let ink = if over {
-                hot_ink(theme::text_dim())
-            } else {
-                theme::text_dim()
-            };
-            glyph(sign, r.left, r.right, ink);
-        };
                                 Y: (top + bottom) / 2.0,
                             },
                             radiusX: 7.5,
@@ -1616,6 +1600,22 @@ impl GridTarget {
                 glyph("\u{E711}", c, c + TAB_CROSS, ink);
             }
         }
+        // Under the mouse a round key's sign brightens, and pressed it
+        // sits level with the plate as a latched tab does.
+        let round = |hit: TabHit, r: &D2D_RECT_F, sign: &str| {
+            let over = bar.hot == Some(Hot::Tab(hit));
+            if over && bar.pressed {
+                self.latched_key(gpu, r, (r.right - r.left) / 2.0);
+            } else {
+                self.raised_key(gpu, r, (r.right - r.left) / 2.0);
+            }
+            let ink = if over {
+                hot_ink(theme::text_dim())
+            } else {
+                theme::text_dim()
+            };
+            glyph(sign, r.left, r.right, ink);
+        };
         // A round key, as the new session key on a cluster.
         let d = TAB_KEY_H - 1.0;
         let cx = l.new + TAB_NEW / 2.0;

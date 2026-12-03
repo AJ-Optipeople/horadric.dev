@@ -321,16 +321,16 @@ pub struct Pane {
     /// When a key last went to the program, so the cursor glides after it.
     keyed: Cell<Option<Instant>>,
     /// On a browser pane's start page: the page listed under the mouse,
-    /// The button or tab of a browser pane under the mouse, and whether
-    /// the mouse's button went down on one.
-    hot: Cell<Option<Hot>>,
-    pressed: Cell<bool>,
     /// and the one the arrow keys are on.
     start_hover: Cell<Option<usize>>,
     start_pick: Cell<Option<usize>>,
     /// The address field is being edited in the header, where it was
     /// clicked, even on the start page, which otherwise holds it.
     address_up: Cell<bool>,
+    /// The button or tab of a browser pane under the mouse, and whether
+    /// the mouse's button went down on one.
+    hot: Cell<Option<Hot>>,
+    pressed: Cell<bool>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -420,8 +420,6 @@ impl Pane {
             typed: RefCell::new(String::new()),
             resizing: Cell::new(None),
             tab_carry: Cell::new(None),
-            hot: Cell::new(None),
-            pressed: Cell::new(false),
             sky_ticking: Cell::new(false),
             glass_fx: RefCell::new(Glass::default()),
             fx_beat: Cell::new(None),
@@ -429,6 +427,8 @@ impl Pane {
             start_hover: Cell::new(None),
             start_pick: Cell::new(None),
             address_up: Cell::new(false),
+            hot: Cell::new(None),
+            pressed: Cell::new(false),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -1227,8 +1227,6 @@ impl Pane {
             .console
             .web
             .as_deref()
-                hot: self.hot.get(),
-                pressed: self.pressed.get(),
             .map(web::icons)
             .unwrap_or_default();
         let forge_shown = self
@@ -1249,6 +1247,8 @@ impl Pane {
                     .get()
                     .filter(|c| c.moved)
                     .map(|c| (c.from, c.dx)),
+                hot: self.hot.get(),
+                pressed: self.pressed.get(),
                 text: &shown,
                 edit: edit.as_ref().map(|f| {
                     let (a, b) = f.selection();
@@ -2429,34 +2429,6 @@ impl Pane {
     fn forge_at(&self, lparam: LPARAM) -> Option<Option<crate::forge::bar::Button>> {
         let key = self.console.web.as_deref()?;
         if self.bar_at(lparam) != Some(BarHit::Field) || self.address.borrow().is_some() {
-    /// The button or tab of a browser pane's bar and strip under a client
-    /// point. The address field is no button.
-    fn chrome_at(&self, lparam: LPARAM) -> Option<Hot> {
-        self.console.web.as_ref()?;
-        if let Some(hit) = self.forge_at(lparam) {
-            return hit.map(Hot::Forge);
-        }
-        match self.bar_at(lparam) {
-            Some(BarHit::Field) => None,
-            Some(hit) => Some(Hot::Bar(hit)),
-            None => self.tab_at(lparam).map(Hot::Tab),
-        }
-    }
-
-    /// Lights what of the bar and the strip the mouse is over, or nothing
-    /// once it has left. `down` is whether its left button is held.
-    fn chrome_hover(&self, at: Option<LPARAM>, down: bool) {
-        let hot = at.and_then(|p| self.chrome_at(p));
-        if hot.is_some() {
-            self.track();
-        }
-        // A menu or a drag may have taken the release.
-        let pressed = self.pressed.get() && down && hot.is_some();
-        if self.hot.replace(hot) != hot || self.pressed.replace(pressed) != pressed {
-            self.invalidate();
-        }
-    }
-
             return None;
         }
         let shown = crate::forge::bar::shown(key)?;
@@ -2510,6 +2482,34 @@ impl Pane {
         let width = r.right as f32 * 96.0 / self.dpi_now() as f32;
         let count = web::tabs(key).map_or(0, |(t, _)| t.len());
         glyphs::tab_hit(&glyphs::tab_layout(width, count), x)
+    }
+
+    /// The button or tab of a browser pane's bar and strip under a client
+    /// point. The address field is no button.
+    fn chrome_at(&self, lparam: LPARAM) -> Option<Hot> {
+        self.console.web.as_ref()?;
+        if let Some(hit) = self.forge_at(lparam) {
+            return hit.map(Hot::Forge);
+        }
+        match self.bar_at(lparam) {
+            Some(BarHit::Field) => None,
+            Some(hit) => Some(Hot::Bar(hit)),
+            None => self.tab_at(lparam).map(Hot::Tab),
+        }
+    }
+
+    /// Lights what of the bar and the strip the mouse is over, or nothing
+    /// once it has left. `down` is whether its left button is held.
+    fn chrome_hover(&self, at: Option<LPARAM>, down: bool) {
+        let hot = at.and_then(|p| self.chrome_at(p));
+        if hot.is_some() {
+            self.track();
+        }
+        // A menu or a drag may have taken the release.
+        let pressed = self.pressed.get() && down && hot.is_some();
+        if self.hot.replace(hot) != hot || self.pressed.replace(pressed) != pressed {
+            self.invalidate();
+        }
     }
 
     /// Whether a client point is in a browser pane's tab strip, on a tab
@@ -3412,18 +3412,6 @@ impl Pane {
         }
     }
 
-        if self.console.web.is_some() {
-            match msg {
-                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                    self.chrome_hover(Some(lparam), true);
-                    if self.hot.get().is_some() && !self.pressed.replace(true) {
-                        self.invalidate();
-                    }
-                }
-                WM_LBUTTONUP => self.chrome_hover(Some(lparam), false),
-                _ => {}
-            }
-        }
     /// Tells the console the pane gained or lost the keyboard, for programs
     /// that asked to hear it.
     fn set_focus(&self, focused: bool) {
@@ -3479,6 +3467,18 @@ impl Pane {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_RBUTTONDOWN
         ) {
             tip::press(self.hwnd);
+        }
+        if self.console.web.is_some() {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    self.chrome_hover(Some(lparam), true);
+                    if self.hot.get().is_some() && !self.pressed.replace(true) {
+                        self.invalidate();
+                    }
+                }
+                WM_LBUTTONUP => self.chrome_hover(Some(lparam), false),
+                _ => {}
+            }
         }
         match msg {
             WM_PAINT => {
@@ -3757,7 +3757,6 @@ impl Pane {
                 }
                 if self.on_tabs(lparam, false) {
                     return Some(LRESULT(0));
-                self.chrome_hover(None, false);
                 }
                 if self.on_start(lparam, msg == WM_LBUTTONDBLCLK) {
                     return Some(LRESULT(0));
@@ -3808,8 +3807,6 @@ impl Pane {
                     self.start_selection(lparam, SelectionType::Simple);
                 } else {
                     self.start_selection(lparam, SelectionType::Semantic);
-                // MK_LBUTTON, the low bit, says the left button is down.
-                self.chrome_hover(Some(lparam), wparam.0 & 1 != 0);
                 }
                 Some(LRESULT(0))
             }
@@ -3818,6 +3815,7 @@ impl Pane {
                 tip::away(self.hwnd);
                 self.hover(None);
                 self.start_hover_at(None);
+                self.chrome_hover(None, false);
                 if let Some(key) = &self.console.sky {
                     if sanctuary::hover(key, None) {
                         self.invalidate();
@@ -3868,6 +3866,8 @@ impl Pane {
             }
             WM_MOUSEMOVE => {
                 self.start_hover_at(Some(lparam));
+                // MK_LBUTTON, the low bit, says the left button is down.
+                self.chrome_hover(Some(lparam), wparam.0 & 1 != 0);
                 let line = (!self.selecting.get())
                     .then(|| self.tip_at(lparam))
                     .flatten();
