@@ -357,8 +357,9 @@ pub enum PaneAsk {
 pub enum WebAsk {
     /// Where to go.
     Address,
-    /// The header's menu.
-    Menu,
+    /// The browser's menu, or with the place of the tab right clicked,
+    /// that tab's.
+    Menu(Option<usize>),
     /// The size the page lays out at.
     Size,
     /// The list of downloads.
@@ -1537,7 +1538,7 @@ unsafe extern "system" fn app_proc(
             if let Some((key, what)) = with_app(|app| app.web_ask.take()).flatten() {
                 match what {
                     WebAsk::Address => go_to(&key),
-                    WebAsk::Menu => web_menu(&key),
+                    WebAsk::Menu(tab) => web_menu(&key, tab),
                     WebAsk::Size => size_menu(&key),
                     WebAsk::Downloads => web::downloads(&key),
                     WebAsk::Pin => crate::forge::page_pins::toggle(&key),
@@ -2816,8 +2817,66 @@ fn ask_size(key: &str) {
     }
 }
 
-/// What can be done with the project's browser pane.
-fn web_menu(key: &str) {
+/// What can be done with the tab at place `at` in the project's browser,
+/// the one right clicked, which need not be the one shown.
+fn tab_menu(key: &str, at: usize) {
+    const NEW: usize = 1;
+    const DUPLICATE: usize = 2;
+    const CLOSE: usize = 3;
+    const OTHERS: usize = 4;
+    let count = || web::tabs(key).map_or(0, |(t, _)| t.len());
+    let tabs = count();
+    if at >= tabs {
+        return;
+    }
+    let others = "Close other tabs";
+    let items = [
+        Item::action(NEW, "New tab\tCtrl+T"),
+        Item::action(DUPLICATE, "Duplicate tab"),
+        Item::Separator,
+        Item::action(CLOSE, "Close tab"),
+        if tabs > 1 {
+            Item::action(OTHERS, others)
+        } else {
+            Item::Disabled(others.into())
+        },
+    ];
+    let picked = menu::popup(&items);
+    // An agent opened or closed a tab while the menu was up: the place
+    // may be another tab's now.
+    if count() != tabs {
+        return;
+    }
+    match picked {
+        Some(NEW) => web::tab(key, web::TabStep::New),
+        Some(CLOSE) => web::tab(key, web::TabStep::Close(Some(at))),
+        // From the end, so the places still to close stay what they were.
+        Some(OTHERS) => {
+            for i in (0..tabs).rev().filter(|i| *i != at) {
+                web::tab(key, web::TabStep::Close(Some(i)));
+            }
+        }
+        // Shown first: the shown tab is the one whose address can be read.
+        Some(DUPLICATE) => {
+            web::tab(key, web::TabStep::Select(at));
+            let url = web::label(key)
+                .map(|(_, url)| url)
+                .filter(|u| !u.is_empty() && u != "about:blank");
+            match url {
+                Some(url) => web::open_tab(key, Some(&url)),
+                None => web::tab(key, web::TabStep::New),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What can be done with the project's browser pane, or with the tab at
+/// the place `tab` when that is what was right clicked.
+fn web_menu(key: &str, tab: Option<usize>) {
+    if let Some(at) = tab {
+        return tab_menu(key, at);
+    }
     const ADDRESS: usize = 1;
     const BACK: usize = 2;
     const FORWARD: usize = 3;

@@ -346,6 +346,9 @@ pub struct Pane {
     cross_held: Cell<Option<(usize, usize)>>,
     /// The mouse is selecting in the address field.
     field_drag: Cell<Option<FieldDrag>>,
+    /// The address field's own menu is open, which takes the keyboard:
+    /// what is typed stays until it has closed.
+    field_menu: Cell<bool>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -447,6 +450,7 @@ impl Pane {
             tab_seen: Cell::new((0, 0, 0)),
             cross_held: Cell::new(None),
             field_drag: Cell::new(None),
+            field_menu: Cell::new(false),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -2936,6 +2940,99 @@ impl Pane {
         self.invalidate();
     }
 
+    /// A right click in an address field, the header's when `header` and
+    /// the start page's otherwise: what an edit menu offers, on what is
+    /// typed there. A field not yet typed in is taken up first, its
+    /// address selected.
+    fn field_menu(&self, header: bool) {
+        const CUT: usize = 1;
+        const COPY: usize = 2;
+        const PASTE: usize = 3;
+        const PASTE_GO: usize = 4;
+        const ALL: usize = 5;
+        if self.address.borrow().is_none() || self.address_up.get() != header {
+            self.address_up.set(header);
+            self.edit_address();
+        }
+        self.suggest.take();
+        let (selected, any) = match self.address.borrow().as_ref() {
+            Some(f) => (!f.selected().is_empty(), !f.text.is_empty()),
+            None => return,
+        };
+        let clip = clipboard::get_text().filter(|t| !t.trim().is_empty());
+        let line = |on: bool, id: usize, label: &str| {
+            if on {
+                crate::menu::Item::action(id, label)
+            } else {
+                crate::menu::Item::Disabled(label.to_string())
+            }
+        };
+        let items = [
+            line(selected, CUT, "Cut\tCtrl+X"),
+            line(selected, COPY, "Copy\tCtrl+C"),
+            line(clip.is_some(), PASTE, "Paste\tCtrl+V"),
+            line(clip.is_some(), PASTE_GO, "Paste and go"),
+            crate::menu::Item::Separator,
+            line(any, ALL, "Select all\tCtrl+A"),
+        ];
+        self.field_menu.set(true);
+        let picked = crate::menu::popup(&items);
+        self.field_menu.set(false);
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        let mut slot = self.address.borrow_mut();
+        let Some(f) = slot.as_mut() else {
+            return;
+        };
+        let mut edited = false;
+        match (picked, clip) {
+            (Some(CUT), _) => {
+                clipboard::set_text(&f.cut());
+                edited = true;
+            }
+            (Some(COPY), _) => clipboard::set_text(f.selected()),
+            (Some(PASTE), Some(t)) => {
+                f.insert(&t);
+                edited = true;
+            }
+            (Some(PASTE_GO), Some(t)) => {
+                *f = Field::new(t.trim(), false, MAX_ADDRESS);
+                drop(slot);
+                self.end_edit(true);
+                return;
+            }
+            (Some(ALL), _) => f.select_all(),
+            _ => {}
+        }
+        let text = f.text.clone();
+        drop(slot);
+        if edited {
+            self.suggest_for(&text);
+        }
+        self.invalidate();
+    }
+
+    /// What a right click in a browser pane is for: the address field
+    /// under it has its own menu, a tab the menu for that tab, and
+    /// anywhere else the browser's.
+    fn web_menu_at(&self, lparam: LPARAM) {
+        let Some(key) = &self.console.web else {
+            return;
+        };
+        let (x, y) = self.dip(lparam);
+        let header = self.bar_at(lparam) == Some(BarHit::Field) && self.forge_at(lparam).is_none();
+        let start = (self.start_page()).is_some_and(|(l, _)| new_tab::in_field(&l, x, y));
+        if header || start {
+            return self.field_menu(header);
+        }
+        let tab = match self.tab_at(lparam) {
+            Some(TabHit::Tab(i) | TabHit::Close(i)) => Some(i),
+            _ => None,
+        };
+        app::push(Input::WebAsk(key.clone(), app::WebAsk::Menu(tab)));
+    }
+
     /// The browser's own keys while its address field has the keyboard,
     /// which would otherwise be lost or go to the stage: reload, back and
     /// forward, find and the downloads, and the address field's own keys.
@@ -3758,10 +3855,10 @@ impl Pane {
                             LPARAM(0),
                         );
                     }
-                } else if self.address.take().is_some() {
+                } else if !self.field_menu.get() && self.address.take().is_some() {
                     // Anywhere else, a click in the page, a menu, another
                     // window, leaves the address as it was, as a browser
-                    // does.
+                    // does. The field's own menu is for what is typed.
                     self.invalidate();
                 }
                 if let Some(r) = self.retinue.borrow().as_ref() {
@@ -4128,9 +4225,7 @@ impl Pane {
                 None
             }
             WM_RBUTTONUP if self.console.web.is_some() => {
-                if let Some(key) = &self.console.web {
-                    app::push(Input::WebAsk(key.clone(), app::WebAsk::Menu));
-                }
+                self.web_menu_at(lparam);
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if self.in_header(lparam) && !self.console.is_view() => {
