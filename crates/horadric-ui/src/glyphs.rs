@@ -174,6 +174,13 @@ pub struct Bar<'a> {
     /// How far the strip is scrolled, in DIPs, once its tabs no longer
     /// fit at their narrowest.
     pub tab_scroll: f32,
+    /// Which tabs are loading a page: each cuts a rune where its lamp is.
+    pub loading: &'a [bool],
+    /// The shown tab is loading, so the reload button stops it instead.
+    pub stops: bool,
+    /// The clock the loading runes are cut by. None while animations are
+    /// off, which leaves them whole and still.
+    pub clock: Option<std::time::Duration>,
     /// The file the shown tab shows, its name and the Forge's buttons,
     /// which put the Forge's bar where the address would be. None for a
     /// web page.
@@ -235,6 +242,12 @@ const TAB_SHOWN_MIN: f32 = 3.0 * TAB_CROSS + TAB_GAP;
 /// A key narrower than this has no room for a name: it shows its site's
 /// picture alone, in its middle.
 const TAB_NAMED: f32 = 48.0;
+/// A loading tab cutting its rune and holding it, over and over, at the
+/// pace a working hireling cuts its own.
+const TAB_CARVE: std::time::Duration = std::time::Duration::from_millis(1800);
+/// A loading tab's rune, in DIPs tall, and how wide it is cut.
+const TAB_RUNE_H: f32 = 11.0;
+const TAB_RUNE_STROKE: f32 = 1.1;
 /// The new tab button's width, after the last tab.
 const TAB_NEW: f32 = HEADER_H;
 /// A tab's cross, at its right end.
@@ -1611,7 +1624,20 @@ impl GridTarget {
             }
             let named = right - left >= TAB_NAMED;
             let mid = (top + bottom) / 2.0;
-            if named {
+            let loading = bar.loading.get(i).copied().unwrap_or(false);
+            // A loading tab cuts a rune where its lamp is, each tab its
+            // own and a little after the one before it.
+            let carve = |x: f32| {
+                let drawn = bar.clock.map_or(1.0, |t| {
+                    let t = t + std::time::Duration::from_millis(i as u64 * 300);
+                    (crate::motion::cycle(t, TAB_CARVE) * 1.6).min(1.0)
+                });
+                let ink = accent.mix(Color::rgb(0xFFFFFF), 0.3);
+                self.rune(i, (x, mid), TAB_RUNE_H, ink, drawn);
+            };
+            if named && loading {
+                carve(left + 10.0);
+            } else if named {
                 let lit = shown.then_some(accent);
                 self.tab_lamp(left + 10.0, mid, lit);
             }
@@ -1620,7 +1646,10 @@ impl GridTarget {
             // A narrow key shows who works in it or its site's picture
             // alone, in its middle, and its name only when it has neither.
             let mut alone = false;
-            if let Some(b) = bar.badges.get(i).copied().flatten() {
+            if loading && !named {
+                carve((left + right) / 2.0);
+                alone = true;
+            } else if let Some(b) = bar.badges.get(i).copied().flatten() {
                 let x = if named {
                     text_left + BADGE_R
                 } else {
@@ -1805,6 +1834,39 @@ impl GridTarget {
         self.brush.SetColor(&render::color(theme::engrave_dark()));
         self.rt
             .DrawRoundedRectangle(&rounded(&edge, radius - 0.5), &self.brush, 1.0, None);
+    }
+
+    /// One of the twelve runes of [`sparks::RUNES`], `h` tall and centred
+    /// on `at`, `drawn` of its strokes cut so far in the order a hand
+    /// would cut them.
+    unsafe fn rune(&self, rune: usize, at: (f32, f32), h: f32, ink: Color, drawn: f32) {
+        let strokes = sparks::RUNES[rune % sparks::RUNES.len()];
+        let place = |(u, v): (f32, f32)| Vector2 {
+            X: at.0 + u * h,
+            Y: at.1 + (v - 0.5) * h,
+        };
+        let len = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+        let total: f32 = strokes
+            .iter()
+            .flat_map(|s| s.windows(2))
+            .map(|w| len(w[0], w[1]))
+            .sum();
+        let mut left = total * drawn.clamp(0.0, 1.0);
+        self.brush.SetColor(&render::color(ink));
+        for seg in strokes.iter().flat_map(|s| s.windows(2)) {
+            if left <= 0.0 {
+                break;
+            }
+            let l = len(seg[0], seg[1]);
+            let f = (left / l).min(1.0);
+            let end = (
+                seg[0].0 + (seg[1].0 - seg[0].0) * f,
+                seg[0].1 + (seg[1].1 - seg[0].1) * f,
+            );
+            self.rt
+                .DrawLine(place(seg[0]), place(end), &self.brush, TAB_RUNE_STROKE, None);
+            left -= l;
+        }
     }
 
     /// A tab's lamp at `(x, y)`: burning in `lit`, or dark glass in its
@@ -2475,7 +2537,9 @@ impl GridTarget {
         };
         button("\u{E72B}", l.back, dim(BarHit::Back, bar.back));
         button("\u{E72A}", l.forward, dim(BarHit::Forward, bar.forward));
-        button("\u{E72C}", l.reload, dim(BarHit::Reload, true));
+        // A cross while the page loads: the button stops it.
+        let reload = if bar.stops { "\u{E711}" } else { "\u{E72C}" };
+        button(reload, l.reload, dim(BarHit::Reload, true));
         // A phone for a page at a size of its own, a screen for one that
         // fills the pane.
         let glyph = if bar.sized { "\u{E8EA}" } else { "\u{E7F4}" };

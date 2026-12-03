@@ -120,6 +120,10 @@ const RAIN_TIMER: usize = 4;
 const SKY_TIMER: usize = 5;
 /// Asks for the next frame while something flies in the glass.
 const FX_TIMER: usize = 6;
+/// Asks for the next frame while a browser tab's loading rune is cut.
+const LOAD_TIMER: usize = 8;
+/// How often a loading rune's cut moves on: it is small and slow.
+const LOAD_MS: u32 = 50;
 /// How often the rain moves on, about as often as it did on the film's
 /// monitors.
 const RAIN_MS: u32 = 80;
@@ -349,6 +353,8 @@ pub struct Pane {
     /// The address field's own menu is open, which takes the keyboard:
     /// what is typed stays until it has closed.
     field_menu: Cell<bool>,
+    /// The timer that turns a loading tab's rune runs.
+    load_ticking: Cell<bool>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -451,6 +457,7 @@ impl Pane {
             cross_held: Cell::new(None),
             field_drag: Cell::new(None),
             field_menu: Cell::new(false),
+            load_ticking: Cell::new(false),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -763,6 +770,28 @@ impl Pane {
         if let Some(key) = &self.console.web {
             web::focus(key);
         }
+    }
+
+    /// Which of a browser pane's tabs are loading, and the clock their
+    /// runes are cut by, whose timer runs only while one loads. No clock
+    /// while animations are off: the rune stands whole and still.
+    fn loading(&self) -> (Vec<bool>, Option<Duration>) {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let tabs = (self.console.web.as_deref())
+            .map(web::loadings)
+            .unwrap_or_default();
+        let turning = tabs.contains(&true) && crate::backdrop::animations_on();
+        if self.load_ticking.replace(turning) != turning {
+            unsafe {
+                if turning {
+                    SetTimer(Some(self.hwnd), LOAD_TIMER, LOAD_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), LOAD_TIMER);
+                }
+            }
+        }
+        let clock = turning.then(|| START.get_or_init(Instant::now).elapsed());
+        (tabs, clock)
     }
 
     /// The project, while this browser pane shows its start page.
@@ -1281,6 +1310,7 @@ impl Pane {
             .as_deref()
             .map(web::icons)
             .unwrap_or_default();
+        let (loading, clock) = self.loading();
         let forge_shown = self
             .console
             .web
@@ -1302,6 +1332,9 @@ impl Pane {
                 hot: self.hot.get(),
                 pressed: self.pressed.get(),
                 tab_scroll: self.tab_scroll.get(),
+                loading: &loading,
+                stops: web::is_loading(key),
+                clock,
                 text: &shown,
                 edit: edit.as_ref().map(|f| {
                     let (a, b) = f.selection();
@@ -2751,6 +2784,11 @@ impl Pane {
             }
             Some(BarHit::Back) => web::Step::Back,
             Some(BarHit::Forward) => web::Step::Forward,
+            // The button is a cross while the page loads.
+            Some(BarHit::Reload) if web::is_loading(key) => {
+                web::stop(key);
+                return true;
+            }
             Some(BarHit::Reload) => web::Step::Reload,
         };
         // What was typed is for where the page was, not where it goes.
@@ -3042,10 +3080,18 @@ impl Pane {
         let Some(key) = &self.console.web else {
             return false;
         };
+        let Mods { shift, ctrl, alt } = mods;
+        // Esc stops a page that is loading, as in any browser, once the
+        // suggestions it closes first are gone.
+        let esc = vk == VK_ESCAPE && !shift && !ctrl && !alt;
+        if esc && self.suggest.borrow().is_none() && web::is_loading(key) {
+            self.drop_char();
+            web::stop(key);
+            return true;
+        }
         if self.address.borrow().is_none() {
             return false;
         }
-        let Mods { shift, ctrl, alt } = mods;
         let letter = |c: u8| vk.0 == c as u16;
         let (plain, only_ctrl, only_alt) = (
             !ctrl && !alt && !shift,
@@ -3411,6 +3457,10 @@ impl Pane {
             return hit.map(crate::forge::bar::tip);
         }
         if let Some(hit) = self.bar_at(lparam) {
+            let key = self.console.web.as_deref();
+            if hit == BarHit::Reload && key.is_some_and(web::is_loading) {
+                return Some(tip::STOP_LOADING);
+            }
             if self.console.web.as_deref().is_some_and(web::is_popped) {
                 return tip::popped_bar(hit);
             }
@@ -3815,6 +3865,20 @@ impl Pane {
                     let _ = KillTimer(Some(self.hwnd), BLINK_TIMER);
                 }
                 self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == LOAD_TIMER => {
+                if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    self.invalidate();
+                } else {
+                    // A hidden pane gets no paint to stop the timer by.
+                    // The next paint starts it again if a tab still loads.
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), LOAD_TIMER);
+                    }
+                    self.load_ticking.set(false);
+                    self.stale.set(true);
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == RAIN_TIMER => {

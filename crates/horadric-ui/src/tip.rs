@@ -387,6 +387,9 @@ pub fn bar(hit: BarHit, docked: Option<Side>) -> Option<&'static str> {
     })
 }
 
+/// What the reload button says while the page loads and it is a cross.
+pub const STOP_LOADING: &str = "Stop loading this page (Esc)";
+
 /// What a button of the address bar does while the browser stands in a
 /// window of its own: the pop and place buttons take it back to the stage.
 pub fn popped_bar(hit: BarHit) -> Option<&'static str> {
@@ -1061,6 +1064,7 @@ mod tests {
         for h in [BarHit::Back, BarHit::Size, BarHit::Place(Side::Top)] {
             lines.extend(bar(h, None));
         }
+        lines.push(STOP_LOADING);
         for h in [TabHit::Tab(0), TabHit::Close(0), TabHit::New, TabHit::Forge] {
             lines.push(tab(h));
         }
