@@ -33,6 +33,7 @@ mod shell;
 mod sign_in;
 mod tools;
 mod transcript;
+pub mod wire;
 
 pub use edits::*;
 pub use launch::*;
