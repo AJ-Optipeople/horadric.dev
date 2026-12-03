@@ -154,13 +154,6 @@ pub struct ClusterLayout {
     /// One rect per browser tab shown as a tile, below the sessions' tiles.
     /// Only Tristram has them. Empty when collapsed.
     pub pages: Vec<Rect>,
-    /// The small button that starts another Claude session in this project
-    /// as a terminal. Always none now: the chat took its place in the row
-    /// and the CLI starts from the project menu.
-    pub add: Option<Rect>,
-    /// The small button at the right that opens a plain terminal in the
-    /// project. Always none now, for the same reason as `add`.
-    pub shell: Option<Rect>,
     /// The wide button below the last tile that opens a new Folio, a chat,
     /// the way most sessions start. None when collapsed.
     pub folio: Option<Rect>,
@@ -385,8 +378,6 @@ pub fn cluster_folding(
         codes: vec![None; tiles.len()],
         tiles,
         pages: page_rects,
-        add: None,
-        shell: None,
         folio,
         web,
         forge,
@@ -568,10 +559,7 @@ pub enum Hit {
     Code(usize),
     /// A browser tab's tile.
     Page(usize),
-    Add,
-    /// The terminal button beside the bottom plus.
-    Shell,
-    /// The Folio button between them.
+    /// The wide Folio button below the tiles.
     Folio,
     /// The browser button right of the Folio's.
     Web,
@@ -616,8 +604,6 @@ impl Hit {
                 | Hit::Browser(_)
                 | Hit::Code(_)
                 | Hit::Page(_)
-                | Hit::Add
-                | Hit::Shell
                 | Hit::Folio
                 | Hit::Web
                 | Hit::Forge
@@ -708,12 +694,6 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
         if t.contains(x, y) {
             return Hit::Page(i);
         }
-    }
-    if layout.add.is_some_and(|a| a.contains(x, y)) {
-        return Hit::Add;
-    }
-    if layout.shell.is_some_and(|a| a.contains(x, y)) {
-        return Hit::Shell;
     }
     if layout.fold.is_some_and(|a| a.contains(x, y)) {
         return Hit::Fold;
@@ -3182,8 +3162,6 @@ mod tests {
         let m = Metrics::default();
         let l = cluster(&m, 5, 0, true, None, None, Some(100.0));
         assert!(l.tiles.is_empty());
-        assert!(l.add.is_none());
-        assert!(l.shell.is_none());
         assert_eq!(l.size.1, m.pad + m.header_h + m.pad);
         assert!(l.files.is_none());
     }
@@ -3388,7 +3366,6 @@ mod tests {
         let folio = l.folio.unwrap();
         // The wide chat, then the browser and the Forge, together as
         // wide as a tile.
-        assert!(l.add.is_none() && l.shell.is_none());
         let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
         assert_eq!(folio.x, l.tiles[2].x);
         assert_eq!(web.x - folio.right(), m.gap);
@@ -3425,22 +3402,23 @@ mod tests {
 
     #[test]
     fn a_button_lights_under_the_cursor_and_presses_only_where_it_went_down() {
-        assert_eq!(button(Hit::Add, Hit::Nothing, None), Button::Idle);
-        assert_eq!(button(Hit::Add, Hit::Add, None), Button::Hover);
-        assert_eq!(button(Hit::Add, Hit::New, None), Button::Idle);
-        assert_eq!(button(Hit::Add, Hit::Add, Some(Hit::Add)), Button::Pressed);
+        let f = Hit::Folio;
+        assert_eq!(button(f, Hit::Nothing, None), Button::Idle);
+        assert_eq!(button(f, f, None), Button::Hover);
+        assert_eq!(button(f, Hit::New, None), Button::Idle);
+        assert_eq!(button(f, f, Some(f)), Button::Pressed);
         // Held down on it, then slid off.
-        assert_eq!(button(Hit::Add, Hit::Tile(0), Some(Hit::Add)), Button::Idle);
+        assert_eq!(button(f, Hit::Tile(0), Some(f)), Button::Idle);
         // Held down on the header, then slid over it.
-        assert_eq!(button(Hit::Add, Hit::Add, Some(Hit::Header)), Button::Idle);
+        assert_eq!(button(f, f, Some(Hit::Header)), Button::Idle);
         // Each tile is its own button.
         assert_eq!(button(Hit::Tile(1), Hit::Tile(0), None), Button::Idle);
         assert_eq!(button(Hit::Tile(1), Hit::Tile(1), None), Button::Hover);
     }
 
     #[test]
-    fn the_header_its_plus_tiles_and_the_bottom_plus_light_up() {
-        for h in [Hit::New, Hit::Header, Hit::Tile(3), Hit::Add, Hit::Shell] {
+    fn the_header_its_plus_tiles_and_the_bottom_buttons_light_up() {
+        for h in [Hit::New, Hit::Header, Hit::Tile(3), Hit::Folio, Hit::Web] {
             assert!(h.lights(), "{h:?}");
         }
         for h in [Hit::FilesHeader, Hit::File(0), Hit::Nothing] {

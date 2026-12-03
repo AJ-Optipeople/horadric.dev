@@ -1132,7 +1132,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             skies: HashMap::new(),
             watches: HashMap::new(),
             folios: HashMap::new(),
-            to_folio: HashSet::new(),
             folio_args: HashMap::new(),
             resync: HashSet::new(),
             glow_stamp: 0,
@@ -1226,7 +1225,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             swept_heads: Arc::new(Mutex::new(HashMap::new())),
             update: None,
             update_click: false,
-            stop_agents: HashMap::new(),
             last_check: None,
             checking: false,
             looked: Arc::new(Mutex::new(None)),
@@ -2017,7 +2015,6 @@ fn tile_menu(id: &str) {
     const FOUND: usize = 7;
     const TAKE_OVER: usize = 8;
     const TERMINAL: usize = 9;
-    const AS_CHAT: usize = 10;
     const HISTORY_LIST: usize = 4;
     const UNDO: usize = 50;
     /// The opening group for a session of this `kind`, a plain terminal
@@ -2030,14 +2027,10 @@ fn tile_menu(id: &str) {
     ) -> (Vec<Item>, Option<Item>) {
         let end = |label: &str| Some(Item::action(END, label));
         match (kind, shell) {
-            (TileKind::Live, false) => {
-                let mut open = vec![Item::action(OPEN, "Show terminal").default()];
-                if with_app(|app| app.is_claude_terminal(id)) == Some(true) {
-                    open.push(Item::action(AS_CHAT, "Open as chat"));
-                }
-                open.push(rename);
-                (open, end("End session"))
-            }
+            (TileKind::Live, false) => (
+                vec![Item::action(OPEN, "Show terminal").default(), rename],
+                end("End session"),
+            ),
             (TileKind::Live, true) => (
                 vec![Item::action(OPEN, "Show terminal").default(), rename],
                 end("Close terminal"),
@@ -2215,9 +2208,6 @@ fn tile_menu(id: &str) {
         }
         Some(UNDO) => {
             with_app(|app| app.undo_turn(id));
-        }
-        Some(AS_CHAT) => {
-            with_app(|app| app.terminal_to_folio(id));
         }
         Some(TERMINAL) => {
             with_app(|app| app.folio_to_terminal(id));
@@ -4036,9 +4026,6 @@ struct App {
     /// session with a tile like a terminal one, its pane's console with no
     /// program. The session behind each is `folio`'s.
     folios: HashMap<String, Arc<Console>>,
-    /// Claude terminals ending so their session goes on in a Folio, which
-    /// starts once the terminal has exited.
-    to_folio: HashSet<String>,
     /// The arguments each Folio was started with, its own and not the
     /// defaults, kept for it to resume with.
     folio_args: HashMap<String, Vec<String>>,
@@ -4255,9 +4242,6 @@ struct App {
     /// The last notification said a release is out, so a click on it
     /// shows that release's notes.
     update_click: bool,
-    /// Subagents the human asked to stop, by session id, until that
-    /// session's mod next asks what Horadric knows and is told to.
-    stop_agents: HashMap<String, Vec<String>>,
     /// When the last update check started. The first tick checks.
     last_check: Option<Instant>,
     /// An update check is on its thread.
@@ -4841,41 +4825,6 @@ impl App {
             return;
         };
         self.show_progress();
-        if self.to_folio.remove(&console.id) {
-            let id = console.id.clone();
-            let conversation = (self.shared.registry.lock().ok())
-                .and_then(|r| r.get(&id)?.claude_session_id.clone());
-            self.consoles.remove(&id);
-            let started = match (conversation, self.dir_of(&id)) {
-                (Some(conversation), Some(dir)) => (self.start_folio(
-                    Some(id.clone()),
-                    dir,
-                    Some(conversation),
-                    &console.args,
-                    true,
-                ))
-                .map(|_| ()),
-                _ => Err("it has no conversation to carry on".to_string()),
-            };
-            // The tile stays, paused as the terminal it was, for a click to
-            // resume it.
-            if let Err(e) = started {
-                eprintln!("horadric: cannot open {id} as a chat: {e}");
-                if let Ok(mut r) = self.shared.registry.lock() {
-                    if let Some(s) = r.get(&id) {
-                        let saved = SavedSession::from_session(s, console.args.clone(), false);
-                        self.paused.insert(id.clone(), saved);
-                        r.apply(
-                            &id,
-                            &HookEvent::synthetic(HookEvent::PAUSE),
-                            SystemTime::now(),
-                        );
-                    }
-                }
-                self.reconcile(true);
-            }
-            return;
-        }
         // Detaching closes the pane and nothing more: the daemon runs the
         // session on. Unless it was the session that ended.
         if let Some((short, _, _)) = self.background_of(&console.id) {
@@ -7695,9 +7644,7 @@ impl App {
             crate::folio::close(id);
         }
         self.folio_args.remove(id);
-        self.to_folio.remove(id);
         self.paused.remove(id);
-        self.stop_agents.remove(id);
         self.browsers.retain(|&hwnd, b| {
             let keep = b.session != id;
             if !keep {
@@ -8286,19 +8233,11 @@ impl App {
         );
     }
 
-    /// Answers Horadric's Claude mod: the quest its session holds and the
-    /// files it shares with other sessions, those named as their tiles are.
+    /// Answers Horadric's Claude mod: the files its session shares with
+    /// other sessions, those named as their tiles are.
     fn know_call(&mut self, call: KnowCall) {
-        let quest = self.held_quest(&call.session);
         let shared = self.shared_names(&call.overlaps);
-        // A mod that gave up waiting never hears this answer, so its stops
-        // wait for the next ask rather than being lost.
-        let stop = if call.reply.wanted() {
-            self.stop_agents.remove(&call.session).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        call.reply.send(known(quest.as_deref(), &shared, &stop));
+        call.reply.send(known(&shared));
     }
 
     /// Each shared file with the labels of the other sessions that changed
@@ -8326,9 +8265,8 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The band above each Folio's composer, what the mod shows above a
-    /// terminal's prompt. The mod's `ui.render` never runs headless, so
-    /// the app tells the Folio what it would have answered the mod.
+    /// The band above each Folio's composer: the quest it holds and the
+    /// files it shares with other sessions.
     fn folio_bands_tick(&mut self) {
         for id in self.folios.keys() {
             let overlaps = listener::shared_files(id);
@@ -8338,46 +8276,20 @@ impl App {
         }
     }
 
-    /// Asks the session's mod to stop one of its subagents, the next time
-    /// it asks what Horadric knows (every few seconds).
+    /// Stops one of a Folio's subagents, by a control request to its CLI.
+    /// A terminal session has no such way in.
     fn stop_subagent(&mut self, id: &str, agent: &str) {
-        // A Folio's CLI is told at once by a control request, sooner than
-        // the mod's next ask (the mod runs headless too).
         if self.folios.contains_key(id) {
             crate::folio::stop_task(id, agent);
-            return;
-        }
-        let wanted = self.stop_agents.entry(id.to_string()).or_default();
-        if !wanted.iter().any(|a| a == agent) {
-            wanted.push(agent.to_string());
         }
     }
 
-    /// The subagents a tile's menu can stop, with their labels.
+    /// The subagents a tile's menu can stop, with their labels: a Folio's.
     fn stoppable_subagents(&self, id: &str) -> Vec<(String, String)> {
         if self.folios.contains_key(id) {
             return crate::folio::agents(id);
         }
-        let now = SystemTime::now();
-        self.shared
-            .registry
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(id).map(|s| {
-                    // Only a mod that stamps start times knows how to stop
-                    // one; an older mod still running would drop the stop.
-                    s.running_subagents()
-                        .into_iter()
-                        .filter(|a| a.started_ms.is_some())
-                        .map(|a| {
-                            let label = horadric_core::session::subagent_label(a, now);
-                            (a.agent_id.clone(), label)
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// The notification was clicked: show the session it was about, or,
@@ -9192,49 +9104,6 @@ impl App {
         if let Err(e) = self.start_folio(Some(id.to_string()), dir, conversation, &own, show) {
             eprintln!("horadric: cannot start {id} again: {e}");
         }
-    }
-
-    /// A Claude terminal's "Open as chat": it ends between turns, and the
-    /// Folio starts in the same tile once its process has exited.
-    fn terminal_to_folio(&mut self, id: &str) {
-        let between = self.shared.registry.lock().is_ok_and(|r| {
-            r.get(id).is_some_and(|s| {
-                !s.shell
-                    && s.claude_session_id.is_some()
-                    && matches!(s.phase, Phase::Idle | Phase::Done)
-            })
-        });
-        let Some(console) = self.consoles.get(id).filter(|_| between) else {
-            eprintln!(
-                "horadric: {id} is mid turn or no Claude terminal; it opens as a chat once idle"
-            );
-            return;
-        };
-        // Known before the terminal goes, so one that cannot become a chat
-        // is left running.
-        if horadric_pty::headless::claude_exe().is_none() {
-            self.start_failed =
-                Some("claude.exe was not found, so it cannot open as a chat".into());
-            post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
-            return;
-        }
-        if !self.dir_of(id).is_some_and(|d| d.is_dir()) {
-            eprintln!("horadric: {id} has no folder to open a chat in");
-            return;
-        }
-        self.to_folio.insert(id.to_string());
-        console.kill();
-    }
-
-    /// Whether session `id` is Claude Code in a terminal, which can go on
-    /// as a chat.
-    fn is_claude_terminal(&self, id: &str) -> bool {
-        self.consoles.get(id).is_some_and(|c| c.claude)
-            && self
-                .shared
-                .registry
-                .lock()
-                .is_ok_and(|r| r.get(id).is_some_and(|s| !s.shell && s.ssh.is_none()))
     }
 
     /// Where a session works, from its tile.
@@ -11446,22 +11315,10 @@ pub(crate) fn work_area(chosen: Option<&str>) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
 }
 
-/// What the mod is told: `quest` when there is one, and each file shared
-/// with sessions still in Horadric, by its name alone since the band is
-/// narrow, and `stop` with the subagents the human asked to stop. Empty when
-/// there is nothing to say.
-fn known(
-    quest: Option<&str>,
-    shared: &[(String, Vec<String>)],
-    stop: &[String],
-) -> serde_json::Value {
+/// What the mod is told: each file shared with sessions still in Horadric,
+/// by its path and its name alone. Empty when there is nothing to say.
+fn known(shared: &[(String, Vec<String>)]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    if let Some(q) = quest {
-        out.insert("quest".into(), q.into());
-    }
-    if !stop.is_empty() {
-        out.insert("stop".into(), stop.into());
-    }
     let files: Vec<serde_json::Value> = shared
         .iter()
         .filter(|(_, others)| !others.is_empty())
@@ -11613,12 +11470,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mod_is_told_the_quest_and_files_shared_with_live_sessions() {
-        assert_eq!(known(None, &[], &[]), serde_json::json!({}));
-        assert_eq!(
-            known(None, &[], &["a1".to_string()]),
-            serde_json::json!({ "stop": ["a1"] })
-        );
+    fn the_mod_is_told_the_files_shared_with_live_sessions() {
+        assert_eq!(known(&[]), serde_json::json!({}));
         let shared = [
             (
                 r"C:\app\src\overlap.rs".to_string(),
@@ -11627,9 +11480,8 @@ mod tests {
             ("C:/app/gone.rs".to_string(), Vec::new()),
         ];
         assert_eq!(
-            known(Some("Serve the API"), &shared, &[]),
+            known(&shared),
             serde_json::json!({
-                "quest": "Serve the API",
                 "overlaps": [{
                     "file": "overlap.rs",
                     "path": r"C:\app\src\overlap.rs",

@@ -43,9 +43,9 @@ use crate::light::{Bloom, Light};
 use crate::particles::{self, Burst};
 use crate::render::{self, hwnd_target, Gpu};
 use crate::sky::SkyFrame;
-use crate::sparks::{self, Ash, Burn, Fx, Ink, Lit, Orbit, Ring};
+use crate::sparks::{self, Ash, Burn, Fx, Ink};
 use crate::theme::{self, Color};
-use crate::{rain, summon, viewport};
+use crate::{rain, viewport};
 use horadric_core::sanctuary::Kind;
 use horadric_core::saved::Side;
 
@@ -135,9 +135,6 @@ pub struct Header<'a> {
     /// Has the button that zooms it, a square left of the cross, and
     /// whether it is zoomed now.
     pub zoom: Option<bool>,
-    /// How far right of [`grid_origin`] the grid starts, in DIPs: the
-    /// width of the hirelings' column at the glass's left.
-    pub inset: f32,
     /// A browser pane's back, forward and reload and its address, in
     /// place of the name.
     pub bar: Option<Bar<'a>>,
@@ -1104,7 +1101,6 @@ impl GridTarget {
         fx: &Fx,
     ) -> Result<()> {
         let (ox, oy) = grid_origin();
-        let ox = ox + header.inset;
         let x = |col: usize| ox + col as f32 * cell.w;
         let y = |row: usize| oy + row as f32 * cell.h;
         let rect = |row: usize, col: usize, cells: usize| D2D_RECT_F {
@@ -1142,9 +1138,6 @@ impl GridTarget {
 
             if let Some((seed, t)) = rain {
                 self.rain(&self.rt, font, cell, &inner, seed, t, false);
-            }
-            if let Some((t, strength)) = fx.summon {
-                self.summon(&self.rt, font, cell, &inner, t, strength, false);
             }
 
             for f in &frame.fills {
@@ -1288,9 +1281,6 @@ impl GridTarget {
             for a in &fx.ashes {
                 self.ash(font, cell, a, x(a.col), y(a.row));
             }
-            if let Some((at, light)) = fx.sweep {
-                self.sweep(&self.rt, &inner, at, light);
-            }
             self.rt.PopAxisAlignedClip();
             self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1308,12 +1298,6 @@ impl GridTarget {
                 self.rt.PopAxisAlignedClip();
             }
             self.glass(&screen, header);
-            if let Some(o) = &fx.orbit {
-                self.orbit(&self.rt, &screen, o, false);
-            }
-            if let Some((ink, breath)) = fx.rim {
-                self.rim(&self.rt, &screen, ink, breath);
-            }
             if let Some(bar) = &header.bar {
                 self.tab_strip(gpu, bar, size.width, header.accent);
             }
@@ -2114,95 +2098,6 @@ impl GridTarget {
         }
     }
 
-    /// The ring of a working pane: runes cut just inside the glass's rim,
-    /// lighting one after another as the work goes round. As `light`, the
-    /// hot runes again and each tool's flare, into the light layer `to`.
-    unsafe fn orbit(&self, to: &ID2D1RenderTarget, screen: &D2D_RECT_F, o: &Orbit, light: bool) {
-        const CUT: f32 = PAD / 2.0;
-        const RUNE_H: f32 = 11.0;
-        let inset = |by: f32| {
-            Ring::new(
-                screen.left + by,
-                screen.top + by,
-                screen.right - by,
-                screen.bottom - by,
-                (SCREEN_RADIUS - by).max(2.0),
-            )
-        };
-        let cut = inset(CUT);
-        let cuts = cut.runes(o.seed);
-        let ring = o.light(&cut, &cuts);
-        let p = theme::palette();
-        let tint = |lit: Lit| match lit {
-            Lit::Work => p.working,
-            Lit::Cast => p.unique,
-            Lit::Seal => p.done,
-        };
-        // Faint, so the runes read as carved into the glass rather than
-        // lit on top of it; only the hot ones give off light.
-        const STRENGTH: f32 = 0.45;
-        let line = |a: (f32, f32), b: (f32, f32), c: Color, w: f32| {
-            self.brush.SetColor(&render::color(c));
-            to.DrawLine(
-                Vector2 { X: a.0, Y: a.1 },
-                Vector2 { X: b.0, Y: b.1 },
-                &self.brush,
-                w,
-                None,
-            );
-        };
-
-        let least = if light { 0.15 } else { 0.01 };
-        for &(c, heat, lit) in &ring.runes {
-            if heat <= least {
-                continue;
-            }
-            let ((cx, cy), (nx, ny)) = cut.at(c.d);
-            // Upright on the top side, and so on round: each rune stands
-            // with its head to the rim.
-            let (tx, ty) = (-ny, nx);
-            let place = |(u, v): (f32, f32)| {
-                let up = (0.5 - v) * RUNE_H;
-                let across = u * RUNE_H;
-                (cx + nx * up + tx * across, cy + ny * up + ty * across)
-            };
-            let (ink, w) = if light {
-                let hot = particles::heat_color(tint(lit), heat);
-                (hot.with_alpha(0.55 * heat * heat), 0.9)
-            } else {
-                (tint(lit).with_alpha(STRENGTH * heat), 1.2)
-            };
-            for stroke in sparks::RUNES[c.rune] {
-                for seg in stroke.windows(2) {
-                    line(place(seg[0]), place(seg[1]), ink, w);
-                }
-            }
-        }
-        if !light {
-            return;
-        }
-        // A tool cast is a flare: sparks thrown off the rim where the head
-        // was, and a hot front racing round as it dies.
-        let gold = p.unique;
-        for (n, f) in o.flares(&cut).iter().enumerate() {
-            let k = f.age / sparks::CAST.as_secs_f32();
-            if k >= 1.0 {
-                continue;
-            }
-            let ((x, y), _) = cut.at(f.front);
-            let front = particles::heat_color(gold, 1.3).fade(o.strength * (1.0 - k));
-            self.point(to, x, y, 1.4, front);
-            let burst = Burst::new(o.seed ^ ((n as u64 + 1) << 8), 8, particles::Kind::Spark);
-            let ((bx, by), _) = cut.at(f.from);
-            for i in 0..burst.count {
-                if let Some(s) = burst.particle(i, f.age) {
-                    let ink = particles::heat_color(gold, s.heat).fade(s.alpha * o.strength);
-                    self.point(to, bx + s.x, by + s.y, s.size, ink);
-                }
-            }
-        }
-    }
-
     /// A sharp round point of `c` on `to`; in the light layer the bloom
     /// gives it its glow.
     unsafe fn point(&self, to: &ID2D1RenderTarget, x: f32, y: f32, radius: f32, c: Color) {
@@ -2220,69 +2115,14 @@ impl GridTarget {
         );
     }
 
-    /// The line of light running down the glass as a turn ends, in the
-    /// colour of a finished turn. Drawn again into the light layer, its
-    /// bloom is the glow round it.
-    unsafe fn sweep(&self, to: &ID2D1RenderTarget, inner: &D2D_RECT_F, at: f32, light: f32) {
-        let ink = theme::palette().done;
-        let y = inner.top + (inner.bottom - inner.top) * at;
-        // Aliased, a line this thin would flip between one pixel and two
-        // as it moves.
-        to.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        // The line burns hottest in the middle and thins out to the
-        // edges, as light off a blade.
-        const PIECES: usize = 32;
-        let w = (inner.right - inner.left) / PIECES as f32;
-        for i in 0..PIECES {
-            let across = (i as f32 + 0.5) / PIECES as f32;
-            let heat = (std::f32::consts::PI * across).sin().powf(1.5);
-            self.brush
-                .SetColor(&render::color(ink.with_alpha(0.9 * light * heat)));
-            to.FillRectangle(
-                &D2D_RECT_F {
-                    left: inner.left + i as f32 * w,
-                    top: y - 1.0,
-                    right: inner.left + (i + 1) as f32 * w,
-                    bottom: y + 0.5,
-                },
-                &self.brush,
-            );
-        }
-        to.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    }
-
-    /// The glass lit round its edge, `breath` from rest to full: one line,
-    /// which drawn again into the light layer spills inward as a glow.
-    unsafe fn rim(&self, to: &ID2D1RenderTarget, screen: &D2D_RECT_F, ink: Color, breath: f32) {
-        let inset = 1.5;
-        let edge = D2D_RECT_F {
-            left: screen.left + inset,
-            top: screen.top + inset,
-            right: screen.right - inset,
-            bottom: screen.bottom - inset,
-        };
-        self.brush
-            .SetColor(&render::color(ink.with_alpha(0.25 + 0.45 * breath)));
-        to.DrawRoundedRectangle(
-            &rounded(&edge, (SCREEN_RADIUS - inset).max(1.0)),
-            &self.brush,
-            2.0,
-            None,
-        );
-    }
-
     /// What gives off light this frame, sharp into the pane's light layer,
     /// bloomed over the pane. Nothing when nothing shines, so a quiet pane
     /// costs no blur.
     unsafe fn shine(&self, g: &Glass, fx: &Fx) -> Result<()> {
         let lamps = std::mem::take(&mut *self.lamps.borrow_mut());
         let quiet = lamps.is_empty()
-            && fx.orbit.is_none()
-            && fx.rim.is_none()
-            && fx.sweep.is_none()
             && fx.burns.is_empty()
             && fx.ashes.is_empty()
-            && fx.summon.is_none()
             && g.rain.is_none()
             && g.sky
                 .is_none_or(|s| s.sparks.is_empty() && s.dots.iter().all(|d| d.glow.is_none()));
@@ -2295,14 +2135,6 @@ impl GridTarget {
         for &(x, y, c) in &lamps {
             self.point(to, x, y, 2.5, c.fade(0.6));
             self.light.lit(Rect::new(x - 3.0, y - 3.0, 6.0, 6.0));
-        }
-        if let Some(o) = &fx.orbit {
-            self.orbit(to, g.screen, o, true);
-            self.light.lit(box_of(g.screen));
-        }
-        if let Some((ink, breath)) = fx.rim {
-            self.rim(to, g.screen, ink.fade(0.8), breath);
-            self.light.lit(box_of(g.screen));
         }
         if let Some(sky) = g.sky {
             to.PushAxisAlignedClip(g.screen, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2320,10 +2152,6 @@ impl GridTarget {
         let at = |row: usize, col: usize| (ox + col as f32 * cw, oy + row as f32 * ch);
         if let Some((seed, t)) = g.rain {
             self.rain(to, g.font, g.cell, g.inner, seed, t, true);
-            self.light.lit(box_of(g.inner));
-        }
-        if let Some((t, strength)) = fx.summon {
-            self.summon(to, g.font, g.cell, g.inner, t, strength, true);
             self.light.lit(box_of(g.inner));
         }
         for b in &fx.burns {
@@ -2355,83 +2183,8 @@ impl GridTarget {
             }
             self.light.lit(Rect::new(cx - 16.0, cy - 24.0, 32.0, 32.0));
         }
-        if let Some((at, light)) = fx.sweep {
-            self.sweep(to, g.inner, at, light);
-            self.light.lit(box_of(g.inner));
-        }
         to.PopAxisAlignedClip();
         self.light.present(&self.rt, &Bloom::pane())
-    }
-
-    /// The Horadric cube turning in the middle of the glass, drawn in the
-    /// grid's own font, in the gold of a unique item.
-    /// As `light`, only its brightest cells, into the light layer `to`, so
-    /// the cube glows where it is lit most.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn summon(
-        &self,
-        to: &ID2D1RenderTarget,
-        font: &Font,
-        cell: &CellSize,
-        inner: &D2D_RECT_F,
-        t: f32,
-        strength: f32,
-        light: bool,
-    ) {
-        const STEPS: usize = 5;
-        let (ox, oy) = grid_origin();
-        let cols = ((inner.right - ox) / cell.w).floor().max(0.0) as usize;
-        let rows = ((inner.bottom - oy) / cell.h).floor().max(0.0) as usize;
-        let mut steps: [(Vec<u16>, Vec<DWRITE_GLYPH_OFFSET>); STEPS] = Default::default();
-        for m in summon::frame(t, cols, rows, cell.h / cell.w) {
-            let glyph = font.glyph(m.ch, 0);
-            if glyph == 0 {
-                continue;
-            }
-            let step = ((m.light * STEPS as f32).ceil() as usize).clamp(1, STEPS) - 1;
-            steps[step].0.push(glyph);
-            steps[step].1.push(DWRITE_GLYPH_OFFSET {
-                advanceOffset: m.col as f32 * cell.w,
-                ascenderOffset: -(m.row as f32 * cell.h),
-            });
-        }
-        let ink = theme::palette().unique;
-        let face = font.faces.borrow().faces[0].clone();
-        for (i, (indices, offsets)) in steps.iter().enumerate() {
-            if indices.is_empty() || light && i + 1 < STEPS {
-                continue;
-            }
-            let level = (i + 1) as f32 / STEPS as f32;
-            let advances = vec![0.0f32; indices.len()];
-            let run = DWRITE_GLYPH_RUN {
-                fontFace: ManuallyDrop::new(Some(face.clone())),
-                fontEmSize: font.size.get(),
-                glyphCount: indices.len() as u32,
-                glyphIndices: indices.as_ptr(),
-                glyphAdvances: advances.as_ptr(),
-                glyphOffsets: offsets.as_ptr(),
-                isSideways: false.into(),
-                bidiLevel: 0,
-            };
-            let ink = if light {
-                ink.mix(Color::rgb(0xFFFFFF), 0.3)
-                    .with_alpha(0.5 * strength)
-            } else {
-                ink.with_alpha((0.15 + 0.85 * level) * strength)
-            };
-            self.brush.SetColor(&render::color(ink));
-            to.DrawGlyphRun(
-                Vector2 {
-                    X: ox,
-                    Y: oy + cell.baseline,
-                },
-                &run,
-                &self.brush,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            let mut run = run;
-            ManuallyDrop::drop(&mut run.fontFace);
-        }
     }
 
     /// The plate round the glass and the glass itself, with the plate's lit

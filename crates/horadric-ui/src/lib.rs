@@ -47,14 +47,12 @@ pub mod field;
 pub mod files;
 pub mod find;
 pub mod folio_look;
-pub mod folio_text;
 pub mod forge_office;
 pub mod frame;
 pub mod glide;
 pub mod highlight;
 pub mod history;
 pub mod hotkey;
-pub mod icns;
 pub mod icon;
 pub mod inbox;
 pub mod inventory;
@@ -64,14 +62,12 @@ pub mod keys;
 pub mod layout;
 pub mod links;
 pub mod loot;
-pub mod mac_keys;
 pub mod motion;
 pub mod palette;
 pub mod particles;
 pub mod paste;
 pub mod paths;
 pub mod pick;
-pub mod plist;
 pub mod portal;
 pub mod portal_key;
 pub mod rain;
@@ -84,8 +80,6 @@ pub mod sparks;
 pub mod spectator;
 pub mod turning;
 pub use horadric_core::standing;
-pub mod summon;
-pub mod symbols;
 pub mod theme;
 pub mod tilecube;
 pub mod viewer;
@@ -178,10 +172,9 @@ pub use horadric_memory::service as memory;
 mod folio;
 #[cfg(windows)]
 mod folio_session;
-// Ungated: `folio_text` reads it, and builds everywhere.
 #[cfg(windows)]
 mod folio_cli;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_review;
 #[cfg(windows)]
 mod folio_rewind;
@@ -274,11 +267,8 @@ mod vsync;
 mod watch;
 #[cfg(windows)]
 mod web;
-// WebKit's stand in for the DevTools protocol, pure and tested on Windows.
 #[cfg(windows)]
 mod web_window;
-#[cfg(test)]
-mod webkit_devtools;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]

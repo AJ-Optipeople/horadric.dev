@@ -1,11 +1,9 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { band, stamp } from '../hooks/register'
+import { stamp } from '../hooks/register'
 
 // `as never` on a spawn: the engine fills in the rest of what it takes.
 const TAGGED = { HORADRIC_SESSION: 'tile-1', HORADRIC_OWNER_PORT: '43118' }
-// What the engine draws above the prompt when no mod draws there.
-const ENGINE_BAND = { type: 'Box' as const, props: { key: 'engine' } }
 const KNOWS_NOTHING = { value: { status: 200, ok: true, headers: {}, text: '{}' } }
 
 describe('horadric mod', () => {
@@ -96,49 +94,10 @@ describe('horadric mod', () => {
     expect(roster.agents[1].started_ms).toBe(t0 + 6000)
   })
 
-  test('stops each subagent Horadric names, by TaskStop', async ($, on) => {
-    mock.env(on, TAGGED)
-    on('session.id', () => ({ value: 'conv-1' }))
-    on('session.start', ($, e) => ({ cwd: e.cwd }))
-    const clock = mock.clock(on)
-    let answer: object = { stop: ['a1', 'a2'] }
-    on('http.fetch', () => {
-      const text = JSON.stringify(answer)
-      answer = {}
-      return { value: { status: 200, ok: true, headers: {}, text } }
-    })
-    on('agent.list', () => ({ value: [] }))
-    const stopped: unknown[] = []
-    on('tool.call', { tool: 'TaskStop' }, ($, e) => {
-      stopped.push((e as any).task_id)
-      return { result: 'stopped' }
-    })
-    on('ui.render', () => ENGINE_BAND)
-    await $.session.start({ cwd: '/p', surface: null, isInteractive: true })
-    await clock.advance(3000)
-    expect(stopped).toEqual(['a1', 'a2'])
-    await clock.advance(3000)
-    expect(stopped).toEqual(['a1', 'a2'])
-    // A stop alone is nothing to show above the prompt.
-    const band = await $.ui.mount({
-      plugin: 'horadric',
-      surface: 'terminal',
-      component: 'AbovePrompt',
-      props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80 } as never,
-    })
-    expect(await band.drawn()).toEqual(expect.objectContaining({ type: 'Box', props: { key: 'engine' } }))
-  })
-
   test('stamp keeps a spawn not yet listed and forgets an old one gone', async () => {
     const since = new Map([['spawned', 30_000], ['gone', 0]])
     stamp(since, [{ id: 'new', type: 'Plan', status: 'running', description: '' }], 61_000)
     expect([...since]).toEqual([['spawned', 30_000], ['new', 61_000]])
-  })
-
-  test('the band shows the quest and overlaps, never a stop alone', async () => {
-    expect(band(null)).toBeNull()
-    expect(band({ stop: ['a1'] })).toBeNull()
-    expect(band({ quest: 'q', stop: ['a1'] })).toEqual({ quest: 'q', overlaps: undefined })
   })
 
   test('stays silent in a session Horadric did not start', async ($, on) => {
@@ -170,44 +129,6 @@ describe('horadric mod', () => {
     expect(started.agentId).toBe('a4')
   })
 
-  test('shows the quest and a file another session changed above the prompt', async ($, on) => {
-    mock.env(on, TAGGED)
-    on('session.id', () => ({ value: 'conv-1' }))
-    on('session.start', ($, e) => ({ cwd: e.cwd }))
-    const clock = mock.clock(on)
-    let answer: object = {}
-    const asked: (Record<string, string> | undefined)[] = []
-    on('http.fetch', ($, e) => {
-      if (e.url === 'http://127.0.0.1:43118/horadric/know') asked.push(e.init?.headers)
-      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(answer) } }
-    })
-    on('agent.list', () => ({ value: [] }))
-    on('ui.render', () => ENGINE_BAND)
-    await $.session.start({ cwd: '/p', surface: null, isInteractive: true })
-    const band = await $.ui.mount({
-      plugin: 'horadric',
-      surface: 'terminal',
-      component: 'AbovePrompt',
-      props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80 } as never,
-    })
-    await clock.advance(3000)
-    expect(asked[0]?.['X-Horadric-Session']).toBe('tile-1')
-    expect(await band.find({ text: 'Quest' })).toBeUndefined()
-
-    answer = {
-      quest: 'Serve the API',
-      overlaps: [{ file: 'overlap.rs', path: 'C:/app/overlap.rs', others: ['fix-a', 'fix-b'] }],
-    }
-    await clock.advance(3000)
-    expect(await band.find({ text: 'Serve the API' })).toBeDefined()
-    expect(await band.find({ text: 'overlap.rs' })).toBeDefined()
-    expect(await band.find({ text: ' also changed by fix-a and fix-b, not committed' })).toBeDefined()
-
-    answer = {}
-    await clock.advance(3000)
-    expect(await band.find({ text: 'Serve the API' })).toBeUndefined()
-  })
-
   test('tells Claude of a shared file with the next prompt, once', async ($, on) => {
     mock.env(on, TAGGED)
     on('session.id', () => ({ value: 'conv-1' }))
@@ -224,26 +145,5 @@ describe('horadric mod', () => {
     expect(first.context?.join(' ')).toContain('C:/app/overlap.rs (also changed by fix-a)')
     const second = await $.prompt.submit({ text: 'and then' } as never)
     expect(second.context ?? []).toEqual([])
-  })
-
-  test('a closed Horadric shows nothing above the prompt', async ($, on) => {
-    mock.env(on, TAGGED)
-    on('session.id', () => ({ value: 'conv-1' }))
-    on('session.start', ($, e) => ({ cwd: e.cwd }))
-    const clock = mock.clock(on)
-    on('http.fetch', () => {
-      throw new Error('connection refused')
-    })
-    on('agent.list', () => ({ value: [] }))
-    on('ui.render', () => ENGINE_BAND)
-    await $.session.start({ cwd: '/p', surface: null, isInteractive: true })
-    await clock.advance(3000)
-    const band = await $.ui.mount({
-      plugin: 'horadric',
-      surface: 'terminal',
-      component: 'AbovePrompt',
-      props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80 } as never,
-    })
-    expect(await band.drawn()).toEqual(expect.objectContaining({ type: 'Box', props: { key: 'engine' } }))
   })
 })

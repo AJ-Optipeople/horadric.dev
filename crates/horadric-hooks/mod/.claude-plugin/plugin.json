@@ -2,6 +2,6 @@
   "name": "horadric",
   "version": "0.2.0",
   "author": { "name": "Horadric" },
-  "description": "Tells Horadric what its hooks can not, and tells Claude and you what Horadric knows: the quest this session holds and any file another session is changing too.",
+  "description": "Tells Horadric what its hooks can not, and tells Claude what Horadric knows: any file another session is changing too.",
   "types": "./types/index.d.ts"
 }

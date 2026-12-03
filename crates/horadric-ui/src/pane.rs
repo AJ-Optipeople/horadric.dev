@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -33,7 +33,6 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Rgb;
 use horadric_core::saved::Side as DockSide;
-use horadric_core::Phase;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::LOGFONTW;
@@ -120,8 +119,6 @@ const RAIN_TIMER: usize = 4;
 const SKY_TIMER: usize = 5;
 /// Asks for the next frame while something flies in the glass.
 const FX_TIMER: usize = 6;
-/// The same, at the slower beat of motes drifting or a rim breathing.
-const FX_SLOW_TIMER: usize = 7;
 /// How often the rain moves on, about as often as it did on the film's
 /// monitors.
 const RAIN_MS: u32 = 80;
@@ -229,11 +226,8 @@ pub struct Pane {
     pub hwnd: HWND,
     console: Arc<Console>,
     shared: Rc<Shared>,
-    /// A session's hirelings, a portrait each left of its grid.
+    /// A Folio session's hirelings, a portrait each down its left.
     retinue: RefCell<Option<Box<Retinue>>>,
-    /// How far right the grid starts for the retinue's column, in DIPs,
-    /// as last fitted, so drawing and the mouse agree with the grid's size.
-    inset: Cell<f32>,
     /// The session's name, for the header.
     name: RefCell<String>,
     /// The name the header last showed, empty when an address bar stood
@@ -315,9 +309,9 @@ pub struct Pane {
     tracking: Cell<bool>,
     /// An Arcane Sanctuary's vsync clock runs.
     sky_ticking: Cell<bool>,
-    /// The light moving in the glass, and the beat its clock runs at.
+    /// The light moving in the glass, and whether its clock runs.
     glass_fx: RefCell<Glass>,
-    fx_beat: Cell<Option<Duration>>,
+    fx_ticking: Cell<bool>,
     /// When a key last went to the program, so the cursor glides after it.
     keyed: Cell<Option<Instant>>,
     /// On a browser pane's start page: the page listed under the mouse,
@@ -391,7 +385,6 @@ impl Pane {
             console,
             shared,
             retinue: RefCell::new(None),
-            inset: Cell::new(0.0),
             name: RefCell::new(name),
             shown_name: RefCell::new(String::new()),
             lifted: Cell::new(false),
@@ -430,7 +423,7 @@ impl Pane {
             tab_carry: Cell::new(None),
             sky_ticking: Cell::new(false),
             glass_fx: RefCell::new(Glass::default()),
-            fx_beat: Cell::new(None),
+            fx_ticking: Cell::new(false),
             keyed: Cell::new(None),
             start_hover: Cell::new(None),
             start_pick: Cell::new(None),
@@ -472,14 +465,14 @@ impl Pane {
         if let Some(key) = &pane.console.folio {
             folio::attach(key, &pane.shared, pane.hwnd);
         }
-        // A Folio session has hirelings as a terminal one does; a hireling's
-        // own conversation, watched read only, has none of its own.
+        // A hireling's own conversation, watched read only, has no
+        // hirelings of its own.
         let folio_session = pane
             .console
             .folio
             .as_deref()
             .is_some_and(|k| !folio::is_watch(k));
-        if pane.is_session() || folio_session {
+        if folio_session {
             match Retinue::create(Rc::clone(&pane.shared), &pane.console.id, pane.hwnd) {
                 Ok(r) => *pane.retinue.borrow_mut() = Some(r),
                 Err(e) => eprintln!("horadric: no retinue for a pane: {e}"),
@@ -1042,9 +1035,6 @@ impl Pane {
         let scale = self.dpi_now() as f32 / 96.0;
         let cell = self.cell();
         let (w, h) = glyphs::grid_room(r.right as f32 / scale, r.bottom as f32 / scale);
-        let inset = self.place_retinue();
-        self.inset.set(inset);
-        let w = w - inset;
         let cols = (w / cell.w).floor().max(2.0);
         let rows = (h / cell.h).floor().max(1.0);
         self.console.resize(GridSize {
@@ -1054,9 +1044,8 @@ impl Pane {
     }
 
     /// Lays the retinue down the glass's left, or over all of it while it
-    /// is the war table, and says how much of the grid's width it takes,
-    /// in DIPs. The war table lies over the grid without resizing it, so
-    /// the program never redraws for a look.
+    /// is the war table, and says how much of the Folio's width it takes,
+    /// in DIPs. Nothing for a pane without one, as a terminal is.
     fn place_retinue(&self) -> f32 {
         let slot = self.retinue.borrow();
         let Some(r) = slot.as_ref() else {
@@ -1200,16 +1189,6 @@ impl Pane {
         } else if let Some(said) = dictate::status(self.hwnd) {
             detail = said;
         }
-        let (session_phase, cast) = self
-            .shared
-            .registry
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(&self.console.id)
-                    .map(|s| (Some(s.phase.clone()), s.activity.last().copied()))
-            })
-            .unwrap_or_default();
         let edit = self.address.borrow().clone();
         // On the start page the field is on the glass, not in the header.
         let start_key = self.start_key().map(str::to_string);
@@ -1336,7 +1315,6 @@ impl Pane {
             lifted: self.lifted.get(),
             close: true,
             zoom: self.zoom.get(),
-            inset: self.inset.get(),
             bar,
             places: self
                 .console
@@ -1399,16 +1377,13 @@ impl Pane {
         }
         if let (true, Some((row, col))) = (self.focused.get(), at) {
             let scale = dpi as f32 / 96.0;
-            let mut rect = glyphs::cell_rect(&cell, row, col, scale);
-            let shift = (self.inset.get() * scale).round() as i32;
-            rect[0] += shift;
-            rect[2] += shift;
+            let rect = glyphs::cell_rect(&cell, row, col, scale);
             if self.ime_at.replace(Some(rect)) != Some(rect) {
                 self.place_ime(rect);
             }
         }
         let rain = self.rain();
-        let fx = self.fx(&frame, at, &cell, session_phase, cast);
+        let fx = self.fx(&frame, at, &cell);
         // A browser pane's header has its tabs and address besides, and its
         // frame is empty and cheap, so it always draws, and so does a pane
         // the rain moves behind.
@@ -1476,21 +1451,14 @@ impl Pane {
     }
 
     /// Moves the light in the glass on to now, and keeps its clock running
-    /// at the beat it wants, or stopped once nothing moves.
+    /// while anything moves.
     fn fx(
         &self,
         frame: &frame::Frame,
         at: Option<(usize, usize)>,
         cell: &CellSize,
-        phase: Option<Phase>,
-        cast: Option<SystemTime>,
     ) -> Fx {
         let session = self.is_session() && self.console.exit_code().is_none();
-        // An agent not yet heard from is still being summoned.
-        let phase = match (session, self.console.shell, phase) {
-            (false, ..) | (_, true, _) => None,
-            (true, false, p) => Some(p.unwrap_or(Phase::Idle)),
-        };
         // Where the cursor is parked, drawn or not: agents hide it and draw
         // their own, and a blink would break the glide.
         let caret = at.filter(|_| self.focused.get() && session);
@@ -1501,43 +1469,27 @@ impl Pane {
             })
         });
         let seen = Seen {
-            phase: phase.as_ref(),
-            cast,
             caret,
             line,
             cell: (cell.w, cell.h),
             typed: self.keyed.get(),
-            empty: frame.runs.is_empty() && frame.loose.is_empty(),
             animate: crate::backdrop::animations_on(),
         };
-        let fx = self
-            .glass_fx
-            .borrow_mut()
-            .step(Instant::now(), self.serial() as u64, &seen);
-        let beat = fx.next_frame();
-        if self.fx_beat.get() != beat {
-            self.stop_fx_clock();
-            self.fx_beat.set(beat);
-            unsafe {
-                match beat {
-                    Some(d) if d <= motion::FRAME_FAST => crate::vsync::start(self.hwnd, FX_TIMER),
-                    Some(d) => {
-                        SetTimer(Some(self.hwnd), FX_SLOW_TIMER, d.as_millis() as u32, None);
-                    }
-                    None => {}
-                }
+        let fx = self.glass_fx.borrow_mut().step(Instant::now(), &seen);
+        let moving = fx.next_frame().is_some();
+        if self.fx_ticking.replace(moving) != moving {
+            if moving {
+                crate::vsync::start(self.hwnd, FX_TIMER);
+            } else {
+                crate::vsync::stop(self.hwnd, FX_TIMER);
             }
         }
         fx
     }
 
     fn stop_fx_clock(&self) {
-        match self.fx_beat.take() {
-            Some(d) if d <= motion::FRAME_FAST => crate::vsync::stop(self.hwnd, FX_TIMER),
-            Some(_) => unsafe {
-                let _ = KillTimer(Some(self.hwnd), FX_SLOW_TIMER);
-            },
-            None => {}
+        if self.fx_ticking.replace(false) {
+            crate::vsync::stop(self.hwnd, FX_TIMER);
         }
     }
 
@@ -1799,17 +1751,9 @@ impl Pane {
     }
 
     fn paste(&self) {
-        let source = paste::choose(
-            clipboard::get_text(),
-            clipboard::has_image(),
-            clipboard::has_files(),
-        );
+        let source = paste::choose(clipboard::get_text(), clipboard::has_files());
         let text = match source {
             Source::Text(text) => text,
-            Source::Image => match clipboard::save_image() {
-                Some(path) => paste::quote_paths(&[path.to_string_lossy()]),
-                None => return,
-            },
             Source::Files => paste::quote_paths(&clipboard::get_files()),
             Source::Nothing => return,
         };
@@ -3127,7 +3071,6 @@ impl Pane {
         let cell = self.cell();
         let size = self.console.size();
         let (ox, oy) = glyphs::grid_origin();
-        let ox = ox + self.inset.get();
         let colf = ((x - ox) / cell.w).max(0.0);
         let col = (colf as usize).min(size.cols as usize - 1);
         let side = if colf.fract() < 0.5 && (colf as usize) < size.cols as usize {
@@ -3615,10 +3558,8 @@ impl Pane {
                 self.invalidate();
                 Some(LRESULT(0))
             }
-            WM_TIMER if wparam.0 == FX_TIMER || wparam.0 == FX_SLOW_TIMER => {
-                if wparam.0 == FX_TIMER {
-                    crate::vsync::took(self.hwnd, FX_TIMER);
-                }
+            WM_TIMER if wparam.0 == FX_TIMER => {
+                crate::vsync::took(self.hwnd, FX_TIMER);
                 if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                     self.invalidate();
                 } else {

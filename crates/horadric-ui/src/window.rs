@@ -1142,7 +1142,7 @@ impl Cluster {
         // Only the bays rise and sink; the other buttons are lit or not.
         let bay = matches!(
             hot,
-            Hit::Add | Hit::Shell | Hit::Folio | Hit::Web | Hit::Forge
+            Hit::Folio | Hit::Web | Hit::Forge
         ) && pressed.is_none();
         self.glow.borrow_mut().step(now, bay.then_some(hot));
         let glow = self.glow.borrow();
@@ -1616,8 +1616,6 @@ impl Cluster {
                         }
                     }
                     Hit::Header
-                    | Hit::Add
-                    | Hit::Shell
                     | Hit::Folio
                     | Hit::Web
                     | Hit::Forge
@@ -1907,8 +1905,6 @@ impl Cluster {
     fn click(&self, lparam: LPARAM) {
         match self.hit(lparam) {
             Hit::New => app::push(Input::New(self.key.clone())),
-            Hit::Add => app::push(Input::Add(self.key.clone())),
-            Hit::Shell => app::push(Input::Shell(Some(self.key.clone()))),
             Hit::Folio => app::push(Input::Folio(self.key.clone())),
             Hit::Web => app::push(Input::Web(self.key.clone())),
             Hit::Forge => app::push(Input::Forge {

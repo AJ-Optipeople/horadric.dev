@@ -136,9 +136,6 @@ const RUNE_STROKE: f32 = 1.1;
 
 /// The Folio's button, a chat bubble.
 const FOLIO_ICON: char = '\u{E8F2}';
-/// The button that starts a Claude session as a terminal, code brackets,
-/// so it does not read as the shell's prompt beside it.
-const CLI_ICON: char = '\u{E943}';
 /// The globe on the bottom row's browser button.
 const WEB_ICON: char = '\u{E774}';
 /// A page on the bottom row's Forge button, for the files made there.
@@ -1520,12 +1517,6 @@ impl Painter<'_> {
         }
         for (i, (r, p)) in scene.layout.pages.iter().zip(scene.pages).enumerate() {
             self.page(gpu, m, scene, i, r, p);
-        }
-        if let Some(add) = &scene.layout.add {
-            self.add(gpu, m, add, scene.bay(Hit::Add), CLI_ICON);
-        }
-        if let Some(shell) = &scene.layout.shell {
-            self.add(gpu, m, shell, scene.bay(Hit::Shell), theme::SHELL_ICON);
         }
         if let Some(folio) = &scene.layout.folio {
             let b = scene.bay(Hit::Folio);

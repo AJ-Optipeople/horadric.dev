@@ -6,9 +6,9 @@ import type { Known, Shared } from '../types'
 // Horadric's hooks say a subagent used a tool, never what kind it is or that
 // it finished. This mod reports both to the Horadric that started the
 // session, on the same listener and with the same tag as the hooks. It also
-// asks that Horadric what it knows about the session (the quest it holds,
-// files another session is changing too) and shows it above the prompt. A
-// session Horadric did not start has no tag and the mod does nothing.
+// asks that Horadric which files another session is changing too, and tells
+// Claude with the next prompt. A session Horadric did not start has no tag
+// and the mod does nothing.
 
 const POLL_MS = 2000
 const KNOW_MS = 3000
@@ -41,8 +41,8 @@ function post($: EngineInterface, to: Owner, body: Record<string, unknown>): voi
     .catch(() => undefined)
 }
 
-// A closed or busy Horadric knows nothing, so the band goes away rather than
-// show what was true before.
+// A closed or busy Horadric knows nothing, so what was true before is let
+// go rather than told again.
 async function ask($: EngineInterface, to: Owner): Promise<Known | null> {
   try {
     const r = await $.http.fetch(url(to, 'know'), {
@@ -54,22 +54,6 @@ async function ask($: EngineInterface, to: Owner): Promise<Known | null> {
     return JSON.parse(r.text) as Known
   } catch {
     return null
-  }
-}
-
-/** What the band shows of Horadric's answer: nothing when there is nothing to say. */
-export function band(k: Known | null): Known | null {
-  if (!k || !(k.quest || k.overlaps?.length)) return null
-  return { quest: k.quest, overlaps: k.overlaps }
-}
-
-// TaskStop is the one supported way to stop a single subagent from outside
-// the model (Claude Code 2.1.309 has no `$.agent.stop`): it takes the id
-// `$.agent.list()` gives, a foreground subagent's too, and its parent reads
-// the Agent call as interrupted and carries on. It needs no permission.
-async function stop($: EngineInterface, ids: string[]): Promise<void> {
-  for (const task_id of ids) {
-    await $.tool.call({ tool: 'TaskStop', task_id } as never).catch(() => undefined)
   }
 }
 
@@ -134,8 +118,7 @@ export const register: Register = on => {
       let seen = 'null'
       const look = async () => {
         const answer = await ask($, to)
-        if (answer?.stop?.length) await stop($, answer.stop)
-        const k = band(answer)
+        const k = answer?.overlaps?.length ? { overlaps: answer.overlaps } : null
         if (JSON.stringify(k) === seen) return
         seen = JSON.stringify(k)
         await update($, known, () => k)
@@ -172,30 +155,4 @@ export const register: Register = on => {
     }
     return started
   }).catch(($, e, next) => next(e))
-
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const k = await read($, known)
-    if (e.props.hasSurvey || !k) return next(e)
-    const { Box, Text } = $.ui.resolve(e)
-    return (
-      <Box flexDirection="column">
-        {k.quest ? (
-          <Box key="quest" flexDirection="row">
-            <Text color="subtle">Quest </Text>
-            <Text color="suggestion" wrap="truncate-end">
-              {k.quest}
-            </Text>
-          </Box>
-        ) : null}
-        {(k.overlaps ?? []).map(s => (
-          <Box key={`shared:${s.path}`} flexDirection="row">
-            <Text color="warning">{s.file}</Text>
-            <Text color="subtle" wrap="truncate-end">
-              {` also changed by ${others(s)}, not committed`}
-            </Text>
-          </Box>
-        ))}
-      </Box>
-    )
-  })
 }
