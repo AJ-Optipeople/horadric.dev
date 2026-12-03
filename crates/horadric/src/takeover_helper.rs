@@ -30,8 +30,10 @@
 //! - Bypass, which the human turns on in the app to watch a session work
 //!   unasked, reaches it only as a claim: before a question, the helper
 //!   asks the app (`desktop.bypass`) when bypass ends for this session.
-//!   A claim is no answer. The first time one would spare a question,
-//!   the helper asks the human in its own window whether this bypass
+//!   A claim is no answer, and it only ever spares the risky question:
+//!   operating the program is asked about first as without bypass, since
+//!   bypass never lets a session into a program. The first time a claim
+//!   would spare a risky question, the helper asks the human in its own window whether this bypass
 //!   holds in its program too, until the end the claim names, and says
 //!   what that lets in. Only after that yes does it let actions through
 //!   unasked, and only while the claim still stands, names the same end,
@@ -1105,9 +1107,9 @@ fn unix_now() -> u64 {
 /// whether it holds in this program too.
 pub fn bypass_question(program: &str, what: &str, until: &str, within: u64) -> String {
     format!(
-        "Horadric says you turned bypass on until {until}, for the AI agent's session that asks \
-         to operate this program, which runs as administrator:\n\n{program}\n\nNow it wants \
-         to {what}.\n\nYes lets the agent do everything in this program without asking here, \
+        "Horadric says you turned bypass on until {until}, for the AI agent's session that operates \
+         this program, which runs as administrator:\n\n{program}\n\nNow it wants \
+         to {what}.\n\nYes lets the agent do every risky action in this program without asking here, \
          its Open and Save dialogs included, until {until} or until bypass ends, whichever comes \
          first. It can not be limited to this program: from its Open and Save dialogs, and from \
          whatever else the program offers, other programs can be started with the same \
@@ -1364,16 +1366,16 @@ impl Gate {
         }
     }
 
-    /// Whether a bypass the app claims spares the human `question`,
-    /// asking them first, once per bypass, whether it holds here. False
-    /// is: ask the question as without bypass. The claim is asked of the
-    /// app only when a question is near, and once per call (`claim`).
-    #[allow(clippy::too_many_arguments)]
+    /// Whether a bypass the app claims spares the human the risky
+    /// question, asking them first, once per bypass, whether it holds
+    /// here. False is: ask it as without bypass. It takes no question
+    /// because the approval one is never bypassed: bypass never lets a
+    /// session into a program. The claim is asked of the app only when a
+    /// question is near, and once per call (`claim`).
     fn by_bypass<P: FnMut(Value) -> Result<Value, String>>(
         &mut self,
         peer: &mut P,
         claim: &mut Option<Option<u64>>,
-        question: Question,
         what: &str,
         within: u64,
         since: Instant,
@@ -1390,7 +1392,7 @@ impl Gate {
             Bypassing::AskBypass { claim, until } => (claim, until),
         };
         // Held after nobody answered: the question it holds says so.
-        if self.refused.left(&(), question, Instant::now()).is_some() {
+        if self.refused.left(&(), Question::Risky, Instant::now()).is_some() {
             return Ok(false);
         }
         let shown = clock_after(local_seconds(), until.saturating_sub(now));
@@ -1426,15 +1428,14 @@ impl Gate {
             }
             // Nobody there to answer the next question either.
             ask::Answer::Unanswered => {
-                let risky = question == Question::Risky;
                 self.log(
                     Source::NoAnswer {
-                        risky,
+                        risky: true,
                         secs: within,
                     },
                     what,
                 );
-                self.refused.note(&(), question, Instant::now());
+                self.refused.note(&(), Question::Risky, Instant::now());
                 self.answered = true;
                 Err(unanswered_text(listed_name(&self.program), within))
             }
@@ -1487,20 +1488,10 @@ impl Gate {
         let name = listed_name(&path).to_string();
         if !self.operate {
             let level = listed::find(&list.programs, &path, &name, true).map(|e| e.level);
+            // Never bypass: it spares only the risky question, so a session
+            // gets into this program only by the list or the human's yes here.
             if level == Some(Level::Operate) {
                 self.log(Source::List(Level::Operate), &what);
-            } else if self.by_bypass(
-                peer,
-                &mut claim,
-                Question::Approve,
-                &what,
-                within,
-                since,
-                hwnd,
-            )? {
-                // Bypass covers the whole action, and lets nothing in
-                // past its end: operating is asked about again then.
-                return Ok(());
             } else {
                 let text = first_question(&self.program, &shown, within);
                 self.ask(Question::Approve, &text, &what, within, since, hwnd)?;
@@ -1514,16 +1505,7 @@ impl Gate {
             self.log(Source::PreApproved(pattern), &what);
             return Ok(());
         }
-        let bypassed = self.by_bypass(
-            peer,
-            &mut claim,
-            Question::Risky,
-            &what,
-            within,
-            since,
-            hwnd,
-        )?;
-        if bypassed {
+        if self.by_bypass(peer, &mut claim, &what, within, since, hwnd)? {
             return Ok(());
         }
         let window = match act.window.trim() {
