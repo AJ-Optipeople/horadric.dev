@@ -152,6 +152,10 @@ struct Tab {
     /// nothing, and a screenshot or a click waits for it to draw, so a
     /// page off the stage is shown on the app's hidden window meanwhile.
     driven: u32,
+    /// The DevTools calls sent to it and not yet answered, so they can be
+    /// failed when it goes: WebView2 need not answer a call whose page or
+    /// process is gone, and its agent would wait out its whole call.
+    calls: Vec<Answer>,
     /// The session whose agent works in this tab, so its calls stay here
     /// when the user shows another tab.
     driver: Option<String>,
@@ -161,6 +165,20 @@ struct Tab {
     /// The tab that opened it as a popup, given its agent back when it
     /// closes.
     from: Option<u64>,
+}
+
+/// Who waits for a DevTools call's answer. Taken out by whichever comes
+/// first, the answer, the refusal to send it or the end of its tab, so it
+/// is told once and never twice.
+type Answer = Rc<Cell<Option<Box<dyn FnOnce(Result<String, String>)>>>>;
+
+/// Tells whoever still waits on `calls` that no answer comes, and `why`.
+fn fail(calls: Vec<Answer>, why: &str) {
+    for call in calls {
+        if let Some(done) = call.take() {
+            done(Err(why.to_string()));
+        }
+    }
 }
 
 /// How soon after an agent's call a popup from its tab is the agent's.
@@ -208,6 +226,7 @@ impl Tab {
             doc: 0,
             snap: 0,
             driven: 0,
+            calls: Vec::new(),
             driver: None,
             called: None,
             from: None,
@@ -794,6 +813,7 @@ fn end(tab: Tab) {
         let _ = unsafe { c.Close() };
     }
     CONTEXTS.with(|c| c.borrow_mut().remove(&tab.id));
+    fail(tab.calls, "the tab closed before the call was answered");
     settle(tab.waiting, tab.loading);
 }
 
@@ -949,14 +969,26 @@ pub fn devtools(
             return done(Err("the browser is not open".into()));
         };
         let id = wake(&owned, &view);
+        let key = owned.clone();
         let done = move |r| {
             if let Some(id) = id {
                 rest(&owned, id);
             }
             done(r);
         };
-        // Whichever comes first, the answer or the refusal to send it, has it.
-        let once = Rc::new(Cell::new(Some(done)));
+        let once: Answer = Rc::new(Cell::new(Some(Box::new(done))));
+        // Kept with its tab until it is answered, for `end` to fail.
+        WEBS.with(|w| {
+            if let Some(t) = w.borrow_mut().get_mut(&key).and_then(|w| w.by_id(tab)) {
+                t.calls.retain(|call| {
+                    let waiting = call.take();
+                    let open = waiting.is_some();
+                    call.set(waiting);
+                    open
+                });
+                t.calls.push(Rc::clone(&once));
+            }
+        });
         let answer = Rc::clone(&once);
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
@@ -1458,12 +1490,18 @@ fn may_rebuild(recent: &mut Vec<Instant>, now: Instant) -> bool {
 /// again, once. A page that kills it again right away stays as it is, for
 /// the user to load, and whoever waits on it hears it did not load.
 pub fn reload_crashed(key: &str, id: u64) {
-    let view = WEBS.with(|w| {
+    let state = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let tab = w.get_mut(key)?.by_id(id)?;
         let again = tab.crashed.is_none_or(|at| at.elapsed() > CRASH_LOOP);
         tab.crashed = Some(Instant::now());
-        Some(again.then(|| tab.webview.clone()).flatten())
+        let view = again.then(|| tab.webview.clone()).flatten();
+        Some((view, std::mem::take(&mut tab.calls)))
+    });
+    // What the dead renderer was asked, it never answers.
+    let view = state.map(|(view, calls)| {
+        fail(calls, "the page's process died before the call was answered");
+        view
     });
     match view {
         Some(Some(view)) => {
