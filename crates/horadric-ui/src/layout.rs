@@ -170,6 +170,10 @@ pub struct ClusterLayout {
     /// The small button at the row's right end that opens the project's
     /// Forge home. None where `web` is.
     pub forge: Option<Rect>,
+    /// The thin divider under the New chat row, its chevron hiding or
+    /// showing the quests, the Runetome and the files together. Only where
+    /// the project has any of them, and still there while they are hidden.
+    pub fold: Option<Rect>,
     /// The tasks tile, between the plus and the files. None when the
     /// cluster is collapsed or its project has no folder.
     pub tasks: Option<TasksLayout>,
@@ -268,6 +272,29 @@ pub fn cluster(
     tome: Option<usize>,
     files: Option<f32>,
 ) -> ClusterLayout {
+    cluster_folding(m, n, pages, collapsed, false, tasks, tome, files)
+}
+
+/// How tall the divider that hides the lower tiles is. It reaches up into
+/// the gap under the New chat row, so it adds only a little height.
+const FOLD_H: f32 = 16.0;
+/// The room left between the divider and the quests under it.
+const FOLD_UNDER: f32 = 4.0;
+
+/// As [`cluster`], with the divider that hides the lower tiles under the
+/// New chat row where `fold` says so. Given none of `tasks`, `tome` and
+/// `files`, the divider ends the cluster: the tiles are hidden.
+#[allow(clippy::too_many_arguments)]
+pub fn cluster_folding(
+    m: &Metrics,
+    n: usize,
+    pages: usize,
+    collapsed: bool,
+    fold: bool,
+    tasks: Option<(&[bool], bool)>,
+    tome: Option<usize>,
+    files: Option<f32>,
+) -> ClusterLayout {
     let header = Rect::new(m.pad, m.pad, m.width - 2.0 * m.pad, m.header_h);
     let new = Rect::new(
         header.right() - m.header_h,
@@ -284,6 +311,7 @@ pub fn cluster(
     let mut tasks_layout = None;
     let mut tome_layout = None;
     let mut files_layout = None;
+    let mut fold_rect = None;
     let mut y = header.bottom() + m.gap;
     if !collapsed {
         for _ in 0..n {
@@ -302,6 +330,12 @@ pub fn cluster(
         web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
         forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
         y += m.add_h + m.gap;
+        if fold {
+            let r = Rect::new(m.pad, y - m.gap / 2.0, full, FOLD_H);
+            let shown = tasks.is_some() || tome.is_some() || files.is_some();
+            y = r.bottom() + if shown { FOLD_UNDER } else { m.gap };
+            fold_rect = Some(r);
+        }
         if let Some((approve, warriv)) = tasks {
             let l = tasks_tile(m, y, approve, warriv);
             y = l.rect.bottom() + m.gap;
@@ -356,6 +390,7 @@ pub fn cluster(
         folio,
         web,
         forge,
+        fold: fold_rect,
         tasks: tasks_layout,
         tome: tome_layout,
         files: files_layout,
@@ -542,6 +577,8 @@ pub enum Hit {
     Web,
     /// The Forge button at the row's right end.
     Forge,
+    /// The chevron past it that hides or shows the lower tiles.
+    Fold,
     /// A tile's second line while it counts the session's hirelings,
     /// which opens the war table. [`hit`] says `Tile`; the window, which
     /// knows what the line says, tells this one from it.
@@ -584,6 +621,7 @@ impl Hit {
                 | Hit::Folio
                 | Hit::Web
                 | Hit::Forge
+                | Hit::Fold
                 | Hit::Band(_)
                 | Hit::TasksMode
                 | Hit::TasksAdd
@@ -676,6 +714,9 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
     }
     if layout.shell.is_some_and(|a| a.contains(x, y)) {
         return Hit::Shell;
+    }
+    if layout.fold.is_some_and(|a| a.contains(x, y)) {
+        return Hit::Fold;
     }
     if layout.folio.is_some_and(|a| a.contains(x, y)) {
         return Hit::Folio;
@@ -3301,6 +3342,28 @@ mod tests {
         assert_eq!(t.rect.bottom(), t.warriv.unwrap().bottom() + m.task_foot);
         let l = cluster(&m, 1, 0, false, Some((&[false], false)), None, None);
         assert!(l.tasks.unwrap().warriv.is_none());
+    }
+
+    #[test]
+    fn the_divider_sits_under_the_new_chat_row_and_ends_a_hidden_cluster() {
+        let m = Metrics::default();
+        let tasks: Option<(&[bool], bool)> = Some((&[], false));
+        let open = cluster_folding(&m, 1, 0, false, true, tasks, Some(0), None);
+        let (folio, fold) = (open.folio.unwrap(), open.fold.unwrap());
+        let t = open.tasks.clone().unwrap();
+        assert!(folio.bottom() < fold.y && fold.bottom() < t.header.y);
+        assert_eq!(hit(&open, fold.x + 2.0, fold.y + 2.0), Hit::Fold);
+        assert_eq!(hit(&open, folio.x + 2.0, folio.bottom() - 1.0), Hit::Folio);
+
+        let hidden = cluster_folding(&m, 1, 0, false, true, None, None, None);
+        let fold = hidden.fold.unwrap();
+        assert!(hidden.tasks.is_none() && hidden.tome.is_none() && hidden.files.is_none());
+        assert_eq!(hidden.size.1, fold.bottom() + m.pad);
+        assert!(hidden.size.1 < open.size.1);
+        // Collapsed, there is nothing to put it under.
+        assert!(cluster_folding(&m, 1, 0, true, true, tasks, None, None)
+            .fold
+            .is_none());
     }
 
     #[test]

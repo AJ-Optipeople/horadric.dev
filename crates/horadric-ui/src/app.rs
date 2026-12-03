@@ -9933,6 +9933,7 @@ impl App {
                     c.set_files_collapsed(place.files_collapsed);
                     c.set_tasks_collapsed(place.tasks_collapsed);
                     c.set_tome_collapsed(place.tome_collapsed);
+                    c.set_lower_hidden(place.lower_hidden);
                     if self.tiles_away {
                         c.set_shown(false);
                     }

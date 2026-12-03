@@ -628,6 +628,11 @@ pub struct SavedCluster {
     /// The Runetome folded down to its header.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tome_collapsed: bool,
+    /// The quests, the Runetome and the files hidden together, the cluster
+    /// ending at its New chat row. Shown unless a click hid them, so a file
+    /// from before reads as it looked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lower_hidden: bool,
 }
 
 impl SavedCluster {
@@ -642,6 +647,7 @@ impl SavedCluster {
             files_collapsed: true,
             tasks_collapsed: true,
             tome_collapsed: true,
+            lower_hidden: false,
         }
     }
 }
@@ -963,6 +969,25 @@ mod tests {
     }
 
     #[test]
+    fn hidden_lower_tiles_are_kept_and_an_old_file_shows_them() {
+        let old = br#"{"clusters":[{"key":"c:/app","files_collapsed":true}]}"#;
+        assert!(!SavedState::from_json(old).clusters[0].lower_hidden);
+
+        let hidden = SavedCluster {
+            lower_hidden: true,
+            ..SavedCluster::fresh("c:/shut")
+        };
+        // Closed, a project that hid them is not left as a fresh one is.
+        let kept = folds_kept(&[], [&hidden], |_| true);
+        let state = SavedState {
+            folds: kept,
+            ..Default::default()
+        };
+        let back = SavedState::from_json(state.to_json().as_bytes()).places();
+        assert!(back["c:/shut"].lower_hidden);
+    }
+
+    #[test]
     fn round_trips_and_comes_back_paused() {
         let state = SavedState {
             sessions: vec![saved(&[], true)],
@@ -972,6 +997,7 @@ mod tests {
                 files_collapsed: true,
                 tasks_collapsed: true,
                 tome_collapsed: true,
+                lower_hidden: false,
             }],
             columns: vec![vec!["horadric:usage".into()], vec!["c:/app".into()]],
             recent: vec!["C:/app".into()],

@@ -316,6 +316,12 @@ pub struct Scene<'a> {
     pub files: Option<FilesScene<'a>>,
     pub tasks: Option<TasksScene>,
     pub tome: Option<TomeScene<'a>>,
+    /// The quests, the Runetome and the files are hidden, so the divider's
+    /// chevron points down to bring them back.
+    pub lower_hidden: bool,
+    /// While they are hidden, a quest waits on the human: the divider
+    /// carries the quest giver's mark beside its chevron.
+    pub quests_call: bool,
     /// What the cursor is over and what the left button is held on, for
     /// the buttons to light up.
     pub hot: Hit,
@@ -1531,6 +1537,9 @@ impl Painter<'_> {
         if let Some(forge) = &scene.layout.forge {
             self.add(gpu, m, forge, scene.bay(Hit::Forge), FORGE_ICON);
         }
+        if let Some(fold) = &scene.layout.fold {
+            self.fold(gpu, scene, fold);
+        }
         if let (Some(l), Some(t)) = (&scene.layout.tasks, &scene.tasks) {
             self.tasks(gpu, m, scene, l, t);
         }
@@ -1797,6 +1806,32 @@ impl Painter<'_> {
                     c: hot.fade(0.8 * bright),
                 });
             }
+        }
+    }
+
+    /// The divider that hides the tiles under the New chat row or brings
+    /// them back: a hairline either side of a chevron in its middle, lit
+    /// only under the cursor, so it reads as a seam and not a button.
+    /// Hidden with a quest waiting on the human, the quest giver's mark
+    /// stands beside the chevron.
+    unsafe fn fold(&self, gpu: &Gpu, scene: &Scene, r: &Rect) {
+        let (fill, ink) = theme::button_look(scene.button(Hit::Fold));
+        if let Some(fill) = fill {
+            self.fill_rounded(r, 5.0, fill);
+        }
+        let (glyph_w, call_w, apart) = (14.0, 14.0, 6.0);
+        let call = if scene.quests_call { call_w } else { 0.0 };
+        let left = r.x + (r.w - glyph_w - call) / 2.0;
+        let right = left + glyph_w + call;
+        let y = r.y + r.h / 2.0;
+        let line = theme::text_dim().with_alpha(0.25);
+        let (from, to) = (r.x + INNER_PAD, r.right() - INNER_PAD);
+        self.fill_rounded(&Rect::new(from, y - 0.5, left - apart - from, 1.0), 0.0, line);
+        self.fill_rounded(&Rect::new(right + apart, y - 0.5, to - right - apart, 1.0), 0.0, line);
+        let chevron = if scene.lower_hidden { '\u{E70D}' } else { '\u{E70E}' };
+        self.icon(&gpu.icon_small, ink, chevron, Rect::new(left, r.y, glyph_w, r.h));
+        if scene.quests_call {
+            self.quest_mark(gpu, &Rect::new(left + glyph_w, r.y, call_w, r.h));
         }
     }
 

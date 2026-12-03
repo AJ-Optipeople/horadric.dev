@@ -149,6 +149,9 @@ pub struct Cluster {
     files: RefCell<Files>,
     tasks: RefCell<Tasks>,
     tome: RefCell<Tome>,
+    /// The quests, the Runetome and the files hidden together by the
+    /// divider under the New chat row.
+    lower_hidden: Cell<bool>,
     watcher: Option<Watcher>,
     shared: Rc<Shared>,
     target: RefCell<Option<Target>>,
@@ -389,6 +392,7 @@ impl Cluster {
             files: RefCell::new(Files::default()),
             tasks: RefCell::new(Tasks::default()),
             tome: RefCell::new(Tome::default()),
+            lower_hidden: Cell::new(false),
             watcher: None,
             shared,
             target: RefCell::new(None),
@@ -579,7 +583,55 @@ impl Cluster {
             files_collapsed: self.files_collapsed(),
             tasks_collapsed: self.tasks_collapsed(),
             tome_collapsed: self.tome_collapsed(),
+            lower_hidden: self.lower_hidden(),
         }
+    }
+
+    pub fn lower_hidden(&self) -> bool {
+        self.lower_hidden.get()
+    }
+
+    pub fn set_lower_hidden(&self, hidden: bool) {
+        self.lower_hidden.set(hidden);
+    }
+
+    /// Whether the project has any of the tiles the chevron hides: every
+    /// project with a folder has quests and a Runetome, and one in git
+    /// has files.
+    fn has_lower(&self) -> bool {
+        self.dir.is_some() || self.files.borrow().tree.is_some()
+    }
+
+    /// Lays the cluster out with `n` session tiles, the quests showing
+    /// rows for `items` and the files tile `files` tall below its header,
+    /// or none of the three while they are hidden.
+    fn shape(&self, n: usize, items: Option<&[Item]>, files: Option<f32>) -> ClusterLayout {
+        let hidden = self.lower_hidden.get();
+        let tasks = self.task_rows(items).filter(|_| !hidden);
+        let tome = self.stone_count(self.stones().as_deref()).filter(|_| !hidden);
+        layout::cluster_folding(
+            &self.shared.metrics,
+            n,
+            self.pages().len(),
+            self.collapsed,
+            self.has_lower(),
+            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
+            tome,
+            files.filter(|_| !hidden),
+        )
+    }
+
+    /// Whether a quest waits on the human: one to approve, one asking, or
+    /// one blocked or tangled that only a person can free. Shown on the
+    /// chevron while the quests are hidden, so hiding never hides it.
+    fn quests_call(items: &[Item]) -> bool {
+        items.iter().any(|i| {
+            i.finish.is_none()
+                && matches!(
+                    i.state,
+                    RowState::Review | RowState::Asks | RowState::Blocked | RowState::Tangled
+                )
+        })
     }
 
     pub fn files_collapsed(&self) -> bool {
@@ -762,20 +814,9 @@ impl Cluster {
     /// what it takes of its column before the files tiles share the rest.
     pub fn fixed_px(&self) -> i32 {
         let folded = self.files.borrow().tree.as_ref().map(|_| 0.0);
-        let n = self.sessions().len();
-        let tasks = self.task_rows(self.items().as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let h = layout::cluster(
-            &self.shared.metrics,
-            n,
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            folded,
-        )
-        .size
-        .1;
+        let h = (self.shape(self.sessions().len(), self.items().as_deref(), folded))
+            .size
+            .1;
         (h * self.scale()).round() as i32
     }
 
@@ -798,19 +839,10 @@ impl Cluster {
                 layout::min_files_body(m)
             }
         });
-        let tasks = self.task_rows(self.items().as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let h = layout::cluster(
-            m,
-            self.sessions().len(),
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            body,
-        )
-        .size
-        .1;
+        drop(f);
+        let h = (self.shape(self.sessions().len(), self.items().as_deref(), body))
+            .size
+            .1;
         (h * self.scale()).round() as i32
     }
 
@@ -818,7 +850,8 @@ impl Cluster {
     /// opened, which decides who folds first when there is not enough.
     pub fn files_claim(&self) -> Option<u64> {
         let f = self.files.borrow();
-        (f.tree.is_some() && !f.collapsed && !self.collapsed).then_some(f.opened)
+        (f.tree.is_some() && !f.collapsed && !self.collapsed && !self.lower_hidden.get())
+            .then_some(f.opened)
     }
 
     /// Gives the files tile the room its column has for it, in physical
@@ -936,17 +969,7 @@ impl Cluster {
             t.scroll = t.scroll.min(total.saturating_sub(m.task_rows));
         }
         let wanted = self.files.borrow().wanted();
-        let tasks = self.task_rows(items.as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let mut l = layout::cluster(
-            m,
-            n,
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            wanted,
-        );
+        let mut l = self.shape(n, items.as_deref(), wanted);
         let marked: Vec<bool> = {
             let browsing = self.shared.browsing.borrow();
             sessions.iter().map(|s| browsing.contains(&s.id)).collect()
@@ -1235,6 +1258,9 @@ impl Cluster {
             }),
             tasks: tasks_scene,
             tome: tome_scene,
+            lower_hidden: self.lower_hidden.get(),
+            quests_call: self.lower_hidden.get()
+                && items.as_deref().is_some_and(Self::quests_call),
             hot: self.hot.get(),
             pressed: self.pressed.get(),
             glow: &glow,
@@ -1914,6 +1940,10 @@ impl Cluster {
             Hit::TomeHeader => {
                 let collapsed = !self.tome_collapsed();
                 self.set_tome_collapsed(collapsed);
+                app::push(Input::Folded);
+            }
+            Hit::Fold => {
+                self.lower_hidden.set(!self.lower_hidden.get());
                 app::push(Input::Folded);
             }
             Hit::Stone(i) => {
