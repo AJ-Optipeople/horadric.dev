@@ -2349,16 +2349,12 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         add_tab(&owned, tab, front.unwrap_or(true));
         Ok(())
     }));
-    // A page closing itself, a login popup done, closes its tab.
+    // A page closing itself, a login popup done, closes its tab. Named by
+    // its id, not its place: by the time the queue gets to it another tab
+    // may have closed or moved, and the place would be some other page's.
     let owned = key.to_string();
     let closing = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-        let at = WEBS.with(|w| {
-            let w = w.borrow();
-            w.get(&owned)?.tabs.iter().position(|t| t.id == id)
-        });
-        if let Some(at) = at {
-            app::push(Input::WebTab(owned.clone(), TabStep::Close(Some(at))));
-        }
+        app::push(Input::WebClose(owned.clone(), id));
         Ok(())
     }));
     // A page with unsaved changes asks before it is left, and nothing an

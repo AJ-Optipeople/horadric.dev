@@ -560,8 +560,10 @@ pub(crate) enum Input {
     /// A browser tab's tile clicked: show that tab of the project's
     /// browser on the stage.
     Page(String, usize),
-    /// A tab key in a browser pane's page, or its page closing itself.
+    /// A tab key in a browser pane's page.
     WebTab(String, web::TabStep),
+    /// A browser page closing itself: the project and the tab's id.
+    WebClose(String, u64),
     /// A browser page's renderer died (the project and the tab's id), or
     /// with None the whole browser process: mended from the queue, not
     /// from inside the dying page's own call.
@@ -10473,6 +10475,9 @@ impl App {
                     self.carry_on_conversation(dir, past.id, None, Some(past.title), true);
                 }
                 Input::WebTab(key, step) => web::tab(&key, step),
+                Input::WebClose(key, id) => {
+                    web::close_tab(&key, id);
+                }
                 Input::WebCrashed(Some((key, id))) => web::reload_crashed(&key, id),
                 Input::WebCrashed(None) => web::rebuild(),
                 Input::WebAsk(key, what) => {
