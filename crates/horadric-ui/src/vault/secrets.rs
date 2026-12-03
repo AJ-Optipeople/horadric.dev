@@ -558,8 +558,9 @@ impl Form {
         }
     }
 
-    /// A field was typed in: a web login's name follows its first site
-    /// until the name is typed itself.
+    /// A field's text changed: a web login's name follows its first site
+    /// until the name is typed itself. Never for a caret move, which would
+    /// claim the name for the human.
     pub fn edited(&mut self, slot: Slot) {
         self.refusal = None;
         self.rev += 1;
@@ -965,14 +966,13 @@ fn detail(v: &View, kind: Kind, k: &Kept, ui: &Ui, now: u64, out: &mut Vec<Line>
     out.push(nested(actions));
 }
 
-/// The buttons Forget turns into, Keep it where Forget stood: a second
-/// click or Enter on the same spot keeps, never forgets. A secret's Forget
-/// is its second button, a web login's its last, at the right.
-pub fn confirm_parts(kind: Kind) -> [&'static str; 2] {
-    match kind {
-        Kind::Secret => ["Keep it", "Forget it"],
-        Kind::WebLogin => ["Forget it", "Keep it"],
-    }
+/// The buttons Forget turns into, Keep it second. A secret's Forget was
+/// its second button, so a second click there keeps. A web login's was
+/// its third, a spot the two buttons do not reach. Either way the keyboard
+/// lands on Keep it, and a click on Forget it too soon after the first is
+/// ignored, so a double click never forgets.
+pub fn confirm_parts(_: Kind) -> [&'static str; 2] {
+    ["Forget it", "Keep it"]
 }
 
 /// Which of [`confirm_parts`] keeps.
@@ -1327,8 +1327,8 @@ mod tests {
             .unwrap();
         assert_eq!(actions.value, "Forget TOKEN?");
         // Keep it stands where Forget stood, the second button.
-        assert_eq!(actions.parts, ["Keep it", "Forget it"]);
-        assert_eq!(keep_part(Kind::Secret), 0);
+        assert_eq!(actions.parts, ["Forget it", "Keep it"]);
+        assert_eq!(keep_part(Kind::Secret), 1);
         // Open again closes.
         ui.open(item_at(&v, Row::Secret(0)).unwrap());
         assert!(ui.expanded.is_none() && !ui.confirm);
@@ -1351,8 +1351,8 @@ mod tests {
             actions.parts,
             ["Replace password", "Replace seed", "Forget"]
         );
-        // A login's Forget is its last button, at the right: Keep it
-        // stands there.
+        // A login's Forget is its third button, which the two asking
+        // buttons do not reach.
         assert_eq!(confirm_parts(Kind::WebLogin), ["Forget it", "Keep it"]);
         assert_eq!(keep_part(Kind::WebLogin), 1);
     }

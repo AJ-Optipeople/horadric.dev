@@ -22,6 +22,7 @@ pub struct Field {
     /// file's text to change: see [`Field::verbatim`].
     pub verbatim: Option<Verbatim>,
     history: History,
+    changes: u64,
 }
 
 impl std::fmt::Debug for Field {
@@ -60,36 +61,53 @@ struct Edit {
 const UNDO_DEPTH: usize = 500;
 
 impl History {
-    fn record(&mut self, e: Edit) {
-        self.redo.clear();
+    fn record(&mut self, mut e: Edit) {
+        for mut dropped in self.redo.drain(..) {
+            dropped.wipe();
+        }
         if let Some(last) = self.undo.last_mut() {
             // Typing a run, or holding Backspace or Delete, undoes as one.
             let typed = |x: &Edit| x.removed.is_empty() && x.inserted.chars().count() == 1;
             let erased = |x: &Edit| x.inserted.is_empty() && !x.removed.is_empty();
-            if typed(&e)
+            let merged = if typed(&e)
                 && !last.inserted.is_empty()
                 && last.removed.is_empty()
                 && e.at == last.at + last.inserted.len()
                 && e.inserted != "\n"
                 && !last.inserted.ends_with('\n')
             {
+                reserve_zeroed(&mut last.inserted, e.inserted.len());
                 last.inserted.push_str(&e.inserted);
-                return;
-            }
-            if erased(&e) && erased(last) && e.at + e.removed.len() == last.at {
+                true
+            } else if erased(&e) && erased(last) && e.at + e.removed.len() == last.at {
+                reserve_zeroed(&mut last.removed, e.removed.len());
                 last.removed.insert_str(0, &e.removed);
                 last.at = e.at;
-                return;
-            }
-            if erased(&e) && erased(last) && e.at == last.at {
+                true
+            } else if erased(&e) && erased(last) && e.at == last.at {
+                reserve_zeroed(&mut last.removed, e.removed.len());
                 last.removed.push_str(&e.removed);
+                true
+            } else {
+                false
+            };
+            if merged {
+                // What a secret field merged is still a piece of the secret.
+                e.wipe();
                 return;
             }
         }
         if self.undo.len() == UNDO_DEPTH {
-            self.undo.remove(0);
+            self.undo.remove(0).wipe();
         }
         self.undo.push(e);
+    }
+}
+
+impl Edit {
+    fn wipe(&mut self) {
+        zero(&mut self.removed);
+        zero(&mut self.inserted);
     }
 }
 
@@ -105,6 +123,7 @@ impl Field {
             max,
             verbatim: None,
             history: History::default(),
+            changes: 0,
         };
         f.insert(text);
         f.anchor = 0;
@@ -134,6 +153,7 @@ impl Field {
                 crlf,
             }),
             history: History::default(),
+            changes: 0,
         };
         f.insert(text);
         f.set_caret(0, false);
@@ -165,8 +185,7 @@ impl Field {
     pub fn wipe(&mut self) {
         zero(&mut self.text);
         for e in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            zero(&mut e.removed);
-            zero(&mut e.inserted);
+            e.wipe();
         }
         self.history = History::default();
         if let Some(v) = &mut self.verbatim {
@@ -208,31 +227,46 @@ impl Field {
 
     /// Types or pastes `s` over the selection, fitted to the field. A
     /// verbatim field takes all of it or, when it would not fit, none.
+    /// What is pasted may be a secret, so it is cleaned into one buffer
+    /// that never grows and then moves into the history, which
+    /// [`Field::wipe`] reaches: no other copy is left behind.
     pub fn insert(&mut self, s: &str) {
         let (a, b) = self.selection();
         let room = self.room();
-        let s: String = if self.verbatim.is_some() {
-            let s = clean_verbatim(s);
+        let s = if self.verbatim.is_some() {
+            let mut s = clean_verbatim(s);
             if s.chars().count() > room {
+                zero(&mut s);
                 return;
             }
             s
         } else {
-            clean(s, self.multiline).chars().take(room).collect()
+            clean(s, self.multiline, room)
         };
         if a == b && s.is_empty() {
             return;
         }
+        let removed = self.text[a..b].to_string();
+        reserve_zeroed(&mut self.text, s.len());
+        self.text.replace_range(a..b, &s);
+        let end = a + s.len();
         self.history.record(Edit {
             at: a,
-            removed: self.text[a..b].to_string(),
-            inserted: s.clone(),
+            removed,
+            inserted: s,
             caret: self.caret,
             anchor: self.anchor,
         });
-        self.text.replace_range(a..b, &s);
-        self.caret = a + s.len();
-        self.anchor = self.caret;
+        self.caret = end;
+        self.anchor = end;
+        self.changes += 1;
+    }
+
+    /// Counts the changes to the text made through the field, so a caller
+    /// can tell an edit from a caret move without keeping a copy of what
+    /// may be a secret.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Ctrl+Z. False when there is nothing to undo.
@@ -246,10 +280,12 @@ impl Field {
             self.history = History::default();
             return false;
         }
+        reserve_zeroed(&mut self.text, e.removed.len());
         self.text.replace_range(e.at..end, &e.removed);
         self.caret = e.caret;
         self.anchor = e.anchor;
         self.history.redo.push(e);
+        self.changes += 1;
         true
     }
 
@@ -263,10 +299,12 @@ impl Field {
             self.history = History::default();
             return false;
         }
+        reserve_zeroed(&mut self.text, e.inserted.len());
         self.text.replace_range(e.at..end, &e.inserted);
         self.caret = e.at + e.inserted.len();
         self.anchor = self.caret;
         self.history.undo.push(e);
+        self.changes += 1;
         true
     }
 
@@ -394,25 +432,59 @@ impl Field {
     }
 }
 
-/// `s` as a field takes it: Windows line breaks made one, tabs made a
-/// space, and in a single line field every line break a space too. Other
-/// control characters are dropped.
-fn clean(s: &str, multiline: bool) -> String {
-    let s = s.replace("\r\n", "\n").replace('\r', "\n");
-    s.chars()
-        .filter_map(|c| match c {
-            '\n' if multiline => Some('\n'),
-            '\n' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+/// `s` as a field takes it, at most `room` characters: Windows line
+/// breaks made one, tabs made a space, and in a single line field every
+/// line break a space too. Other control characters are dropped.
+fn clean(s: &str, multiline: bool, room: usize) -> String {
+    cleaned(s, room, |c| match c {
+        '\n' if multiline => Some('\n'),
+        '\n' | '\t' => Some(' '),
+        c if c.is_control() => None,
+        c => Some(c),
+    })
 }
 
 /// `s` as a verbatim field takes it: only the line breaks made one, so the
 /// caret never stands inside a CR LF. [`Field::value`] puts them back.
 fn clean_verbatim(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
+    cleaned(s, usize::MAX, Some)
+}
+
+/// `s` with CR LF and a lone CR made LF and each character put through
+/// `keep`, in one pass into one buffer. It is sized to `s` up front and
+/// nothing `keep` gives is longer than what it took, so the buffer never
+/// moves and leaves no copy of a pasted secret behind.
+fn cleaned(s: &str, room: usize, keep: impl Fn(char) -> Option<char>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut taken = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = if c == '\r' {
+            chars.next_if_eq(&'\n');
+            '\n'
+        } else {
+            c
+        };
+        let Some(c) = keep(c) else { continue };
+        if taken == room {
+            break;
+        }
+        out.push(c);
+        taken += 1;
+    }
+    out
+}
+
+/// Makes room in `s` for `extra` more bytes itself, writing zeros over the
+/// old buffer, where the String's own growth would leave it as it was.
+fn reserve_zeroed(s: &mut String, extra: usize) {
+    if s.capacity() - s.len() >= extra {
+        return;
+    }
+    let mut grown = String::with_capacity((s.len() + extra).max(s.capacity() * 2));
+    grown.push_str(s);
+    zero(s);
+    *s = grown;
 }
 
 fn floor_boundary(s: &str, mut at: usize) -> usize {

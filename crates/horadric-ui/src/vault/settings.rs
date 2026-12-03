@@ -627,8 +627,7 @@ fn clicked(v: &View, ui: &mut Ui, row: Row, part: Option<usize>) -> (After, Opti
                     }
                     (After::Nothing, Some(Deed::Forget(id)))
                 }
-                // Kept: the keyboard goes back to Forget, where Keep it
-                // stood.
+                // Kept: the keyboard goes back to Forget.
                 (true, _, _) => {
                     ui.confirm = false;
                     (
@@ -999,9 +998,17 @@ fn edit_with(row: Row, f: impl FnOnce(&mut Text, bool) -> Option<String>) {
                 let Some(t) = form.field_mut(slot) else {
                     return;
                 };
+                let before = t.changes();
                 let refused = f(t, slot.secret());
-                form.edited(slot);
-                form.refusal = refused;
+                // A caret move or a select all is no edit: it must not
+                // claim a login's name for the human, nor clear a refusal.
+                let changed = t.changes() != before;
+                if changed {
+                    form.edited(slot);
+                }
+                if changed || refused.is_some() {
+                    form.refusal = refused;
+                }
             }
             _ => {}
         }

@@ -33,8 +33,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -1743,6 +1743,18 @@ impl SettingsWindow {
         let m = held();
         let (ctrl, shift) = (m.ctrl, m.shift);
         let edit = |f: &dyn Fn(&mut crate::field::Field)| vault::input_edit(row, f);
+        let copy = |cut: bool| {
+            if let Some(s) = vault::input_copy(row, cut) {
+                crate::clipboard::set_text(&s);
+            }
+        };
+        let paste = || {
+            if let Some(mut s) = crate::clipboard::get_text() {
+                vault::input_paste(row, &s);
+                // It may be a secret: no copy of it lingers here.
+                crate::field::zero(&mut s);
+            }
+        };
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
                 if vault::escape(row) {
@@ -1765,27 +1777,15 @@ impl SettingsWindow {
             VK_HOME => edit(&|f| f.home(true, shift)),
             VK_END => edit(&|f| f.end(true, shift)),
             VK_BACK => edit(&|f| f.backspace(ctrl)),
-            VK_DELETE if shift => {
-                if let Some(s) = vault::input_copy(row, true) {
-                    crate::clipboard::set_text(&s);
-                }
-            }
+            VK_DELETE if shift => copy(true),
             VK_DELETE => edit(&|f| f.delete(ctrl)),
+            VK_INSERT if shift => paste(),
+            VK_INSERT if ctrl => copy(false),
             _ if !ctrl => return false,
             k => match char::from_u32(u32::from(k.0)) {
                 Some('A') => edit(&crate::field::Field::select_all),
-                Some(c @ ('C' | 'X')) => {
-                    if let Some(s) = vault::input_copy(row, c == 'X') {
-                        crate::clipboard::set_text(&s);
-                    }
-                }
-                Some('V') => {
-                    if let Some(mut s) = crate::clipboard::get_text() {
-                        vault::input_paste(row, &s);
-                        // It may be a secret: no copy of it lingers here.
-                        crate::field::zero(&mut s);
-                    }
-                }
+                Some(c @ ('C' | 'X')) => copy(c == 'X'),
+                Some('V') => paste(),
                 Some('Z') => edit(&|f| {
                     f.undo();
                 }),
