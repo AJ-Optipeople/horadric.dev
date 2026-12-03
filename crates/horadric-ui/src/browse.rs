@@ -261,21 +261,29 @@ pub enum Step {
 }
 
 /// What was typed into the address prompt, as an address: as it is with a
-/// scheme, a local server over http, a host over https, anything else a
-/// search. Any scheme is taken as typed: the human may go to edge:// or
-/// view-source: pages. An agent's address passes `agent_address` too.
+/// scheme, a file's path as a file address, a local server over http, a
+/// host over https, anything else a search. Any scheme is taken as typed:
+/// the human may go to edge:// or view-source: pages. An agent's address
+/// passes `agent_address` too.
 pub fn address(typed: &str) -> Option<String> {
     let t = typed.trim();
     if t.is_empty() {
         return None;
     }
+    // Before the schemes: a path's drive letter reads as one.
+    if let Some(file) = file_address(t) {
+        return Some(file);
+    }
     if t.contains("://") || t.starts_with("about:") || t.starts_with("file:") {
         return Some(t.to_string());
     }
     let host = t.split(['/', '?', '#']).next().unwrap_or(t);
-    let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    let local = name == "localhost" || name == "127.0.0.1" || name == "[::1]" || name == "0.0.0.0";
-    if local {
+    // The colons of [::1] are its own, not a port's.
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !host.ends_with(']') => (name, Some(port)),
+        _ => (host, None),
+    };
+    if serves_http(name, port) {
         return Some(format!("http://{t}"));
     }
     let hostlike = !t.contains(char::is_whitespace)
@@ -296,6 +304,57 @@ pub fn address(typed: &str) -> Option<String> {
         })
         .collect();
     Some(format!("https://www.google.com/search?q={q}"))
+}
+
+/// Whether a typed host is one that serves plain http, where https would
+/// only fail to connect: this machine, an address of a private network,
+/// the names kept for local use (`.localhost`, `.local`, `.test`), and a
+/// bare name with a port, which is a machine or a container next door.
+fn serves_http(name: &str, port: Option<&str>) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name == "localhost" || name == "[::1]" {
+        return true;
+    }
+    if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_unspecified();
+    }
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    // Every label a real one, so a question that ends in ".local" stays a
+    // search.
+    let kept = [".localhost", ".local", ".test"]
+        .iter()
+        .any(|end| name.strip_suffix(end).is_some_and(|rest| rest.split('.').all(label)));
+    let numbered = port.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    kept || (label(&name) && numbered)
+}
+
+/// A typed Windows path with a drive (`C:\x\page.html`), as the file
+/// address of it: taken for a host it would be `https://C:\x`.
+fn file_address(typed: &str) -> Option<String> {
+    let b = typed.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/');
+    if !drive {
+        return None;
+    }
+    // A path's ?, # and % are part of a name, not of the address.
+    let path: String = typed
+        .bytes()
+        .map(|b| match b {
+            b'\\' => "/".to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+            b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')'
+            | b'*' | b'+' | b',' | b';' | b'=' | b'@' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    Some(format!("file:///{path}"))
 }
 
 /// One call from `horadric mcp`, as the listener hands it on.
@@ -894,6 +953,85 @@ mod tests {
             address("horadric").as_deref(),
             Some("https://www.google.com/search?q=horadric")
         );
+    }
+
+    #[test]
+    fn local_hosts_are_opened_over_http() {
+        let http = |typed: &str| {
+            assert_eq!(address(typed), Some(format!("http://{typed}")), "{typed}");
+        };
+        let https = |typed: &str| {
+            assert_eq!(address(typed), Some(format!("https://{typed}")), "{typed}");
+        };
+        // This machine and the private networks.
+        for typed in [
+            "localhost",
+            "LocalHost:3000",
+            "127.0.0.1",
+            "127.8.9.10:80/x",
+            "0.0.0.0:5173",
+            "[::1]",
+            "[::1]:8080/a",
+            "10.0.0.7",
+            "10.255.1.2:9000/status?x=1",
+            "172.16.0.1",
+            "172.31.255.254:8443",
+            "192.168.1.1/admin",
+        ] {
+            http(typed);
+        }
+        // Just outside them.
+        for typed in ["11.0.0.1", "172.15.0.1", "172.32.0.1", "192.169.1.1", "8.8.8.8:53"] {
+            https(typed);
+        }
+        // The names kept for local use.
+        for typed in ["app.localhost:3000", "nas.local", "printer.local/jobs", "my.site.test:8080"] {
+            http(typed);
+        }
+        // A name with a port and no dot is a machine next door.
+        http("devbox:8080");
+        http("my-nas:5000/login");
+        for typed in ["example.com:8080", "local.example.com", "latest", "contest.com"] {
+            assert_ne!(address(typed), Some(format!("http://{typed}")), "{typed}");
+        }
+        https("example.com:8080");
+        https("local.example.com");
+        // A question is still a search.
+        assert_eq!(
+            address("what is .local").as_deref(),
+            Some("https://www.google.com/search?q=what+is+.local")
+        );
+        assert_eq!(
+            address(".local").as_deref(),
+            Some("https://www.google.com/search?q=.local")
+        );
+    }
+
+    #[test]
+    fn a_typed_file_path_becomes_a_file_address() {
+        assert_eq!(
+            address(r"C:\x\file.html").as_deref(),
+            Some("file:///C:/x/file.html")
+        );
+        assert_eq!(
+            address("d:/sites/My Page #1.html").as_deref(),
+            Some("file:///d:/sites/My%20Page%20%231.html")
+        );
+        assert_eq!(
+            address(r"C:\a\100%\résumé.html").as_deref(),
+            Some("file:///C:/a/100%25/r%C3%A9sum%C3%A9.html")
+        );
+        // An agent may open one too: a file address is among those it may.
+        assert_eq!(
+            agent_address(r"C:\x\file.html"),
+            Ok(Some("file:///C:/x/file.html".to_string()))
+        );
+        // A file address is taken as typed, and a host with a port is no path.
+        assert_eq!(
+            address("file:///C:/x/a.html").as_deref(),
+            Some("file:///C:/x/a.html")
+        );
+        assert_eq!(address("c:8080").as_deref(), Some("http://c:8080"));
     }
 
     #[test]
