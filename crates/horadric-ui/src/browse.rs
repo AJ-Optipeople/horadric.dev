@@ -128,7 +128,9 @@ pub fn aim(method: &str, params: &Value) -> Aim {
     else {
         return Aim::Other;
     };
-    if expression == page::snapshot() {
+    // By its mark, not its text: an mcp older or newer than this app
+    // sends another script, and its refs still come from it.
+    if page::is_snapshot(expression) {
         return Aim::Snapshot;
     }
     // Not FIND, whose first argument is a text to look for.
@@ -1092,6 +1094,8 @@ mod tests {
         let run = |expression: String| json!({ "expression": expression, "returnByValue": true });
         let of = |expression: String| aim("Runtime.evaluate", &run(expression));
         assert_eq!(of(page::snapshot()), Aim::Snapshot);
+        let others = format!("{}(() => 'an older script')()", page::SNAPSHOT_MARK);
+        assert_eq!(of(others), Aim::Snapshot);
         for fun in [
             page::POINT,
             page::FOCUS,
