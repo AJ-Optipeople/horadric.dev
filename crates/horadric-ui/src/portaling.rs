@@ -412,8 +412,9 @@ impl App {
                     .map(|s| {
                         let paused = self.paused.contains_key(&s.id);
                         let s = self.folio_asking(s);
-                        let mut entry =
-                            portal::session_entry(&s, &project_name(&project_key(&s)), paused);
+                        let key = project_key(&s);
+                        let mut entry = portal::session_entry(&s, &project_name(&key), paused);
+                        entry["accent"] = json!(hex(crate::theme::accent(&key)));
                         if self.folios.contains_key(&s.id) {
                             entry["folio"] = json!(true);
                         }
@@ -439,15 +440,23 @@ impl App {
     }
 
     fn portal_projects(&self) -> Value {
+        let mut accents = Vec::new();
         let projects: Vec<(String, String)> = self
             .clusters
             .iter()
             .filter_map(|c| {
                 let dir = self.project_dir(&c.key)?;
+                accents.push(hex(crate::theme::accent(&c.key)));
                 Some((dir.to_string_lossy().into_owned(), project_name(&c.key)))
             })
             .collect();
-        portal::projects_message(&projects)
+        let mut message = portal::projects_message(&projects);
+        if let Some(list) = message["list"].as_array_mut() {
+            for (entry, accent) in list.iter_mut().zip(accents) {
+                entry["accent"] = json!(accent);
+            }
+        }
+        message
     }
 
     /// What a push about session `id` says, as JSON, with `waiting`
@@ -1154,6 +1163,18 @@ impl Serve for Here<'_> {
         ))
     }
 
+    fn folio(&self, id: &str) -> Option<Arc<horadric_core::folio::wire::View>> {
+        self.0.served_folio(id)?;
+        crate::folio::afar::view(id)
+    }
+
+    fn folio_act(&mut self, id: &str, act: &horadric_core::folio::wire::Act) -> Result<(), String> {
+        if self.0.served_folio(id).is_none() {
+            return Err(horadric_core::folio::wire::NOT_RUNNING.to_string());
+        }
+        crate::folio::afar::act(id, act)
+    }
+
     fn size(&self, id: &str) -> Option<(u16, u16)> {
         if self.0.served_folio(id).is_some() {
             return Some(crate::folio::afar::size(id));
@@ -1552,6 +1573,11 @@ fn forget_by_word(dir: &Path, config: &Config, gone: &[horadric_core::portal::Ph
 fn rgb(c: crate::theme::Color) -> u32 {
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
+/// A colour as the page's CSS takes it, `#rrggbb`.
+fn hex(c: crate::theme::Color) -> String {
+    format!("#{:06x}", rgb(c))
 }
 
 /// Why a brother may not read a project's files.
