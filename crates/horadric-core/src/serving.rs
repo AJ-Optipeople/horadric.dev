@@ -9,11 +9,13 @@
 //! What goes over the wire is `docs/PORTAL.md`, protocol v3 included.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::brotherhood::{gate, HEARTBEAT_SECS, VIEW_ONLY};
+use crate::folio::wire::{self, Act};
 use crate::portal::{
     answer_version, asked_size, fingerprint, fresh_message, newly_waiting, out_messages,
     session_name, size_message, size_owner, Kind, Viewer,
@@ -34,6 +36,12 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(240);
 pub const PUSH_GAP: Duration = Duration::from_secs(60);
 /// How often new lore is looked for to send a linked brother.
 pub const LORE_EVERY: Duration = Duration::from_secs(2);
+/// The least time between two `folio` messages to one phone, so a
+/// streaming reply goes about four times a second, as the screen does,
+/// however often the phone's own messages make the server look. Not 250:
+/// the timer looks every 240 ms or a little more, and a look a hair early
+/// would wait for the next, halving the pace.
+pub const FOLIO_PACE: Duration = LOOK_EVERY;
 /// How often a phone's control is asked again, so "Phones can type
 /// here" switched off, or its voucher losing control, bites on a phone
 /// already connected. Not every look: the asking reads files.
@@ -96,6 +104,19 @@ pub trait Serve {
     /// Gives the session's size to a viewer elsewhere, or with None back
     /// to this machine. Called often with the same size.
     fn hold_size(&mut self, id: &str, size: Option<(u16, u16)>);
+
+    /// A Folio session as a phone that knows Folios draws it, made once
+    /// for every phone watching. None for a terminal session, which is
+    /// served its `screen`.
+    fn folio(&self, _id: &str) -> Option<Arc<wire::View>> {
+        None
+    }
+    /// Carries out a phone's command on a Folio that is
+    /// [`Running::Here`]. Err with what to answer, such as
+    /// [`wire::NOT_WAITING`].
+    fn folio_act(&mut self, _id: &str, _act: &Act) -> Result<(), String> {
+        Err(wire::NOT_RUNNING.to_string())
+    }
 
     /// Whether `who` may type, start and resume, or only look. Asked at
     /// each hello, for a brother again when the roster changes and for a
@@ -243,6 +264,12 @@ struct Client {
     /// The screen last sent, so an unchanged one is not sent again; 0 once
     /// it was told the watched session is not here.
     screen: Option<u64>,
+    /// The Folio block format its hello agreed, 0 for none: a phone that
+    /// draws Folios is sent `folio` rather than `screen` for them.
+    folio: u64,
+    /// What it holds of the Folio it watches, and when it was last sent.
+    folio_sent: wire::Sent,
+    folio_at: Option<Instant>,
     /// It asked for the quest logs, so it hears them again when they change.
     quests: bool,
     quests_sent: Option<u64>,
@@ -293,6 +320,10 @@ struct Stream {
 struct Asked {
     hellos: Vec<u32>,
     inputs: Vec<(u32, String, String)>,
+    /// A phone's Folio commands: channel, session, its `t`, the command.
+    acts: Vec<(u32, String, String, Act)>,
+    /// `folio_more`: channel, session, the index older blocks are below.
+    mores: Vec<(u32, String, usize)>,
     starts: Vec<(u32, String)>,
     resumes: Vec<(u32, String)>,
     folders: Vec<u32>,
@@ -402,6 +433,12 @@ impl Server {
             c.n = 0;
             c.kind = Kind::of_hello(msg);
             c.v = answer_version(msg);
+            // Brothers draw raw streams and are never served blocks.
+            c.folio = match c.kind {
+                Kind::Phone => msg["folio"].as_u64().unwrap_or(0).min(wire::FORMAT),
+                Kind::Brother => 0,
+            };
+            c.folio_sent.reset();
             c.streams.clear();
             c.roster_sent = None;
             c.usage_sent = None;
@@ -423,10 +460,30 @@ impl Server {
             "watch" => {
                 c.watch = text("id");
                 c.screen = None;
+                c.folio_sent.reset();
             }
             "unwatch" => {
                 c.watch = None;
                 c.screen = None;
+                c.folio_sent.reset();
+            }
+            "folio_sync" => {
+                if text("id").is_some() && text("id") == c.watch {
+                    c.folio_sent.reset();
+                }
+            }
+            "folio_more" => {
+                if let (Some(id), Some(before)) = (text("id"), msg["before"].as_u64()) {
+                    asked.mores.push((ch, id, before as usize));
+                }
+            }
+            t if wire::ACTS.contains(&t) => {
+                let id = text("id").unwrap_or_default();
+                match wire::act(msg) {
+                    Some(Ok(act)) => asked.acts.push((ch, id, t.to_string(), act)),
+                    Some(Err(why)) => return vec![folio_error(&id, t, why)],
+                    None => {}
+                }
             }
             "input" => {
                 if let (Some(id), Some(data)) = (text("id"), text("data")) {
@@ -621,6 +678,7 @@ impl Server {
             }
             if let Some(c) = self.clients.get_mut(&ch) {
                 c.screen = None;
+                c.folio_sent.reset();
             }
         }
         for (ch, id, path) in asked.changes {
@@ -704,6 +762,32 @@ impl Server {
                 _ => out.send(ch, error("That session is not running on the PC.")),
             }
         }
+        for (ch, id, t, act) in asked.acts {
+            let reply = match serve.running(&id) {
+                Running::Here(_) => match serve.folio_act(&id, &act) {
+                    Ok(()) => json!({"t": "folio_done", "id": id, "for": t}),
+                    Err(why) => folio_error(&id, &t, &why),
+                },
+                _ => folio_error(&id, &t, wire::NOT_RUNNING),
+            };
+            out.send(ch, reply);
+        }
+        for (ch, id, before) in asked.mores {
+            let Some(c) = self.clients.get_mut(&ch) else {
+                continue;
+            };
+            if c.folio == 0 || c.watch.as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            if let Some(view) = serve.folio(&id) {
+                if c.folio_sent.more(before, &view) {
+                    c.folio_at = Some(Instant::now());
+                    for m in c.folio_sent.messages(&id, &view) {
+                        out.send(ch, m);
+                    }
+                }
+            }
+        }
         self.streams(serve, &mut out);
         self.look(serve, &mut out);
         out
@@ -757,6 +841,9 @@ impl Server {
                 "control": c.control,
                 "s": c.s,
             });
+            if c.folio > 0 {
+                hello["folio"] = json!(c.folio);
+            }
             serve.hello(&mut hello);
             out.send(ch, hello);
             out.send(ch, list.clone());
@@ -909,6 +996,19 @@ impl Server {
                         "Open this session once on the PC, then watch it here."
                     };
                     out.send(ch, error(text));
+                }
+                continue;
+            }
+            if let Some(view) = (c.folio > 0).then(|| serve.folio(&id)).flatten() {
+                let due = c.folio_at.is_none_or(|at| at.elapsed() >= FOLIO_PACE);
+                if c.folio_sent.fresh() || due {
+                    let msgs = c.folio_sent.messages(&id, &view);
+                    if !msgs.is_empty() {
+                        c.folio_at = Some(Instant::now());
+                    }
+                    for m in msgs {
+                        out.send(ch, m);
+                    }
                 }
                 continue;
             }
@@ -1089,6 +1189,11 @@ fn error(text: &str) -> Value {
     json!({"t": "error", "text": text})
 }
 
+/// A Folio command refused, naming the session and the command.
+fn folio_error(id: &str, t: &str, why: &str) -> Value {
+    json!({"t": "error", "id": id, "for": t, "text": why})
+}
+
 /// The `state` message.
 pub fn state_message(state: &str) -> Value {
     json!({"t": "state", "state": state})
@@ -1148,6 +1253,9 @@ mod tests {
         projects: Vec<&'static str>,
         /// The session limit used, in percent, when one was heard.
         used: Option<u32>,
+        /// `s1` is a Folio with these replies.
+        replies: Option<Vec<String>>,
+        acted: Vec<(String, Act)>,
     }
 
     impl Serve for Fake {
@@ -1211,6 +1319,18 @@ mod tests {
         }
         fn hold_size(&mut self, id: &str, size: Option<(u16, u16)>) {
             self.held.insert(id.into(), size);
+        }
+        fn folio(&self, id: &str) -> Option<Arc<wire::View>> {
+            let replies = self.replies.as_ref().filter(|_| id == "s1")?;
+            let mut f = crate::folio::Folio::new();
+            for r in replies {
+                f.blocks.push(crate::folio::Block::Reply(r.clone()));
+            }
+            Some(Arc::new(wire::view(&f)))
+        }
+        fn folio_act(&mut self, id: &str, act: &Act) -> Result<(), String> {
+            self.acted.push((id.into(), act.clone()));
+            Ok(())
         }
         fn control(&self, who: &str, _kind: Kind) -> bool {
             who != "viewer" && !self.locked
@@ -1962,5 +2082,66 @@ mod tests {
         assert!(!heartbeat_due(Some(("awake", at)), "awake", later(14)));
         assert!(heartbeat_due(Some(("awake", at)), "awake", later(15)));
         assert!(heartbeat_due(Some(("awake", at)), "leaving", later(1)));
+    }
+
+    #[test]
+    fn only_a_phone_that_asks_is_answered_folio() {
+        let mut serve = Fake::default();
+        let (_, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 7}));
+        assert_eq!(msgs[0]["folio"], wire::FORMAT);
+        let (_, msgs) = greeted(&mut serve, "phone", json!({"t": "hello"}));
+        assert!(msgs[0].get("folio").is_none());
+        let hello = json!({"t": "hello", "kind": "brother", "folio": 1});
+        let (_, msgs) = greeted(&mut serve, "Laptop", hello);
+        assert!(msgs[0].get("folio").is_none());
+    }
+
+    #[test]
+    fn a_watched_folio_streams_blocks_to_a_phone_that_draws_them() {
+        let mut serve = Fake {
+            replies: Some(vec!["hi".into()]),
+            ..Fake::default()
+        };
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
+        let msgs = say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        assert!(of(&msgs, "screen").is_empty());
+        let folio = of(&msgs, "folio");
+        assert_eq!(folio[0]["seq"], 1);
+        assert_eq!(folio[0]["blocks"][0], json!({"i": 0, "type": "reply", "md": "hi"}));
+        // Nothing changed, nothing sent; a sync starts over.
+        server.looked = None;
+        assert!(of(&sent(server.tick(&mut serve)), "folio").is_empty());
+        let msgs = say(&mut server, &mut serve, 2, json!({"t": "folio_sync", "id": "s1"}), 0);
+        assert_eq!(of(&msgs, "folio")[0]["seq"], 1);
+        // A page that never said folio is served the screen.
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello"}));
+        let msgs = say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        assert_eq!(of(&msgs, "screen").len(), 1);
+        assert!(of(&msgs, "folio").is_empty());
+    }
+
+    #[test]
+    fn folio_commands_need_control_and_are_answered() {
+        let mut serve = Fake::default();
+        let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "folio": 1}));
+        let stop = json!({"t": "folio_stop", "id": "s1", "s": "S", "n": 1});
+        let now = server.heard(1, "viewer", &stop, 0, || unreachable!());
+        assert_eq!(now[0]["text"], VIEW_ONLY);
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
+        let msgs = say(&mut server, &mut serve, 1, json!({"t": "folio_stop", "id": "s1"}), 0);
+        assert_eq!(
+            of(&msgs, "folio_done")[0],
+            &json!({"t": "folio_done", "id": "s1", "for": "folio_stop"})
+        );
+        assert_eq!(serve.acted, [("s1".to_string(), Act::Stop)]);
+        let msgs = say(&mut server, &mut serve, 2, json!({"t": "folio_stop", "id": "p1"}), 0);
+        assert_eq!(of(&msgs, "error")[0]["text"], wire::NOT_RUNNING);
+        let bad = json!({"t": "folio_send", "id": "s1", "images": [{"media": "image/png", "data": "eA=="}]});
+        let msgs = say(&mut server, &mut serve, 3, bad, 0);
+        assert_eq!(
+            of(&msgs, "error")[0],
+            &json!({"t": "error", "id": "s1", "for": "folio_send", "text": wire::BAD_IMAGE})
+        );
+        assert_eq!(serve.acted.len(), 1);
     }
 }
