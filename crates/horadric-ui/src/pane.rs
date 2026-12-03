@@ -85,7 +85,7 @@ use crate::folio;
 use crate::frame::{Decoration, Stroke};
 use crate::glyphs::{
     self, Bar, BarEdit, BarHit, BarLayout, Buttons, CellSize, FindBar, GridTarget, Header, Hot,
-    PageFrame, TabHit, BAR_INSET, HEADER_H,
+    PageFrame, TabHit, TabLayout, BAR_INSET, HEADER_H,
 };
 use crate::keys::{
     self, Button, CharAction, Chord, FontStep, Key, KeyEvent, Kitty, Mods, MouseEncoding,
@@ -331,6 +331,14 @@ pub struct Pane {
     /// the mouse's button went down on one.
     hot: Cell<Option<Hot>>,
     pressed: Cell<bool>,
+    /// How far a browser pane's tab strip is scrolled, in DIPs, and the
+    /// tabs, the shown one and the width it was last brought into view
+    /// for: the wheel may scroll the shown tab away until one changes.
+    tab_scroll: Cell<f32>,
+    tab_seen: Cell<(usize, usize, i32)>,
+    /// A tab's cross held down, and how many tabs there were: it closes
+    /// when the button comes up over it still.
+    cross_held: Cell<Option<(usize, usize)>>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -429,6 +437,9 @@ impl Pane {
             address_up: Cell::new(false),
             hot: Cell::new(None),
             pressed: Cell::new(false),
+            tab_scroll: Cell::new(0.0),
+            tab_seen: Cell::new((0, 0, 0)),
+            cross_held: Cell::new(None),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -1217,6 +1228,14 @@ impl Pane {
             .as_deref()
             .and_then(web::tabs)
             .unwrap_or_default();
+        // A tab shown, opened or closed, or a new width, brings the shown
+        // tab back into the strip's view.
+        let seen = (tab_names.len(), tab, r.right);
+        if self.tab_seen.replace(seen) != seen {
+            let width = r.right as f32 * 96.0 / dpi as f32;
+            let scroll = glyphs::tab_reveal(width, seen.0, tab, self.tab_scroll.get());
+            self.tab_scroll.set(scroll);
+        }
         let badges = self
             .console
             .web
@@ -1249,6 +1268,7 @@ impl Pane {
                     .map(|c| (c.from, c.dx)),
                 hot: self.hot.get(),
                 pressed: self.pressed.get(),
+                tab_scroll: self.tab_scroll.get(),
                 text: &shown,
                 edit: edit.as_ref().map(|f| {
                     let (a, b) = f.selection();
@@ -2467,21 +2487,51 @@ impl Pane {
         true
     }
 
+    /// Where a browser pane's tabs are now, as its strip draws them.
+    fn tab_layout(&self) -> Option<TabLayout> {
+        let key = self.console.web.as_deref()?;
+        let (count, shown) = web::tabs(key).map_or((0, 0), |(t, shown)| (t.len(), shown));
+        let scroll = self.tab_scroll.get();
+        Some(glyphs::tab_layout(self.width_dip(), count, shown, scroll))
+    }
+
     /// What in a browser pane's tab strip is under a client point.
     fn tab_at(&self, lparam: LPARAM) -> Option<TabHit> {
-        let key = self.console.web.as_deref()?;
         let (x, y) = self.dip(lparam);
         let top = glyphs::SCREEN_TOP;
         if !(top..top + glyphs::TABS_H).contains(&y) {
             return None;
         }
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
+        glyphs::tab_hit(&self.tab_layout()?, x)
+    }
+
+    /// The wheel over a browser pane's tab strip scrolls it, once there
+    /// are more tabs than fit. `at` is the wheel's client point. False
+    /// anywhere else.
+    fn wheel_tabs(&self, at: LPARAM, raw: i32) -> bool {
+        if !self.in_tabs(at) {
+            return false;
         }
-        let width = r.right as f32 * 96.0 / self.dpi_now() as f32;
-        let count = web::tabs(key).map_or(0, |(t, _)| t.len());
-        glyphs::tab_hit(&glyphs::tab_layout(width, count), x)
+        let delta = raw + self.wheel.get();
+        self.wheel.set(delta % 120);
+        if let Some(l) = self.tab_layout().filter(|_| delta / 120 != 0) {
+            self.tab_scroll.set(glyphs::tab_wheel(&l, delta / 120));
+            // Another tab is under the mouse now.
+            self.chrome_hover(Some(at), false);
+            self.invalidate();
+        }
+        true
+    }
+
+    /// What hovering a tab says: its page's name in whole and its site,
+    /// which a narrow key has no room for, then what a click does.
+    fn tab_tip_at(&self, lparam: LPARAM) -> Option<String> {
+        let key = self.console.web.as_deref()?;
+        let Some(TabHit::Tab(i)) = self.tab_at(lparam) else {
+            return None;
+        };
+        let tab = web::tiles(key).into_iter().nth(i)?;
+        Some(tip::tab_named(&tab.name, &tab.address))
     }
 
     /// The button or tab of a browser pane's bar and strip under a client
@@ -2520,8 +2570,9 @@ impl Pane {
             && (glyphs::SCREEN_TOP..glyphs::SCREEN_TOP + glyphs::TABS_H).contains(&y)
     }
 
-    /// A press in a browser pane's tab strip: a tab shown, closed with its
-    /// cross or the middle button, or a new one. False anywhere else.
+    /// A press in a browser pane's tab strip: a tab shown, closed with the
+    /// middle button, its cross held to close it once let go, or a new
+    /// one. False anywhere else.
     fn on_tabs(&self, lparam: LPARAM, middle: bool) -> bool {
         let Some(key) = &self.console.web else {
             return false;
@@ -2536,7 +2587,16 @@ impl Pane {
         let step = match (self.tab_at(lparam), middle) {
             (Some(TabHit::Tab(i) | TabHit::Close(i)), true) => TabStep::Close(Some(i)),
             (Some(TabHit::Tab(i)), false) => TabStep::Select(i),
-            (Some(TabHit::Close(i)), false) => TabStep::Close(Some(i)),
+            (Some(TabHit::Close(i)), false) => {
+                // Closed on the way up, as any button: a press that
+                // slides off the cross closes nothing.
+                let count = web::tabs(key).map_or(0, |(t, _)| t.len());
+                self.cross_held.set(Some((i, count)));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                return true;
+            }
             (Some(TabHit::New), false) => TabStep::New,
             (Some(TabHit::Forge), false) => {
                 app::push(Input::Forge {
@@ -2573,6 +2633,24 @@ impl Pane {
         true
     }
 
+    /// The button came up after a press on a tab's cross: the tab closes
+    /// if the pointer is on that cross still and the tabs are the same.
+    fn let_go_cross(&self, lparam: LPARAM) {
+        // Taken first, so losing the capture finds nothing to call off.
+        let held = self.cross_held.take();
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let (Some((i, count)), Some(key)) = (held, &self.console.web) {
+            let same = web::tabs(key).map_or(0, |(t, _)| t.len()) == count;
+            if same && self.tab_at(lparam) == Some(TabHit::Close(i)) {
+                web::tab(key, TabStep::Close(Some(i)));
+                self.focus();
+            }
+        }
+        self.invalidate();
+    }
+
     /// The pointer moved with a tab held: once past the drag threshold the
     /// tab follows it along the strip.
     fn carry_tab(&self, lparam: LPARAM) {
@@ -2602,10 +2680,9 @@ impl Pane {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if let (true, Some(key)) = (c.moved, &self.console.web) {
-            let count = web::tabs(key).map_or(0, |(t, _)| t.len());
-            let to = glyphs::tab_slot(&glyphs::tab_layout(self.width_dip(), count), c.from, c.dx);
-            if to != c.from && count == c.count {
+        if let (true, Some(key), Some(l)) = (c.moved, &self.console.web, self.tab_layout()) {
+            let to = glyphs::tab_slot(&l, c.from, c.dx);
+            if to != c.from && l.tabs.len() == c.count {
                 web::tab(key, TabStep::Move(c.from, to));
             }
         }
@@ -3142,6 +3219,9 @@ impl Pane {
     /// The line for what in the header or the tab strip is under a client
     /// point, in the order a press there is taken.
     fn tip_at(&self, lparam: LPARAM) -> Option<tip::Line> {
+        if let Some(line) = self.tab_tip_at(lparam) {
+            return Some(tip::Line::Owned(line));
+        }
         self.tip_here(lparam)
             .map(tip::Line::Borrowed)
             .or_else(|| self.cut_name_at(lparam).map(tip::Line::Owned))
@@ -3341,6 +3421,20 @@ impl Pane {
             sanctuary::hover(key, Some(self.dip(at)));
             self.invalidate();
             return;
+        }
+        if self.console.web.is_some() {
+            // The wheel's point is on the screen, the strip's in the pane.
+            let mut p = POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(self.hwnd, &mut p);
+            }
+            let at = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
+            if self.wheel_tabs(at, raw) {
+                return;
+            }
         }
         if self.console.is_view() && Self::mods().shift {
             // Down goes right, as Shift and the wheel do in an editor.
@@ -3856,6 +3950,10 @@ impl Pane {
                 self.carry_tab(lparam);
                 Some(LRESULT(0))
             }
+            WM_LBUTTONUP if self.cross_held.get().is_some() => {
+                self.let_go_cross(lparam);
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP if self.tab_carry.get().is_some() => {
                 self.drop_tab();
                 Some(LRESULT(0))
@@ -3942,6 +4040,9 @@ impl Pane {
             WM_CAPTURECHANGED => {
                 // Lost mid carry, to a menu or Alt+Tab: the tab goes back.
                 if self.tab_carry.take().is_some() {
+                    self.invalidate();
+                }
+                if self.cross_held.take().is_some() {
                     self.invalidate();
                 }
                 if self.resizing.take().is_some() {

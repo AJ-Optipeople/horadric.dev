@@ -174,6 +174,9 @@ pub struct Bar<'a> {
     pub icons: &'a [Option<Rc<Favicon>>],
     /// The tab being carried to a new place and how far, in DIPs.
     pub carried: Option<(usize, f32)>,
+    /// How far the strip is scrolled, in DIPs, once its tabs no longer
+    /// fit at their narrowest.
+    pub tab_scroll: f32,
     /// The file the shown tab shows, its name and the Forge's buttons,
     /// which put the Forge's bar where the address would be. None for a
     /// web page.
@@ -227,6 +230,14 @@ const ICON: f32 = 16.0;
 pub const TABS_H: f32 = HEADER_H + 4.0;
 /// A tab's widest. Past that many tabs share the strip.
 const TAB_MAX: f32 = 220.0;
+/// A tab's narrowest with its gap: a key with room for its site's picture
+/// and nothing else. More tabs than fit at that scroll.
+const TAB_MIN: f32 = 28.0 + TAB_GAP;
+/// The shown tab's narrowest with its gap, which keeps its cross.
+const TAB_SHOWN_MIN: f32 = 3.0 * TAB_CROSS + TAB_GAP;
+/// A key narrower than this has no room for a name: it shows its site's
+/// picture alone, in its middle.
+const TAB_NAMED: f32 = 48.0;
 /// The new tab button's width, after the last tab.
 const TAB_NEW: f32 = HEADER_H;
 /// A tab's cross, at its right end.
@@ -252,6 +263,13 @@ pub struct TabLayout {
     pub new: f32,
     /// Where the Forge's button starts, after the new tab button.
     pub forge: f32,
+    /// The part of the strip the tabs have, left and right. A tab
+    /// scrolled past either end is cut off there.
+    pub view: (f32, f32),
+    /// How far the tabs are scrolled left, and the furthest they can be:
+    /// both nothing while they all fit.
+    pub scroll: f32,
+    pub reach: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,34 +281,80 @@ pub enum TabHit {
     Forge,
 }
 
-/// `count` tabs in a pane `width` DIPs wide: as wide as [`TAB_MAX`] while
-/// they fit, sharing the strip when they do not, then the new tab button
+/// `count` tabs in a pane `width` DIPs wide, the tab `shown` the one on
+/// the glass, scrolled `scroll` DIPs: as wide as [`TAB_MAX`] while they
+/// fit and sharing the strip when they do not, then the new tab button
 /// and the Forge's.
-pub fn tab_layout(width: f32, count: usize) -> TabLayout {
+///
+/// Sharing stops where it would cost the shown tab its cross: from there
+/// it keeps [`TAB_SHOWN_MIN`] and the rest share what is left, down to
+/// [`TAB_MIN`] each. More tabs than that scroll, the two buttons staying
+/// at the strip's end.
+pub fn tab_layout(width: f32, count: usize, shown: usize, scroll: f32) -> TabLayout {
     let left = BEZEL + TAB_INSET;
     let room = (width - BEZEL - TAB_INSET - left - 2.0 * TAB_NEW).max(0.0);
-    let each = if count == 0 {
+    let even = if count == 0 {
         0.0
     } else {
         (room / count as f32).min(TAB_MAX)
     };
+    // The shown tab's step and every other's.
+    let (wide, each) = if even >= TAB_SHOWN_MIN || count < 2 || shown >= count {
+        (even, even)
+    } else {
+        let rest = (room - TAB_SHOWN_MIN) / (count - 1) as f32;
+        (TAB_SHOWN_MIN, rest.max(TAB_MIN))
+    };
+    let step = |i: usize| if i == shown { wide } else { each };
+    let total: f32 = (0..count).map(step).sum();
+    // Shares that add up to the room can miss it by a hair.
+    let reach = Some(total - room).filter(|over| *over > 0.01).unwrap_or(0.0);
+    let scroll = scroll.clamp(0.0, reach);
+    let mut at = left - scroll;
     let tabs: Vec<(f32, f32)> = (0..count)
         .map(|i| {
-            let l = left + i as f32 * each;
-            (l, (l + each - TAB_GAP).max(l))
+            let l = at;
+            at += step(i);
+            (l, (at - TAB_GAP).max(l))
         })
         .collect();
+    // A hair of slack, since a scrolled key's width is not exact.
     let crosses = tabs
         .iter()
-        .map(|&(l, r)| (r - l >= 3.0 * TAB_CROSS).then_some(r - TAB_CROSS))
+        .map(|&(l, r)| (r - l >= 3.0 * TAB_CROSS - 0.01).then_some(r - TAB_CROSS))
         .collect();
-    let new = left + count as f32 * each;
+    let new = left + total.min(room);
     TabLayout {
         tabs,
         crosses,
         new,
         forge: new + TAB_NEW,
+        view: (left, new),
+        scroll,
+        reach,
     }
+}
+
+/// How far the strip has to be scrolled for the tab `shown` to be in
+/// view whole, starting from `scroll`: no further than it takes, so the
+/// strip stays where it was when the tab already shows.
+pub fn tab_reveal(width: f32, count: usize, shown: usize, scroll: f32) -> f32 {
+    let l = tab_layout(width, count, shown, scroll);
+    let Some(&(a, b)) = l.tabs.get(shown) else {
+        return l.scroll;
+    };
+    let by = if a < l.view.0 {
+        a - l.view.0
+    } else {
+        (b + TAB_GAP - l.view.1).max(0.0)
+    };
+    (l.scroll + by).clamp(0.0, l.reach)
+}
+
+/// The strip's scroll after the wheel turned `notches` over it, towards
+/// the user for the tabs further right, two narrow tabs a notch.
+pub fn tab_wheel(l: &TabLayout, notches: i32) -> f32 {
+    (l.scroll - notches as f32 * 2.0 * TAB_MIN).clamp(0.0, l.reach)
 }
 
 /// What in the tab strip is under `x`, a point in it.
@@ -301,6 +365,9 @@ pub fn tab_hit(l: &TabLayout, x: f32) -> Option<TabHit> {
     if x >= l.forge && x < l.forge + TAB_NEW {
         return Some(TabHit::Forge);
     }
+    if x < l.view.0 || x >= l.view.1 {
+        return None;
+    }
     let i = l.tabs.iter().position(|&(a, b)| x >= a && x < b)?;
     match l.crosses[i] {
         Some(c) if x >= c => Some(TabHit::Close(i)),
@@ -308,19 +375,31 @@ pub fn tab_hit(l: &TabLayout, x: f32) -> Option<TabHit> {
     }
 }
 
-/// How far apart two tabs' places are. Every tab is as wide, so this is
-/// one step along the strip.
-fn tab_step(l: &TabLayout) -> f32 {
-    match l.tabs.first() {
-        Some(&(first, _)) => (l.new - first) / l.tabs.len() as f32,
-        None => 0.0,
+/// How far the tab at `i` is from the next one's place: its key and the
+/// gap after it.
+fn tab_step(l: &TabLayout, i: usize) -> f32 {
+    l.tabs.get(i).map_or(0.0, |&(a, b)| b - a + TAB_GAP)
+}
+
+/// One step along the strip for the tab `from` while it is carried: the
+/// width of the tabs it passes. The shown tab may be wider than the
+/// rest, and it is the one carried, so this is the narrowest other.
+fn tab_pass(l: &TabLayout, from: usize) -> f32 {
+    let pass = (0..l.tabs.len())
+        .filter(|&i| i != from)
+        .map(|i| tab_step(l, i))
+        .fold(f32::INFINITY, f32::min);
+    if pass.is_finite() {
+        pass
+    } else {
+        0.0
     }
 }
 
 /// The place the tab `from` drops into, carried `dx` DIPs along the strip:
 /// the one its middle is nearest, never past either end.
 pub fn tab_slot(l: &TabLayout, from: usize, dx: f32) -> usize {
-    let step = tab_step(l);
+    let step = tab_pass(l, from);
     let last = l.tabs.len().saturating_sub(1);
     if step <= 0.0 || from > last {
         return from.min(last);
@@ -330,23 +409,23 @@ pub fn tab_slot(l: &TabLayout, from: usize, dx: f32) -> usize {
 
 /// How far each tab is drawn from its place while the tab `from` is
 /// carried `dx` DIPs: it under the pointer, kept to the strip, and the
-/// ones between its place and where it would drop a step over to open
-/// the gap for it.
+/// ones between its place and where it would drop moved over by its
+/// width to open the gap for it.
 pub fn tab_offsets(l: &TabLayout, from: usize, dx: f32) -> Vec<f32> {
-    let step = tab_step(l);
     let count = l.tabs.len();
     if from >= count {
         return vec![0.0; count];
     }
+    let (own, pass) = (tab_step(l, from), tab_pass(l, from));
     let to = tab_slot(l, from, dx);
     (0..count)
         .map(|i| {
             if i == from {
-                dx.clamp(-(from as f32) * step, (count - 1 - from) as f32 * step)
+                dx.clamp(-(from as f32) * pass, (count - 1 - from) as f32 * pass)
             } else if from < i && i <= to {
-                -step
+                -own
             } else if to <= i && i < from {
-                step
+                own
             } else {
                 0.0
             }
@@ -1481,7 +1560,7 @@ impl GridTarget {
     /// as on a tape deck: the one shown latched down with its lamp lit in
     /// the project's colour, the rest standing up, then the new tab key.
     unsafe fn tab_strip(&self, gpu: &Gpu, bar: &Bar, width: f32, accent: Color) {
-        let l = tab_layout(width, bar.tabs.len());
+        let l = tab_layout(width, bar.tabs.len(), bar.tab, bar.tab_scroll);
         let top = SCREEN_TOP + TAB_KEY_TOP;
         let bottom = top + TAB_KEY_H;
         let glyph = |g: &str, left: f32, right: f32, ink: Color| {
@@ -1513,6 +1592,20 @@ impl GridTarget {
         let order = (0..l.tabs.len())
             .filter(|&i| Some(i) != carried)
             .chain(carried);
+        // Scrolled, the tabs past either end stop at the strip's edge and
+        // at the new tab key, shadows and all.
+        let cut = l.reach > 0.0;
+        if cut {
+            self.rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: l.view.0,
+                    top: SCREEN_TOP,
+                    right: l.view.1,
+                    bottom: SCREEN_TOP + TABS_H + 8.0,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
         for i in order {
             let Some(name) = bar.tabs.get(i) else {
                 continue;
@@ -1532,28 +1625,48 @@ impl GridTarget {
             } else {
                 self.raised_key(gpu, &key, TAB_RADIUS);
             }
-            let wide = right - left >= 2.0 * TAB_CROSS;
-            if wide {
+            let named = right - left >= TAB_NAMED;
+            let mid = (top + bottom) / 2.0;
+            if named {
                 let lit = shown.then_some(accent);
-                self.tab_lamp(left + 10.0, (top + bottom) / 2.0, lit);
+                self.tab_lamp(left + 10.0, mid, lit);
             }
             let cross = l.crosses[i].map(|c| c + offsets[i]);
-            let mut text_left = left + if wide { 19.0 } else { 6.0 };
-            if let Some(b) = bar.badges.get(i).copied().flatten().filter(|_| wide) {
-                self.tab_badge(gpu, b, text_left + BADGE_R, (top + bottom) / 2.0);
+            let mut text_left = left + if named { 19.0 } else { 6.0 };
+            // A narrow key shows who works in it or its site's picture
+            // alone, in its middle, and its name only when it has neither.
+            let mut alone = false;
+            if let Some(b) = bar.badges.get(i).copied().flatten() {
+                let x = if named {
+                    text_left + BADGE_R
+                } else {
+                    (left + right) / 2.0
+                };
+                self.tab_badge(gpu, b, x, mid);
                 text_left += 2.0 * BADGE_R + 5.0;
-            } else if let Some(icon) = bar.icons.get(i).and_then(Option::as_ref).filter(|_| wide) {
-                let y = (top + bottom) / 2.0 - ICON / 2.0;
+                alone = !named;
+            } else if let Some(icon) = bar.icons.get(i).and_then(Option::as_ref) {
+                let x = if named {
+                    text_left
+                } else {
+                    (left + right - ICON) / 2.0
+                };
+                let y = mid - ICON / 2.0;
                 let at = D2D_RECT_F {
-                    left: text_left,
+                    left: x,
                     top: y,
-                    right: text_left + ICON,
+                    right: x + ICON,
                     bottom: y + ICON,
                 };
                 favicon::draw(&self.rt, icon, at);
                 text_left += ICON + 5.0;
+                alone = !named;
             }
-            let text_right = cross.unwrap_or(right - 4.0);
+            let text_right = if alone {
+                text_left
+            } else {
+                cross.unwrap_or(right - 4.0)
+            };
             let name: Vec<u16> = name.encode_utf16().collect();
             self.brush.SetColor(&render::color(match (shown, over) {
                 (true, _) => theme::text(),
@@ -1599,6 +1712,9 @@ impl GridTarget {
                 };
                 glyph("\u{E711}", c, c + TAB_CROSS, ink);
             }
+        }
+        if cut {
+            self.rt.PopAxisAlignedClip();
         }
         // Under the mouse a round key's sign brightens, and pressed it
         // sits level with the plate as a latched tab does.
@@ -3080,27 +3196,146 @@ mod tests {
 
     #[test]
     fn tabs_share_the_strip_once_they_no_longer_fit() {
-        let wide = tab_layout(1000.0, 2);
+        let wide = tab_layout(1000.0, 2, 0, 0.0);
         assert_eq!(wide.tabs[0].0, BEZEL + TAB_INSET);
         assert_eq!(wide.tabs[0].1 - wide.tabs[0].0, TAB_MAX - TAB_GAP);
         assert_eq!(wide.new, BEZEL + TAB_INSET + 2.0 * TAB_MAX);
         assert!(wide.crosses.iter().all(Option::is_some));
+        assert_eq!(wide.reach, 0.0);
 
-        let many = tab_layout(400.0, 10);
-        let each = many.tabs[1].0 - many.tabs[0].0;
+        // Still room for every cross: they share evenly.
+        let some = tab_layout(1000.0, 8, 3, 0.0);
+        let each = some.tabs[1].0 - some.tabs[0].0;
         assert!(each < TAB_MAX);
-        assert!(many.forge + TAB_NEW <= 400.0 - BEZEL - TAB_INSET + 0.01);
-        // Too narrow for a cross: a middle click or Ctrl+W closes it.
-        assert!(many.crosses.iter().all(Option::is_none));
+        assert!(some.tabs.iter().all(|&(a, b)| (b - a + TAB_GAP - each).abs() < 0.01));
+        assert!(some.crosses.iter().all(Option::is_some));
+        assert!(some.forge + TAB_NEW <= 1000.0 - BEZEL - TAB_INSET + 0.01);
 
-        let none = tab_layout(400.0, 0);
+        let none = tab_layout(400.0, 0, 0, 0.0);
         assert!(none.tabs.is_empty());
         assert_eq!(none.new, BEZEL + TAB_INSET);
+        assert_eq!(none.reach, 0.0);
+    }
+
+    #[test]
+    fn the_shown_tab_keeps_its_cross_when_the_rest_grow_narrow() {
+        let width = 600.0;
+        for shown in [0, 4, 9] {
+            let l = tab_layout(width, 10, shown, 0.0);
+            assert_eq!(l.reach, 0.0, "ten tabs still fit");
+            for (i, &(a, b)) in l.tabs.iter().enumerate() {
+                assert_eq!(l.crosses[i].is_some(), i == shown, "tab {i}");
+                if i == shown {
+                    assert!((b - a - (TAB_SHOWN_MIN - TAB_GAP)).abs() < 0.01);
+                } else {
+                    assert!(b - a + TAB_GAP >= TAB_MIN - 0.01);
+                    assert!(b - a < TAB_SHOWN_MIN - TAB_GAP);
+                }
+            }
+            // No gap and no overlap, and the buttons right after the last.
+            for pair in l.tabs.windows(2) {
+                assert!((pair[1].0 - pair[0].1 - TAB_GAP).abs() < 0.01);
+            }
+            assert!((l.new - l.tabs[9].1 - TAB_GAP).abs() < 0.01);
+            assert!(l.forge + TAB_NEW <= width + 0.01);
+        }
+        // A shown tab that is not there leaves every tab alike.
+        let stale = tab_layout(width, 10, 10, 0.0);
+        assert!(stale.crosses.iter().all(Option::is_none));
+        // One tab alone has the strip, however little of it there is.
+        let one = tab_layout(80.0, 1, 0, 0.0);
+        assert_eq!(one.reach, 0.0);
+        assert!(one.tabs[0].1 <= one.new);
+    }
+
+    #[test]
+    fn more_tabs_than_fit_at_their_narrowest_scroll() {
+        let width = 400.0;
+        let room = width - 2.0 * (BEZEL + TAB_INSET) - 2.0 * TAB_NEW;
+        let l = tab_layout(width, 20, 0, 0.0);
+        let total = TAB_SHOWN_MIN + 19.0 * TAB_MIN;
+        assert!((l.reach - (total - room)).abs() < 0.01);
+        assert_eq!(l.scroll, 0.0);
+        // No tab is ever narrower than the floor.
+        assert!(l.tabs[1..].iter().all(|&(a, b)| (b - a + TAB_GAP - TAB_MIN).abs() < 0.01));
+        // The buttons stay at the strip's end, where the tabs are cut off.
+        assert!((l.new - (BEZEL + TAB_INSET + room)).abs() < 0.01);
+        assert_eq!(l.view, (BEZEL + TAB_INSET, l.new));
+        assert!(l.tabs[19].0 > l.view.1, "the last tab is out of view");
+
+        // Scrolled, every tab is that much further left, and no further
+        // than the last tab at the strip's end.
+        let far = tab_layout(width, 20, 0, 10_000.0);
+        assert_eq!(far.scroll, far.reach);
+        assert!((far.tabs[0].0 - (l.tabs[0].0 - far.reach)).abs() < 0.01);
+        assert!((far.tabs[19].1 + TAB_GAP - far.view.1).abs() < 0.01);
+        assert_eq!(tab_layout(width, 20, 0, -50.0).scroll, 0.0);
+
+        // A tab cut off by the new tab key is not clicked through it.
+        let cut = l.tabs.iter().position(|&(a, b)| a < l.view.1 && b > l.view.1);
+        let cut = cut.expect("a tab straddles the end of the view");
+        assert_eq!(tab_hit(&l, l.view.1 + 1.0), Some(TabHit::New));
+        assert_eq!(tab_hit(&l, l.view.1 - 1.0), Some(TabHit::Tab(cut)));
+        assert_eq!(tab_hit(&far, far.view.0 - 1.0), None);
+    }
+
+    #[test]
+    fn the_shown_tab_is_scrolled_into_view_and_no_further() {
+        let width = 400.0;
+        // Already in view: the strip stays where it is.
+        assert_eq!(tab_reveal(width, 20, 0, 0.0), 0.0);
+        assert_eq!(tab_reveal(width, 20, 2, 0.0), 0.0);
+        // Past the end: its right edge comes to the end of the view.
+        let s = tab_reveal(width, 20, 15, 0.0);
+        let l = tab_layout(width, 20, 15, s);
+        assert!(s > 0.0);
+        assert!((l.tabs[15].1 + TAB_GAP - l.view.1).abs() < 0.01);
+        // Before the start: its left edge comes to the start.
+        let back = tab_reveal(width, 20, 3, l.reach);
+        let l = tab_layout(width, 20, 3, back);
+        assert!((l.tabs[3].0 - l.view.0).abs() < 0.01);
+        // The last tab shown is the furthest the strip goes.
+        let end = tab_reveal(width, 20, 19, 0.0);
+        assert!((end - tab_layout(width, 20, 19, 0.0).reach).abs() < 0.01);
+        // Nothing to scroll while they fit, whatever it was before.
+        assert_eq!(tab_reveal(1000.0, 3, 2, 80.0), 0.0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_strip_between_its_ends() {
+        let l = tab_layout(400.0, 20, 0, 0.0);
+        assert_eq!(tab_wheel(&l, 1), 0.0, "already at the start");
+        let down = tab_wheel(&l, -1);
+        assert_eq!(down, 2.0 * TAB_MIN);
+        assert_eq!(tab_wheel(&l, -100), l.reach);
+        let l = tab_layout(400.0, 20, 0, down);
+        assert_eq!(tab_wheel(&l, 1), 0.0);
+        // Tabs that fit do not scroll.
+        assert_eq!(tab_wheel(&tab_layout(1000.0, 3, 0, 0.0), -3), 0.0);
+    }
+
+    #[test]
+    fn a_wider_shown_tab_is_carried_past_the_narrow_ones() {
+        let l = tab_layout(600.0, 10, 2, 0.0);
+        let own = l.tabs[2].1 - l.tabs[2].0 + TAB_GAP;
+        let pass = l.tabs[1].0 - l.tabs[0].0;
+        assert!(own > pass);
+        // It drops a place on for each narrow tab its middle passes.
+        assert_eq!(tab_slot(&l, 2, pass * 0.4), 2);
+        assert_eq!(tab_slot(&l, 2, pass * 1.6), 4);
+        assert_eq!(tab_slot(&l, 2, -pass * 5.0), 0);
+        // The ones it passed move over by its own width, and it stops at
+        // the last place.
+        let off = tab_offsets(&l, 2, pass * 1.6);
+        assert!((off[3] + own).abs() < 0.01 && (off[4] + own).abs() < 0.01);
+        assert_eq!((off[1], off[5]), (0.0, 0.0));
+        let held = tab_offsets(&l, 2, 5000.0);
+        assert!((held[2] - 7.0 * pass).abs() < 0.01);
     }
 
     #[test]
     fn a_click_in_the_strip_finds_its_tab() {
-        let l = tab_layout(1000.0, 3);
+        let l = tab_layout(1000.0, 3, 0, 0.0);
         assert_eq!(tab_hit(&l, l.tabs[1].0 + 1.0), Some(TabHit::Tab(1)));
         let cross = l.crosses[2].unwrap();
         assert_eq!(tab_hit(&l, cross + 1.0), Some(TabHit::Close(2)));
@@ -3112,7 +3347,7 @@ mod tests {
 
     #[test]
     fn a_carried_tab_drops_where_its_middle_is() {
-        let l = tab_layout(1000.0, 4);
+        let l = tab_layout(1000.0, 4, 1, 0.0);
         let step = l.tabs[1].0 - l.tabs[0].0;
         assert_eq!(tab_slot(&l, 1, 0.0), 1);
         assert_eq!(tab_slot(&l, 1, step * 0.4), 1);
@@ -3120,13 +3355,13 @@ mod tests {
         assert_eq!(tab_slot(&l, 1, -step * 0.6), 0);
         assert_eq!(tab_slot(&l, 1, step * 10.0), 3);
         assert_eq!(tab_slot(&l, 1, -step * 10.0), 0);
-        assert_eq!(tab_slot(&tab_layout(1000.0, 1), 0, 500.0), 0);
-        assert_eq!(tab_slot(&tab_layout(1000.0, 0), 0, 500.0), 0);
+        assert_eq!(tab_slot(&tab_layout(1000.0, 1, 0, 0.0), 0, 500.0), 0);
+        assert_eq!(tab_slot(&tab_layout(1000.0, 0, 0, 0.0), 0, 500.0), 0);
     }
 
     #[test]
     fn the_tabs_between_make_way_for_the_carried_one() {
-        let l = tab_layout(1000.0, 4);
+        let l = tab_layout(1000.0, 4, 0, 0.0);
         let step = l.tabs[1].0 - l.tabs[0].0;
         // Tab 0 carried past tabs 1 and 2: they each move a step left.
         assert_eq!(

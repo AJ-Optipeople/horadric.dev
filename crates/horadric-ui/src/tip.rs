@@ -412,6 +412,22 @@ pub fn sky_place(side: Side, docked: Option<Side>) -> &'static str {
     }
 }
 
+/// What hovering a tab says: its page's name in whole, since its key cuts
+/// it short or shows none of it, and the site it is on (`address` is the
+/// page's without its scheme), then apart from them what a click does.
+pub fn tab_named(name: &str, address: &str) -> String {
+    let name = name.trim();
+    let site = address.split(['/', '?', '#']).next().unwrap_or_default();
+    // A page with no title is named by its address, which says the site.
+    let site = Some(site).filter(|s| !name.contains(s));
+    let head: Vec<&str> = [Some(name), site]
+        .into_iter()
+        .flatten()
+        .filter(|l| !l.is_empty())
+        .collect();
+    headed(Some(&head.join("\n")), tab(TabHit::Tab(0)))
+}
+
 /// What a part of the browser's tab strip does.
 pub fn tab(hit: TabHit) -> &'static str {
     match hit {
@@ -1011,6 +1027,22 @@ mod tests {
         assert_ne!(bar(BarHit::Place(Side::Left), Some(Side::Right)), back);
         assert_ne!(bar(BarHit::Place(Side::Top), None), back);
         assert_eq!(bar(BarHit::Field, None), None);
+    }
+
+    #[test]
+    fn a_tab_says_its_name_and_site_before_what_a_click_does() {
+        let does = tab(TabHit::Tab(0));
+        assert_eq!(
+            tab_named(" Pull requests ", "github.com/acme/site/pulls?q=open"),
+            format!("Pull requests\ngithub.com\n\n{does}")
+        );
+        // A page named by its address does not say its site twice.
+        assert_eq!(
+            tab_named("localhost:3000/login", "localhost:3000/login"),
+            format!("localhost:3000/login\n\n{does}")
+        );
+        // A blank tab says only what a click does.
+        assert_eq!(tab_named("", ""), does);
     }
 
     #[test]
