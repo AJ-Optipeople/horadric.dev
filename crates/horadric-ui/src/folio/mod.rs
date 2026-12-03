@@ -33,7 +33,7 @@ mod banish;
 mod cards;
 mod code;
 mod composer;
-// The review model lives outside this folder: `folio_text` reads it too.
+// The review model lives outside this folder.
 use crate::folio_review as comments;
 mod controls;
 mod diff;
