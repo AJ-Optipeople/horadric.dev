@@ -116,16 +116,17 @@ baked once per shape; the lore has how.
 
 Built in one go; nothing was looked at on screen yet. What to look at:
 a running Runetome stone (gold rim and lit runes), the quest log's
-working and awake dots, the Settings portal's specks, a toast's lamp; a
-working pane's ring (hot runes, a spark burst at each tool), typing and
-deleting in a pane, a turn ending (the sweep, now a line without its
-stepped tail), a waiting pane's rim (one line, the bloom its glow), a
-browser tab's lamp, the Matrix rain's heads, the cube; the Folio's
-margins while Claude works and its composer's shadow; the Sanctuary's
-lit nodes and a recall's sparks. Bloom near text was not masked: the
-pane's bloom is the softer `Bloom::pane()` and only what is meant to
-sit on a letter (a typed one) lights the grid. If the ring's or the
-rim's glow blurs the edge columns, mask then.
+working and awake dots, the Settings portal's specks, a toast's lamp;
+typing and deleting in a pane, a browser tab's lamp, the Matrix rain's
+heads; the Folio's margins while Claude works and its composer's
+shadow; the Sanctuary's lit nodes and a recall's sparks. Bloom near
+text was not masked: the pane's bloom is the softer `Bloom::pane()` and
+only what is meant to sit on a letter (a typed one) lights the grid.
+
+The pane's rune ring and its flares, the sweep at a turn's end, the
+waiting rim and the start cube were built with these steps and removed
+on 2026-12-03, when the CLI session became a bare backup behind the
+Folio. Nothing here promises them any more.
 
 Cost to watch: a Matrix pane blooms its rain heads on every rain frame,
 and a working Folio blooms its margins 25 times a second. Both blur
@@ -146,18 +147,14 @@ only what is lit, but the lit area is most of the window.
 inside a terminal's glass:
 
 - `tab_lamp`: the stacked dots become an emitter.
-- `orbit`: the runes cut round the rim, and the gold flare at every
-  tool: emitters, with the flare as a burst.
 - `gathering` and `ash`: a typed letter settling white hot, a deleted
   one crumbling: the hot slices are emitters with the heat ramp; ash is
   ember particles.
-- `sweep` and `rim`: a turn ending sweeps the glass and seals the ring:
-  emitters.
-- `raised_key`, `latched_key`, `sink`, `bezel`, `glass`: the shadow
-  effect, as the keys in step 3.
-- `summon` (the cube) and `rain` (the Matrix theme): their brightest
-  cells as emitters, so the cube and the rain's heads glow. Light on
-  text is the risk here; see open questions.
+- `raised_key`, `latched_key`, `bezel`, `glass`: the shadow effect, as
+  the keys in step 3.
+- `rain` (the Matrix theme): its brightest cells as emitters, so the
+  rain's heads glow. Light on text is the risk here; see open
+  questions.
 - The bloom for panes is softer than for tiles, since it sits beside
   text being read.
 

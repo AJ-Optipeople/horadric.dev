@@ -23,9 +23,7 @@ pub fn project_key(s: &Session) -> String {
 /// key is an id, which no one wants to read.
 static BROTHERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-/// Names the brother keyed `key`, as its link says. Brothers link on
-/// Windows only, so no other build calls it.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Names the brother keyed `key`, as its link says.
 pub fn name_brother(key: &str, name: &str) {
     if let Ok(mut b) = BROTHERS.lock() {
         b.insert(key.to_string(), name.to_string());
@@ -34,7 +32,6 @@ pub fn name_brother(key: &str, name: &str) {
 
 /// Forgets the name of the brother keyed `key`, one no longer shown: a
 /// node folded into its relay brother, or a brother cast out.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn unname_brother(key: &str) {
     if let Ok(mut b) = BROTHERS.lock() {
         b.remove(key);
@@ -133,7 +130,6 @@ pub fn project_name(key: &str) -> String {
 
 /// Where the project keyed `key` is, for hovering its title: `dir`, its
 /// folder here, or the brother it lives on.
-#[cfg(windows)]
 pub fn whereabouts(key: &str, dir: Option<&Path>) -> Option<String> {
     let brother = afar::split_key(key).map(|(b, project)| (brother_name(b), project));
     let dir = dir.map(|d| d.to_string_lossy());

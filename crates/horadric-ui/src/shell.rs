@@ -37,8 +37,8 @@ const LABEL: usize = 28;
 
 /// The kind of shell `program` is: its file name without `.exe`.
 fn kind(program: &Path) -> String {
-    // Split by hand: a Windows path read on a Mac or Linux has no
-    // separators `Path` knows, and a node can be told one.
+    // Split by hand on both separators: a shell can be named the POSIX
+    // way, as Git Bash names its own.
     let path = program.to_string_lossy().to_lowercase();
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
     file.strip_suffix(".exe").unwrap_or(file).to_string()
@@ -186,8 +186,6 @@ mod tests {
         assert_eq!(program(None, None, on_path(&[])), None);
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn horadric_shell_wins_by_path_or_by_name() {
         let find = on_path(&["pwsh", "nu"]);
@@ -207,8 +205,6 @@ mod tests {
         );
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn the_windows_ssh_comes_before_any_on_path() {
         let windows = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");

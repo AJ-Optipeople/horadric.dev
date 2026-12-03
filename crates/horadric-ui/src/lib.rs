@@ -1,4 +1,5 @@
-//! The desktop face of Horadric.
+//! The desktop face of Horadric. Windows only: nothing builds this crate
+//! on another system, and the Linux node does without it.
 //!
 //! One frameless window per project cluster. Tiles are drawn
 //! inside it with Direct2D and DirectWrite. There is no toolkit and no web
@@ -34,7 +35,7 @@
 //! the list logic in `recent`.
 //! `update` is the updater's crypto through CNG, tested with keys made in
 //! the tests.
-//! The rest is Windows only and verified on screen.
+//! The rest is verified on screen.
 
 pub mod anim;
 pub mod art;
@@ -241,7 +242,6 @@ mod town_settings;
 mod favicon;
 #[cfg(windows)]
 mod finder;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod store;
 #[cfg(windows)]
 mod suggest;

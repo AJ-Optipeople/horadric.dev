@@ -40,15 +40,11 @@ pub fn claude_command(args: &[&str]) -> Result<Command, String> {
     Ok(c)
 }
 
-#[cfg(windows)]
 fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     c.creation_flags(CREATE_NO_WINDOW);
 }
-
-#[cfg(not(windows))]
-fn no_window(_: &mut Command) {}
 
 /// The output of `claude auth status --json`, when it says.
 pub fn auth_status() -> Option<AuthStatus> {

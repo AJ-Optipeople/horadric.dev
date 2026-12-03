@@ -169,11 +169,8 @@ pub fn profile_for(key: &str) -> Option<String> {
     if let Some(slug) = identity_for(key) {
         // A split group with every site given back is the shared browser
         // again.
-        #[cfg(windows)]
         let emptied = crate::vault::identity::get(&slug)
             .is_some_and(|i| i.sites.as_ref().is_some_and(Vec::is_empty));
-        #[cfg(not(windows))]
-        let emptied = false;
         if !emptied {
             return Some(identity_profile(&slug));
         }
@@ -185,19 +182,11 @@ pub fn profile_for(key: &str) -> Option<String> {
 /// only by a pick made for it, never by a folder an identity claims,
 /// since a claim on the home folder would take them all.
 pub fn identity_for(key: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        match of(key) {
-            Some(_) => crate::vault::identity::pick(key).filter(|s| !s.is_empty()),
-            None => crate::vault::identity::of_project(Path::new(key))
-                .slug()
-                .map(String::from),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = key;
-        None
+    match of(key) {
+        Some(_) => crate::vault::identity::pick(key).filter(|s| !s.is_empty()),
+        None => crate::vault::identity::of_project(Path::new(key))
+            .slug()
+            .map(String::from),
     }
 }
 
@@ -205,17 +194,9 @@ pub fn identity_for(key: &str) -> Option<String> {
 /// the shared one, None when it copies nothing: no profile of its own, or
 /// one made whole by hand (an identity from Settings, a town's own).
 pub fn split_for(key: &str) -> Option<Vec<String>> {
-    #[cfg(windows)]
-    {
-        crate::vault::identity::get(&identity_for(key)?)?
-            .sites
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = key;
-        None
-    }
+    crate::vault::identity::get(&identity_for(key)?)?
+        .sites
+        .filter(|s| !s.is_empty())
 }
 
 /// The profile name of an identity's browser.

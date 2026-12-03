@@ -4,7 +4,6 @@
 //! `cargo run -p horadric-ui --example discord`, with `HORADRIC_DEBUG=1` to
 //! hear what Discord answers. Look at your profile while it runs.
 
-#[cfg(windows)]
 fn main() {
     use std::thread::sleep;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +36,3 @@ fn main() {
     discord.stop();
     println!("done");
 }
-
-#[cfg(not(windows))]
-fn main() {}

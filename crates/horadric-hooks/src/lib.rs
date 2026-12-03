@@ -82,8 +82,8 @@ pub const TASKS_PATH: &str = "/horadric/tasks";
 pub const BROWSER_PATH: &str = "/horadric/browser";
 
 /// Path Horadric's Claude mod posts to every few seconds: what Horadric
-/// knows about its session, for the band above the prompt. The reply
-/// carries it.
+/// knows about its session, for the shared file context the mod adds to
+/// each prompt. The reply carries it.
 pub const KNOW_PATH: &str = "/horadric/know";
 
 /// Path `horadric mcp` posts to after a lore tool answered: the notes and
