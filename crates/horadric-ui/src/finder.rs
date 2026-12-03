@@ -62,8 +62,9 @@ pub(crate) const CLASS: PCWSTR = w!("HoradricFinder");
 
 /// Posted to the usage window when a search's answer is in.
 pub const WM_FINDER_FOUND: u32 = WM_APP + 70;
-/// Posted to the usage window when a row of the list is clicked, its place
-/// among everything found in `wparam`.
+/// Posted to the usage window when a row of the list is clicked. The list
+/// keeps the conversation clicked rather than its row, since a new answer
+/// can replace the rows before this is read.
 pub const WM_FINDER_PICK: u32 = WM_APP + 71;
 
 /// Timers on the usage window: the caret's blink, and the pause after a
@@ -145,6 +146,10 @@ pub struct Search {
     /// The query last searched for, so moving the caret searches nothing.
     asked: RefCell<Option<String>>,
     searching: Cell<bool>,
+    /// Enter came before the answer to what the field says, so the first
+    /// row of that answer is carried on when it lands. A list still
+    /// showing the last query's answer would resume the wrong one.
+    enter: Cell<bool>,
     seeker: Seeker,
     found: RefCell<Vec<Found>>,
     list: RefCell<Option<Box<List>>>,
@@ -166,6 +171,7 @@ impl Search {
             seq: Cell::new(0),
             asked: RefCell::new(None),
             searching: Cell::new(false),
+            enter: Cell::new(false),
             seeker: Seeker::new(horadric_hooks::search::search),
             found: RefCell::new(Vec::new()),
             list: RefCell::new(None),
@@ -232,6 +238,7 @@ impl Search {
         // An answer still on its way is for a list that is gone.
         self.seq.set(self.seq.get() + 1);
         self.searching.set(false);
+        self.enter.set(false);
         unsafe {
             let _ = KillTimer(Some(hwnd), BLINK);
             let _ = KillTimer(Some(hwnd), DEBOUNCE);
@@ -305,6 +312,8 @@ impl Search {
             // The blink starts over, so the caret shows while keys go in.
             SetTimer(Some(hwnd), BLINK, GetCaretBlinkTime(), None);
             if self.field.borrow().text != before {
+                // Typing on after Enter means the query was not done.
+                self.enter.set(false);
                 SetTimer(Some(hwnd), DEBOUNCE, DEBOUNCE_MS, None);
             }
         }
@@ -345,6 +354,31 @@ impl Search {
             if let Some(l) = self.list.borrow().as_ref() {
                 l.restart();
             }
+            if self.enter.take() {
+                self.pick_chosen();
+            }
+        }
+    }
+
+    /// Enter: carries on the chosen row once the list answers what the
+    /// field says, searching for it now rather than after the pause.
+    fn enter(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.host.get()), DEBOUNCE);
+        }
+        self.run();
+        let text = self.field.borrow().text.trim().to_string();
+        if answered(self.asked.borrow().as_deref(), &text, self.searching.get()) {
+            self.pick_chosen();
+        } else {
+            self.enter.set(true);
+        }
+    }
+
+    fn pick_chosen(&self) {
+        let chosen = self.list.borrow().as_ref().and_then(|l| l.chosen_found());
+        if let Some(f) = chosen {
+            self.pick(f);
         }
     }
 
@@ -357,25 +391,18 @@ impl Search {
         };
         let held = held(&self.shared);
         let now = SystemTime::now();
-        let looks = self
-            .found
-            .borrow()
-            .iter()
-            .map(|f| look(f, now, &held))
-            .collect();
+        let found = self.found.borrow().clone();
+        let looks = found.iter().map(|f| look(f, now, &held)).collect();
         let note = if self.searching.get() {
             SEARCHING
         } else {
             NOTHING
         };
-        l.set(looks, note);
+        l.set(looks, found, note);
     }
 
-    /// Carries on the `i`th conversation found, where it ran.
-    fn pick(&self, i: usize) {
-        let Some(f) = self.found.borrow().get(i).cloned() else {
-            return;
-        };
+    /// Carries on a conversation found, where it ran.
+    fn pick(&self, f: Found) {
         // The stage comes forward with the conversation, so the focus is
         // not handed back.
         self.leave(true, false);
@@ -397,12 +424,7 @@ impl Search {
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => self.leave(true, true),
-            VK_RETURN => {
-                let chosen = self.list.borrow().as_ref().and_then(|l| l.chosen());
-                if let Some(i) = chosen {
-                    self.pick(i);
-                }
-            }
+            VK_RETURN => self.enter(),
             VK_UP => self.step(-1),
             VK_DOWN => self.step(1),
             VK_PRIOR => self.step(-self.page()),
@@ -505,7 +527,10 @@ impl Search {
                 Some(LRESULT(0))
             }
             WM_FINDER_PICK => {
-                self.pick(wparam.0);
+                let clicked = self.list.borrow().as_ref().and_then(|l| l.clicked.take());
+                if let Some(f) = clicked {
+                    self.pick(f);
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == BLINK => {
@@ -605,6 +630,12 @@ fn step(chosen: Option<usize>, by: i32, n: usize) -> Option<usize> {
         Some(i) => (i as i64 + by as i64).clamp(0, last),
     };
     Some(next as usize)
+}
+
+/// Whether the list holds the answer to `text`: it was the last asked and
+/// no search is still out for it.
+fn answered(asked: Option<&str>, text: &str, searching: bool) -> bool {
+    asked == Some(text) && !searching
 }
 
 /// The first row shown so that `chosen` is among the `shown` rows.
@@ -735,6 +766,10 @@ pub struct List {
     target: RefCell<Option<Target>>,
     layout: RefCell<FinderLayout>,
     rows: RefCell<Vec<FoundLook>>,
+    /// The conversations the rows show, row for row.
+    found: RefCell<Vec<Found>>,
+    /// The conversation last clicked, waiting for the usage window.
+    clicked: RefCell<Option<Found>>,
     note: Cell<&'static str>,
     /// Counted among every row, not only those shown.
     chosen: Cell<Option<usize>>,
@@ -805,6 +840,8 @@ impl List {
             target: RefCell::new(None),
             layout: RefCell::new(g.layout),
             rows: RefCell::new(Vec::new()),
+            found: RefCell::new(Vec::new()),
+            clicked: RefCell::new(None),
             note: Cell::new(SEARCHING),
             chosen: Cell::new(None),
             top: Cell::new(0),
@@ -872,8 +909,9 @@ impl List {
     /// Lists `rows`, or says `note` while there are none. The choice and
     /// the scroll stay where they were as far as the rows allow, since an
     /// answer can come in while the arrows are moving.
-    fn set(&self, rows: Vec<FoundLook>, note: &'static str) {
+    fn set(&self, rows: Vec<FoundLook>, found: Vec<Found>, note: &'static str) {
         let n = rows.len();
+        *self.found.borrow_mut() = found;
         let same = *self.rows.borrow() == rows && self.note.get() == note;
         if same {
             return;
@@ -906,8 +944,9 @@ impl List {
         self.shown_of(self.rows.borrow().len())
     }
 
-    fn chosen(&self) -> Option<usize> {
-        self.chosen.get()
+    fn chosen_found(&self) -> Option<Found> {
+        let i = self.chosen.get()?;
+        self.found.borrow().get(i).cloned()
     }
 
     fn step(&self, by: i32) {
@@ -1016,10 +1055,11 @@ impl List {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                if let Some(i) = self.hit(lparam) {
+                let clicked = self.hit(lparam).and_then(|i| self.found.borrow().get(i).cloned());
+                if let Some(f) = clicked {
+                    *self.clicked.borrow_mut() = Some(f);
                     unsafe {
-                        let _ =
-                            PostMessageW(Some(self.owner), WM_FINDER_PICK, WPARAM(i), LPARAM(0));
+                        let _ = PostMessageW(Some(self.owner), WM_FINDER_PICK, WPARAM(0), LPARAM(0));
                     }
                 }
                 Some(LRESULT(0))
@@ -1107,6 +1147,15 @@ mod tests {
         assert_eq!(step(Some(1), -10, 5), Some(0));
         assert_eq!(step(Some(1), 10, 5), Some(4));
         assert_eq!(step(Some(1), 1, 0), None);
+    }
+
+    #[test]
+    fn enter_waits_for_the_answer_to_what_the_field_says() {
+        // Opened, the list holds the newest conversations, not "runes".
+        assert!(!answered(Some(""), "runes", false));
+        assert!(!answered(Some("runes"), "runes", true));
+        assert!(!answered(None, "runes", false));
+        assert!(answered(Some("runes"), "runes", false));
     }
 
     #[test]
