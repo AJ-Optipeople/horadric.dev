@@ -21,6 +21,9 @@ pub struct SessionInfo {
     pub agents: Vec<String>,
     pub mcp_servers: Vec<McpServer>,
     pub plugins: Vec<String>,
+    /// Plugins that did not load, each as a line to read: the plugin and
+    /// what the CLI said of it. `init` leaves the key out when all loaded.
+    pub plugin_errors: Vec<String>,
     /// Protocol features this CLI has, such as `msg_lifecycle_v1`.
     pub capabilities: Vec<String>,
     /// From `initialize` only: each command with its description.
@@ -34,8 +37,44 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServer {
     pub name: String,
-    /// Such as `connected`, `pending`, `needs-auth`, `failed`.
+    /// Such as `connected`, `pending`, `needs-auth`, `failed`, `disabled`.
     pub status: String,
+    /// Why it failed, or why signing in or reconnecting did not work.
+    /// From `mcp_status` and our requests only; init never says.
+    pub error: String,
+    /// Such as `stdio`, `http`, `sse`, `claudeai-proxy`.
+    pub transport: String,
+    pub tools: usize,
+    /// Its sign-in is held by a cloud session's proxy, not this CLI.
+    pub proxied: bool,
+    /// A sign-in waits in the browser: its page, empty until the CLI gave
+    /// one.
+    pub sign_in: Option<String>,
+    /// The CLI could not sign in to it, so only the terminal's `/mcp` can.
+    pub sign_in_failed: bool,
+    /// Its sign-in ends on a web page the CLI never hears from (a claude.ai
+    /// connector's), so only dialling it again finds out it went through.
+    pub recheck: bool,
+    /// A reconnect or toggle of ours is on its way.
+    pub busy: bool,
+    /// Where it is configured: `plugin`, `claudeai`, or a settings scope
+    /// (`user`, `project`, `local`). Says how it can be removed.
+    pub source: String,
+    /// The human asked to remove it and is asked to be sure.
+    pub asking_remove: bool,
+    /// Removed by us: new sessions start without it.
+    pub removed: bool,
+}
+
+/// How a server can be removed for good, beyond turning it off here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpRemoval {
+    /// It comes with a plugin: turning the plugin off removes it.
+    Plugin(String),
+    /// A claude.ai connector: removed on claude.ai's settings page.
+    ClaudeAi,
+    /// In a settings file of this scope: `claude mcp remove`.
+    Scope(String),
 }
 
 /// A slash command as `initialize` lists it.
@@ -107,6 +146,7 @@ impl SessionInfo {
                 .map(|s| McpServer {
                     name: text(s, "name"),
                     status: text(s, "status"),
+                    ..McpServer::default()
                 })
                 .collect(),
             plugins: v["plugins"]
@@ -114,6 +154,19 @@ impl SessionInfo {
                 .into_iter()
                 .flatten()
                 .filter_map(|p| p["name"].as_str().map(str::to_string))
+                .collect(),
+            plugin_errors: v["plugin_errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| {
+                    let said = [text(e, "message"), text(e, "type")];
+                    let said = said.iter().find(|s| !s.is_empty());
+                    match said {
+                        Some(s) => format!("Plugin {} did not load: {s}", text(e, "plugin")),
+                        None => format!("Plugin {} did not load.", text(e, "plugin")),
+                    }
+                })
                 .collect(),
             capabilities: strings(&v["capabilities"]),
             commands: keep.0,
@@ -310,6 +363,10 @@ mod tests {
             "skills": ["commit"], "agents": ["Explore"],
             "mcp_servers": [{"name": "horadric", "status": "connected"}],
             "plugins": [{"name": "horadric", "path": "x"}],
+            "plugin_errors": [
+                {"plugin": "lint", "type": "dependency-unsatisfied", "message": "needs base 2"},
+                {"plugin": "inline[0]", "type": "path-not-found", "message": "", "path": "p"},
+            ],
             "capabilities": ["msg_lifecycle_v1"],
         }));
         i
@@ -324,10 +381,18 @@ mod tests {
             i.mcp_servers,
             [McpServer {
                 name: "horadric".into(),
-                status: "connected".into()
+                status: "connected".into(),
+                ..McpServer::default()
             }]
         );
         assert_eq!(i.plugins, ["horadric"]);
+        assert_eq!(
+            i.plugin_errors,
+            [
+                "Plugin lint did not load: needs base 2",
+                "Plugin inline[0] did not load: path-not-found",
+            ]
+        );
         assert!(i.has_capability("msg_lifecycle_v1"));
     }
 

@@ -5,7 +5,10 @@
 //! followed its project, and one with a profile per project had to be
 //! logged into again for every one. So the page lives in a pane, and every
 //! project, every session and every Horadric on the machine, dev instances
-//! included, share one profile: log in once and it stays.
+//! included, share one profile: log in once and it stays. A project that
+//! signs in differently on a site gets a profile of its own, with every
+//! other site's cookies copied in from the shared one and back (see
+//! `resplit` and the cookie copying near the end).
 //!
 //! A project has one browser pane with tabs in it, as a browser has, so a
 //! second page does not mean a second pane in the grid. Every tab is a
@@ -28,8 +31,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -42,9 +43,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Environment15, ICoreWebView2_19, ICoreWebView2_28, ICoreWebView2_3,
-    ICoreWebView2_9, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Profile8,
+    ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_28, ICoreWebView2_3, ICoreWebView2_9,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -69,30 +70,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetParent, PostMessageW, GA_ROOT,
 };
 
-/// What every Claude Code session given the browser tools is told about
-/// them. The server's own instructions were not enough: Claude Code defers
-/// MCP tools behind a search, and an agent that thinks of Playwright or
-/// Chrome first never looks for them.
-pub const AGENT_PROMPT: &str = "This session runs in Horadric, which gives it a browser pane \
-beside the user's terminals: the mcp__horadric__browser_* tools (browser_open, \
-browser_navigate, browser_snapshot, browser_click, browser_type, browser_screenshot and more). \
-Use them whenever a task needs a web page, testing a site you built included, in place of \
-Playwright, Puppeteer, the Chrome DevTools MCP, Claude in Chrome, or starting Chrome, Edge or a \
-headless browser yourself. The user sees that pane, and not a browser you start. Use another \
-browser only when the user asks for one. The pane is also your hands in web dashboards: when a \
-task means changing a setting in a service's console (turning on sign-in methods in Clerk, an \
-environment variable in Vercel, a DNS record, an OAuth app), go and do it there yourself instead \
-of writing the user a list of steps. The user is usually logged in already. Stop and ask only \
-when a login needs their password or a code, or before a step that costs money, deletes \
-something or cannot be undone.";
-
+// Kept reachable here for the callers from before it moved.
 use crate::app::{self, Input, WebAsk};
+#[allow(unused_imports)]
+pub use crate::browse::{
+    address, after_close, after_move, cycled, pick_tab, tab_name, Pick, Step, AGENT_PROMPT,
+};
+use crate::browse::{is_blank, KEEP_CONSOLE};
 use crate::favicon::{self, Favicon};
 use crate::store;
 use crate::terminal::WM_STAGE_LAYOUT;
 use crate::viewport;
 use horadric_core::history::{self, History};
 use horadric_core::saved::{Dock, SavedPages, SavedTab, Side};
+use horadric_core::vault::split;
 use windows::core::Interface;
 
 /// Posted to the pane showing a project's page when its title or address
@@ -203,6 +194,52 @@ struct Web {
     zoom: f64,
     /// The largest size its pane shows unscaled, in CSS pixels.
     room: Option<(u32, u32)>,
+    /// The WebView2 profile its tabs open in, None for the shared one.
+    /// Asked for once: a popup must open in its opener's profile, so an
+    /// identity changed while it is open applies when it is next opened.
+    profile: Option<String>,
+    /// For a profile split off per site: the sites kept out of what is
+    /// copied in from the shared profile. None copies nothing.
+    split: Option<Vec<String>>,
+    sync: Sync,
+    /// A copy asked for while another ran: the sites to clear and to split
+    /// off when it runs, and who waits on it.
+    queued: Option<Queued>,
+}
+
+/// A copy in waiting: sites given back (all their cookies go), sites just
+/// split off (the shared copies of theirs go), and what runs after.
+#[derive(Default)]
+struct Queued {
+    clear: Vec<String>,
+    split_now: Vec<String>,
+    after: Vec<Box<dyn FnOnce()>>,
+}
+
+/// Where a split browser stands in copying cookies with the shared one.
+enum Sync {
+    /// Nothing copied yet: its first tab waits for it.
+    Before,
+    /// Copying; these tabs are made once it is done, so their first page
+    /// already has the inherited logins.
+    Copying(Vec<u64>),
+    Done,
+}
+
+fn new_web(key: &str) -> Web {
+    let profile = crate::town::profile_for(key);
+    Web {
+        tabs: Vec::new(),
+        active: 0,
+        pane: None,
+        bounds: RECT::default(),
+        zoom: 1.0,
+        room: None,
+        split: profile.as_ref().and_then(|_| crate::town::split_for(key)),
+        profile,
+        sync: Sync::Before,
+        queued: None,
+    }
 }
 
 impl Web {
@@ -355,23 +392,68 @@ fn profile() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(r"Horadric\web"))
 }
 
-/// The DevTools port, chosen the first time and kept beside the profile.
-pub fn devtools_port() -> Option<u16> {
-    let path = profile()?.join("devtools-port");
-    if let Some(port) = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-    {
-        return Some(port);
+/// What WebView2 answers when the shared browser already runs with other
+/// arguments: HRESULT_FROM_WIN32(ERROR_INVALID_STATE). Horadric starts it
+/// with none, so another program holds the profile with its own, perhaps
+/// a DevTools port that would let it drive every tab. The pane does not
+/// start on it; an older Horadric's port is never joined either.
+fn other_arguments(e: &windows::core::Error) -> bool {
+    e.code().0 as u32 == 0x8007_139F
+}
+
+const HELD: &str = "another program runs the browser profile with arguments of its own, \
+                    which may open it to remote control; close it and open the browser again";
+
+/// Whether WebView2 is told, outside the app, to start its browser with
+/// more arguments: the variables it reads from the environment (which a
+/// Horadric started from an agent's terminal would inherit), and the
+/// policy for this program in the registry. Either could open a DevTools
+/// port on the profile, so the variables are dropped and a policy stops
+/// the browser from starting.
+fn outside_arguments() -> Option<String> {
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("WEBVIEW2_")
+        {
+            std::env::remove_var(&name);
+        }
     }
-    let port = TcpListener::bind("127.0.0.1:0")
-        .ok()?
-        .local_addr()
-        .ok()?
-        .port();
-    let _ = fs::create_dir_all(path.parent()?);
-    fs::write(&path, port.to_string()).ok()?;
-    Some(port)
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY,
+    };
+    let key =
+        HSTRING::from(r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments");
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for value in ["*", exe.as_str()] {
+            let mut size = 0u32;
+            let found = unsafe {
+                RegGetValueW(
+                    hive,
+                    &key,
+                    &HSTRING::from(value),
+                    RRF_RT_ANY,
+                    None,
+                    None,
+                    Some(&mut size),
+                )
+            } == ERROR_SUCCESS;
+            if found && !value.is_empty() {
+                return Some(format!(
+                    "a WebView2 policy in the registry adds browser arguments for {value} \
+                     (Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments); \
+                     remove it and open the browser again"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Opens the project's browser, at `url` when given. A browser it has
@@ -409,6 +491,46 @@ pub fn open_tab(key: &str, url: Option<&str>) {
     add_tab(key, Tab::new(url.map(str::to_string)), true);
 }
 
+/// Opens `url` in a new tab for the Forge, shown when `front`, without the
+/// keyboard: a file opened as a session writes it must not take the keys
+/// from the session. Its id, for the Forge to know the tab by.
+pub fn open_file_tab(key: &str, url: &str, front: bool) -> u64 {
+    let tab = Tab::new(Some(url.to_string()));
+    let id = tab.id;
+    add_tab(key, tab, front);
+    id
+}
+
+/// Shows the tab `id` without giving it the keyboard.
+pub fn select_quiet(key: &str, id: u64) {
+    let found = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
+        web.active = web.tabs.iter().position(|t| t.id == id)?;
+        Some(())
+    });
+    if found.is_some() {
+        show(key);
+    }
+}
+
+/// Loads the tab `id`'s page again from disk, past the cache, since a file
+/// the Forge shows changed under it and so may its stylesheet or images.
+pub fn reload_fresh(key: &str, id: u64) {
+    with_view(key, id, |view| {
+        let Some(view) = view else { return };
+        rouse(&view);
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            let _ = view.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.reload"),
+                &HSTRING::from(r#"{"ignoreCache":true}"#),
+                &done,
+            );
+        }
+    });
+}
+
 /// Puts `tab` after the browser's others, shown when `front` or when it is
 /// the only one, making the browser when the project has none, then asks
 /// WebView2 for its page.
@@ -416,14 +538,7 @@ fn add_tab(key: &str, tab: Tab, front: bool) {
     let id = tab.id;
     WEBS.with(|w| {
         let mut w = w.borrow_mut();
-        let web = w.entry(key.to_string()).or_insert_with(|| Web {
-            tabs: Vec::new(),
-            active: 0,
-            pane: None,
-            bounds: RECT::default(),
-            zoom: 1.0,
-            room: None,
-        });
+        let web = w.entry(key.to_string()).or_insert_with(|| new_web(key));
         web.tabs.push(tab);
         if front || web.tabs.len() == 1 {
             web.active = web.tabs.len() - 1;
@@ -431,50 +546,6 @@ fn add_tab(key: &str, tab: Tab, front: bool) {
     });
     show(key);
     make(key, id);
-}
-
-/// Which tab a session's agent works in, from the session driving each tab
-/// (None where no live one does) and the one shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pick {
-    /// The tab at this place: its own, or the shown one lent for a look.
-    At(usize),
-    /// The shown tab, which no agent has, becomes this session's.
-    Claim(usize),
-    /// A tab of its own, opened beside the others.
-    New,
-    /// The project has no page.
-    Nothing,
-}
-
-/// A session keeps to the tab it works in, whichever one the user shows.
-/// Without one it takes the shown tab when it is blank and no other agent
-/// has it. A shown page no agent has is the user's: taking it would lose
-/// their work the moment the agent opens a page of its own. So, as with
-/// another agent's tab, to open a page it gets a tab of its own, and to
-/// read or act on one it looks at the shown tab without taking it, which
-/// is what "look at this page" means.
-pub fn pick_tab(
-    drivers: &[Option<&str>],
-    active: usize,
-    shown_blank: bool,
-    session: &str,
-    make: bool,
-) -> Pick {
-    if let Some(i) = drivers.iter().position(|d| *d == Some(session)) {
-        return Pick::At(i);
-    }
-    match drivers.get(active) {
-        Some(None) if shown_blank => Pick::Claim(active),
-        _ if make => Pick::New,
-        Some(_) => Pick::At(active),
-        None => Pick::Nothing,
-    }
-}
-
-/// Whether a tab shows no page and is not on its way to one.
-fn is_blank(url: &str, pending: Option<&str>) -> bool {
-    pending.is_none_or(|p| p == "about:blank") && (url.is_empty() || url == "about:blank")
 }
 
 /// The tab `session`'s agent works in, opening one for it when `make` and
@@ -571,8 +642,12 @@ fn navigate_view(view: &ICoreWebView2, url: &str) {
 /// Closes the project's browser for good, every tab of it.
 pub fn close(key: &str) {
     let gone = WEBS.with(|w| w.borrow_mut().remove(key));
+    let profile = gone.as_ref().and_then(|w| w.profile.clone());
     for tab in gone.map(|w| w.tabs).unwrap_or_default() {
         end(tab);
+    }
+    if let Some(profile) = profile {
+        drop_helper(&profile);
     }
     retiled(key);
 }
@@ -606,7 +681,55 @@ fn end(tab: Tab) {
     if let Some(c) = tab.controller {
         let _ = unsafe { c.Close() };
     }
+    CONTEXTS.with(|c| c.borrow_mut().remove(&tab.id));
     settle(tab.waiting, tab.loading);
+}
+
+thread_local! {
+    /// Each tab's main worlds, frame id to the unique id of the context its
+    /// document's own scripts run in, while Runtime reports to the app: a
+    /// script pinned to one runs in that document or not at all, never in
+    /// a page that came back from the back and forward cache meanwhile.
+    static CONTEXTS: RefCell<HashMap<u64, HashMap<String, String>>> = RefCell::new(HashMap::new());
+}
+
+/// Has Runtime tell the app of the tab's contexts from now on, for
+/// `context_of`. Only a tab a login was filled in asks: bot checks look
+/// for Runtime being on, and only such a tab needs scripts pinned.
+pub fn track_contexts(key: &str, id: u64, done: impl FnOnce() + 'static) {
+    devtools(key, id, "Runtime.enable", "{}", move |_| done());
+}
+
+/// The main world of frame `frame` of tab `id`, as last reported.
+pub fn context_of(id: u64, frame: &str) -> Option<String> {
+    CONTEXTS.with(|c| c.borrow().get(&id)?.get(frame).cloned())
+}
+
+/// Keeps `CONTEXTS` up to date from one Runtime event: a context made, one
+/// destroyed, or all cleared. An event it does not know clears the tab's,
+/// so a script finds no context rather than a stale one.
+fn context_event(id: u64, json: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    CONTEXTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let frames = c.entry(id).or_default();
+        if let Some(ctx) = v.get("context") {
+            let aux = &ctx["auxData"];
+            if let (true, Some(f), Some(u)) = (
+                aux["isDefault"] == true,
+                aux["frameId"].as_str(),
+                ctx["uniqueId"].as_str(),
+            ) {
+                frames.insert(f.to_string(), u.to_string());
+            }
+        } else if let Some(u) = v["executionContextUniqueId"].as_str() {
+            frames.retain(|_, x| x != u);
+        } else {
+            frames.clear();
+        }
+    });
 }
 
 /// Tells the agents still waiting on a page that went that it is gone.
@@ -940,44 +1063,6 @@ pub fn tab(key: &str, step: TabStep) {
     }
 }
 
-/// Which tab is shown after `closed` of `len` is closed while `active` was:
-/// the same one where it is still there, the one after a closed shown tab,
-/// or the one before when it was the last.
-pub fn after_close(active: usize, closed: usize, len: usize) -> usize {
-    if closed < active {
-        active - 1
-    } else if closed == active {
-        active.min(len.saturating_sub(2))
-    } else {
-        active
-    }
-}
-
-/// Which place the shown tab, at `active`, has after the tab at `from`
-/// moves to `to`: the moved one's new place when it is that one, else a
-/// step over when the move crossed it.
-pub fn after_move(active: usize, from: usize, to: usize) -> usize {
-    if active == from {
-        to
-    } else if from < active && active <= to {
-        active - 1
-    } else if to <= active && active < from {
-        active + 1
-    } else {
-        active
-    }
-}
-
-/// The tab after `active` of `len`, or before it, round from the end to
-/// the start as in a browser.
-pub fn cycled(active: usize, len: usize, forward: bool) -> usize {
-    match (len, forward) {
-        (0, _) => 0,
-        (_, true) => (active + 1) % len,
-        (_, false) => (active + len - 1) % len,
-    }
-}
-
 /// The titles of the project's tabs, or their addresses where a page has
 /// none yet, and which one is shown.
 pub fn tabs(key: &str) -> Option<(Vec<String>, usize)> {
@@ -1063,20 +1148,6 @@ pub fn drivers(key: &str) -> Vec<Option<String>> {
             .map(|web| web.tabs.iter().map(|t| t.driver.clone()).collect())
             .unwrap_or_default()
     })
-}
-
-/// What a tab is called: its page's title, else its address without the
-/// scheme, else New tab.
-pub fn tab_name(title: &str, url: &str) -> String {
-    if !title.trim().is_empty() && title != url {
-        return title.trim().to_string();
-    }
-    let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
-    if bare.is_empty() || url == "about:blank" {
-        "New tab".to_string()
-    } else {
-        bare.trim_end_matches('/').to_string()
-    }
 }
 
 /// The size the project's page lays out at, in CSS pixels, or None when
@@ -1173,24 +1244,56 @@ pub fn pages() -> std::collections::BTreeMap<String, SavedPages> {
     WEBS.with(|w| {
         w.borrow()
             .iter()
-            .filter_map(|(k, web)| {
-                let tabs = web
-                    .tabs
-                    .iter()
-                    .map(|t| SavedTab {
-                        url: if t.url.is_empty() {
-                            t.pending.clone().unwrap_or_default()
-                        } else {
-                            t.url.clone()
-                        },
-                        title: t.title.clone(),
-                        driver: t.driver.clone(),
-                    })
-                    .collect();
-                Some((k.clone(), SavedPages::of(tabs, web.active)?))
-            })
+            .filter_map(|(k, web)| Some((k.clone(), saved_of(web)?)))
             .collect()
     })
+}
+
+/// Moves the project's open browser to the profile its identity now
+/// says, when that is another: its tabs close and open again at their
+/// addresses, in the pane they were in. A page's own state (a form half
+/// filled) is lost, which is the price of not being on the wrong account.
+pub fn reprofile(key: &str) {
+    let now = crate::town::profile_for(key);
+    let mut left = None;
+    let moved = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key).filter(|web| web.profile != now)?;
+        web.split = now.as_ref().and_then(|_| crate::town::split_for(key));
+        left = std::mem::replace(&mut web.profile, now);
+        web.sync = Sync::Before;
+        web.queued = None;
+        let saved = saved_of(web);
+        web.active = 0;
+        Some((std::mem::take(&mut web.tabs), saved))
+    });
+    let Some((tabs, saved)) = moved else { return };
+    for tab in tabs {
+        end(tab);
+    }
+    if let Some(left) = left {
+        drop_helper(&left);
+    }
+    if let Some(saved) = saved {
+        restore(key, &saved);
+    }
+}
+
+fn saved_of(web: &Web) -> Option<SavedPages> {
+    let tabs = web
+        .tabs
+        .iter()
+        .map(|t| SavedTab {
+            url: if t.url.is_empty() {
+                t.pending.clone().unwrap_or_default()
+            } else {
+                t.url.clone()
+            },
+            title: t.title.clone(),
+            driver: t.driver.clone(),
+        })
+        .collect();
+    SavedPages::of(tabs, web.active)
 }
 
 /// Opens the project's tabs as they were saved, the shown one shown, each
@@ -1198,14 +1301,7 @@ pub fn pages() -> std::collections::BTreeMap<String, SavedPages> {
 pub fn restore(key: &str, saved: &SavedPages) {
     let ids: Vec<u64> = WEBS.with(|w| {
         let mut w = w.borrow_mut();
-        let web = w.entry(key.to_string()).or_insert_with(|| Web {
-            tabs: Vec::new(),
-            active: 0,
-            pane: None,
-            bounds: RECT::default(),
-            zoom: 1.0,
-            room: None,
-        });
+        let web = w.entry(key.to_string()).or_insert_with(|| new_web(key));
         let start = web.tabs.len();
         for t in &saved.tabs {
             let mut tab = Tab::new(Some(t.url.clone()));
@@ -1218,6 +1314,10 @@ pub fn restore(key: &str, saved: &SavedPages) {
         web.active = start + saved.active.min(saved.tabs.len().saturating_sub(1));
         web.tabs[start..].iter().map(|t| t.id).collect()
     });
+    // Before they are made, so a file's tab is served its folder again.
+    for (id, t) in ids.iter().zip(&saved.tabs) {
+        crate::forge::restored(key, *id, &t.url);
+    }
     show(key);
     for id in ids {
         make(key, id);
@@ -1241,6 +1341,14 @@ pub fn room(key: &str) -> Option<(u32, u32)> {
 /// The pane `hwnd` shows the project's browser now, its page at `bounds`
 /// and `zoom`.
 pub fn attach(key: &str, hwnd: HWND, bounds: RECT, zoom: f64) {
+    if LENT.with(|l| {
+        l.borrow_mut()
+            .get_mut(key)
+            .map(|lent| *lent = (Some(hwnd), bounds, zoom))
+            .is_some()
+    }) {
+        return;
+    }
     let known = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
@@ -1252,11 +1360,21 @@ pub fn attach(key: &str, hwnd: HWND, bounds: RECT, zoom: f64) {
     });
     if known.is_some() {
         show(key);
+        // Logins made elsewhere while it was off the stage.
+        refresh(key);
     }
 }
 
 /// The pane changed size, or the page did.
 pub fn set_bounds(key: &str, bounds: RECT, zoom: f64) {
+    if LENT.with(|l| {
+        l.borrow_mut()
+            .get_mut(key)
+            .map(|lent| (lent.1, lent.2) = (bounds, zoom))
+            .is_some()
+    }) {
+        return;
+    }
     let placed = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
@@ -1399,6 +1517,20 @@ fn apply(c: &ICoreWebView2Controller, bounds: RECT, zoom: Option<f64>, fitted: b
 /// until a pane shows them again. Only when they are still that pane's,
 /// since a new pane may have taken them first.
 pub fn detach(key: &str, hwnd: HWND) {
+    // A lent page stays where it was lent; only the pane to give it back
+    // to is gone.
+    if LENT.with(|l| {
+        l.borrow_mut()
+            .get_mut(key)
+            .map(|lent| {
+                if lent.0 == Some(hwnd) {
+                    lent.0 = None;
+                }
+            })
+            .is_some()
+    }) {
+        return;
+    }
     let controllers = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
@@ -1425,6 +1557,54 @@ pub fn detach(key: &str, hwnd: HWND) {
             sleep(&c);
         }
     }
+}
+
+/// The pane, bounds and zoom a lent page goes back to, by project.
+type Lent = (Option<HWND>, RECT, f64);
+
+thread_local! {
+    static LENT: RefCell<HashMap<String, Lent>> = RefCell::new(HashMap::new());
+}
+
+/// Lends the project's pages to a window that is not a pane, the Forge's
+/// present window, at `bounds` in it. Until [`give_back`], the pane they
+/// were in (or one made meanwhile) only keeps where it wants them, so a
+/// stage layout cannot pull the page out of the window it was lent to.
+pub fn lend(key: &str, hwnd: HWND, bounds: RECT) -> bool {
+    if LENT.with(|l| l.borrow().contains_key(key)) {
+        return false;
+    }
+    let had = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
+        let had = (web.pane, web.bounds, web.zoom);
+        web.pane = Some(hwnd);
+        web.bounds = bounds;
+        Some(had)
+    });
+    let Some(had) = had else { return false };
+    LENT.with(|l| l.borrow_mut().insert(key.to_string(), had));
+    show(key);
+    true
+}
+
+/// Ends a [`lend`]: the pages go back to the pane that wants them, or wait
+/// hidden when it went meanwhile.
+pub fn give_back(key: &str) {
+    let Some((pane, bounds, zoom)) = LENT.with(|l| l.borrow_mut().remove(key)) else {
+        return;
+    };
+    let pane = pane.filter(|p| {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(*p)) }.as_bool()
+    });
+    WEBS.with(|w| {
+        if let Some(web) = w.borrow_mut().get_mut(key) {
+            web.pane = pane;
+            web.bounds = bounds;
+            web.zoom = zoom;
+        }
+    });
+    show(key);
 }
 
 /// Gives the shown page the keyboard, now or once it is made.
@@ -1462,6 +1642,34 @@ pub fn forget_call(key: &str, id: u64) {
             tab.called = None;
         }
     });
+}
+
+/// Whether the tab `id` was opened by a page, or opened one still open:
+/// either page may reach into the other's document, so a login is not
+/// filled there.
+pub fn tied_to_popup(key: &str, id: u64) -> bool {
+    WEBS.with(|w| {
+        w.borrow().get(key).is_some_and(|web| {
+            web.tabs
+                .iter()
+                .any(|t| (t.id == id && t.from.is_some()) || t.from == Some(id))
+        })
+    })
+}
+
+/// Every made tab of every project, by project key and id.
+pub fn all_tabs() -> Vec<(String, u64)> {
+    WEBS.with(|w| {
+        w.borrow()
+            .iter()
+            .flat_map(|(k, web)| {
+                web.tabs
+                    .iter()
+                    .filter(|t| t.webview.is_some())
+                    .map(move |t| (k.clone(), t.id))
+            })
+            .collect()
+    })
 }
 
 /// The id of the tab the pane shows.
@@ -1584,13 +1792,6 @@ pub fn find(key: &str, term: &str) {
     focus(key);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    Back,
-    Forward,
-    Reload,
-}
-
 /// Makes the tab's WebView, making the shared environment first when it
 /// is not there yet.
 fn make(key: &str, id: u64) {
@@ -1624,12 +1825,19 @@ fn start_env() {
     let Some(folder) = profile() else {
         return fail("no LOCALAPPDATA".into());
     };
-    let options = CoreWebView2EnvironmentOptions::default();
-    if let Some(port) = devtools_port() {
-        unsafe { options.set_additional_browser_arguments(args(port)) };
+    if let Some(why) = outside_arguments() {
+        return fail(why);
     }
+    // No additional arguments, ever: a DevTools port would let any local
+    // program drive the tabs, a filled login's among them.
+    let options = CoreWebView2EnvironmentOptions::default();
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, env| {
+        if let Err(e) = &result {
+            if other_arguments(e) {
+                eprintln!("horadric: cannot start the browser: {HELD}");
+            }
+        }
         let waiting = ENV.with(|e| {
             let mut e = e.borrow_mut();
             let waiting = match &mut *e {
@@ -1660,18 +1868,17 @@ fn start_env() {
             &handler,
         )
     };
-    if let Err(e) = started {
-        fail(e.to_string());
+    match started {
+        Err(e) if other_arguments(&e) => fail(HELD.into()),
+        Err(e) => fail(e.to_string()),
+        Ok(()) => {}
     }
 }
 
-/// What the browser starts with. The same for every Horadric, or they
-/// could not share it.
-fn args(port: u16) -> String {
-    format!("--remote-debugging-port={port} --remote-debugging-address=127.0.0.1")
-}
-
 fn make_controller(env: &ICoreWebView2Environment, key: &str, id: u64) {
+    if !synced(env, key, id) {
+        return;
+    }
     // Made in the pane when one is waiting for it, so it shows at once.
     let parent = WEBS
         .with(|w| w.borrow().get(key).and_then(|w| w.pane))
@@ -1681,6 +1888,10 @@ fn make_controller(env: &ICoreWebView2Environment, key: &str, id: u64) {
         move |result, controller| {
             match (result, controller) {
                 (Ok(()), Some(c)) => ready(&owned, id, c),
+                (Err(e), _) if other_arguments(&e) => {
+                    eprintln!("horadric: cannot open the browser pane: {HELD}");
+                    lost(&owned, id);
+                }
                 (r, _) => {
                     eprintln!("horadric: cannot open the browser pane: {r:?}");
                     lost(&owned, id);
@@ -1689,9 +1900,38 @@ fn make_controller(env: &ICoreWebView2Environment, key: &str, id: u64) {
             Ok(())
         },
     ));
-    if let Err(e) = unsafe { env.CreateCoreWebView2Controller(parent, &handler) } {
+    // A town or identity with a browser of its own gets a profile in the
+    // one user data folder, so one environment serves them all and no
+    // login of one is seen by another. Named profiles need a newer
+    // runtime; without one it opens in the shared profile rather than not
+    // at all, and says so.
+    let profile = WEBS.with(|w| w.borrow().get(key).and_then(|w| w.profile.clone()));
+    let made = match profile {
+        Some(name) => unsafe { with_profile(env, &name, parent, &handler) }.or_else(|e| {
+            eprintln!("horadric: no browser profile {name}, the shared one is used: {e}");
+            unsafe { env.CreateCoreWebView2Controller(parent, &handler) }
+        }),
+        None => unsafe { env.CreateCoreWebView2Controller(parent, &handler) },
+    };
+    if let Err(e) = made {
         eprintln!("horadric: cannot open the browser pane: {e}");
         lost(key, id);
+    }
+}
+
+/// Makes a controller in the WebView2 profile called `name`, which
+/// WebView2 makes inside the user data folder the first time.
+unsafe fn with_profile(
+    env: &ICoreWebView2Environment,
+    name: &str,
+    parent: HWND,
+    handler: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+) -> windows::core::Result<()> {
+    let env10: ICoreWebView2Environment10 = env.cast()?;
+    let options = unsafe { env10.CreateCoreWebView2ControllerOptions() }?;
+    unsafe {
+        options.SetProfileName(&HSTRING::from(name))?;
+        env10.CreateCoreWebView2ControllerWithOptions(parent, &options, handler)
     }
 }
 
@@ -1740,6 +1980,8 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
     listen(key, id, &view);
     keys(key, &controller);
     zooms(key, id, &controller);
+    // Its folder, its scripts and its messages, before the first page.
+    crate::forge::ready(key, id, &view);
     // The console is kept from the first page on, so it goes in before it.
     let first = Rc::new(Cell::new(Some((view.clone(), opener, pending))));
     let start = Rc::clone(&first);
@@ -1792,35 +2034,6 @@ fn begin(view: &ICoreWebView2, opener: Option<Opener>, pending: Option<String>) 
         None => navigate_view(view, pending.as_deref().unwrap_or("about:blank")),
     }
 }
-
-/// Keeps what every page writes to its console, and its errors, the last
-/// 500, for an agent to read by dispatching a `horadric-console` event.
-/// Bot checks like GoDaddy's look for traces of automation, so nothing is
-/// left on `window` and the console's functions are proxies: they keep
-/// their names and read as native code.
-const KEEP_CONSOLE: &str = r#"(() => {
-  const kept = [];
-  addEventListener("horadric-console", (e) => {
-    e.detail.out = kept.slice();
-    if (e.detail.clear) kept.length = 0;
-  });
-  const say = (a) => {
-    if (typeof a === "string") return a;
-    if (a instanceof Error) return a.stack || String(a);
-    try { return JSON.stringify(a); } catch { return String(a); }
-  };
-  const keep = (level, args) => {
-    kept.push({ level, text: Array.from(args, say).join(" ").slice(0, 2000), at: Date.now() });
-    if (kept.length > 500) kept.shift();
-  };
-  for (const level of ["log", "info", "warn", "error", "debug"]) {
-    console[level] = new Proxy(console[level], {
-      apply(was, self, args) { keep(level, args); return Reflect.apply(was, self, args); },
-    });
-  }
-  addEventListener("error", (e) => keep("error", [e.error || e.message]));
-  addEventListener("unhandledrejection", (e) => keep("error", ["Unhandled rejection:", e.reason]));
-})();"#;
 
 fn listen(key: &str, id: u64, view: &ICoreWebView2) {
     let owned = key.to_string();
@@ -1979,6 +2192,22 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         if let Ok(r) = view.GetDevToolsProtocolEventReceiver(&opening) {
             let _ = r.add_DevToolsProtocolEventReceived(&dialog, &mut token);
         }
+        for event in [
+            "Runtime.executionContextCreated",
+            "Runtime.executionContextDestroyed",
+            "Runtime.executionContextsCleared",
+        ] {
+            let context =
+                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        context_event(id, &read(|p| args.ParameterObjectAsJson(p)));
+                    }
+                    Ok(())
+                }));
+            if let Ok(r) = view.GetDevToolsProtocolEventReceiver(&HSTRING::from(event)) {
+                let _ = r.add_DevToolsProtocolEventReceived(&context, &mut token);
+            }
+        }
         let enabled = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = view.CallDevToolsProtocolMethod(
             &HSTRING::from("Page.enable"),
@@ -2109,7 +2338,8 @@ fn loaded(key: &str, id: u64, ok: bool) {
 
 /// The page has the keyboard, so the stage's own keys are caught before
 /// it sees them: Ctrl+L for the address and the tab keys, as in a browser,
-/// and Ctrl+Shift+T for a terminal, as in any pane.
+/// Ctrl+Shift+T for a terminal, as in any pane, and Ctrl+Shift+O for the
+/// Forge.
 fn keys(key: &str, controller: &ICoreWebView2Controller) {
     let owned = key.to_string();
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -2129,6 +2359,12 @@ fn keys(key: &str, controller: &ICoreWebView2Controller) {
             (b'L', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Address),
             (b'T', true, true, false) => Input::Shell(None),
             (b'J', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Downloads),
+            (b'P', true, true, false) => Input::WebAsk(owned.clone(), WebAsk::Pin),
+            (b'O', true, true, false) => Input::Forge {
+                key: Some(owned.clone()),
+                file: None,
+                replace: None,
+            },
             _ => match tab_key(VIRTUAL_KEY(vk as u16), ctrl, shift, alt) {
                 Some(step) => Input::WebTab(owned.clone(), step),
                 None => return Ok(()),
@@ -2174,6 +2410,12 @@ fn read(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
     s
 }
 
+/// Has the pane showing the project's browser draw its bar again, for
+/// state kept outside the browser (the Forge's pin mode).
+pub fn redraw(key: &str) {
+    changed(key, None, |_| {});
+}
+
 /// Changes the tab `id`, or nothing but the browser with None, and has
 /// the pane showing it draw it again.
 fn changed(key: &str, id: Option<u64>, set: impl FnOnce(&mut Tab)) {
@@ -2191,41 +2433,560 @@ fn changed(key: &str, id: Option<u64>, set: impl FnOnce(&mut Tab)) {
     retiled(key);
 }
 
-/// What was typed into the address prompt, as an address: as it is with a
-/// scheme, a local server over http, a host over https, anything else a
-/// search.
-pub fn address(typed: &str) -> Option<String> {
-    let t = typed.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.contains("://") || t.starts_with("about:") || t.starts_with("file:") {
-        return Some(t.to_string());
-    }
-    let host = t.split(['/', '?', '#']).next().unwrap_or(t);
-    let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    let local = name == "localhost" || name == "127.0.0.1" || name == "[::1]" || name == "0.0.0.0";
-    if local {
-        return Some(format!("http://{t}"));
-    }
-    let hostlike = !t.contains(char::is_whitespace)
-        && (name.contains('.') || host.contains(':'))
-        && !name.starts_with('.')
-        && !name.ends_with('.');
-    if hostlike {
-        return Some(format!("https://{t}"));
-    }
-    let q: String = t
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
+// A browser split off per site copies the shared profile's cookies for
+// every site it has not split in, when it opens and whenever it comes on
+// the stage, so a login made in the shared browser is seen everywhere that
+// did not split that site. One way only: Horadric never writes the shared
+// profile (see horadric_core::vault::split).
+
+/// A hidden WebView in one profile, to read and write its cookies
+/// through: a split browser's own tabs may not be made yet, and the
+/// shared profile may have no tab open at all.
+enum Helper {
+    Making(Vec<Box<dyn FnOnce(Option<ICoreWebView2>)>>),
+    Ready(ICoreWebView2Controller),
+}
+
+thread_local! {
+    /// By profile name, "" for the shared one.
+    static HELPERS: RefCell<HashMap<String, Helper>> = RefCell::new(HashMap::new());
+    /// Which cookies were last copied into each split profile, by profile:
+    /// those the shared one has since dropped are dropped there too, and
+    /// none the group set itself. Per profile, since a group's projects
+    /// share one. Lost with the app, so the first copy after a start
+    /// follows no logout.
+    static COPIED: RefCell<HashMap<String, std::collections::HashSet<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn ready_env() -> Option<ICoreWebView2Environment> {
+    ENV.with(|e| match &*e.borrow() {
+        Env::Ready(env) => Some(env.clone()),
+        _ => None,
+    })
+}
+
+/// Whether this WebView2 runtime can make a browser profile of its own,
+/// None while the browser has not started. Without it a split browser
+/// would open in the shared profile and sign it out of the split site.
+pub fn named_profiles() -> Option<bool> {
+    ready_env().map(|env| env.cast::<ICoreWebView2Environment10>().is_ok())
+}
+
+/// Gives `f` the helper WebView of `profile`, making it the first time.
+fn helper(
+    env: &ICoreWebView2Environment,
+    profile: &str,
+    f: impl FnOnce(Option<ICoreWebView2>) + 'static,
+) {
+    let mut f: Option<Box<dyn FnOnce(Option<ICoreWebView2>)>> = Some(Box::new(f));
+    let (ready, start) = HELPERS.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.get_mut(profile) {
+            Some(Helper::Ready(c)) => (Some(c.clone()), false),
+            Some(Helper::Making(waiting)) => {
+                waiting.extend(f.take());
+                (None, false)
             }
-            b' ' => "+".to_string(),
-            _ => format!("%{b:02X}"),
+            None => {
+                let waiting = f.take().into_iter().collect();
+                h.insert(profile.to_string(), Helper::Making(waiting));
+                (None, true)
+            }
+        }
+    });
+    if let Some(c) = ready {
+        if let Some(f) = f {
+            f(unsafe { c.CoreWebView2() }.ok());
+        }
+        return;
+    }
+    if !start {
+        return;
+    }
+    let name = profile.to_string();
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+            let made = result.ok().and(controller);
+            if let Some(c) = &made {
+                let _ = unsafe { c.SetIsVisible(false) };
+            }
+            let waiting = HELPERS.with(|h| {
+                let mut h = h.borrow_mut();
+                let waiting = match h.remove(&name) {
+                    Some(Helper::Making(w)) => w,
+                    _ => Vec::new(),
+                };
+                if let Some(c) = &made {
+                    h.insert(name.clone(), Helper::Ready(c.clone()));
+                }
+                waiting
+            });
+            let view = made.and_then(|c| unsafe { c.CoreWebView2() }.ok());
+            for f in waiting {
+                f(view.clone());
+            }
+            Ok(())
+        },
+    ));
+    // Never the shared profile in place of a named one: that is the
+    // profile a split must not write.
+    let asked = unsafe {
+        if profile.is_empty() {
+            env.CreateCoreWebView2Controller(park_hwnd(), &handler)
+        } else {
+            with_profile(env, profile, park_hwnd(), &handler)
+        }
+    };
+    if let Err(e) = asked {
+        eprintln!("horadric: cannot reach the cookies of browser profile {profile:?}: {e}");
+        let waiting = HELPERS.with(|h| match h.borrow_mut().remove(profile) {
+            Some(Helper::Making(w)) => w,
+            _ => Vec::new(),
+        });
+        for f in waiting {
+            f(None);
+        }
+    }
+}
+
+/// Closes a split profile's helper once no browser uses that profile.
+fn drop_helper(profile: &str) {
+    let used = WEBS.with(|w| {
+        w.borrow()
+            .values()
+            .any(|web| web.profile.as_deref() == Some(profile))
+    });
+    if used || profile.is_empty() {
+        return;
+    }
+    let gone = HELPERS.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.get(profile) {
+            Some(Helper::Ready(_)) => h.remove(profile),
+            _ => None,
+        }
+    });
+    if let Some(Helper::Ready(c)) = gone {
+        let _ = unsafe { c.Close() };
+    }
+}
+
+/// Deletes the WebView2 profile `profile` with its cookies and storage,
+/// as its identity is deleted: a group made later with the same slug must
+/// not start signed in as this one. Its open browsers move off it first.
+pub fn delete_profile(profile: &str) {
+    let users: Vec<String> = WEBS.with(|w| {
+        w.borrow()
+            .iter()
+            .filter(|(_, web)| web.profile.as_deref() == Some(profile))
+            .map(|(k, _)| k.clone())
+            .collect()
+    });
+    for key in users {
+        reprofile(&key);
+    }
+    COPIED.with(|c| c.borrow_mut().remove(profile));
+    let Some(env) = ready_env() else {
+        eprintln!("horadric: browser profile {profile} is kept, the browser is not running");
+        return;
+    };
+    let name = profile.to_string();
+    helper(&env, profile, move |view| {
+        let deleted = match view {
+            Some(v) => unsafe {
+                v.cast::<ICoreWebView2_13>()
+                    .and_then(|v| v.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile8>())
+                    .and_then(|p| p.Delete())
+            },
+            None => Err(windows::Win32::Foundation::E_FAIL.into()),
+        };
+        if let Err(e) = deleted {
+            eprintln!("horadric: cannot delete browser profile {name}: {e}");
+        }
+        // Deleting closes its WebViews, the helper's too.
+        HELPERS.with(|h| h.borrow_mut().remove(&name));
+    });
+}
+
+/// A DevTools call on a helper, which no agent drives and nothing wakes.
+fn cdp(
+    view: &ICoreWebView2,
+    method: &str,
+    params: &str,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    let once = Rc::new(Cell::new(Some(done)));
+    let answer = Rc::clone(&once);
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+            if let Some(done) = answer.take() {
+                done(
+                    result
+                        .map(|()| json.clone())
+                        .map_err(|e| devtools_error(&json, &e)),
+                );
+            }
+            Ok(())
+        }));
+    let sent = unsafe {
+        view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler)
+    };
+    if let Err(e) = sent {
+        if let Some(done) = once.take() {
+            done(Err(e.to_string()));
+        }
+    }
+}
+
+/// Every call of `method` with each of `params`, then `done` with those
+/// that went.
+fn calls(
+    view: &ICoreWebView2,
+    method: &str,
+    params: Vec<String>,
+    done: impl FnOnce(Vec<String>) + 'static,
+) {
+    if params.is_empty() {
+        return done(Vec::new());
+    }
+    let left = Rc::new(Cell::new(params.len()));
+    let went = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(Cell::new(Some(done)));
+    for p in params {
+        let (left, went, done) = (Rc::clone(&left), Rc::clone(&went), Rc::clone(&done));
+        let sent = p.clone();
+        cdp(view, method, &p, move |r| {
+            if r.is_ok() {
+                went.borrow_mut().push(sent);
+            }
+            left.set(left.get() - 1);
+            if left.get() == 0 {
+                if let Some(done) = done.take() {
+                    done(std::mem::take(&mut *went.borrow_mut()));
+                }
+            }
+        });
+    }
+}
+
+/// Sets `cookies` in the profile of `view`, and says which it took: one
+/// cookie the browser will not take fails the whole call, so then each
+/// goes alone and only that one is lost.
+fn set_all(
+    view: &ICoreWebView2,
+    cookies: Vec<serde_json::Value>,
+    done: impl FnOnce(Vec<serde_json::Value>) + 'static,
+) {
+    if cookies.is_empty() {
+        return done(Vec::new());
+    }
+    let (each, again) = (cookies.clone(), view.clone());
+    cdp(
+        view,
+        "Network.setCookies",
+        &split::set_params(cookies),
+        move |r| {
+            if r.is_ok() {
+                return done(each);
+            }
+            let one = each
+                .iter()
+                .map(|c| split::set_params(vec![c.clone()]))
+                .collect();
+            calls(&again, "Network.setCookies", one, move |went| {
+                let took = each
+                    .into_iter()
+                    .filter(|c| went.contains(&split::set_params(vec![c.clone()])))
+                    .collect();
+                done(took);
+            });
+        },
+    );
+}
+
+fn delete_all(
+    view: &ICoreWebView2,
+    removals: Vec<serde_json::Value>,
+    done: impl FnOnce() + 'static,
+) {
+    let params = removals.into_iter().map(|r| r.to_string()).collect();
+    calls(view, "Network.deleteCookies", params, |_| done());
+}
+
+fn all_cookies(view: &ICoreWebView2, done: impl FnOnce(Option<Vec<serde_json::Value>>) + 'static) {
+    cdp(view, "Network.getAllCookies", "{}", move |r| match r {
+        Ok(answer) => done(Some(split::cookies(&answer))),
+        Err(e) => {
+            eprintln!("horadric: cannot read the browser's cookies: {e}");
+            done(None)
+        }
+    });
+}
+
+/// Whether the tab `id` may be made now. A split browser's first tab
+/// waits until the shared cookies are copied in, and starts that.
+fn synced(env: &ICoreWebView2Environment, key: &str, id: u64) -> bool {
+    let (go, start) = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(web) = w.get_mut(key).filter(|web| web.split.is_some()) else {
+            return (true, false);
+        };
+        match &mut web.sync {
+            Sync::Done => (true, false),
+            Sync::Copying(waiting) => {
+                waiting.push(id);
+                (false, false)
+            }
+            Sync::Before => {
+                web.sync = Sync::Copying(vec![id]);
+                (false, true)
+            }
+        }
+    });
+    if start {
+        copy_in(env, key);
+    }
+    go
+}
+
+/// Copies the shared profile's cookies into the split browser's, with
+/// what was queued for it: the cookies of sites given back go, the shared
+/// copies of sites just split off go, and those the shared profile no
+/// longer has follow it out. The browser is `Copying` meanwhile.
+fn copy_in(env: &ICoreWebView2Environment, key: &str) {
+    let state = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
+        let queued = web.queued.take().unwrap_or_default();
+        Some((web.profile.clone()?, web.split.clone()?, queued))
+    });
+    let owned = key.to_string();
+    let Some((profile, kept_out, queued)) = state else {
+        return copied(&owned);
+    };
+    let Queued {
+        clear,
+        split_now,
+        after,
+    } = queued;
+    let finish = move |owned: &str| {
+        copied(owned);
+        for f in after {
+            f();
+        }
+    };
+    let env2 = env.clone();
+    helper(env, "", move |shared| {
+        let Some(shared) = shared else {
+            return finish(&owned);
+        };
+        all_cookies(&shared, move |theirs| {
+            let Some(theirs) = theirs else {
+                return finish(&owned);
+            };
+            let name = profile.clone();
+            helper(&env2, &name, move |own| {
+                let Some(own) = own else {
+                    return finish(&owned);
+                };
+                let target = own.clone();
+                all_cookies(&own, move |mine| {
+                    let mine = mine.unwrap_or_default();
+                    let copied_before =
+                        COPIED.with(|c| c.borrow().get(&profile).cloned().unwrap_or_default());
+                    let mut gone = split::mirror(&mine, &theirs, &copied_before, &kept_out);
+                    gone.extend(split::stale_copies(&mine, &theirs, &split_now));
+                    gone.extend(split::removals(&mine, &clear));
+                    let params = split::inherited(&theirs, &kept_out);
+                    let then = target.clone();
+                    delete_all(&target, gone, move || {
+                        set_all(&then, params, move |took| {
+                            // Only those it took: one refused is not
+                            // the group's to follow out later.
+                            COPIED.with(|c| {
+                                c.borrow_mut().insert(profile, split::keys(&took));
+                            });
+                            finish(&owned);
+                        });
+                    });
+                });
+            });
+        });
+    });
+}
+
+/// A copy finished: the browser's tabs waiting on it are made, and a copy
+/// queued meanwhile starts.
+fn copied(key: &str) {
+    let (waiting, again) = WEBS
+        .with(|w| {
+            let mut w = w.borrow_mut();
+            let web = w.get_mut(key)?;
+            let waiting = match std::mem::replace(&mut web.sync, Sync::Done) {
+                Sync::Copying(waiting) => waiting,
+                _ => Vec::new(),
+            };
+            Some((waiting, web.queued.is_some()))
         })
-        .collect();
-    Some(format!("https://www.google.com/search?q={q}"))
+        .unwrap_or_default();
+    if let Some(env) = ready_env() {
+        for id in waiting {
+            make_controller(&env, key, id);
+        }
+    }
+    if again {
+        refresh(key);
+    }
+}
+
+/// Copies in again, now when the browser is idle, else once the copy
+/// running ends; one not yet made takes it in its first copy.
+fn refresh(key: &str) {
+    queue(key, Queued::default());
+}
+
+fn queue(key: &str, more: Queued) {
+    let split = WEBS.with(|w| w.borrow().get(key).is_some_and(|web| web.split.is_some()));
+    if !split {
+        // Nothing is copied, but the pages still load again.
+        for f in more.after {
+            f();
+        }
+        return;
+    }
+    let go = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(web) = w.get_mut(key) else {
+            return false;
+        };
+        let q = web.queued.get_or_insert_with(Queued::default);
+        q.clear.extend(more.clear);
+        q.split_now.extend(more.split_now);
+        q.after.extend(more.after);
+        if !matches!(web.sync, Sync::Done) {
+            return false;
+        }
+        web.sync = Sync::Copying(Vec::new());
+        true
+    });
+    if go {
+        match ready_env() {
+            Some(env) => copy_in(&env, key),
+            None => copied(key),
+        }
+    }
+}
+
+/// Every open browser takes the sites its group splits now: one whose
+/// profile changed moves to it, one whose sites changed takes the cookies
+/// of the sites given back out and the shared copies of those split off,
+/// copies in again and loads those sites' pages again. Queued behind a
+/// copy already running, never dropped.
+pub fn resplit() {
+    let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
+    for key in keys {
+        let profile = crate::town::profile_for(&key);
+        let same = WEBS.with(|w| {
+            w.borrow()
+                .get(&key)
+                .is_some_and(|web| web.profile == profile)
+        });
+        if !same {
+            reprofile(&key);
+            continue;
+        }
+        let now = profile.as_ref().and_then(|_| crate::town::split_for(&key));
+        let moved = WEBS.with(|w| {
+            let mut w = w.borrow_mut();
+            let web = w.get_mut(&key).filter(|web| web.split != now)?;
+            let old = web.split.clone().unwrap_or_default();
+            let new = now.clone().unwrap_or_default();
+            let given_back: Vec<String> =
+                old.iter().filter(|s| !new.contains(s)).cloned().collect();
+            let split_now: Vec<String> = new.iter().filter(|s| !old.contains(s)).cloned().collect();
+            web.split = now;
+            Some((given_back, split_now))
+        });
+        let Some((clear, split_now)) = moved else {
+            continue;
+        };
+        let owned = key.clone();
+        let sites: Vec<String> = clear.iter().chain(&split_now).cloned().collect();
+        queue(
+            &key,
+            Queued {
+                clear,
+                split_now,
+                after: vec![Box::new(move || reload_sites(&owned, &sites))],
+            },
+        );
+    }
+}
+
+/// Takes the cookies of `site` out of the split profile `profile` before
+/// [`resplit`], for a group whose browser is not open: given back, all of
+/// them, since a login of the group's left there would mix with the
+/// shared one copied in; split off, the shared copies only.
+pub fn clear_site(profile: &str, site: &str, given_back: bool) {
+    let open = WEBS.with(|w| {
+        w.borrow()
+            .values()
+            .any(|web| web.profile.as_deref() == Some(profile))
+    });
+    let Some(env) = ready_env().filter(|_| !open) else {
+        return resplit();
+    };
+    let sites = vec![site.to_string()];
+    let env2 = env.clone();
+    let profile = profile.to_string();
+    helper(&env, "", move |shared| {
+        let after_shared = move |theirs: Vec<serde_json::Value>| {
+            let name = profile.clone();
+            helper(&env2, &profile, move |own| {
+                let Some(own) = own else {
+                    drop_helper(&name);
+                    return resplit();
+                };
+                let target = own.clone();
+                all_cookies(&own, move |mine| {
+                    let mine = mine.unwrap_or_default();
+                    let gone = match given_back {
+                        true => split::removals(&mine, &sites),
+                        false => split::stale_copies(&mine, &theirs, &sites),
+                    };
+                    delete_all(&target, gone, move || {
+                        drop_helper(&name);
+                        resplit();
+                    });
+                });
+            });
+        };
+        match shared {
+            Some(shared) => all_cookies(&shared, move |t| after_shared(t.unwrap_or_default())),
+            None => after_shared(Vec::new()),
+        }
+    });
+}
+
+/// Loads again every tab of the project's browser on one of `sites`.
+fn reload_sites(key: &str, sites: &[String]) {
+    let views: Vec<ICoreWebView2> = WEBS.with(|w| {
+        w.borrow()
+            .get(key)
+            .map(|web| {
+                web.tabs
+                    .iter()
+                    .filter(|t| split::site_of(&t.url).is_some_and(|s| sites.contains(&s)))
+                    .filter_map(|t| t.webview.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for v in views {
+        let _ = unsafe { v.Reload() };
+    }
 }
 
 #[cfg(test)]
@@ -2241,105 +3002,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_addresses_become_urls() {
-        assert_eq!(address("  "), None);
-        assert_eq!(
-            address("https://example.com/a").as_deref(),
-            Some("https://example.com/a")
-        );
-        assert_eq!(address("about:blank").as_deref(), Some("about:blank"));
-        assert_eq!(
-            address("localhost:3000/login").as_deref(),
-            Some("http://localhost:3000/login")
-        );
-        assert_eq!(
-            address("127.0.0.1:8080").as_deref(),
-            Some("http://127.0.0.1:8080")
-        );
-        assert_eq!(
-            address("example.com").as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(
-            address("rust borrow checker").as_deref(),
-            Some("https://www.google.com/search?q=rust+borrow+checker")
-        );
-        assert_eq!(
-            address("c++ & rust").as_deref(),
-            Some("https://www.google.com/search?q=c%2B%2B+%26+rust")
-        );
-        // A word with no dot is a search, not a host.
-        assert_eq!(
-            address("horadric").as_deref(),
-            Some("https://www.google.com/search?q=horadric")
-        );
-    }
-
-    #[test]
-    fn every_horadric_starts_the_browser_alike() {
-        assert_eq!(
-            args(9333),
-            "--remote-debugging-port=9333 --remote-debugging-address=127.0.0.1"
-        );
-    }
-
-    #[test]
-    fn closing_a_tab_shows_its_neighbour() {
-        // Before the shown one: the same page, one place left.
-        assert_eq!(after_close(2, 0, 4), 1);
-        // The shown one: the one after it takes its place.
-        assert_eq!(after_close(1, 1, 4), 1);
-        // The shown one, last: the one before it.
-        assert_eq!(after_close(3, 3, 4), 2);
-        // After the shown one: nothing moves.
-        assert_eq!(after_close(1, 3, 4), 1);
-    }
-
-    #[test]
-    fn an_agent_keeps_to_its_own_tab() {
-        // Its own tab, though the user shows another.
-        assert_eq!(
-            pick_tab(&[Some("a"), None], 1, false, "a", true),
-            Pick::At(0)
-        );
-        // None of its own: the blank shown tab no agent has becomes its.
-        assert_eq!(
-            pick_tab(&[Some("b"), None], 1, true, "a", true),
-            Pick::Claim(1)
-        );
-        assert_eq!(
-            pick_tab(&[Some("b"), None], 1, true, "a", false),
-            Pick::Claim(1)
-        );
-        // The shown tab is another agent's: a tab of its own to open a
-        // page, a look at the shown one to read.
-        assert_eq!(pick_tab(&[Some("b"), None], 0, false, "a", true), Pick::New);
-        assert_eq!(
-            pick_tab(&[Some("b"), None], 0, false, "a", false),
-            Pick::At(0)
-        );
-        // No page at all.
-        assert_eq!(pick_tab(&[], 0, true, "a", true), Pick::New);
-        assert_eq!(pick_tab(&[], 0, true, "a", false), Pick::Nothing);
-    }
-
-    #[test]
-    fn an_agent_leaves_the_users_page_alone() {
-        // The user's page: looked at in place, never taken.
-        assert_eq!(pick_tab(&[None], 0, false, "a", false), Pick::At(0));
-        assert_eq!(pick_tab(&[None], 0, false, "a", true), Pick::New);
-    }
-
-    #[test]
-    fn a_tab_is_blank_without_a_page_or_one_coming() {
-        assert!(is_blank("", None));
-        assert!(is_blank("about:blank", None));
-        assert!(is_blank("", Some("about:blank")));
-        assert!(!is_blank("", Some("https://example.com")));
-        assert!(!is_blank("https://example.com/", None));
-    }
-
-    #[test]
     fn only_the_leave_site_dialog_is_answered() {
         assert!(asks_to_leave(
             r#"{"url":"https://x","message":"","type":"beforeunload","hasBrowserHandler":true}"#
@@ -2347,43 +3009,6 @@ mod tests {
         assert!(!asks_to_leave(r#"{"message":"Sure?","type":"confirm"}"#));
         assert!(!asks_to_leave(r#"{"type":"alert"}"#));
         assert!(!asks_to_leave("not json"));
-    }
-
-    #[test]
-    fn the_shown_tab_stays_shown_through_a_move() {
-        let order = |from: usize, to: usize| {
-            let mut v = vec!['a', 'b', 'c', 'd'];
-            let t = v.remove(from);
-            v.insert(to, t);
-            v
-        };
-        for (from, to) in [(0, 3), (3, 0), (1, 2), (2, 1), (1, 1)] {
-            for active in 0..4 {
-                let was = ['a', 'b', 'c', 'd'][active];
-                assert_eq!(order(from, to)[after_move(active, from, to)], was);
-            }
-        }
-    }
-
-    #[test]
-    fn tabs_cycle_round() {
-        assert_eq!(cycled(0, 3, true), 1);
-        assert_eq!(cycled(2, 3, true), 0);
-        assert_eq!(cycled(0, 3, false), 2);
-        assert_eq!(cycled(0, 0, true), 0);
-    }
-
-    #[test]
-    fn a_tab_is_named_by_its_title_or_address() {
-        assert_eq!(tab_name("Example", "https://example.com/"), "Example");
-        assert_eq!(tab_name("", "https://example.com/a/"), "example.com/a");
-        assert_eq!(tab_name("", "about:blank"), "New tab");
-        assert_eq!(tab_name("", ""), "New tab");
-        // A page with no title of its own reports its address as one.
-        assert_eq!(
-            tab_name("localhost:3000", "localhost:3000"),
-            "localhost:3000"
-        );
     }
 
     #[test]

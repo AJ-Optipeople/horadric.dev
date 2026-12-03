@@ -39,15 +39,39 @@ pub enum Block {
         ordered: bool,
         start: u64,
         items: Vec<Vec<Block>>,
+        /// One per item: a task list's box, ticked or not, None for an
+        /// item without one.
+        tasks: Vec<Option<bool>>,
     },
     /// `closed` is false while a streaming reply has not sent the closing
     /// fence yet.
     Code {
         lang: String,
+        /// The fence's whole info string, such as `rust title="x.rs"`,
+        /// for what else it names. `lang` is its first word.
+        info: String,
         text: String,
         closed: bool,
     },
     Quote(Vec<Block>),
+    /// An HTML `<details>` section: its `<summary>` line, and what folds
+    /// under it. `open` is the `open` attribute, how it starts.
+    Details {
+        summary: Inline,
+        body: Vec<Block>,
+        open: bool,
+    },
+    /// The reply's `[^label]: text` notes, gathered at its end, each with
+    /// the number its marks show, in that order.
+    Footnotes(Vec<(String, Inline)>),
+    /// A quote that says what it is: GitHub's `> [!NOTE]`, or a quote
+    /// whose first words are `**Note:**`. `title` is any text after
+    /// `[!NOTE]` on its line, empty for the kind's own name.
+    Callout {
+        kind: Callout,
+        title: Inline,
+        body: Vec<Block>,
+    },
     /// Every row has exactly as many cells as `header` and `align`.
     Table {
         header: Vec<Inline>,
@@ -55,6 +79,38 @@ pub enum Block {
         rows: Vec<Vec<Inline>>,
     },
     Rule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Callout {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl Callout {
+    fn named(name: &str) -> Option<Callout> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "note" => Callout::Note,
+            "tip" => Callout::Tip,
+            "important" => Callout::Important,
+            "warning" => Callout::Warning,
+            "caution" => Callout::Caution,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Callout::Note => "Note",
+            Callout::Tip => "Tip",
+            Callout::Important => "Important",
+            Callout::Warning => "Warning",
+            Callout::Caution => "Caution",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +150,20 @@ pub enum Style {
         path: String,
         line: Option<u32>,
     },
+    /// One key of a shortcut, from `<kbd>Esc</kbd>` or from inline code
+    /// that is nothing but a key combination, such as `Ctrl+Shift+P`.
+    Key,
+    /// `<sup>` and `<sub>`.
+    Sup,
+    Sub,
+    /// A `[^label]` footnote mark, shown small and raised: its number in
+    /// the reply, by order of first mark, which its note in
+    /// [`Block::Footnotes`] carries too. Outside a whole reply, the label.
+    Footnote(String),
+    /// `![alt](src)` or `<img>` over its alt text. Unlike a link the src
+    /// may be anything, a local file included: the UI decides what it
+    /// may show or open.
+    Image(String),
 }
 
 impl Inline {
@@ -142,7 +212,157 @@ pub fn parse(src: &str) -> Vec<Block> {
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
-    blocks(&lines, 0)
+    let defs = definitions(&lines);
+    let was = REFS.with(|r| std::mem::replace(&mut *r.borrow_mut(), defs.links));
+    let was_notes = NOTES.with(|n| n.borrow_mut().replace(HashMap::new()));
+    let mut out = blocks(&defs.lines, 0, true);
+    let mut notes: Vec<(usize, Inline)> = (defs.notes.iter())
+        .map(|(label, text)| {
+            // After its text, whose marks come before it in reading order;
+            // a note never marked is numbered on from the rest.
+            let inline = parse_inline(text);
+            (note_number(label).unwrap_or(0), inline)
+        })
+        .collect();
+    NOTES.with(|n| *n.borrow_mut() = was_notes);
+    REFS.with(|r| *r.borrow_mut() = was);
+    if !notes.is_empty() {
+        notes.sort_by_key(|(n, _)| *n);
+        let notes = (notes.into_iter())
+            .map(|(n, t)| (n.to_string(), t))
+            .collect();
+        out.push(Block::Footnotes(notes));
+    }
+    out
+}
+
+/// The number a footnote label is shown as, given on its first mark;
+/// None outside [`parse`], where there is no reply to number in.
+fn note_number(label: &str) -> Option<usize> {
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        let map = n.as_mut()?;
+        let next = map.len() + 1;
+        Some(*map.entry(label.to_string()).or_insert(next))
+    })
+}
+
+thread_local! {
+    /// The reply's `[id]: url` definitions while it is parsed, so the
+    /// inline reader deep inside can resolve `[text][id]` without every
+    /// call between carrying them.
+    static REFS: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Each footnote label's number while a reply is parsed: its marks
+    /// are numbered in the order first met, which is reading order, so a
+    /// long label such as `[^note]` shows as a short figure.
+    static NOTES: std::cell::RefCell<Option<HashMap<String, usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A reply's lines with its definitions taken out, and what they define.
+struct Defs<'a> {
+    lines: Vec<&'a str>,
+    links: HashMap<String, String>,
+    /// `[^label]: text`, in the order written.
+    notes: Vec<(String, String)>,
+}
+
+/// How a reference label is matched: case and runs of space do not count.
+fn label_key(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Takes `[id]: url` and `[^label]: text` lines out of a reply, outside
+/// its fences, wherever they are written: replies put them at the end,
+/// and a stray one left in would show as raw text.
+fn definitions<'a>(lines: &[&'a str]) -> Defs<'a> {
+    let mut d = Defs {
+        lines: Vec::with_capacity(lines.len()),
+        links: HashMap::new(),
+        notes: Vec::new(),
+    };
+    let mut fence: Option<Fence> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if let Some(f) = &fence {
+            if f.closes(line) {
+                fence = None;
+            }
+            d.lines.push(line);
+            continue;
+        }
+        if let Some(f) = Fence::open(line) {
+            fence = Some(f);
+            d.lines.push(line);
+            continue;
+        }
+        match definition(line) {
+            Some(Def::Note(label, first)) => {
+                let mut text = first.to_string();
+                // Its own further lines are indented under it.
+                while i < lines.len() && !is_blank(lines[i]) && indent(lines[i]) >= 2 {
+                    text.push('\n');
+                    text.push_str(lines[i].trim());
+                    i += 1;
+                }
+                d.notes.push((label.to_string(), text));
+            }
+            Some(Def::Link(label, url)) => {
+                d.links.entry(label_key(label)).or_insert(url.to_string());
+            }
+            None => d.lines.push(line),
+        }
+    }
+    d
+}
+
+enum Def<'a> {
+    Link(&'a str, &'a str),
+    Note(&'a str, &'a str),
+}
+
+fn definition(line: &str) -> Option<Def<'_>> {
+    if indent(line) >= 4 {
+        return None;
+    }
+    let rest = line.trim_start().strip_prefix('[')?;
+    let (label, after) = rest.split_once("]:")?;
+    if label.trim().is_empty() || label.contains(['[', ']']) || label.len() > 100 {
+        return None;
+    }
+    if let Some(note) = label.strip_prefix('^') {
+        return (!note.is_empty() && !note.contains(char::is_whitespace))
+            .then(|| Def::Note(note, after.trim()));
+    }
+    let after = after.trim();
+    let url = after.split_whitespace().next()?;
+    // Only a title may follow, as CommonMark has it, so "[Note]: this is
+    // important" is a sentence and not a definition.
+    let title = after[url.len()..].trim();
+    let quoted = |o: char, c: char| title.len() >= 2 && title.starts_with(o) && title.ends_with(c);
+    if !(title.is_empty() || quoted('"', '"') || quoted('\'', '\'') || quoted('(', ')')) {
+        return None;
+    }
+    let url = url
+        .strip_prefix('<')
+        .and_then(|u| u.strip_suffix('>'))
+        .unwrap_or(url);
+    // A link goes somewhere: a lone word such as "this" is the first word
+    // of a sentence still streaming in, which must not vanish meanwhile.
+    if !url.contains(['/', '.', ':', '#']) {
+        return None;
+    }
+    Some(Def::Link(label, url))
+}
+
+fn lookup(label: &str) -> Option<String> {
+    REFS.with(|r| r.borrow().get(&label_key(label)).cloned())
 }
 
 /// Parses one run of inline text: a heading, a cell, a title.
@@ -160,7 +380,11 @@ pub fn parse_inline(src: &str) -> Inline {
 
 // Blocks
 
-fn blocks(lines: &[&str], depth: usize) -> Vec<Block> {
+/// `code` is whether a line four columns in starts an indented code
+/// block. Inside a list it does not: there an item's text indented a
+/// little too far is far likelier than code, and an item's own nesting
+/// already reads as indent.
+fn blocks(lines: &[&str], depth: usize, code: bool) -> Vec<Block> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -171,9 +395,21 @@ fn blocks(lines: &[&str], depth: usize) -> Vec<Block> {
         }
         let shallow = indent(line) < 4;
         let t = line.trim_start();
+        if !shallow && code {
+            i = indented_code(lines, i, &mut out);
+            continue;
+        }
         if shallow {
             if let Some(fence) = Fence::open(line) {
                 i = code_block(lines, i, fence, &mut out);
+                continue;
+            }
+            if math_starts(t) {
+                i = math(lines, i, &mut out);
+                continue;
+            }
+            if depth < MAX_DEPTH && details_starts(t) {
+                i = details(lines, i, depth, code, &mut out);
                 continue;
             }
             if let Some((level, text)) = atx(t) {
@@ -190,7 +426,7 @@ fn blocks(lines: &[&str], depth: usize) -> Vec<Block> {
                 continue;
             }
             if t.starts_with('>') && depth < MAX_DEPTH {
-                i = quote(lines, i, depth, &mut out);
+                i = quote(lines, i, depth, code, &mut out);
                 continue;
             }
         }
@@ -250,7 +486,13 @@ fn interrupts(lines: &[&str], i: usize) -> bool {
     }
     if indent(line) < 4 {
         let t = line.trim_start();
-        if Fence::open(line).is_some() || atx(t).is_some() || is_rule(t) || t.starts_with('>') {
+        if Fence::open(line).is_some()
+            || atx(t).is_some()
+            || is_rule(t)
+            || t.starts_with('>')
+            || math_starts(t)
+            || details_starts(t)
+        {
             return true;
         }
     }
@@ -266,7 +508,16 @@ fn interrupts(lines: &[&str], i: usize) -> bool {
 
 fn paragraph(lines: &[&str], start: usize, out: &mut Vec<Block>) -> usize {
     let mut i = start + 1;
-    while i < lines.len() && !interrupts(lines, i) {
+    let mut level = None;
+    while i < lines.len() {
+        // Before the interrupt check, as `===` under text is a heading.
+        if let Some(l) = setext(lines[i]) {
+            level = Some(l);
+            break;
+        }
+        if interrupts(lines, i) {
+            break;
+        }
         i += 1;
     }
     let text = lines[start..i]
@@ -274,7 +525,180 @@ fn paragraph(lines: &[&str], start: usize, out: &mut Vec<Block>) -> usize {
         .map(|l| l.trim_start())
         .collect::<Vec<_>>()
         .join("\n");
-    out.push(Block::Paragraph(parse_inline(&text)));
+    let inline = parse_inline(&text);
+    match level {
+        Some(level) => {
+            out.push(Block::Heading {
+                level,
+                text: inline,
+            });
+            i + 1
+        }
+        None => {
+            // A line of nothing but HTML tags, such as `<div align="center">`,
+            // has nothing left to show.
+            if !inline.text.trim().is_empty() {
+                out.push(Block::Paragraph(inline));
+            }
+            i
+        }
+    }
+}
+
+/// A setext underline: `===` makes the text above a level one heading.
+/// `---` under text stays a rule, not a level two heading: replies use it
+/// as a separator, and while one streams the text above would flip into
+/// a heading and back.
+fn setext(line: &str) -> Option<u8> {
+    let t = line.trim();
+    (indent(line) < 4 && !t.is_empty() && t.bytes().all(|b| b == b'=')).then_some(1)
+}
+
+/// Lines four columns in, and the blank lines between them, as code.
+fn indented_code(lines: &[&str], start: usize, out: &mut Vec<Block>) -> usize {
+    let mut i = start;
+    let mut body = Vec::new();
+    while i < lines.len() && (is_blank(lines[i]) || indent(lines[i]) >= 4) {
+        body.push(strip_cols(lines[i], 4));
+        i += 1;
+    }
+    while body.last().is_some_and(|l| is_blank(l)) {
+        body.pop();
+    }
+    out.push(Block::Code {
+        lang: String::new(),
+        info: String::new(),
+        text: body.join("\n"),
+        closed: true,
+    });
+    i
+}
+
+/// A `$$` alone on its line, or `$$...$$` whole on one: a line that only
+/// starts with `$$`, as "$$10 more", is prose about money.
+fn math_starts(t: &str) -> bool {
+    let t = t.trim_end();
+    t == "$$" || (t.len() > 4 && t.starts_with("$$") && t.ends_with("$$"))
+}
+
+/// A `$$` display math block, shown as code labelled "math": the Folio
+/// draws no formulas, and the source reads well enough.
+fn math(lines: &[&str], start: usize, out: &mut Vec<Block>) -> usize {
+    let first = lines[start].trim()[2..].trim();
+    if let Some(one) = first.strip_suffix("$$") {
+        out.push(math_block(one.trim().to_string(), true));
+        return start + 1;
+    }
+    let mut body: Vec<&str> = Vec::new();
+    if !first.is_empty() {
+        body.push(first);
+    }
+    let mut i = start + 1;
+    let mut closed = false;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        i += 1;
+        if let Some(last) = t.strip_suffix("$$") {
+            if !last.trim().is_empty() {
+                body.push(last.trim());
+            }
+            closed = true;
+            break;
+        }
+        body.push(t);
+    }
+    // The first `$` of the closing `$$`, as with a fence.
+    if !closed && body.last() == Some(&"$") {
+        body.pop();
+    }
+    out.push(math_block(body.join("\n"), closed));
+    i
+}
+
+fn math_block(text: String, closed: bool) -> Block {
+    Block::Code {
+        lang: "math".into(),
+        info: "math".into(),
+        text,
+        closed,
+    }
+}
+
+fn details_starts(t: &str) -> bool {
+    let b = t.as_bytes();
+    b.len() >= 9 && b[..8].eq_ignore_ascii_case(b"<details") && matches!(b[8], b'>' | b' ' | b'\t')
+}
+
+/// Where `tag` (as `<details` or `</details>`) is in `s`, ignoring case.
+fn find_tag(s: &str, tag: &str) -> Option<usize> {
+    let (b, t) = (s.as_bytes(), tag.as_bytes());
+    (0..b.len().saturating_sub(t.len() - 1)).find(|&k| b[k..k + t.len()].eq_ignore_ascii_case(t))
+}
+
+/// `<details>` to its `</details>`, or to the end while it streams in.
+/// The summary may share a line with the tags or have its own.
+fn details(lines: &[&str], start: usize, depth: usize, code: bool, out: &mut Vec<Block>) -> usize {
+    let first = lines[start].trim_start();
+    let close_at = first.find('>').unwrap_or(first.len());
+    let open = first[..close_at].to_ascii_lowercase().contains(" open")
+        || first[..close_at].to_ascii_lowercase().contains("\topen");
+    let mut inner: Vec<String> = Vec::new();
+    let mut nested = 0usize;
+    let mut i = start;
+    let mut rest = first.get(close_at + 1..).unwrap_or("").to_string();
+    loop {
+        // Inner details on this line count, so the right close ends it.
+        // One pass from `<` to `<`: looking for both tags afresh at every
+        // step read a line of many opens once per open.
+        let mut cut = None;
+        let mut from = 0;
+        while let Some(k) = rest[from..].find('<') {
+            let at = from + k;
+            let b = &rest.as_bytes()[at..];
+            if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"<details") {
+                nested += 1;
+                from = at + 8;
+            } else if b.len() >= 10 && b[..10].eq_ignore_ascii_case(b"</details>") {
+                if nested == 0 {
+                    cut = Some(at);
+                    break;
+                }
+                nested -= 1;
+                from = at + 10;
+            } else {
+                from = at + 1;
+            }
+        }
+        i += 1;
+        if let Some(c) = cut {
+            inner.push(rest[..c].to_string());
+            break;
+        }
+        inner.push(rest);
+        match lines.get(i) {
+            Some(l) => rest = l.to_string(),
+            None => break,
+        }
+    }
+    let mut all = inner.join("\n");
+    let mut summary = Inline::default();
+    if let Some(s) = find_tag(&all, "<summary") {
+        if let Some(gt) = all[s..].find('>') {
+            let from = s + gt + 1;
+            let (text, end) = match find_tag(&all[from..], "</summary>") {
+                Some(e) => (&all[from..from + e], from + e + 10),
+                None => (&all[from..], all.len()),
+            };
+            summary = parse_inline(&text.replace('\n', " "));
+            all.replace_range(s..end, "");
+        }
+    }
+    let body_lines: Vec<&str> = all.split('\n').collect();
+    out.push(Block::Details {
+        summary,
+        body: blocks(&body_lines, depth + 1, code),
+        open,
+    });
     i
 }
 
@@ -323,6 +747,7 @@ struct Fence {
     len: usize,
     indent: usize,
     lang: String,
+    info: String,
 }
 
 impl Fence {
@@ -348,6 +773,7 @@ impl Fence {
             len,
             indent,
             lang,
+            info: info.to_string(),
         })
     }
 
@@ -370,15 +796,26 @@ fn code_block(lines: &[&str], start: usize, fence: Fence, out: &mut Vec<Block>) 
         }
         body.push(strip_cols(line, fence.indent));
     }
+    // A last line of fewer fence characters is the close still arriving:
+    // shown, it would blink into the code and out again a delta later.
+    if !closed
+        && body.last().is_some_and(|l| {
+            let t = l.trim();
+            !t.is_empty() && t.len() < fence.len && t.bytes().all(|b| b == fence.ch)
+        })
+    {
+        body.pop();
+    }
     out.push(Block::Code {
         lang: fence.lang,
+        info: fence.info,
         text: body.join("\n"),
         closed,
     });
     i
 }
 
-fn quote(lines: &[&str], start: usize, depth: usize, out: &mut Vec<Block>) -> usize {
+fn quote(lines: &[&str], start: usize, depth: usize, code: bool, out: &mut Vec<Block>) -> usize {
     let mut inner: Vec<&str> = Vec::new();
     let mut i = start;
     while i < lines.len() {
@@ -395,8 +832,41 @@ fn quote(lines: &[&str], start: usize, depth: usize, out: &mut Vec<Block>) -> us
         }
         i += 1;
     }
-    out.push(Block::Quote(blocks(&inner, depth + 1)));
+    match callout(&mut inner) {
+        Some((kind, title)) => out.push(Block::Callout {
+            kind,
+            title,
+            body: blocks(&inner, depth + 1, code),
+        }),
+        None => out.push(Block::Quote(blocks(&inner, depth + 1, code))),
+    }
     i
+}
+
+/// Whether a quote's lines open as a callout: `[!NOTE]` on the first line,
+/// or `**Note:**` (or `**Note**:`) starting it. The marker is taken off the
+/// lines, which then hold only the body.
+fn callout(inner: &mut Vec<&str>) -> Option<(Callout, Inline)> {
+    let first = (*inner.first()?).trim();
+    if let Some(rest) = first.strip_prefix("[!") {
+        let (name, after) = rest.split_once(']')?;
+        let kind = Callout::named(name)?;
+        let title = parse_inline(after);
+        inner.remove(0);
+        return Some((kind, title));
+    }
+    let rest = first.strip_prefix("**")?;
+    let (name, after) = rest.split_once("**")?;
+    let (name, after) = match name.strip_suffix(':') {
+        Some(n) => (n, after),
+        None => (name, after.strip_prefix(':')?),
+    };
+    if name.trim() != name || !(after.is_empty() || after.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let kind = Callout::named(name)?;
+    inner[0] = after.trim_start();
+    Some((kind, Inline::default()))
 }
 
 struct Marker<'a> {
@@ -455,9 +925,15 @@ fn list<'a>(
     let (ordered, ch, number) = (first.ordered, first.ch, first.start);
     let mut marker = first;
     let mut items = Vec::new();
+    let mut tasks = Vec::new();
     let mut i = start;
     loop {
-        let mut body = vec![marker.body];
+        let (task, first) = match task_box(marker.body) {
+            Some((done, rest)) => (Some(done), rest),
+            None => (None, marker.body),
+        };
+        tasks.push(task);
+        let mut body = vec![first];
         i += 1;
         while i < lines.len() {
             let line = lines[i];
@@ -475,7 +951,7 @@ fn list<'a>(
             }
             i += 1;
         }
-        items.push(blocks(&body, depth + 1));
+        items.push(blocks(&body, depth + 1, false));
         match lines.get(i).and_then(|l| Marker::read(l)) {
             Some(next) if next.ordered == ordered && next.ch == ch => marker = next,
             _ => break,
@@ -485,8 +961,26 @@ fn list<'a>(
         ordered,
         start: number,
         items,
+        tasks,
     });
     i
+}
+
+/// A task list item's `[ ]` or `[x]` and what follows it. The box needs
+/// words after it, so a bare "[ ]" in a reply still streaming stays text
+/// for the moment the words take to arrive.
+fn task_box(body: &str) -> Option<(bool, &str)> {
+    let b = body.as_bytes();
+    if b.len() < 4 || b[0] != b'[' || b[2] != b']' || !matches!(b[3], b' ' | b'\t') {
+        return None;
+    }
+    let done = match b[1] {
+        b' ' => false,
+        b'x' | b'X' => true,
+        _ => return None,
+    };
+    let rest = body[3..].trim_start_matches([' ', '\t']);
+    (!rest.trim().is_empty()).then_some((done, rest))
 }
 
 fn table_starts(lines: &[&str], i: usize) -> bool {
@@ -594,6 +1088,13 @@ enum Tok {
     Link(Box<Toks>, String),
     Url(String),
     Path(String, String, Option<u32>),
+    Key(String),
+    Image(Box<Toks>, String),
+    Footnote(String),
+    /// An HTML tag that styles what follows until its close, such as
+    /// `<b>`. A close matches the nearest open of the same kind.
+    Open(Style),
+    Close(Style),
 }
 
 struct Delim {
@@ -647,6 +1148,8 @@ fn tokenize(s: &str, depth: usize) -> Toks {
     let mut delims = Vec::new();
     let mut buf = String::new();
     let mut closes = HashMap::new();
+    let mut lasts = Lasts::default();
+    let mut no_path_before = 0;
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -699,39 +1202,80 @@ fn tokenize(s: &str, depth: usize) -> Toks {
                 continue;
             }
             b'[' | b'!' if depth < MAX_DEPTH => {
-                let open = if b[i] == b'!' { i + 1 } else { i };
+                let image = b[i] == b'!';
+                let open = if image { i + 1 } else { i };
+                if !image {
+                    if let Some((label, end)) = footnote_at(s, i) {
+                        flush(&mut buf, &mut toks);
+                        toks.push(Tok::Footnote(label.to_string()));
+                        i = end;
+                        continue;
+                    }
+                }
                 if b.get(open) == Some(&b'[') {
                     if let Some((text, url, end)) = link_at(s, open, &mut closes) {
                         flush(&mut buf, &mut toks);
-                        toks.push(Tok::Link(Box::new(tokenize(&s[text], depth + 1)), url));
+                        let inner = Box::new(tokenize(&s[text], depth + 1));
+                        toks.push(if image {
+                            Tok::Image(inner, url)
+                        } else {
+                            Tok::Link(inner, url)
+                        });
                         i = end;
                         continue;
                     }
                 }
             }
+            b'&' => {
+                if let Some((c, end)) = entity_at(s, i) {
+                    buf.push(c);
+                    i = end;
+                    continue;
+                }
+            }
             b'<' => {
+                if let Some((key, end)) = kbd_at(s, i) {
+                    flush(&mut buf, &mut toks);
+                    toks.push(Tok::Key(key.to_string()));
+                    i = end;
+                    continue;
+                }
                 if let Some((url, end)) = angle_link(s, i) {
                     flush(&mut buf, &mut toks);
                     toks.push(Tok::Url(url.to_string()));
                     i = end;
                     continue;
                 }
+                if let Some(tag) = html_at(s, i, &mut lasts) {
+                    i = html(s, tag, depth, &mut buf, &mut toks);
+                    continue;
+                }
             }
             _ => {}
         }
-        // Inside a link's text the link is already the target.
-        if depth == 0 && at_word_start(s, i) {
+        // Inside a link's text the link is already the target. Right after
+        // a `](` that made no link, the destination is still streaming in,
+        // and linking its first half would flicker before the whole lands.
+        if depth == 0 && at_word_start(s, i) && !s[..i].ends_with("](") {
             if let Some(end) = url_at(s, i) {
                 flush(&mut buf, &mut toks);
                 toks.push(Tok::Url(s[i..end].to_string()));
                 i = end;
                 continue;
             }
-            if let Some((end, path, line)) = path_at(s, i) {
-                flush(&mut buf, &mut toks);
-                toks.push(Tok::Path(s[i..end].to_string(), path, line));
-                i = end;
-                continue;
+            if i >= no_path_before {
+                match path_at(s, i) {
+                    Ok((end, path, line)) => {
+                        flush(&mut buf, &mut toks);
+                        toks.push(Tok::Path(s[i..end].to_string(), path, line));
+                        i = end;
+                        continue;
+                    }
+                    // No path starts inside a run that is none, and trying
+                    // each of its words would read a long snake_case run
+                    // once per word.
+                    Err(run_end) => no_path_before = run_end,
+                }
             }
         }
         let Some(c) = s[i..].chars().next() else {
@@ -862,7 +1406,7 @@ fn link_at(
     let b = s.as_bytes();
     let close = close_of(s, open, closes)?;
     if b.get(close + 1) != Some(&b'(') {
-        return None;
+        return reference(s, open, close);
     }
     let mut k = skip_space(b, close + 2);
     let url = if b.get(k) == Some(&b'<') {
@@ -901,11 +1445,441 @@ fn link_at(
     Some((open + 1..close, url, k + 1))
 }
 
+/// `[text][id]`, `[text][]` or `[text]` for a defined `[id]: url`. An
+/// undefined label leaves the brackets as written.
+fn reference(s: &str, open: usize, close: usize) -> Option<(Range<usize>, String, usize)> {
+    // Labels are short, and a reply full of brackets must not have each
+    // one's whole text looked up, which would be read once per bracket.
+    const LABEL_MAX: usize = 200;
+    if REFS.with(|r| r.borrow().is_empty()) {
+        return None;
+    }
+    let text = &s[open + 1..close];
+    if s.as_bytes().get(close + 1) == Some(&b'[') {
+        let rest = &s[close + 2..];
+        let e = rest.bytes().take(LABEL_MAX).position(|c| c == b']')?;
+        let label = &rest[..e];
+        if label.contains('[') {
+            return None;
+        }
+        let label = if label.trim().is_empty() { text } else { label };
+        return lookup(label).map(|u| (open + 1..close, u, close + 2 + e + 1));
+    }
+    if text.len() > LABEL_MAX || text.trim().is_empty() || text.starts_with('^') {
+        return None;
+    }
+    lookup(text).map(|u| (open + 1..close, u, close + 1))
+}
+
+/// `[^label]` at `i`, a footnote mark: its label and where it ends. A
+/// label is a short word, so "[^ see above]" stays as typed.
+fn footnote_at(s: &str, i: usize) -> Option<(&str, usize)> {
+    let rest = s.get(i..)?.strip_prefix("[^")?;
+    let e = rest.bytes().take(31).position(|c| c == b']')?;
+    let label = &rest[..e];
+    let ok = !label.is_empty()
+        && label.len() <= 30
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    ok.then_some((label, i + 2 + e + 1))
+}
+
+/// An HTML entity at `i`: what it stands for and where it ends. Only the
+/// names replies use; any other stays as typed.
+fn entity_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let rest = s.get(i + 1..)?;
+    let semi = rest.bytes().take(12).position(|c| c == b';')?;
+    let name = &rest[..semi];
+    let end = i + 1 + semi + 1;
+    if let Some(num) = name.strip_prefix('#') {
+        let n = match num.strip_prefix(['x', 'X']) {
+            Some(hex) if !hex.is_empty() && hex.len() <= 6 => u32::from_str_radix(hex, 16).ok()?,
+            None if !num.is_empty() && num.len() <= 7 => num.parse().ok()?,
+            _ => return None,
+        };
+        let c = match char::from_u32(n) {
+            Some(c) if n != 0 => c,
+            _ => '\u{FFFD}',
+        };
+        return Some((c, end));
+    }
+    let c = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "copy" => '\u{a9}',
+        "reg" => '\u{ae}',
+        "trade" => '\u{2122}',
+        "deg" => '\u{b0}',
+        "plusmn" => '\u{b1}',
+        "times" => '\u{d7}',
+        "divide" => '\u{f7}',
+        "middot" => '\u{b7}',
+        "bull" => '\u{2022}',
+        "hellip" => '\u{2026}',
+        "ndash" => '\u{2013}',
+        "mdash" => '\u{2014}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "laquo" => '\u{ab}',
+        "raquo" => '\u{bb}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "rarr" => '\u{2192}',
+        "darr" => '\u{2193}',
+        "check" => '\u{2713}',
+        _ => return None,
+    };
+    Some((c, end))
+}
+
+/// Text with its entities decoded, for HTML `<code>`'s text.
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s.as_bytes()[i] == b'&' {
+            if let Some((c, end)) = entity_at(s, i) {
+                out.push(c);
+                i = end;
+                continue;
+            }
+        }
+        let c = s[i..].chars().next().expect("i is on a char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// HTML elements a reply might write. A tag of another name is taken
+/// as HTML only when it has attributes, so `Option<T>` or `Vec<u8>` in
+/// prose stays as written.
+const HTML_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "b",
+    "big",
+    "blockquote",
+    "br",
+    "center",
+    "cite",
+    "code",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "picture",
+    "pre",
+    "q",
+    "s",
+    "samp",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "wbr",
+];
+
+/// Where each closing text a tag waits for is last seen in the text
+/// being read, looked up once, so a reply of many tags that never close
+/// is not read to its end once per tag.
+#[derive(Default)]
+struct Lasts(HashMap<String, Option<usize>>);
+
+impl Lasts {
+    /// Whether `close` comes anywhere at or after `from` in `s`.
+    fn after(&mut self, s: &str, close: &str, from: usize) -> bool {
+        let last = *self
+            .0
+            .entry(close.to_string())
+            .or_insert_with(|| s.rfind(close));
+        last.is_some_and(|l| l >= from)
+    }
+}
+
+struct Tag<'a> {
+    /// Lower case; empty for a comment.
+    name: String,
+    close: bool,
+    attrs: &'a str,
+    end: usize,
+}
+
+/// An HTML tag or comment at `i`.
+fn html_at<'a>(s: &'a str, i: usize, lasts: &mut Lasts) -> Option<Tag<'a>> {
+    let rest = s.get(i..)?;
+    if let Some(body) = rest.strip_prefix("<!--") {
+        // Only a closed comment hides, so a stray "<!--" in prose does not
+        // take the rest of the paragraph with it.
+        if !lasts.after(s, "-->", i + 4) {
+            return None;
+        }
+        let end = i + 4 + body.find("-->")? + 3;
+        return Some(Tag {
+            name: String::new(),
+            close: false,
+            attrs: "",
+            end,
+        });
+    }
+    let (close, after) = match rest[1..].strip_prefix('/') {
+        Some(a) => (true, a),
+        None => (false, &rest[1..]),
+    };
+    let n = after
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        .count();
+    if n == 0 || !after.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let gt = after.find(['>', '<', '\n'])?;
+    if gt > 400 || after.as_bytes()[gt] != b'>' {
+        return None;
+    }
+    // Replies write HTML in lower case; `Foo<S>`, `Bar<I>` or `<T>` is a
+    // type in prose.
+    let name = &after[..n];
+    if name.bytes().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let attrs = after[n..gt].trim().trim_end_matches('/').trim();
+    if n < gt && !matches!(after.as_bytes()[n], b' ' | b'\t' | b'/') {
+        return None;
+    }
+    let known = HTML_TAGS.contains(&name);
+    if !known && (close || !attrs.contains('=')) {
+        return None;
+    }
+    let end = i + 1 + usize::from(close) + gt + 1;
+    // `Vec<p>` or `Box<a>` is a generic too, unless the tag closes later.
+    if n == 1 && !close && attrs.is_empty() && !lasts.after(s, &format!("</{name}>"), end) {
+        return None;
+    }
+    let name = name.to_string();
+    Some(Tag {
+        name,
+        close,
+        attrs,
+        end,
+    })
+}
+
+/// An attribute's value in a tag, quoted or not.
+fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(k) = lower[from..].find(name) {
+        let at = from + k;
+        from = at + name.len();
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = attrs[from..].trim_start();
+        if !before_ok || !after.starts_with('=') {
+            continue;
+        }
+        let v = after[1..].trim_start();
+        return Some(match v.chars().next() {
+            Some(q @ ('"' | '\'')) => v[1..].split(q).next().unwrap_or(""),
+            _ => v.split_whitespace().next().unwrap_or(""),
+        });
+    }
+    None
+}
+
+/// What an HTML tag does to the text: a break, a style, an image, or
+/// nothing, its text kept and the tag never shown. Returns where it ends.
+fn html(s: &str, tag: Tag, depth: usize, buf: &mut String, toks: &mut Vec<Tok>) -> usize {
+    let style = match tag.name.as_str() {
+        "b" | "strong" => Some(Style::Bold),
+        "i" | "em" | "cite" | "var" | "dfn" => Some(Style::Italic),
+        "s" | "del" | "strike" => Some(Style::Strike),
+        "sup" => Some(Style::Sup),
+        "sub" => Some(Style::Sub),
+        "a" if tag.close => Some(Style::Link(String::new())),
+        "a" => attr(tag.attrs, "href")
+            .filter(|u| is_web_link(u))
+            .map(|u| Style::Link(u.to_string())),
+        _ => None,
+    };
+    if let Some(style) = style {
+        flush(buf, toks);
+        toks.push(if tag.close {
+            Tok::Close(style)
+        } else {
+            Tok::Open(style)
+        });
+        return tag.end;
+    }
+    match tag.name.as_str() {
+        "br" => line_break(buf),
+        "code" | "tt" | "samp" if !tag.close => {
+            // Looked for only so far, so a reply of many unclosed tags is
+            // not read to its end once per tag.
+            let mut stop = (tag.end + 2000).min(s.len());
+            while !s.is_char_boundary(stop) {
+                stop -= 1;
+            }
+            if let Some(e) = find_tag(&s[tag.end..stop], &format!("</{}>", tag.name)) {
+                flush(buf, toks);
+                let text = decode_entities(&s[tag.end..tag.end + e]);
+                toks.push(Tok::Code(text));
+                return tag.end + e + tag.name.len() + 3;
+            }
+        }
+        "img" if !tag.close && depth < MAX_DEPTH => {
+            if let Some(src) = attr(tag.attrs, "src").filter(|v| !v.is_empty()) {
+                flush(buf, toks);
+                let alt = attr(tag.attrs, "alt").unwrap_or("");
+                toks.push(Tok::Image(
+                    Box::new(tokenize(alt, depth + 1)),
+                    src.to_string(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    tag.end
+}
+
 fn skip_space(b: &[u8], mut k: usize) -> usize {
     while b.get(k).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n')) {
         k += 1;
     }
     k
+}
+
+/// `<kbd>Esc</kbd>` at `i`: the key's name and where it ends. Only a
+/// short name on one line, so a stray `<kbd>` stays as typed.
+fn kbd_at(s: &str, i: usize) -> Option<(&str, usize)> {
+    if !s.get(i..i + 5)?.eq_ignore_ascii_case("<kbd>") {
+        return None;
+    }
+    let rest = &s[i + 5..];
+    let end = rest.find('<')?;
+    let name = rest[..end].trim();
+    let ok = rest.get(end..end + 6)?.eq_ignore_ascii_case("</kbd>")
+        && !name.is_empty()
+        && name.chars().count() <= 24
+        && !name.contains('\n');
+    ok.then_some((name, i + 5 + end + 6))
+}
+
+/// Inline code that is a key combination and nothing else, such as
+/// `Ctrl+Shift+P` or `Alt+F4`: the byte range of each key. It takes a
+/// modifier and then a single key or a named one, so `a+b`, `C++` and
+/// `i+1` stay code.
+fn key_combo(s: &str) -> Option<Vec<Range<usize>>> {
+    if s.len() > 40 || s.contains(char::is_whitespace) {
+        return None;
+    }
+    // "Ctrl++" presses the plus key.
+    let (head, last) = match s.strip_suffix("++") {
+        Some(h) => (h, s.len() - 1..s.len()),
+        None => {
+            let (h, k) = s.rsplit_once('+')?;
+            (h, h.len() + 1..h.len() + 1 + k.len())
+        }
+    };
+    if !is_key(&s[last.clone()]) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for part in head.split('+') {
+        if !is_modifier(part) {
+            return None;
+        }
+        out.push(at..at + part.len());
+        at += part.len() + 1;
+    }
+    out.push(last);
+    Some(out)
+}
+
+fn is_modifier(k: &str) -> bool {
+    const MODS: &[&str] = &[
+        "ctrl", "control", "shift", "alt", "altgr", "option", "opt", "cmd", "command", "win",
+        "super", "meta", "fn", "\u{2318}", "\u{21e7}", "\u{2325}", "\u{2303}",
+    ];
+    MODS.iter().any(|m| m.eq_ignore_ascii_case(k))
+}
+
+fn is_key(k: &str) -> bool {
+    const NAMED: &[&str] = &[
+        "enter",
+        "return",
+        "esc",
+        "escape",
+        "tab",
+        "space",
+        "backspace",
+        "delete",
+        "del",
+        "insert",
+        "ins",
+        "home",
+        "end",
+        "pgup",
+        "pgdn",
+        "pageup",
+        "pagedown",
+        "up",
+        "down",
+        "left",
+        "right",
+        "plus",
+        "minus",
+    ];
+    let mut chars = k.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => c.is_ascii_graphic() || "\u{2190}\u{2191}\u{2192}\u{2193}".contains(c),
+        (Some('F' | 'f'), Some(_)) => k[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)),
+        _ => NAMED.iter().any(|n| n.eq_ignore_ascii_case(k)),
+    }
 }
 
 /// `<https://...>` at `i`: the url and where it ends.
@@ -938,16 +1912,22 @@ fn url_at(s: &str, i: usize) -> Option<usize> {
     let mut end = rest
         .find(|c: char| c.is_whitespace() || c == '<' || c == '`')
         .unwrap_or(rest.len());
+    // Counted once and kept as the end moves, so a url followed by a long
+    // run of `)` is not recounted for each one.
+    let url = &rest.as_bytes()[..end];
+    let opens = url.iter().filter(|&&c| c == b'(').count();
+    let mut shuts = url.iter().filter(|&&c| c == b')').count();
     while end > scheme {
-        let url = &rest[..end];
-        let last = url.as_bytes()[end - 1];
+        let last = url[end - 1];
         let trailing = b"?!.,:;*_~'\"".contains(&last);
-        let unbalanced = last == b')' && url.matches(')').count() > url.matches('(').count();
-        if trailing || unbalanced {
-            end -= 1;
-        } else {
+        let unbalanced = last == b')' && shuts > opens;
+        if !(trailing || unbalanced) {
             break;
         }
+        if last == b')' {
+            shuts -= 1;
+        }
+        end -= 1;
     }
     (end > scheme).then_some(i + end)
 }
@@ -956,21 +1936,24 @@ fn path_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b'\\')
 }
 
-/// A file path in running text at `i`: where it ends, the path and its line.
-fn path_at(s: &str, i: usize) -> Option<(usize, String, Option<u32>)> {
+/// A file path in running text at `i`: where it ends, the path and its
+/// line. When there is none, where the run of path characters it would
+/// have been read from ends.
+fn path_at(s: &str, i: usize) -> Result<(usize, String, Option<u32>), usize> {
     let b = s.as_bytes();
     if !(b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'/' | b'\\')) {
-        return None;
+        return Err(i);
     }
-    let mut end = i + b[i..]
+    let run = i + b[i..]
         .iter()
         .take_while(|&&c| path_char(c) || c == b':')
         .count();
+    let mut end = run;
     while end > i && !b[end - 1].is_ascii_alphanumeric() {
         end -= 1;
     }
-    let (path, line) = split_path(&s[i..end], true)?;
-    Some((end, path, line))
+    let (path, line) = split_path(&s[i..end], true).ok_or(run)?;
+    Ok((end, path, line))
 }
 
 /// Reads `dir/name.ext`, `name.ext:120` or `name.ext:120:5` (the column is
@@ -1083,6 +2066,8 @@ fn emit(mut t: Toks, out: &mut Inline) {
         closes[*c].push(p);
     }
     let mut starts = vec![0; pairs.len()];
+    // HTML styles open and where, innermost last.
+    let mut tags: Vec<(Style, usize)> = Vec::new();
     for tok in t.toks {
         let start = out.text.len();
         match tok {
@@ -1100,6 +2085,15 @@ fn emit(mut t: Toks, out: &mut Inline) {
             }
             Tok::Code(s) => {
                 out.text.push_str(&s);
+                if let Some(keys) = key_combo(&s) {
+                    for k in keys {
+                        out.spans.push(Span {
+                            range: start + k.start..start + k.end,
+                            style: Style::Key,
+                        });
+                    }
+                    continue;
+                }
                 out.span(start, Style::Code);
                 if !s.contains(char::is_whitespace) {
                     if let Some((path, line)) = split_path(&s, false) {
@@ -1124,7 +2118,38 @@ fn emit(mut t: Toks, out: &mut Inline) {
                 out.text.push_str(&text);
                 out.span(start, Style::Path { path, line });
             }
+            Tok::Key(name) => {
+                out.text.push_str(&name);
+                out.span(start, Style::Key);
+            }
+            Tok::Image(inner, src) => {
+                emit(*inner, out);
+                if out.text.len() == start {
+                    out.text.push_str("image");
+                }
+                out.span(start, Style::Image(src));
+            }
+            Tok::Footnote(label) => {
+                let shown = note_number(&label).map_or(label, |n| n.to_string());
+                out.text.push_str(&shown);
+                out.span(start, Style::Footnote(shown));
+            }
+            Tok::Open(style) => tags.push((style, start)),
+            Tok::Close(style) => {
+                let kind = std::mem::discriminant(&style);
+                if let Some(k) = tags
+                    .iter()
+                    .rposition(|(s, _)| std::mem::discriminant(s) == kind)
+                {
+                    let (style, from) = tags.remove(k);
+                    out.span(from, style);
+                }
+            }
         }
+    }
+    // A tag not closed yet, as while a reply streams, styles to the end.
+    for (style, from) in tags {
+        out.span(from, style);
     }
 }
 
@@ -1193,6 +2218,10 @@ mod tests {
                 Block::Paragraph(i) | Block::Heading { text: i, .. } => check_inline(i),
                 Block::List { items, .. } => items.iter().for_each(|it| check(it)),
                 Block::Quote(inner) => check(inner),
+                Block::Callout { title, body, .. } => {
+                    check_inline(title);
+                    check(body);
+                }
                 Block::Table {
                     header,
                     align,
@@ -1205,6 +2234,11 @@ mod tests {
                         r.iter().for_each(check_inline);
                     }
                 }
+                Block::Details { summary, body, .. } => {
+                    check_inline(summary);
+                    check(body);
+                }
+                Block::Footnotes(notes) => notes.iter().for_each(|(_, t)| check_inline(t)),
                 Block::Code { .. } | Block::Rule => {}
             }
         }
@@ -1365,6 +2399,7 @@ mod tests {
                 ordered: true,
                 start: 3,
                 items,
+                ..
             } => assert_eq!(items.len(), 2),
             other => panic!("{other:?}"),
         }
@@ -1478,6 +2513,7 @@ mod tests {
             it[0][1],
             Block::Code {
                 lang: "sh".into(),
+                info: "sh".into(),
                 text: "cargo test".into(),
                 closed: true
             }
@@ -1497,9 +2533,41 @@ mod tests {
         }
     }
 
+    fn tasks(b: &Block) -> &Vec<Option<bool>> {
+        match b {
+            Block::List { tasks, .. } => tasks,
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
     #[test]
-    fn task_box_stays_text() {
-        assert_eq!(item_text(&items(&parse("- [ ] todo")[0])[0]), "[ ] todo");
+    fn task_boxes_are_read_and_taken_off_the_text() {
+        let b = parse("- [ ] todo\n- [x] done\n- plain\n- [X] loud");
+        assert_eq!(tasks(&b[0]), &[Some(false), Some(true), None, Some(true)]);
+        let it = items(&b[0]);
+        assert_eq!(item_text(&it[0]), "todo");
+        assert_eq!(item_text(&it[1]), "done");
+        assert_eq!(item_text(&it[2]), "plain");
+        let star = parse("* [x] **bold** task");
+        assert_eq!(tasks(&star[0]), &[Some(true)]);
+        let ordered = parse("1. [ ] first");
+        assert_eq!(tasks(&ordered[0]), &[Some(false)]);
+    }
+
+    #[test]
+    fn a_box_without_words_or_a_link_stays_text() {
+        assert_eq!(tasks(&parse("- [ ]")[0]), &[None]);
+        assert_eq!(item_text(&items(&parse("- [ ]")[0])[0]), "[ ]");
+        assert_eq!(tasks(&parse("- [y] no")[0]), &[None]);
+        assert_eq!(tasks(&parse("- [x]no")[0]), &[None]);
+        assert_eq!(tasks(&parse("- [a](https://x.io) link")[0]), &[None]);
+    }
+
+    #[test]
+    fn every_item_has_its_task_slot() {
+        let b = parse("- a\n  - [ ] inner\n- b");
+        assert_eq!(tasks(&b[0]).len(), items(&b[0]).len());
+        assert_eq!(tasks(&items(&b[0])[0][1]), &[Some(false)]);
     }
 
     // Code blocks
@@ -1510,6 +2578,7 @@ mod tests {
             parse("```rust\nfn main() {}\n```"),
             vec![Block::Code {
                 lang: "rust".into(),
+                info: "rust".into(),
                 text: "fn main() {}".into(),
                 closed: true
             }]
@@ -1538,6 +2607,7 @@ mod tests {
             parse("```py\nprint(1)\n\nprint(2)"),
             vec![Block::Code {
                 lang: "py".into(),
+                info: "py".into(),
                 text: "print(1)\n\nprint(2)".into(),
                 closed: false
             }]
@@ -1806,11 +2876,15 @@ mod tests {
     }
 
     #[test]
-    fn image_shows_as_link() {
+    fn image_is_its_alt_text_marked_with_its_source() {
+        let p = para("see ![logo](https://x.dev/a.png) and ![](c:/x.png)");
+        assert_eq!(p.text, "see logo and image");
         assert_eq!(
-            links(&para("![logo](https://x.dev/a.png)")),
-            vec![("logo", "https://x.dev/a.png")]
+            under(&p, &Style::Image("https://x.dev/a.png".into())),
+            ["logo"]
         );
+        assert_eq!(under(&p, &Style::Image("c:/x.png".into())), ["image"]);
+        assert!(links(&p).is_empty());
     }
 
     #[test]
@@ -2105,6 +3179,172 @@ mod tests {
         assert_eq!(parse(">"), vec![Block::Quote(vec![])]);
     }
 
+    // Callouts
+
+    #[test]
+    fn github_alerts_are_callouts() {
+        for (name, kind) in [
+            ("NOTE", Callout::Note),
+            ("TIP", Callout::Tip),
+            ("IMPORTANT", Callout::Important),
+            ("WARNING", Callout::Warning),
+            ("caution", Callout::Caution),
+        ] {
+            let b = parse(&format!("> [!{name}]\n> Mind the **gap**.\n>\n> More."));
+            check(&b);
+            match &b[..] {
+                [Block::Callout {
+                    kind: k,
+                    title,
+                    body,
+                }] => {
+                    assert_eq!(*k, kind);
+                    assert!(title.text.is_empty());
+                    assert_eq!(body.len(), 2);
+                    assert!(matches!(&body[0], Block::Paragraph(p) if p.text == "Mind the gap."));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_alert_may_carry_a_title() {
+        match &parse("> [!TIP] Faster builds\n> Use the cache.")[0] {
+            Block::Callout { kind, title, body } => {
+                assert_eq!(*kind, Callout::Tip);
+                assert_eq!(title.text, "Faster builds");
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alert_still_streaming_is_a_callout_with_no_body() {
+        assert_eq!(
+            parse("> [!WARNING]"),
+            vec![Block::Callout {
+                kind: Callout::Warning,
+                title: Inline::default(),
+                body: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bold_lead_word_makes_a_callout() {
+        for src in ["> **Note:** keep it short", "> **Note**: keep it short"] {
+            match &parse(src)[0] {
+                Block::Callout { kind, body, .. } => {
+                    assert_eq!(*kind, Callout::Note);
+                    assert_eq!(body, &vec![Block::Paragraph(plain("keep it short"))]);
+                }
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+        match &parse("> **Warning:**\n> on its own line")[0] {
+            Block::Callout { kind, body, .. } => {
+                assert_eq!(*kind, Callout::Warning);
+                assert_eq!(body, &vec![Block::Paragraph(plain("on its own line"))]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_quotes_stay_quotes() {
+        for src in [
+            "> [!FOO]\n> x",
+            "> **Notes:** x",
+            "> **Note** x",
+            "> **Note:**x",
+            "> a\n> [!NOTE]",
+            "> [!NOTE",
+            "**Note:** not quoted",
+        ] {
+            let b = parse(src);
+            assert!(
+                !b.iter().any(|x| matches!(x, Block::Callout { .. })),
+                "{src}: {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_callout_inside_a_list_item() {
+        let b = parse("- step\n  > [!NOTE]\n  > careful");
+        assert!(matches!(items(&b[0])[0][1], Block::Callout { .. }));
+    }
+
+    // Keys
+
+    #[test]
+    fn kbd_tags_are_keys() {
+        let p = para("Press <kbd>Ctrl</kbd>+<kbd>K</kbd> now");
+        assert_eq!(p.text, "Press Ctrl+K now");
+        assert_eq!(under(&p, &Style::Key), vec!["Ctrl", "K"]);
+        assert_eq!(under(&para("<KBD> Esc </KBD>"), &Style::Key), vec!["Esc"]);
+    }
+
+    #[test]
+    fn a_stray_kbd_stays_text() {
+        // Not a key, and as HTML its tags are taken off, never shown.
+        for (src, text) in [
+            ("<kbd>", None),
+            ("<kbd></kbd>", None),
+            ("<kbd>a<b></kbd>", Some("a<b>")),
+            ("<kbd>Ctrl", Some("Ctrl")),
+        ] {
+            match (parse(src).as_slice(), text) {
+                ([], None) => {}
+                ([Block::Paragraph(p)], Some(t)) => {
+                    assert_eq!(p.text, t, "{src}");
+                    assert!(under(p, &Style::Key).is_empty(), "{src}");
+                    check_inline(p);
+                }
+                (other, _) => panic!("{src}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_combo_in_code_is_keys() {
+        let p = para("Open it with `Ctrl+Shift+P` or `Alt+F4` or `cmd+k`.");
+        assert_eq!(
+            under(&p, &Style::Key),
+            vec!["Ctrl", "Shift", "P", "Alt", "F4", "cmd", "k"]
+        );
+        assert!(under(&p, &Style::Code).is_empty());
+        assert_eq!(p.text, "Open it with Ctrl+Shift+P or Alt+F4 or cmd+k.");
+        assert_eq!(under(&para("`Ctrl++`"), &Style::Key), vec!["Ctrl", "+"]);
+        assert_eq!(
+            under(&para("`Shift+Enter`"), &Style::Key),
+            vec!["Shift", "Enter"]
+        );
+        check_inline(&p);
+    }
+
+    #[test]
+    fn code_that_only_looks_like_keys_stays_code() {
+        for src in [
+            "`a+b`",
+            "`C++`",
+            "`i+1`",
+            "`Ctrl`",
+            "`Ctrl+`",
+            "`Ctrl+Foo`",
+            "`Ctrl + K`",
+            "`x+Ctrl+K`",
+            "`Ctrl+F99`",
+            "`+K`",
+        ] {
+            let p = para(src);
+            assert!(under(&p, &Style::Key).is_empty(), "{src}");
+            assert_eq!(under(&p, &Style::Code).len(), 1, "{src}");
+        }
+    }
+
     // Tables
 
     fn table_of(src: &str) -> (Vec<Inline>, Vec<Align>, Vec<Vec<Inline>>) {
@@ -2214,11 +3454,52 @@ mod tests {
     }
 
     #[test]
-    fn rule_after_paragraph() {
+    fn rule_after_blank_line() {
+        assert_eq!(
+            parse("text\n\n---"),
+            vec![Block::Paragraph(plain("text")), Block::Rule]
+        );
+    }
+
+    /// Decided: replies use `---` as a separator, and a streaming one
+    /// would flip the text above into a heading and back.
+    #[test]
+    fn dashes_under_a_paragraph_stay_a_rule() {
         assert_eq!(
             parse("text\n---"),
             vec![Block::Paragraph(plain("text")), Block::Rule]
         );
+    }
+
+    #[test]
+    fn setext_headings() {
+        assert_eq!(
+            parse("Title\n=====\n\nSub **bold**\n---\nBody"),
+            vec![
+                Block::Heading {
+                    level: 1,
+                    text: plain("Title")
+                },
+                Block::Paragraph(para("Sub **bold**")),
+                Block::Rule,
+                Block::Paragraph(plain("Body")),
+            ]
+        );
+        // Two lines of text under one underline are one heading.
+        assert!(
+            matches!(&parse("a\nb\n===")[..], [Block::Heading { level: 1, text }] if text.text == "a\nb")
+        );
+    }
+
+    #[test]
+    fn short_or_spaced_dashes_are_not_setext() {
+        assert_eq!(para("text\n--").text, "text\n--");
+        assert_eq!(
+            parse("text\n- - -"),
+            vec![Block::Paragraph(plain("text")), Block::Rule]
+        );
+        // A list item's rule is not its heading.
+        assert!(matches!(parse("- item\n---")[1], Block::Rule));
     }
 
     #[test]
@@ -2246,13 +3527,443 @@ mod tests {
     }
 
     #[test]
-    fn entities_stay_as_text() {
-        assert_eq!(para("&amp; &lt;b&gt; &#42;").text, "&amp; &lt;b&gt; &#42;");
+    fn entities_are_decoded() {
+        let p = para("&amp; &lt;b&gt; &#42;x&#42; &#x1F600; &quot;&#39;&nbsp;.");
+        assert_eq!(p.text, "& <b> *x* \u{1F600} \"'\u{a0}.");
+        // What an entity stands for is never markup.
+        assert!(p.spans.is_empty());
     }
 
     #[test]
-    fn html_stays_as_text() {
-        assert_eq!(para("<b>hi</b>").text, "<b>hi</b>");
+    fn entities_stay_in_code_and_unknown_ones_stay() {
+        assert_eq!(para("`&amp;`").text, "&amp;");
+        assert_eq!(para("&nosuch; & a &amp").text, "&nosuch; & a &amp");
+        assert_eq!(para("&#0; &#xZZ;").text, "\u{FFFD} &#xZZ;");
+        assert_eq!(para("\\&amp;").text, "&amp;");
+    }
+
+    #[test]
+    fn html_styles() {
+        let p = para("<b>bold</b> <strong>s</strong> <i>it</i> <em>e</em> <s>x</s>");
+        assert_eq!(p.text, "bold s it e x");
+        assert_eq!(under(&p, &Style::Bold), ["bold", "s"]);
+        assert_eq!(under(&p, &Style::Italic), ["it", "e"]);
+        assert_eq!(under(&p, &Style::Strike), ["x"]);
+        let p = para("H<sub>2</sub>O and x<sup>2</sup>");
+        assert_eq!(p.text, "H2O and x2");
+        assert_eq!(under(&p, &Style::Sub), ["2"]);
+        assert_eq!(under(&p, &Style::Sup), ["2"]);
+    }
+
+    #[test]
+    fn html_br_breaks_the_line() {
+        assert_eq!(
+            para("a line<br>break<br/>and <br />more").text,
+            "a line\nbreak\nand\nmore"
+        );
+    }
+
+    #[test]
+    fn html_code_is_code_and_raw() {
+        let p = para("run <code>a *b* &lt;c&gt;</code> now");
+        assert_eq!(p.text, "run a *b* <c> now");
+        assert_eq!(under(&p, &Style::Code), ["a *b* <c>"]);
+    }
+
+    #[test]
+    fn html_link_and_image() {
+        let p = para("<a href=\"https://x.dev\">site</a> and <a href=\"file:///c\">no</a>");
+        assert_eq!(p.text, "site and no");
+        assert_eq!(links(&p), [("site", "https://x.dev")]);
+        let p = para("<img src=\"a.png\" alt=\"the logo\">");
+        assert_eq!(p.text, "the logo");
+        assert_eq!(under(&p, &Style::Image("a.png".into())), ["the logo"]);
+    }
+
+    #[test]
+    fn unknown_html_is_stripped_but_generics_stay() {
+        assert_eq!(
+            para("<span class=\"x\">kept</span> <div>d</div>").text,
+            "kept d"
+        );
+        assert_eq!(
+            para("<custom-el data=\"1\">t</custom-el>").text,
+            "t</custom-el>"
+        );
+        assert_eq!(
+            para("Option<T> and Vec<u8> and a < b > c").text,
+            "Option<T> and Vec<u8> and a < b > c"
+        );
+        assert_eq!(para("a <!-- hidden --> b").text, "a  b");
+    }
+
+    #[test]
+    fn an_unclosed_tag_styles_to_the_end() {
+        let p = para("so <strong>far");
+        assert_eq!(p.text, "so far");
+        assert_eq!(under(&p, &Style::Bold), ["far"]);
+        assert_eq!(para("a </b> b").text, "a  b");
+        // A one letter tag waits for its close, as it may be a generic.
+        assert_eq!(para("so <b>far").text, "so <b>far");
+    }
+
+    #[test]
+    fn capitalised_and_one_letter_generics_stay_text() {
+        for src in [
+            "Foo<S> keeps the rest",
+            "a Bar<I> here",
+            "<B>not bold",
+            "<P>not a paragraph",
+            "<A>, <U> and <T>",
+            "a Vec<p> of points",
+            "Box<a> then more",
+        ] {
+            let p = para(src);
+            assert_eq!(p.text, src);
+            assert!(p.spans.is_empty(), "{src}: {:?}", p.spans);
+        }
+        // Closed later in the paragraph, it is HTML.
+        let p = para("a <b>bold</b> and <u>u</u>");
+        assert_eq!(p.text, "a bold and u");
+        assert_eq!(under(&p, &Style::Bold), ["bold"]);
+    }
+
+    #[test]
+    fn an_unclosed_comment_stays_text() {
+        assert_eq!(para("a <!-- not closed b").text, "a <!-- not closed b");
+        assert_eq!(para("x <!-- y --> z <!-- w").text, "x  z <!-- w");
+    }
+
+    #[test]
+    fn a_line_of_only_tags_leaves_no_paragraph() {
+        assert_eq!(
+            parse("<div align=\"center\">\n\ntext\n\n</div>"),
+            vec![Block::Paragraph(plain("text"))]
+        );
+    }
+
+    // Details
+
+    #[test]
+    fn details_fold_their_body_under_the_summary() {
+        let src = "<details>\n<summary>A **folded** section</summary>\n\nInside it.\n\n- one\n\n</details>\n\nAfter.";
+        let b = parse(src);
+        match &b[..] {
+            [Block::Details {
+                summary,
+                body,
+                open,
+            }, Block::Paragraph(after)] => {
+                assert_eq!(summary.text, "A folded section");
+                assert_eq!(under(summary, &Style::Bold), ["folded"]);
+                assert!(!open);
+                assert_eq!(body.len(), 2);
+                assert!(matches!(&body[0], Block::Paragraph(p) if p.text == "Inside it."));
+                assert!(matches!(&body[1], Block::List { .. }));
+                assert_eq!(after.text, "After.");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn details_on_one_line_and_open() {
+        match &parse("<details open><summary>S</summary>body text</details>")[..] {
+            [Block::Details {
+                summary,
+                body,
+                open: true,
+            }] => {
+                assert_eq!(summary.text, "S");
+                assert!(matches!(&body[..], [Block::Paragraph(p)] if p.text == "body text"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_details_close_in_order() {
+        let src = "<details>\n<summary>Out</summary>\n<details>\n<summary>In</summary>\ninner\n</details>\nouter\n</details>\nafter";
+        match &parse(src)[..] {
+            [Block::Details { body, .. }, Block::Paragraph(p)] => {
+                assert!(matches!(&body[0], Block::Details { summary, .. } if summary.text == "In"));
+                assert!(matches!(&body[1], Block::Paragraph(p) if p.text == "outer"));
+                assert_eq!(p.text, "after");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn details_still_streaming_run_to_the_end() {
+        match &parse("<details>\n<summary>Wait")[..] {
+            [Block::Details { summary, body, .. }] => {
+                assert_eq!(summary.text, "Wait");
+                assert!(body.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Indented code and math
+
+    #[test]
+    fn indented_code_block() {
+        assert_eq!(
+            parse("Text.\n\n    let a = 1;\n\n    \tb\n\nAfter."),
+            vec![
+                Block::Paragraph(plain("Text.")),
+                Block::Code {
+                    lang: String::new(),
+                    info: String::new(),
+                    text: "let a = 1;\n\n\tb".into(),
+                    closed: true
+                },
+                Block::Paragraph(plain("After.")),
+            ]
+        );
+    }
+
+    #[test]
+    fn indented_lines_carry_on_a_paragraph() {
+        assert_eq!(para("one\n    two").text, "one\ntwo");
+    }
+
+    #[test]
+    fn indented_lines_in_a_list_are_not_code() {
+        let b = parse("- item\n\n      - deep");
+        assert!(matches!(&b[..], [Block::List { .. }]));
+        let items = items(&b[0]);
+        assert!(!items[0].iter().any(|b| matches!(b, Block::Code { .. })));
+    }
+
+    #[test]
+    fn display_math_is_a_math_code_block() {
+        let want = |text: &str, closed| Block::Code {
+            lang: "math".into(),
+            info: "math".into(),
+            text: text.into(),
+            closed,
+        };
+        assert_eq!(parse("$$\n\\sum_i i\n$$"), vec![want("\\sum_i i", true)]);
+        assert_eq!(parse("$$ x^2 $$"), vec![want("x^2", true)]);
+        assert_eq!(parse("$$\na"), vec![want("a", false)]);
+        assert_eq!(parse("so:\n$$\na\n$$")[1], want("a", true));
+        // Inline dollars are money as often as maths.
+        assert_eq!(
+            para("costs $5 or $E = mc^2$").text,
+            "costs $5 or $E = mc^2$"
+        );
+    }
+
+    #[test]
+    fn fence_keeps_its_whole_info() {
+        match &parse("```rust title=\"src/x.rs\"\nx\n```")[0] {
+            Block::Code { lang, info, .. } => {
+                assert_eq!(lang, "rust");
+                assert_eq!(info, "rust title=\"src/x.rs\"");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // References and footnotes
+
+    #[test]
+    fn reference_links() {
+        let p = para_of(
+            "See [the docs][docs], [Docs][] and [docs].\n\n[docs]: https://x.dev/d \"Title\"",
+        );
+        assert_eq!(p.text, "See the docs, Docs and docs.");
+        assert_eq!(
+            links(&p),
+            [
+                ("the docs", "https://x.dev/d"),
+                ("Docs", "https://x.dev/d"),
+                ("docs", "https://x.dev/d")
+            ]
+        );
+    }
+
+    #[test]
+    fn undefined_references_stay_as_written() {
+        assert_eq!(
+            para("[a][nope] and [b] and [x]").text,
+            "[a][nope] and [b] and [x]"
+        );
+    }
+
+    #[test]
+    fn definitions_in_code_stay() {
+        let b = parse("```\n[a]: https://x.dev\n```");
+        assert!(matches!(&b[..], [Block::Code { text, .. }] if text == "[a]: https://x.dev"));
+    }
+
+    #[test]
+    fn reference_images() {
+        let p = para_of("![logo][l]\n\n[l]: assets/logo.png");
+        assert_eq!(under(&p, &Style::Image("assets/logo.png".into())), ["logo"]);
+    }
+
+    #[test]
+    fn footnotes_are_marked_and_gathered_at_the_end() {
+        let b = parse("A claim[^1] and[^note].\n\n[^1]: The **first**.\n[^note]: Second,\n  on two lines.\n\nMore.");
+        match &b[..] {
+            [Block::Paragraph(p), Block::Paragraph(more), Block::Footnotes(notes)] => {
+                assert_eq!(p.text, "A claim1 and2.");
+                assert_eq!(under(p, &Style::Footnote("1".into())), ["1"]);
+                assert_eq!(under(p, &Style::Footnote("2".into())), ["2"]);
+                assert_eq!(more.text, "More.");
+                assert_eq!(notes.len(), 2);
+                assert_eq!((notes[0].0.as_str(), notes[1].0.as_str()), ("1", "2"));
+                assert_eq!(notes[0].1.text, "The first.");
+                assert_eq!(notes[1].1.text, "Second,\non two lines.");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn footnotes_are_numbered_by_first_mark() {
+        let src = "B[^second] then A[^first], B[^second] again.\n\n[^first]: F.\n[^unused]: U.\n[^second]: S.";
+        match &parse(src)[..] {
+            [Block::Paragraph(p), Block::Footnotes(notes)] => {
+                assert_eq!(p.text, "B1 then A2, B1 again.");
+                let got: Vec<_> = notes
+                    .iter()
+                    .map(|(n, t)| (n.as_str(), t.text.as_str()))
+                    .collect();
+                assert_eq!(got, [("1", "S."), ("2", "F."), ("3", "U.")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Alone, as a heading's text is read, the label is all there is.
+        assert_eq!(parse_inline("x[^note]").text, "xnote");
+    }
+
+    #[test]
+    fn a_sentence_after_a_label_is_not_a_definition() {
+        for src in [
+            "[Note]: this is important",
+            "[Note]: this",
+            "[a]: https://x.dev trailing words",
+        ] {
+            assert_eq!(para(src).text, src);
+        }
+        let p = para_of("[a][x] [b][y]\n\n[x]: https://x.dev \"Title\"\n[y]: <https://y.dev> (t)");
+        assert_eq!(links(&p), [("a", "https://x.dev"), ("b", "https://y.dev")]);
+    }
+
+    #[test]
+    fn dollars_in_prose_open_no_math() {
+        assert_eq!(
+            para("cost $$5 vs\n$$10 more").text,
+            "cost $$5 vs\n$$10 more"
+        );
+        assert_eq!(parse("$$10 more\nand on").len(), 1);
+        assert!(matches!(&parse("$$10 more")[..], [Block::Paragraph(_)]));
+    }
+
+    #[test]
+    fn spaced_carets_are_not_footnotes() {
+        assert_eq!(para("[^ x] and [^]").text, "[^ x] and [^]");
+    }
+
+    fn para_of(src: &str) -> Inline {
+        match parse(src).as_slice() {
+            [Block::Paragraph(p), ..] => p.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn showcase_edges_parse() {
+        let src = include_str!("../tests/fixtures/folio_showcase.md");
+        let b = parse(src);
+        check(&b);
+        let has = |f: &dyn Fn(&Block) -> bool| b.iter().any(f);
+        assert!(has(
+            &|b| matches!(b, Block::Heading { level: 1, text } if text.text == "Setext heading, level one")
+        ));
+        assert!(has(
+            &|b| matches!(b, Block::Paragraph(p) if p.text == "Setext heading, level two")
+        ));
+        assert!(has(&|b| matches!(b, Block::Details { .. })));
+        assert!(has(&|b| matches!(b, Block::Footnotes(n) if n.len() == 1)));
+        assert!(has(
+            &|b| matches!(b, Block::Code { lang, .. } if lang == "math")
+        ));
+        assert!(has(
+            &|b| matches!(b, Block::Code { text, .. } if text.starts_with("An indented code block"))
+        ));
+        assert!(!src.is_empty() && !b.iter().any(|b| matches!(b, Block::Paragraph(p) if p.text.contains("&amp;") || p.text.contains("<b>"))));
+    }
+
+    const STRESS: &str = include_str!("../tests/fixtures/folio_stress.md");
+
+    #[test]
+    fn stress_fixture_parses() {
+        let b = parse(STRESS);
+        check(&b);
+        let tables: Vec<usize> = (b.iter())
+            .filter_map(|b| match b {
+                Block::Table { header, .. } => Some(header.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables, vec![20, 3]);
+        assert!(b.iter().any(
+            |b| matches!(b, Block::Code { text, closed: true, .. } if text.lines().count() == 500)
+        ));
+        assert!(
+            matches!(&b[b.len() - 2], Block::Code { lang, closed: false, .. } if lang == "python")
+        );
+        assert!(matches!(b.last(), Some(Block::Footnotes(n)) if n.len() == 40));
+        // Code inside a list inside a quote, and again two levels further.
+        let Some(Block::Quote(q)) = b.iter().find(|b| matches!(b, Block::Quote(_))) else {
+            panic!("no quote")
+        };
+        let item = &items(&q[1])[0];
+        assert!(matches!(&item[1], Block::Code { lang, closed: true, .. } if lang == "rust"));
+        let Block::Quote(inner) = &items(&item[2])[0][1] else {
+            panic!("{item:?}")
+        };
+        assert!(matches!(&items(&inner[1])[0][1], Block::Code { lang, .. } if lang == "sh"));
+        let Block::Paragraph(refs) = &b[1] else {
+            panic!("{:?}", b[1])
+        };
+        let lines: Vec<_> = paths(refs).into_iter().map(|(_, p, l)| (p, l)).collect();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    "crates/horadric-core/src/markdown.rs".to_string(),
+                    Some(812)
+                ),
+                ("src/main.rs".to_string(), Some(3)),
+                (
+                    "crates/horadric-ui/src/folio/rich.rs".to_string(),
+                    Some(457)
+                ),
+                ("C:\\Users\\me\\repo\\build.rs".to_string(), Some(7)),
+                ("main.rs".to_string(), Some(42)),
+            ]
+        );
+    }
+
+    #[test]
+    fn stress_fixture_streams_stably() {
+        // Every line end and the middle of every line: each char would
+        // reparse the fixture thirty thousand times.
+        let cuts = STRESS.match_indices('\n').flat_map(|(nl, _)| {
+            let start = STRESS[..nl].rfind('\n').map_or(0, |p| p + 1);
+            let mut mid = start + (nl - start) / 2;
+            while !STRESS.is_char_boundary(mid) {
+                mid += 1;
+            }
+            [mid, nl]
+        });
+        assert_streams_stably(STRESS, cuts);
     }
 
     // Line endings and text
@@ -2346,6 +4057,7 @@ mod tests {
                 Block::Paragraph(plain("text")),
                 Block::Code {
                     lang: "rust".into(),
+                    info: "rust".into(),
                     text: "fn".into(),
                     closed: false
                 }
@@ -2372,6 +4084,169 @@ mod tests {
     fn streaming_list_item() {
         let b = parse("- item\n  - ne");
         assert_eq!(item_text(&items(&items(&b[0])[0][1])[0]), "ne");
+    }
+
+    /// The block that holds the code while a reply streams in.
+    fn code_of(b: &[Block]) -> (&str, bool) {
+        match b.last() {
+            Some(Block::Code { text, closed, .. }) => (text, *closed),
+            other => panic!("no code block last: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_fence_stays_code_on_every_prefix() {
+        let src = "Intro.\n\n```rust\nlet a = 1;\n\nlet b = \"**not bold**\";\n``";
+        let start = src.find("```").unwrap() + 3;
+        for (i, _) in src.char_indices().filter(|&(i, _)| i >= start) {
+            let b = parse(&src[..i]);
+            assert!(matches!(b[0], Block::Paragraph(_)), "{i}: {b:?}");
+            assert_eq!(b.len(), 2, "{i}: {b:?}");
+            assert!(!code_of(&b).1, "{i}");
+        }
+    }
+
+    #[test]
+    fn streaming_closing_fence_half_typed_is_not_shown_as_code() {
+        assert_eq!(code_of(&parse("```\nx\n`")), ("x", false));
+        assert_eq!(code_of(&parse("```\nx\n``")), ("x", false));
+        assert_eq!(code_of(&parse("```\nx\n```")), ("x", true));
+        // A longer fence closes only on as many, so a shorter run on its
+        // last line may still be the close arriving.
+        assert_eq!(code_of(&parse("````\nx\n```")), ("x", false));
+        // Not on the last line, the backticks are the code's own.
+        assert_eq!(code_of(&parse("````\n``\nx")), ("``\nx", false));
+    }
+
+    #[test]
+    fn streaming_fence_in_list_and_quote_runs_to_the_end() {
+        let b = parse("- item\n\n  ```sh\n  cargo ch");
+        let (text, closed) = code_of(&items(&b[0])[0]);
+        assert_eq!((text, closed), ("cargo ch", false));
+        let b = parse("> ```\n> let x\n> ``");
+        let Block::Quote(inner) = &b[0] else {
+            panic!("{b:?}")
+        };
+        assert_eq!(code_of(inner), ("let x", false));
+    }
+
+    #[test]
+    fn streaming_inline_openers_stay_plain() {
+        for src in [
+            "so **bo",
+            "so __bo",
+            "a *it",
+            "a ~~gone",
+            "run `cargo te",
+            "run ``a ` b",
+            "see [the plan",
+            "see [the plan]",
+            "see [the plan](",
+            "see [the plan](docs/PL",
+            "see [the plan](https://x.dev/a \"ti",
+            "see ![alt](https://x.dev/a.p",
+            "costs $5 and $",
+            "math $x^2",
+            "a note[^",
+            "a note[^lon",
+            "press <kb",
+            "a <b",
+            "a <details",
+        ] {
+            let p = para(src);
+            check_inline(&p);
+            assert_eq!(p.text, src, "{src}");
+            for s in &p.spans {
+                assert!(
+                    !matches!(
+                        s.style,
+                        Style::Bold | Style::Italic | Style::Strike | Style::Code
+                    ),
+                    "{src}: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_opener_does_not_swallow_what_came_before() {
+        let p = para("**done** then **open");
+        assert_eq!(under(&p, &Style::Bold), vec!["done"]);
+        assert_eq!(p.text, "done then **open");
+        let p = para("`a` then `b");
+        assert_eq!(under(&p, &Style::Code), vec!["a"]);
+        let p = para("[a](https://a.dev) and [b](https://b");
+        assert_eq!(links(&p), vec![("a", "https://a.dev")]);
+        assert!(paths(&para("see [the plan](docs/PLAN.md")).is_empty());
+        // Once closed it is a link again, and a bare one in parens still is.
+        assert!(links(&para("[b](https://b.dev)")).len() == 1);
+        assert_eq!(links(&para("(https://b.dev)")).len(), 1);
+    }
+
+    #[test]
+    fn file_references_in_prose_code_and_cells() {
+        let p = para("broke at src/a.rs:12:5, see `crates/b/c.rs:9` and main.rs:3.");
+        assert_eq!(
+            paths(&p),
+            vec![
+                ("src/a.rs:12:5", "src/a.rs".to_string(), Some(12)),
+                ("crates/b/c.rs:9", "crates/b/c.rs".to_string(), Some(9)),
+                ("main.rs:3", "main.rs".to_string(), Some(3)),
+            ]
+        );
+        // A reference streaming in is a path at each step, its line
+        // growing: never text that turns into one late.
+        assert_eq!(paths(&para("src/a.rs:1"))[0].2, Some(1));
+        assert_eq!(paths(&para("src/a.rs:12"))[0].2, Some(12));
+        assert_eq!(paths(&para("src/a.rs:"))[0].2, None);
+        assert_eq!(paths(&para("src/a.rs:12:"))[0].2, Some(12));
+    }
+
+    #[test]
+    fn streaming_task_quote_and_footnote() {
+        // A box without words yet is text, then a task once they arrive.
+        let b = parse("- [ ]");
+        assert_eq!(tasks(&b[0]), &vec![None]);
+        let b = parse("- [ ] wr");
+        assert_eq!(tasks(&b[0]), &vec![Some(false)]);
+        // A quote streaming a second line keeps the first.
+        let b = parse("> one\n> tw");
+        let Block::Quote(inner) = &b[0] else {
+            panic!("{b:?}")
+        };
+        assert!(matches!(&inner[..], [Block::Paragraph(p)] if p.text == "one\ntw"));
+        // A note's definition half typed never shows its marker as text.
+        let b = parse("Claim[^1].\n\n[^1]: The so");
+        assert!(
+            matches!(&b[..], [Block::Paragraph(_), Block::Footnotes(n)] if n[0].1.text == "The so")
+        );
+        // A math block streaming runs to the end, and a half close is hidden.
+        assert_eq!(code_of(&parse("$$\nx^2\n$")), ("x^2", false));
+        assert_eq!(code_of(&parse("$$\nx^2\n$$")), ("x^2", true));
+    }
+
+    /// Everything before the block still streaming in is final: the reply
+    /// cut short anywhere shows its earlier blocks as the whole reply does.
+    fn assert_streams_stably(src: &str, cuts: impl Iterator<Item = usize>) {
+        let whole: Vec<Block> = (parse(src).into_iter())
+            .filter(|b| !matches!(b, Block::Footnotes(_)))
+            .collect();
+        for cut in cuts {
+            let mut part: Vec<Block> = (parse(&src[..cut]).into_iter())
+                .filter(|b| !matches!(b, Block::Footnotes(_)))
+                .collect();
+            check(&part);
+            part.pop();
+            assert!(part.len() <= whole.len(), "cut at {cut}");
+            for (k, b) in part.iter().enumerate() {
+                assert_eq!(b, &whole[k], "block {k}, cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn sample_streams_stably() {
+        assert_streams_stably(SAMPLE, SAMPLE.char_indices().map(|(i, _)| i));
     }
 
     // Robustness
@@ -2427,6 +4302,11 @@ mod tests {
             "[[a]".repeat(n / 4),
             "[".repeat(n / 2) + &"]".repeat(n / 2),
             "[x](".repeat(n / 8) + &")".repeat(n / 8),
+            "<details>".repeat(11_111),
+            "a_".repeat(50_000),
+            "see https://x.dev/a".to_string() + &")".repeat(50_000),
+            "<b>".repeat(n / 3),
+            "<!--".repeat(n / 4),
         ];
         for src in &inputs {
             let t = std::time::Instant::now();

@@ -1,6 +1,6 @@
 //! The Folio: a headless Claude session's conversation drawn as a chat, not
-//! a terminal. Experimental, a session kind beside the terminal ones: a
-//! tile in its project's cluster and a pane on the stage. See
+//! a terminal. The session kind new Claude sessions open as, beside the
+//! terminal ones: a tile in its project's cluster and a pane on the stage. See
 //! docs/plan/headless.md.
 //!
 //! A Folio is a pane on the stage like a sanctuary: its console has no
@@ -26,17 +26,32 @@
 //! [`transcript`] lays out and draws the blocks, [`composer`] the input
 //! box and its buttons, and [`backdrop`] the background.
 
+pub mod afar;
 mod backdrop;
+pub mod band;
+mod banish;
 mod cards;
+mod code;
 mod composer;
+// The review model is shared with the Mac's Folio.
+use crate::folio_review as comments;
 mod controls;
+mod diff;
 mod editor;
 mod flow;
+mod lightbox;
+mod mcp;
 mod picker;
 mod rich;
 mod select;
+mod sign_in;
+mod slash;
+mod steps;
+mod summon;
+mod table;
 mod transcript;
 mod view;
+mod watch;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -47,10 +62,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use horadric_core::folio::Folio;
+use horadric_core::folio::compaction::{Act, Moment, Watch};
+use horadric_core::folio::{Block, Folio, Notice};
 use horadric_pty::headless::Options;
 use horadric_pty::headless_host::{Event, Hosted};
-use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -62,10 +77,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::{self, Input};
 use crate::folio_look as look;
+use crate::folio_session::{catch_up, history_file, start_failure};
+pub use crate::folio_session::{State, Tag};
 
-pub use composer::{dictated, dictation, keys, say};
-pub use select::selection;
-pub use view::{attach, char, key, keyboard_moved, place, place_bar, register_class, wheel};
+pub use composer::{before_caret, dictated, dictation, handed, holds_pin, open_history, pinned};
+pub use select::{find, selection};
+pub use view::{
+    attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, summon,
+    wheel,
+};
+pub use watch::{is_watch, watch, watch_detail, watch_title};
 /// Posted to the pane a Folio is in when what its header says may have
 /// changed.
 pub const WM_FOLIO_REFRESH: u32 = WM_USER + 9;
@@ -77,24 +98,6 @@ const ROUTER_CLASS: PCWSTR = w!("HoradricFolioRouter");
 const SAVE_TIMER: usize = 1;
 /// How long after the last change a draft is written.
 const SAVE_AFTER_MS: u32 = 1500;
-
-/// What a Folio's host keeps for the app, handed back on every attach, so
-/// the app after a reload knows what the session was.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tag {
-    /// The project the session is in, by key.
-    pub key: String,
-    /// What its tile is called.
-    pub name: String,
-    /// The conversation it carries on, when it was resumed.
-    #[serde(default)]
-    pub resume: Option<String>,
-    /// How much of that conversation's transcript there was as it was
-    /// resumed, in bytes. The host's backlog holds the rest, so a reattach
-    /// reads the transcript up to here and no turn shows twice.
-    #[serde(default)]
-    pub history: u64,
-}
 
 /// One Folio and the session behind it.
 struct Chat {
@@ -143,6 +146,25 @@ struct Chat {
     live: bool,
     /// The session goes on in a terminal once claude.exe has ended.
     to_terminal: bool,
+    /// With `to_terminal`, it starts again as a Folio, its last turn
+    /// rewound, rather than in a terminal.
+    rewinding: bool,
+    /// Its stream could not be read at all, so it goes on in a terminal
+    /// whether or not a turn runs: see [`Folio::unreadable`].
+    unreadable: bool,
+    /// The line its conversation was resumed at by a rewind, see
+    /// [`Tag::at`].
+    rewound: Option<String>,
+    /// The session starts again once claude.exe has ended, so it reads a
+    /// new login.
+    restarting: bool,
+    /// Whether it comes to the stage as it starts again.
+    restart_show: bool,
+    /// Its claude.exe ends for an account switch, which starts it again
+    /// once every session has stopped: what was typed waits.
+    winding: bool,
+    /// What it says once its history is in, see [`sign_in::greeting`].
+    greeting: Option<String>,
     /// Waits for the human to trust its folder, with what starts it then.
     /// Claude Code asks before it runs a folder's hooks and MCP servers,
     /// but not headless, so the Folio asks for it.
@@ -152,39 +174,17 @@ struct Chat {
     loading: Option<Arc<Mutex<Option<Folio>>>>,
     /// The transcript's own state and what it keeps between frames.
     tr: transcript::Ui,
-    /// The prompt it was started with, a quest's, sent once Claude is up.
+    /// A hireling's conversation, read only, rather than a session.
+    watch: Option<watch::Watch>,
+    /// The first prompt, sent once the session is live and its history
+    /// read: a quest, Warriv's events, an errand's first step.
     first: Option<String>,
-    /// What a terminal viewer was last given of it, see [`portal_text`].
-    portal: (u64, String),
-    /// A fresh worktree's setup commands, run before Claude starts.
-    setup: Vec<String>,
-    /// What starts Claude once the setup has run, and whether it has.
-    starting: Option<(Tag, Options)>,
-    set_up: Arc<AtomicBool>,
-}
-
-/// What the app hears of a Folio, for its tile's phase.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct State {
-    pub busy: bool,
-    /// An ask waits on the human.
-    pub asking: bool,
-    pub ended: bool,
-    /// The host's replay is in, so this is where the session stands.
-    pub live: bool,
-    /// The last turn ended, its reply not yet followed by a prompt.
-    pub finished: bool,
-    /// How many background tasks run, once the CLI has said.
-    pub background: Option<usize>,
-    /// The agents among them, by id with their type, once the CLI has
-    /// said: the tile's sparks where the mod's roster is silent.
-    pub agents: Option<Vec<(String, String)>>,
-    /// The tool the oldest waiting ask is about, with its input, for the
-    /// tile's "waiting on" line. Headless posts no hook for an ask.
-    pub ask: Option<(String, serde_json::Value)>,
-    /// How full the context window is, in percent, for the tile's bar:
-    /// headless runs no status line to say so.
-    pub context: Option<u32>,
+    /// The quest and shared files above the composer, as the app last said.
+    band: band::Band,
+    /// It holds a quest, as the app last said: only a quest is compacted
+    /// by [`tend_compaction`].
+    quest: bool,
+    compaction: Watch,
 }
 
 impl Chat {
@@ -215,22 +215,41 @@ impl Chat {
             header: String::new(),
             told: None,
             live: false,
+            band: band::Band::default(),
             pending: None,
             loading: None,
             to_terminal: false,
+            rewinding: false,
+            unreadable: false,
+            rewound: None,
+            restarting: false,
+            restart_show: false,
+            winding: false,
+            greeting: None,
             tr: transcript::Ui::default(),
+            watch: None,
             first: None,
-            portal: (0, String::new()),
-            setup: Vec::new(),
-            starting: None,
-            set_up: Arc::default(),
+            quest: false,
+            compaction: Watch::default(),
         }
+    }
+
+    /// Its claude can be let go without losing a turn or an ask.
+    fn between_turns(&self) -> bool {
+        let unsure = self.loading.is_some() || !self.live;
+        let leaving = self.to_terminal || self.restarting;
+        !unsure && !leaving && !self.folio.busy && !self.asking()
+    }
+
+    /// An ask, question, plan or MCP server's question waits on the human.
+    fn asking(&self) -> bool {
+        !self.folio.pending_asks().is_empty() || !self.folio.pending_elicitations().is_empty()
     }
 
     /// Claude works and waits on no one. An ask that waits is at rest for
     /// the runes, so nothing redraws while the human reads it.
     fn working(&self) -> bool {
-        self.folio.busy && self.folio.pending_asks().is_empty()
+        self.folio.busy && !self.asking()
     }
 
     /// The heat the runes move toward: a turn's full burn while Claude
@@ -263,8 +282,9 @@ impl Chat {
     fn state(&self) -> State {
         State {
             busy: self.folio.busy,
-            asking: !self.folio.pending_asks().is_empty(),
+            asking: self.asking(),
             ended: self.ended,
+            gone: self.ended && !(self.to_terminal || self.restarting || self.winding),
             live: self.live,
             finished: self.folio.turn_finished(),
             background: (self.folio.background_heard).then_some(self.folio.background.len()),
@@ -274,36 +294,19 @@ impl Chat {
                     .map(|t| (t.task_id.clone(), t.agent_type.clone()))
                     .collect()
             }),
-            ask: self.oldest_ask(),
-            context: (self.folio.context.as_ref())
-                .filter(|c| c.limit > 0)
-                .map(|c| (c.used.saturating_mul(100) / c.limit) as u32),
+            failed: (self.folio.failed.clone()).map(|kind| (kind, self.folio.last_reply())),
+            ask: self.folio.first_ask(),
+            model: self.folio.model.clone(),
+            context: (self.folio.context.as_ref()).map(|c| (c.used, c.limit)),
+            title: self.folio.title.clone(),
         }
-    }
-
-    fn oldest_ask(&self) -> Option<(String, serde_json::Value)> {
-        use horadric_core::folio::Block;
-        let id = *self.folio.pending_asks().first()?;
-        self.folio.blocks.iter().find_map(|b| match b {
-            Block::Ask {
-                request_id,
-                tool,
-                input,
-                ..
-            } if request_id == id => Some((tool.clone(), input.clone())),
-            Block::Question { request_id, .. } if request_id == id => {
-                Some(("AskUserQuestion".to_string(), serde_json::Value::Null))
-            }
-            Block::Plan { request_id, .. } if request_id == id => {
-                Some(("ExitPlanMode".to_string(), serde_json::Value::Null))
-            }
-            _ => None,
-        })
     }
 
     fn detail(&self) -> String {
         let agents = self.folio.agents_at_work();
-        let state = if self.to_terminal {
+        let state = if self.rewinding {
+            "undoing the last turn".to_string()
+        } else if self.to_terminal {
             "opening in a terminal".to_string()
         } else if self.error.is_some() || self.ended {
             "ended".to_string()
@@ -315,7 +318,7 @@ impl Chat {
                 if agents == 1 { "" } else { "s" }
             )
         } else {
-            "chat, experimental".to_string()
+            "chat".to_string()
         };
         match &self.folio.model {
             Some(m) => format!("{state} \u{b7} {m}"),
@@ -385,14 +388,6 @@ fn on_event(
     }
 }
 
-/// Where the transcript of `conversation` held in `dir` is, and how long
-/// it is now.
-fn history_file(dir: &Path, conversation: &str) -> Option<(PathBuf, u64)> {
-    let path = horadric_hooks::transcript::path(&dir.to_string_lossy(), conversation)?;
-    let len = std::fs::metadata(&path).ok()?.len();
-    Some((path, len))
-}
-
 /// Reads the first `limit` bytes of the transcript at `path` into a Folio
 /// on a thread of its own, since a long session's runs to many megabytes:
 /// the history a resumed Folio shows above what it streams. Until it is
@@ -401,13 +396,14 @@ fn history_file(dir: &Path, conversation: &str) -> Option<(PathBuf, u64)> {
 fn load_history(chat: &mut Chat, path: PathBuf, limit: u64) {
     let slot: Arc<Mutex<Option<Folio>>> = Arc::default();
     chat.loading = Some(Arc::clone(&slot));
+    let at = chat.rewound.clone();
     let router = router();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Ok(file) = std::fs::File::open(&path) {
             let _ = file.take(limit).read_to_end(&mut bytes);
         }
-        let folio = Folio::from_transcript(&String::from_utf8_lossy(&bytes));
+        let folio = Folio::from_transcript_at(&String::from_utf8_lossy(&bytes), at.as_deref());
         if let Ok(mut s) = slot.lock() {
             *s = Some(folio);
         }
@@ -424,24 +420,23 @@ fn load_history(chat: &mut Chat, path: PathBuf, limit: u64) {
 
 /// Starts session `id`, a headless Claude in `dir` in a host of its own,
 /// resuming the conversation `tag.resume` when it names one. `options`
-/// carry the flags and the environment its hooks find it by, `first` is
-/// its first prompt and `setup` a fresh worktree's commands to run first.
-/// In a folder Claude Code has not been told to trust, it waits for the
-/// human to say so in its pane first.
-pub fn open(
+/// carry the flags and the environment its hooks find it by. In a folder
+/// Claude Code has not been told to trust, it waits for the human to say
+/// so in its pane first. `first` goes in as its first prompt once it can
+/// take one, the folder trusted and any history read.
+pub fn open_with(
     id: &str,
     dir: &Path,
     mut tag: Tag,
     options: &Options,
     first: Option<String>,
-    setup: Vec<String>,
 ) -> Result<(), String> {
     if CHATS.with(|c| c.borrow().contains_key(id)) {
         return Ok(());
     }
     let mut chat = Chat::new(&tag.key, dir);
+    chat.rewound = tag.at.clone();
     chat.first = first;
-    chat.setup = setup;
     if let Some(conversation) = tag.resume.clone() {
         // `--resume` streams only the new turns: what came before is read
         // from the transcript, and how much there was goes in the tag.
@@ -450,69 +445,20 @@ pub fn open(
             load_history(&mut chat, path, len);
         }
     }
+    if let Some(said) = sign_in::greeting(id) {
+        match chat.loading {
+            Some(_) => chat.greeting = Some(said),
+            None => chat.folio.note(&said),
+        }
+    }
     if !crate::accounts::trusted(dir) {
         chat.pending = Some((tag, options.clone()));
         CHATS.with(|c| c.borrow_mut().insert(id.to_string(), chat));
         return Ok(());
     }
-    begin(id, &mut chat, tag, options.clone())?;
+    start_host(id, &mut chat, &tag, options)?;
     CHATS.with(|c| c.borrow_mut().insert(id.to_string(), chat));
     Ok(())
-}
-
-/// Starts `chat`'s Claude, or first runs its setup, which starts it once
-/// done.
-fn begin(id: &str, chat: &mut Chat, tag: Tag, options: Options) -> Result<(), String> {
-    if chat.setup.is_empty() {
-        return start_host(id, chat, &tag, &options);
-    }
-    let commands = std::mem::take(&mut chat.setup);
-    let events = on_event(Arc::clone(&chat.inbox), Arc::clone(&chat.posted));
-    let done = Arc::clone(&chat.set_up);
-    let (dir, env) = (chat.dir.clone(), options.env_set.clone());
-    chat.starting = Some((tag, options));
-    std::thread::spawn(move || run_setup(&commands, &dir, &env, done, events));
-    Ok(())
-}
-
-/// Runs a fresh worktree's setup commands in turn, each shown as a shell
-/// step. One that fails does not stop the rest or Claude: Claude can read
-/// what went wrong and put it right, as in a terminal.
-fn run_setup(
-    commands: &[String],
-    dir: &Path,
-    env: &[(String, String)],
-    done: Arc<AtomicBool>,
-    mut events: impl FnMut(Event),
-) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
-    for (i, c) in commands.iter().enumerate() {
-        let step = format!("setup-{i}");
-        events(Event::Out(horadric_core::folio::setup_started(&step, c)));
-        // As `horadric setup` runs it: `/s` keeps the command's own quotes.
-        let out = std::process::Command::new(&comspec)
-            .raw_arg(format!("/d /s /c \"{c}\""))
-            .current_dir(dir)
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let (text, ok) = match out {
-            Ok(o) => {
-                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                text.push_str(&String::from_utf8_lossy(&o.stderr));
-                (text, o.status.success())
-            }
-            Err(e) => (format!("cannot run it: {e}"), false),
-        };
-        // Before the last step's end, so the drain it wakes starts Claude.
-        if i + 1 == commands.len() {
-            done.store(true, Ordering::Release);
-        }
-        events(Event::Out(horadric_core::folio::setup_ended(&step, &text, ok)));
-    }
 }
 
 /// Starts the host that runs `chat`'s claude.exe.
@@ -529,7 +475,7 @@ fn start_host(id: &str, chat: &mut Chat, tag: &Tag, options: &Options) -> Result
         &tag_json,
         events,
     )
-    .map_err(|e| format!("Claude did not start: {e}"))?;
+    .map_err(|e| format!("The session did not start: {e}"))?;
     chat.hosted = Some(hosted);
     Ok(())
 }
@@ -547,7 +493,7 @@ fn trust_folder(id: &str) {
             c.pending = Some((tag, options));
             return;
         }
-        if let Err(e) = begin(id, c, tag, options) {
+        if let Err(e) = start_host(id, c, &tag, &options) {
             c.error = Some(e);
             c.ended = true;
         }
@@ -573,7 +519,11 @@ pub fn reattach() -> Vec<Found> {
         let inbox: Arc<Mutex<VecDeque<Event>>> = Arc::default();
         let posted: Arc<AtomicBool> = Arc::default();
         let events = on_event(Arc::clone(&inbox), Arc::clone(&posted));
-        let hosted = match Hosted::attach(&horadric_hooks::instance(), &id, events) {
+        let slot: Arc<Mutex<Option<Folio>>> = Arc::default();
+        let read_into = Arc::clone(&slot);
+        let hosted = match Hosted::attach_with(&horadric_hooks::instance(), &id, |info| {
+            catch_up(info, read_into, events)
+        }) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("horadric: cannot attach to the Folio {id}: {e}");
@@ -585,11 +535,8 @@ pub fn reattach() -> Vec<Found> {
         let mut chat = Chat::new(&tag.key, &info.cwd);
         chat.inbox = inbox;
         chat.posted = posted;
-        if let Some(conversation) = &tag.resume {
-            if let Some((path, _)) = history_file(&info.cwd, conversation) {
-                load_history(&mut chat, path, tag.history);
-            }
-        }
+        chat.rewound = tag.at.clone();
+        chat.loading = Some(slot);
         chat.hosted = Some(hosted);
         CHATS.with(|c| c.borrow_mut().insert(id.clone(), chat));
         found.push(Found {
@@ -607,7 +554,7 @@ pub fn close(id: &str) {
     let mut gone = CHATS.with(|c| c.borrow_mut().remove(id));
     if let Some(c) = gone.as_mut() {
         // Handed over, it may come back as a Folio: what was typed waits.
-        if c.to_terminal {
+        if c.to_terminal || c.restarting || c.winding {
             c.input.fold_queue();
         } else {
             c.input.forget();
@@ -622,19 +569,158 @@ pub fn close(id: &str) {
 /// terminal: the app hears [`Input::FolioHandedOver`] once
 /// claude.exe has ended. False while it works or an ask waits.
 pub fn hand_over(id: &str) -> bool {
+    let_go(id, false)
+}
+
+/// Ends session `id` once it is between turns, as [`hand_over`] does, for
+/// the app to start it again with its last turn rewound: it hears
+/// [`Input::FolioHandedOver`] too.
+pub fn rewind(id: &str) -> bool {
+    let_go(id, true)
+}
+
+fn let_go(id: &str, rewinding: bool) -> bool {
     with(id, |c| {
-        let unsure = c.loading.is_some() || !c.live;
-        if unsure || c.folio.busy || !c.folio.pending_asks().is_empty() || c.to_terminal {
+        if !c.between_turns() {
             return false;
         }
         let Some(h) = &c.hosted else {
             return false;
         };
         c.to_terminal = true;
+        c.rewinding = rewinding;
         h.close();
         true
     })
     .unwrap_or(false)
+}
+
+/// Ends session `id`'s claude.exe for an account switch, keeping its tile
+/// and what was typed; the app starts it again on the new login. At rest
+/// only, unless `now`. True once it is on its way out or has ended.
+pub fn wind_down(id: &str, now: bool) -> bool {
+    with(id, |c| {
+        if c.ended || c.hosted.is_none() {
+            return true;
+        }
+        if c.to_terminal || c.restarting || c.pending.is_some() {
+            return false;
+        }
+        if !now && !c.between_turns() {
+            return false;
+        }
+        c.winding = true;
+        if let Some(h) = &c.hosted {
+            h.close();
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Where an undo of session `id`'s last turn counts back from: its
+/// conversation, and the line it was rewound to when no prompt came
+/// since. None while it works, an ask waits, or it has no conversation.
+pub fn rewind_from(id: &str) -> Option<(String, Option<String>)> {
+    with(id, |c| {
+        if !c.between_turns() {
+            return None;
+        }
+        let conversation = c.folio.session_id.clone()?;
+        let prompted = (c.folio.blocks.get(c.folio.history..).into_iter().flatten())
+            .any(|b| matches!(b, horadric_core::folio::Block::Prompt(_)));
+        Some((conversation, c.rewound.clone().filter(|_| !prompted)))
+    })
+    .flatten()
+}
+
+/// Asks session `id`'s claude to put its files back as they were when
+/// the prompt `uuid` was sent: the app hears
+/// [`Input::FolioFilesRewound`]. False unless it rests.
+pub fn rewind_files(id: &str, uuid: &str) -> bool {
+    with(id, |c| {
+        if !c.between_turns() {
+            return false;
+        }
+        let line = c.folio.rewind_files(uuid);
+        c.hosted
+            .as_ref()
+            .is_some_and(|h| h.send_line(&line).is_ok())
+    })
+    .unwrap_or(false)
+}
+
+/// Has session `id` say `text` on its page once it starts again.
+pub fn greet(id: &str, text: &str) {
+    sign_in::greet(id, text);
+}
+
+/// Asks session `id`'s CLI to stop its background task `task`, such as a
+/// subagent.
+pub fn stop_task(id: &str, task: &str) {
+    answer_with(id, |f| Some(f.stop_task(task)));
+}
+
+/// What the band above session `id`'s composer says, redrawn only when
+/// that changes: the app sets it every second.
+pub fn set_band(id: &str, b: band::Band) {
+    if with(id, |c| (c.band != b).then(|| c.band = b))
+        .flatten()
+        .is_some()
+    {
+        redraw(id);
+    }
+}
+
+/// The subagents session `id` runs in the background, by task id with a
+/// label, once the CLI has listed them.
+pub fn agents(id: &str) -> Vec<(String, String)> {
+    with(id, |c| {
+        (c.folio.background.iter())
+            .filter(|t| t.is_agent())
+            .map(|t| {
+                let label = match (t.agent_type.as_str(), t.description.trim()) {
+                    ("", d) => d.to_string(),
+                    (a, "") => a.to_string(),
+                    (a, d) => format!("{a}: {d}"),
+                };
+                (t.task_id.clone(), label)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Starts session `id`'s claude.exe again on its conversation, so it
+/// reads a new login, saying `said` first. One that ended starts at once,
+/// one at rest once it has ended; one at work or asking is left alone.
+/// `show` brings it to the stage.
+fn restart(id: &str, said: &str, show: bool) {
+    // Some(true) starts it now, Some(false) once claude.exe has ended.
+    let how = with(id, |c| {
+        if c.to_terminal || c.restarting || c.pending.is_some() || c.loading.is_some() {
+            return None;
+        }
+        if c.ended || c.hosted.is_none() {
+            return Some(true);
+        }
+        if !c.live || c.folio.busy || !c.folio.pending_asks().is_empty() {
+            return None;
+        }
+        let h = c.hosted.as_ref()?;
+        c.restarting = true;
+        c.restart_show = show;
+        h.close();
+        Some(false)
+    })
+    .flatten();
+    let Some(now) = how else {
+        return;
+    };
+    sign_in::greet(id, said);
+    if now {
+        app::push(Input::FolioRestart(id.to_string(), show));
+    }
 }
 
 /// Lets go of every Folio, as the app reloads or quits keeping its
@@ -660,23 +746,101 @@ pub fn running(id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Session `id`'s conversation as terminal text for a viewer that only
-/// draws a terminal, the phone, with where it starts in a stream that
-/// starts over whenever the text changes.
-pub fn portal_text(id: &str) -> Option<(u64, String)> {
+/// Whether session `id` takes what [`prompt`] sends now: up, its replay
+/// and history in, and not on its way to a terminal.
+pub fn ready(id: &str) -> bool {
     with(id, |c| {
-        let text = horadric_core::folio::plain(&c.folio, &c.input.ed.expanded());
-        if text != c.portal.1 {
-            c.portal.0 += c.portal.1.len() as u64 + 1;
-            c.portal.1 = text;
-        }
-        c.portal.clone()
+        !c.ended && !c.to_terminal && c.live && c.loading.is_none() && c.hosted.is_some()
     })
+    .unwrap_or(false)
+}
+
+/// Sends session `id` a line of Horadric's own (a quest, Warriv, a
+/// runeword, the usage window): `/model` and `/effort` switch it, anything
+/// else is a prompt, marked as not typed by the human. False when it
+/// cannot take one now, see [`composer::prompt`].
+pub fn prompt(id: &str, text: &str) -> bool {
+    let from = composer::From::Horadric;
+    let went = with(id, |c| composer::prompt(c, text, from)).unwrap_or(false);
+    if went {
+        redraw(id);
+    }
+    went
+}
+
+/// Sends `text` to every Folio of the project `key` that can take it, as
+/// though typed into each, so their answers come side by side on the
+/// stage. Returns how many it went to.
+pub fn broadcast(key: &str, text: &str) -> usize {
+    let mut went = Vec::new();
+    CHATS.with(|c| {
+        let Ok(mut chats) = c.try_borrow_mut() else {
+            return;
+        };
+        for (id, chat) in chats.iter_mut() {
+            let from = composer::From::Human;
+            if chat.key == key && chat.watch.is_none() && composer::prompt(chat, text, from) {
+                went.push(id.clone());
+            }
+        }
+    });
+    for id in &went {
+        redraw(id);
+    }
+    went.len()
+}
+
+/// Says `text` above session `id`'s composer.
+pub fn say(id: &str, text: &str) {
+    with(id, |c| composer::notice(c, text));
+    redraw(id);
+}
+
+/// Now, in Unix milliseconds.
+fn unix_ms() -> u64 {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Stops session `id`'s turn, as Esc in its composer does. False when no
+/// turn runs.
+pub fn stop(id: &str) -> bool {
+    with(id, composer::stop).unwrap_or(false)
+}
+
+/// Allows the oldest permission ask session `id` waits on, once, as Enter
+/// does in the terminal. A question or a plan needs its own answer, so
+/// they wait. False when no permission ask waits.
+pub fn approve(id: &str) -> bool {
+    let line = with(id, |c| {
+        // While a reattach replays, the ask may already be answered.
+        if !c.live {
+            return None;
+        }
+        let ask = c.folio.pending_asks().first()?.to_string();
+        let line = c.folio.answer(&ask, true)?;
+        let h = c.hosted.as_ref()?;
+        h.send_line(&line).ok()?;
+        select::release_lapsed(c);
+        Some(())
+    });
+    let went = line.flatten().is_some();
+    if went {
+        redraw(id);
+    }
+    went
 }
 
 /// The Claude Code conversation session `id` holds, once its init said.
 pub fn conversation(id: &str) -> Option<String> {
     with(id, |c| c.folio.session_id.clone()).flatten()
+}
+
+/// Whether session `id` goes on in a terminal because its stream could
+/// not be read.
+pub fn unreadable(id: &str) -> bool {
+    with(id, |c| c.unreadable).unwrap_or(false)
 }
 
 /// The window events are routed through to the UI thread, made on first
@@ -727,6 +891,20 @@ unsafe extern "system" fn router_proc(
         drain();
         return LRESULT(0);
     }
+    if msg == sign_in::WM_FOLIO_LOGIN {
+        sign_in::tend();
+        slash::tend();
+        mcp::settle();
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == watch::WATCH_TIMER {
+        watch::tick(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == mcp::MCP_TIMER {
+        mcp::tick(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_TIMER && wparam.0 == SAVE_TIMER {
         let _ = KillTimer(Some(hwnd), SAVE_TIMER);
         let saved = CHATS.with(|c| {
@@ -748,6 +926,21 @@ unsafe extern "system" fn router_proc(
 
 /// Writes changed drafts a moment after the last change. Each call puts
 /// the moment off again, so typing writes once it pauses.
+/// Has [`drain`] look at every Folio soon, lines or not.
+fn wake() {
+    let router = router();
+    if router != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(router as *mut c_void)),
+                WM_FOLIO_LINES,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn save_soon() {
     let router = router();
     if router != 0 {
@@ -767,6 +960,8 @@ fn save_soon() {
 fn drain() {
     let mut changed: Vec<(HWND, bool)> = Vec::new();
     let mut tell: Vec<Input> = Vec::new();
+    let mut banished: Vec<String> = Vec::new();
+    let mut rehook: Vec<String> = Vec::new();
     let busy = CHATS.with(|c| {
         let Ok(mut chats) = c.try_borrow_mut() else {
             return true;
@@ -781,9 +976,24 @@ fn drain() {
                     continue;
                 };
                 chat.folio = history;
+                // A compaction in the history counts: once per quest.
+                if (chat.folio.blocks.iter())
+                    .any(|b| matches!(b, Block::Notice(Notice::Compacted { .. })))
+                {
+                    chat.compaction.compacted = true;
+                }
                 chat.tr.state.from = None;
                 chat.loading = None;
+                if let Some(said) = chat.greeting.take() {
+                    chat.folio.note(&said);
+                }
                 moved = true;
+            }
+            // Review turned on in a claude whose `initialize` went without
+            // its hook: it starts again to register it.
+            let hooked = chat.folio.review_hooked || !chat.folio.initialized;
+            if chat.input.review && !hooked && chat.between_turns() {
+                rehook.push(id.clone());
             }
             let events: Vec<Event> = match chat.inbox.lock() {
                 Ok(mut q) => q.drain(..).collect(),
@@ -792,9 +1002,22 @@ fn drain() {
             if events.is_empty() && !moved {
                 continue;
             }
+            // Before the lines, which may ask whether an edit waits.
+            chat.folio.review = chat.input.review;
+            // A watched transcript is another session's: it says nothing
+            // of servers itself.
+            if chat.folio.mcp.shared.is_none() && chat.watch.is_none() {
+                chat.folio.mcp.shared = Some((id.clone(), mcp::told()));
+            }
+            let (cleared, live) = (chat.folio.cleared, chat.live);
             for event in events {
+                // A replay's lines are old, and when they came is lost.
+                chat.folio.clock = chat.live.then(unix_ms);
                 match event {
-                    Event::Out(l) => moved |= chat.folio.feed(&l),
+                    Event::Out(l) => {
+                        chat.compaction.feed(&l);
+                        moved |= chat.folio.feed(&l);
+                    }
                     Event::Sent(l) => moved |= chat.folio.feed_sent(&l),
                     Event::Dropped(n) => {
                         eprintln!("horadric: folio {id} lost its {n} oldest lines");
@@ -814,21 +1037,66 @@ fn drain() {
                         if chat.to_terminal {
                             tell.push(Input::FolioHandedOver(id.clone()));
                         }
+                        if chat.restarting {
+                            tell.push(Input::FolioRestart(id.clone(), chat.restart_show));
+                        }
                     }
                 }
             }
-            if chat.set_up.load(Ordering::Acquire) {
-                if let Some((tag, options)) = chat.starting.take() {
-                    if let Err(e) = start_host(id, chat, &tag, &options) {
-                        chat.error = Some(e);
-                        chat.ended = true;
+            if chat.folio.unreadable() && !chat.unreadable {
+                // Its words cannot be shown, so it may as well be cut off
+                // mid turn: the terminal resumes the conversation.
+                chat.unreadable = true;
+                chat.rewinding = false;
+                chat.error = Some(
+                    "This Claude's stream could not be read, so it goes on in a terminal."
+                        .to_string(),
+                );
+                moved = true;
+                match (&chat.hosted, chat.ended) {
+                    (Some(h), false) => {
+                        chat.to_terminal = true;
+                        h.close();
                     }
+                    _ => tell.push(Input::FolioHandedOver(id.clone())),
+                }
+            }
+            // A replay's answer was acted on when it came.
+            if let Some(how) = chat.folio.files_rewound.take().filter(|_| chat.live) {
+                tell.push(Input::FolioFilesRewound(id.clone(), how));
+            }
+            // A replay's limits are old news, and the bars already had them.
+            // A town's own login keeps its limits apart from the machine's.
+            if let Some(limits) = chat.folio.limits.take().filter(|_| chat.live) {
+                let now = crate::app::unix_now();
+                if !crate::town::hear_limits(&chat.dir.to_string_lossy(), &limits, now) {
+                    tell.push(Input::Limits(limits));
+                }
+            }
+            if chat.folio.cleared != cleared {
+                chat.open.clear();
+                chat.tr.forget();
+                chat.scroll = 0.0;
+                chat.follow = true;
+                // A replay only catches up: the page burns for a clear
+                // the human sees happen.
+                if live {
+                    banished.push(id.clone());
                 }
             }
             chat.flush();
             select::release_lapsed(chat);
             composer::tend(id, chat);
+            mcp::tend(chat);
+            // Before the state goes out, so the tile never sees the turn it
+            // stops end as Done, which the runner would nudge.
+            moved |= tend_compaction(chat);
             chat.note_busy();
+            if banished.last() == Some(id) {
+                // The runes behind flare up as the page burns, and cool.
+                chat.heat_from = chat.heat().max(1.0);
+                chat.busy_since = Instant::now();
+            }
             let now = chat.state();
             if chat.told.as_ref() != Some(&now) {
                 chat.told = Some(now.clone());
@@ -855,27 +1123,19 @@ fn drain() {
             );
         }
     }
+    for id in rehook {
+        restart(&id, "Each Edit and Write now waits for you.", false);
+    }
+    // Before the repaint, which draws over the page that burns.
+    for id in banished {
+        view::banish(&id);
+    }
     for (v, header) in changed {
         refresh(v, header);
     }
     for input in tell {
         app::push(input);
     }
-}
-
-/// What the error line says when claude.exe ended before it started, with
-/// the last of what it wrote to stderr.
-fn start_failure(tail: &[String]) -> String {
-    let last: Vec<&str> = (tail.iter().rev())
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .collect();
-    if last.is_empty() {
-        return "Claude ended before it started.".to_string();
-    }
-    let said: Vec<&str> = last.into_iter().rev().collect();
-    format!("Claude ended before it started: {}", said.join(" "))
 }
 
 /// Redraws the conversation, and tells its pane when its header changed.
@@ -888,12 +1148,6 @@ fn refresh(view: HWND, header: bool) {
             }
         }
     }
-}
-
-/// The stage's font size changed: session `id`'s conversation draws
-/// again, its text made at the new size as it paints.
-pub fn refont(id: &str) {
-    redraw(id);
 }
 
 fn redraw(id: &str) {
@@ -920,7 +1174,7 @@ fn answer_with(id: &str, make: impl FnOnce(&mut Folio) -> Option<String>) {
         };
         if let Some(h) = &c.hosted {
             if let Err(e) = h.send_line(&line) {
-                c.error = Some(format!("The answer did not reach Claude: {e}"));
+                c.error = Some(format!("The answer did not arrive: {e}"));
             }
         }
         select::release_lapsed(c);
@@ -928,16 +1182,33 @@ fn answer_with(id: &str, make: impl FnOnce(&mut Folio) -> Option<String>) {
     redraw(id);
 }
 
-/// Answers the oldest ask of session `id` as a keystroke would, see
-/// [`horadric_core::folio::Folio::pick_oldest`]. False when none waits.
-fn pick_oldest(id: &str, pick: usize) -> bool {
-    let mut picked = false;
-    answer_with(id, |f| {
-        let line = f.pick_oldest(pick);
-        picked = line.is_some();
-        line
-    });
-    picked
+/// Steps a quest's compaction on, see [`Watch::step`]. True when it sent
+/// something, so the page shows it.
+fn tend_compaction(chat: &mut Chat) -> bool {
+    let m = Moment {
+        quest: chat.quest,
+        live: chat.live
+            && chat.loading.is_none()
+            && chat.hosted.is_some()
+            && !(chat.ended || chat.to_terminal || chat.restarting || chat.winding),
+        busy: chat.folio.busy,
+        asking: chat.asking(),
+        agents: chat.folio.agents_at_work(),
+    };
+    let went = match chat.compaction.step(&m) {
+        None => return false,
+        Some(Act::Interrupt) => chat.hosted.as_ref().is_some_and(|h| h.interrupt().is_ok()),
+        Some(Act::Send(text)) => composer::prompt(chat, text, composer::From::Horadric),
+    };
+    if !went {
+        chat.compaction.give_up();
+    }
+    went
+}
+
+/// Whether session `id` holds a quest, which only the app knows.
+pub fn set_quest(id: &str, quest: bool) {
+    with(id, |c| c.quest = quest);
 }
 
 fn interrupt(id: &str) {
@@ -946,33 +1217,4 @@ fn interrupt(id: &str) {
             let _ = h.interrupt();
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn start_failure_quotes_the_last_lines_of_stderr() {
-        assert_eq!(start_failure(&[]), "Claude ended before it started.");
-        let tail: Vec<String> = ["a", "", "b", "c", "d  "].map(String::from).to_vec();
-        assert_eq!(
-            start_failure(&tail),
-            "Claude ended before it started: b c d"
-        );
-    }
-
-    #[test]
-    fn a_tag_reads_back_and_an_old_one_still_reads() {
-        let tag = Tag {
-            key: "c:/p".into(),
-            name: "p".into(),
-            resume: Some("abc".into()),
-            history: 42,
-        };
-        let json = serde_json::to_string(&tag).unwrap();
-        assert_eq!(serde_json::from_str::<Tag>(&json).unwrap(), tag);
-        let bare: Tag = serde_json::from_str(r#"{"key":"k","name":"n"}"#).unwrap();
-        assert_eq!((bare.resume, bare.history), (None, 0));
-    }
 }

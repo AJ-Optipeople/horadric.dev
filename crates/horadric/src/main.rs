@@ -11,23 +11,23 @@
 //! Horadric up on this machine. `host` is not for people: the app starts
 //! one per session to hold its console.
 
+#[cfg(not(target_os = "linux"))]
+mod applog;
 #[cfg(windows)]
 mod backup;
-#[cfg(windows)]
 #[cfg(not(target_os = "macos"))]
 mod code;
 mod console;
 #[cfg(not(target_os = "linux"))]
 mod context;
+mod desk;
 #[cfg(windows)]
 mod google;
-#[cfg(windows)]
 #[cfg(windows)]
 mod headless_debug;
 #[cfg(windows)]
 mod headless_host_debug;
 mod heavy;
-mod hook;
 #[cfg(windows)]
 mod install;
 #[cfg(target_os = "macos")]
@@ -35,28 +35,40 @@ mod install;
 mod install;
 #[cfg(not(target_os = "macos"))]
 mod lore;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod takeover;
+#[cfg(windows)]
+mod takeover_helper;
+#[cfg(windows)]
+mod takeover_programs;
+// The Mac serves the browser tools; the lore is not on it yet.
 mod mcp;
 #[cfg(target_os = "linux")]
 mod node;
 mod node_state;
 mod node_wire;
+mod open_url;
 #[cfg(windows)]
 mod portal;
 #[cfg(windows)]
 mod release;
 #[cfg(not(target_os = "linux"))]
 mod reload;
+mod remote;
 mod run;
 #[cfg(windows)]
 mod runestep;
 #[cfg(windows)]
 mod runeword;
+mod secret;
 #[cfg(windows)]
 mod setup;
 mod status;
+#[cfg(windows)]
+mod takeover_watch;
 #[cfg(not(target_os = "linux"))]
 mod task;
+mod trail;
 
 use std::io::Read;
 #[cfg(not(target_os = "linux"))]
@@ -76,14 +88,13 @@ const WHERE: &str = "Its icon is in the tray, by the clock.";
 const WHERE: &str = "Its icon is in the menu bar.";
 
 const USAGE: &str = "\
-horadric: every coding agent session as a tile on your desktop
+horadric: every Claude Code session as a tile on your desktop
 
 Usage:
   horadric                       Start Horadric in the background (tray icon and tiles)
   horadric app                   Run it in this terminal instead, with its log
-  horadric new [--name NAME] [--cwd DIR] [--agent claude|codex|grok] [-- agent args...]
-                               Start a session in a Horadric terminal, Claude
-                               Code unless --agent says another
+  horadric new [--name NAME] [--cwd DIR] [-- claude args...]
+                               Start a session in a Horadric terminal
   horadric run [--name NAME] [--cwd DIR] [-- claude args...]
                                Start a tagged `claude` in this terminal instead
   horadric quest done [SUMMARY]|blocked WHY|add TITLE|aim TEXT|list
@@ -96,6 +107,12 @@ Usage:
                                works (connectors, plugins, skills) and what it costs a
                                turn, what went unused in 30 days, and the switch for
                                each; turn one off or on; or one line per project
+  horadric secret run [--stdin NAME] NAME[,NAME...] -- PROGRAM ARGS...
+                               Run PROGRAM with kept secrets in its environment; the
+                               session never sees the values, the output is masked
+  horadric secret set NAME [--everywhere | --identity SLUG]
+                               Keep a secret, the value read without echo
+  horadric secret list           The secret names this session may use
   horadric found <name>          Make a project from the town: folder, git, README, first session
   horadric projects              Every known project: folder, sessions, open quests, last commit
   horadric node [install|--stdio]
@@ -107,12 +124,30 @@ Usage:
                                machine runs one; alone, say who runs one now
   horadric sanctuary             Lay out this project's Arcane Sanctuary graph from where
                                it was left, keep it, and say how large it is
+  horadric distill [--done]      Write this project's dialogue not yet distilled into lore
+                               notes to a file and say how to distill it; --done marks it
+                               distilled, so the next starts after it (a daily errand)
   horadric sky                   Chart every known project into Tristram's sky, each a
                                galaxy, and say how large and how quick it is
   horadric runeword list         Every stone of this project's Runetome: its runeword name,
                                label and steps, and why any does not parse
   horadric runeword cast NAME    Cast that stone of this project's Runetome, in a session
                                of its own when it needs one
+  horadric takeover list|allow PROGRAM look|operate|deny PROGRAM|log [N]
+                               The programs on your own desktop every session may take
+                               over without being asked (risky actions are asked all
+                               the same),
+                               and the log of grants and answers. Not from inside a
+                               session: the human runs these
+  horadric takeover allow --elevated PROGRAM look|operate
+                               The same for a program that runs as administrator, on
+                               the administrators' list in %ProgramData%\\Horadric.
+                               Needs an elevated shell, as approve does
+  horadric takeover approve [--elevated] PROGRAM click|type|press NAME|KEY [--window W] ...
+                               Pre-approve one named risky action in a program on the
+                               administrators' list (allow --admin PROGRAM operate puts
+                               one there that is not elevated; unapprove PROGRAM N
+                               takes an action off)
   horadric backup now [--folder DIR]
                                Back the memory and the lore up, encrypted, into
                                DIR\\Horadric backup\\<this PC>; the folder is remembered
@@ -120,6 +155,9 @@ Usage:
   horadric backup restore [--from MACHINE]
                                With Horadric quit, put a backup back (another PC's for a
                                new one); the replaced folders are kept beside
+  horadric name [NAME|--computer]
+                               What this machine is called among its brothers and phones:
+                               say it, choose NAME, or go back to the computer's name
   horadric serve                 Listen for Claude Code hook events and show a live table
   horadric hooks install         Add Horadric hooks to ~/.claude/settings.json
   horadric hooks uninstall       Remove them
@@ -132,10 +170,32 @@ Usage:
   horadric uninstall             Take all of that back out
   horadric status                The status line Horadric gives its sessions: reads Claude
                                Code's JSON on stdin and passes it to the app
-  horadric hook codex|grok       The command hook Codex and Grok post their events
-                               through: reads one on stdin and passes it to the app
   horadric mcp                   The MCP server Horadric gives its sessions: the tools
                                that open, drive and close the project's browser pane
+  horadric open-url URL          Open URL in the browser pane of this terminal's project
+                               (what BROWSER runs in Horadric's terminals), else in the
+                               system browser
+  horadric remote open [--dev] DEST
+                               Watch the desktop of a Windows machine reached by ssh DEST,
+                               whose Horadric runs with HORADRIC_SCREEN_SHARE=1, in the
+                               browser pane (through a tunnel kept for the next time);
+                               --dev or HORADRIC_REMOTE_DEV=1 watches its dev instance
+  horadric remote close [--dev] DEST
+                               End the tunnel kept for DEST, and have Horadric ask again
+                               before a session watches it; the tunnel to a dev instance
+                               is closed only with --dev
+  horadric desk enable           Switch Windows' child sessions on, which the agent's desk
+                               is one of (once, as administrator; the desk's window
+                               starts this itself when they are off)
+  horadric desk hand [--dev]     Not for people: serves the agent's desk to the desk_ tools
+                               from inside it, started at the desk's sign-in
+  horadric companion [--parent PID]
+                               Not for people: follows the window in front and writes
+                               what it shows to the trail, started by the app
+  horadric companion peek        Wait 3 seconds, then print what the companion reads of
+                               the window in front and how long it took; writes nothing
+  horadric companion show [MINUTES]
+                               Print what the trail holds of the last minutes (15)
   horadric portal [off|phones|forget N|all|relay URL]
                                Town Portal, Horadric from your phone: turn it on and show
                                a pairing QR code that works once, for 5 minutes; turn it
@@ -165,6 +225,8 @@ Environment:
                                install, hooks and explorer changes are refused
   HORADRIC_AGENT                 Program a Horadric terminal runs (default claude.exe)
   HORADRIC_DEBUG                 Log window positions and paint times
+  HORADRIC_HEAVY_SLOTS           How many `horadric heavy` commands run at once on this
+                               machine (default one for every 16 logical cores)
 ";
 
 fn main() -> ExitCode {
@@ -174,6 +236,13 @@ fn main() -> ExitCode {
         // number, which is no command.
         .filter(|a| !a.starts_with("-psn_"))
         .collect();
+    // The hand is started by a RunOnce value, which carries no
+    // environment: its flag stands in, before anything asks whether this
+    // is a dev instance.
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "desk") && args.iter().any(|a| a == "--dev") {
+        std::env::set_var(horadric_hooks::DEV_ENV, "1");
+    }
     horadric_hooks::forget_foreign_owner();
     if horadric_hooks::dev() && changes_machine(&args) {
         eprintln!(
@@ -187,6 +256,7 @@ fn main() -> ExitCode {
         Some("new") => run::new(&args[1..]),
         Some("run") => run::run(&args[1..]),
         Some("heavy") => heavy::run(&args[1..]),
+        Some("secret") => secret::run(&args[1..]),
         // Hidden: for checking the headless protocol against the real CLI.
         #[cfg(windows)]
         Some("headless-debug") => headless_debug::run(&args[1..]),
@@ -221,18 +291,25 @@ fn main() -> ExitCode {
         // and the process LaunchServices started has to be the app.
         #[cfg(target_os = "macos")]
         None if !std::io::IsTerminal::is_terminal(&std::io::stdout()) => {
+            applog::start();
             horadric_ui::mac::run(horadric_hooks::port(), false)
         }
         #[cfg(target_os = "linux")]
         None => Err(format!(
             "on Linux Horadric is a node, see `horadric node`\n\n{USAGE}"
         )),
+        // The user's autostart programs start in the agent's desk too,
+        // and a second Horadric there would take the first one's
+        // sessions for its own: it leaves before it touches anything.
+        #[cfg(windows)]
+        None | Some("app") if horadric_ui::desk::hand::in_desk() => Ok(()),
         #[cfg(not(target_os = "linux"))]
         None => std::env::current_exe()
             .map_err(|e| e.to_string())
             .and_then(|exe| launch(&exe)),
         #[cfg(windows)]
         Some("app") => {
+            applog::start();
             horadric_ui::sanctuary::set_source(lore::graph_at);
             horadric_ui::memory::set_code_source(lore::code_files);
             horadric_ui::memory::set_piece_source(code::pieces);
@@ -243,10 +320,13 @@ fn main() -> ExitCode {
             )
         }
         #[cfg(target_os = "macos")]
-        Some("app") => horadric_ui::mac::run(
-            horadric_hooks::port(),
-            args.get(1).is_some_and(|a| a == "--reload"),
-        ),
+        Some("app") => {
+            applog::start();
+            horadric_ui::mac::run(
+                horadric_hooks::port(),
+                args.get(1).is_some_and(|a| a == "--reload"),
+            )
+        }
         #[cfg(target_os = "macos")]
         Some("bundle") => install::bundle_command(&args[1..]),
         #[cfg(not(target_os = "linux"))]
@@ -254,17 +334,35 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("release") => release::run(&args[1..]),
         Some("status") => status::run(),
-        Some("hook") => hook::run(&args[1..]),
-        #[cfg(not(target_os = "macos"))]
+        Some("name") => name_command(&args[1..]),
         Some("mcp") => mcp::run(),
+        Some("remote") => remote::run(&args[1..]),
+        #[cfg(windows)]
+        Some("desk") => desk_command(&args[1..]),
+        #[cfg(windows)]
+        Some("companion") => horadric_ui::companion::run(&args[1..]),
+        Some("open-url") => open_url::run(&args[1..]),
+        // `BROWSER` names this program alone, since most openers run it as
+        // one program with the link as its only argument.
+        Some(url) if args.len() == 1 && horadric_hooks::open_url::web_url(url).is_some() => {
+            open_url::run(&args)
+        }
         #[cfg(windows)]
         Some("portal") => portal::run(&args[1..]),
+        #[cfg(windows)]
+        Some("distill") => lore::distill(&args[1..]),
         #[cfg(windows)]
         Some("sanctuary") => lore::sanctuary(),
         #[cfg(windows)]
         Some("sky") => lore::sky(),
         #[cfg(windows)]
         Some("backup") => backup::run(&args[1..]),
+        // The names these were first shipped under stay, for the scripts
+        // and notes that have them.
+        #[cfg(windows)]
+        Some("takeover-helper" | "desktop-helper") => takeover_helper::run(&args[1..]),
+        #[cfg(windows)]
+        Some("takeover" | "desktop") => takeover_programs::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
         Some("swap") => reload::swap(&args[1..]),
         Some("install") => install_command(),
@@ -282,6 +380,49 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `horadric desk`: what the agent's desk needs run as a program of its
+/// own. `enable` runs elevated, started by the desk's window, and `hand`
+/// runs inside the desk for as long as it is signed in.
+#[cfg(windows)]
+fn desk_command(args: &[String]) -> Result<(), String> {
+    let rest: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--dev")
+        .collect();
+    match rest.as_slice() {
+        ["enable"] => horadric_ui::desk::window::enable_child_sessions(),
+        ["hand"] => horadric_ui::desk::hand::run(),
+        _ => Err("usage: horadric desk enable | horadric desk hand [--dev]".into()),
+    }
+}
+
+/// `horadric name`: says the name this machine chose, or chooses one. A
+/// running Horadric or node goes by it from its next roster round; the
+/// relay hears it at the next connect.
+fn name_command(args: &[String]) -> Result<(), String> {
+    use horadric_core::naming;
+    let dir = horadric_hooks::state_dir().ok_or("there is no state folder")?;
+    match args.first().map(String::as_str) {
+        None => match naming::chosen(&dir) {
+            Some(name) => println!("{name}"),
+            None => println!("No name chosen: this machine goes by the computer's name."),
+        },
+        Some("--computer") => {
+            naming::choose(&dir, "")?;
+            println!("This machine goes by the computer's name again.");
+        }
+        Some(_) => {
+            let name = naming::choose(&dir, &args.join(" "))?.unwrap_or_default();
+            println!("This machine is called {name} now.");
+        }
+    }
+    if std::env::var("HORADRIC_PC_NAME").is_ok_and(|n| !n.trim().is_empty()) {
+        println!("HORADRIC_PC_NAME is set here, and outranks it.");
+    }
+    Ok(())
 }
 
 /// Commands that write to the registry, the user's files or Claude Code's
@@ -317,7 +458,6 @@ fn host(mode: Option<&str>) -> Result<(), String> {
     std::io::stdin()
         .read_to_end(&mut json)
         .map_err(|e| e.to_string())?;
-    #[cfg(windows)]
     if mode == Some("--headless") {
         let spec: horadric_pty::headless_host::HeadlessSpec =
             serde_json::from_slice(&json).map_err(|e| format!("host: {e}"))?;
@@ -403,16 +543,16 @@ fn install_command() -> Result<(), String> {
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
     horadric_hooks::install::install(&settings, horadric_hooks::port())
         .map_err(|e| format!("{}: {e}", settings.display()))?;
-    let grok = install::grok_hooks(&dir.join("horadric.exe"))?;
+    for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
+        eprintln!("horadric: town hooks not written: {e}");
+    }
+    horadric_hooks::install::forget_grok()?;
     println!("installed Horadric in {}", dir.display());
     println!("  Start menu: search for Horadric");
     println!("  Terminal:   `horadric` in any new terminal (this one still has the old PATH)");
     println!("  Explorer:   right click a folder, Show more options, Open in Horadric");
     println!("  Starts with Windows (switch it off from the tray menu)");
     println!("  Claude Code hooks in {}", settings.display());
-    if let Some(grok) = grok {
-        println!("  Grok Build hooks in {}", grok.display());
-    }
     launch(&dir.join("horadric.exe"))
 }
 
@@ -423,7 +563,10 @@ fn uninstall_command() -> Result<(), String> {
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
     horadric_hooks::install::uninstall(&settings)
         .map_err(|e| format!("{}: {e}", settings.display()))?;
-    install::remove_grok_hooks()?;
+    for e in horadric_hooks::install::uninstall_towns() {
+        eprintln!("horadric: town hooks not removed: {e}");
+    }
+    horadric_hooks::install::forget_grok()?;
     println!("uninstalled Horadric: PATH, Start menu, Explorer, start with Windows and hooks");
     if let Some(dir) = install::dir().filter(|d| d.exists()) {
         println!(
@@ -442,10 +585,13 @@ fn install_command() -> Result<(), String> {
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
     horadric_hooks::install::install(&settings, horadric_hooks::port())
         .map_err(|e| format!("{}: {e}", settings.display()))?;
+    for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
+        eprintln!("horadric: town hooks not written: {e}");
+    }
     let exe = install::dir()
         .ok_or("cannot find your home directory")?
         .join("horadric");
-    let grok = install::grok_hooks(&exe)?;
+    horadric_hooks::install::forget_grok()?;
     println!("installed Horadric in {}", app.display());
     println!("  Launchpad and Spotlight: Horadric");
     match install::link() {
@@ -458,9 +604,6 @@ fn install_command() -> Result<(), String> {
     }
     println!("  Opens at login (switch it off from the menu bar)");
     println!("  Claude Code hooks in {}", settings.display());
-    if let Some(grok) = grok {
-        println!("  Grok Build hooks in {}", grok.display());
-    }
     launch(&exe)
 }
 
@@ -471,7 +614,10 @@ fn uninstall_command() -> Result<(), String> {
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
     horadric_hooks::install::uninstall(&settings)
         .map_err(|e| format!("{}: {e}", settings.display()))?;
-    install::remove_grok_hooks()?;
+    for e in horadric_hooks::install::uninstall_towns() {
+        eprintln!("horadric: town hooks not removed: {e}");
+    }
+    horadric_hooks::install::forget_grok()?;
     println!("uninstalled Horadric: the app, the command, opening at login and the hooks");
     if let Some(dir) = horadric_hooks::state_dir() {
         println!("saved sessions stay in {}", dir.display());
@@ -531,21 +677,23 @@ fn hooks(sub: Option<&str>) -> Result<(), String> {
         Some("install") => {
             install::install(&path, port).map_err(|e| format!("{}: {e}", path.display()))?;
             println!("installed Horadric hooks in {}", path.display());
-            println!("posting to {}", horadric_hooks::hook_url(port));
-            #[cfg(not(target_os = "linux"))]
-            {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                if let Some(grok) = crate::install::grok_hooks(&exe)? {
-                    println!("installed Grok Build hooks in {}", grok.display());
+            for p in install::town_settings() {
+                match install::install(&p, port) {
+                    Ok(()) => println!("installed Horadric hooks in {}", p.display()),
+                    Err(e) => eprintln!("horadric: {}: {e}", p.display()),
                 }
             }
+            println!("posting to {}", horadric_hooks::hook_url(port));
+            install::forget_grok()?;
             Ok(())
         }
         Some("uninstall") => {
             install::uninstall(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             println!("removed Horadric hooks from {}", path.display());
-            #[cfg(not(target_os = "linux"))]
-            crate::install::remove_grok_hooks()?;
+            for e in install::uninstall_towns() {
+                eprintln!("horadric: town hooks not removed: {e}");
+            }
+            install::forget_grok()?;
             Ok(())
         }
         Some("status") => {

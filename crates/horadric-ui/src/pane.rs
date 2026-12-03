@@ -20,7 +20,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -45,10 +45,10 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RWIN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
@@ -96,6 +96,7 @@ use crate::links::{self, Target};
 use crate::motion::{self, REVEAL, SPOTLIGHT};
 use crate::new_tab;
 use crate::paste::{self, Source};
+use crate::retinue::{self, Retinue};
 use crate::sanctuary;
 use crate::sparks::{self, Fx, Glass, Seen};
 use crate::suggest::{self, Suggest};
@@ -154,7 +155,8 @@ const LINK: Rgb = Rgb {
 /// Sent to the stage when a pane gets the keyboard. `wparam` is its serial.
 pub const WM_PANE_FOCUS: u32 = WM_USER + 1;
 /// Sent to the stage when a pane's header is pressed, which may start a
-/// drag. `wparam` is its serial.
+/// drag. `wparam` is its serial, `lparam` 1 when the pane had the keyboard
+/// already, so a click that drags nothing lets go of it.
 pub const WM_PANE_GRAB: u32 = WM_USER + 2;
 /// Sent to the stage to zoom a pane in or out: its zoom button, a double
 /// click on its header, or Ctrl+Shift+Enter. `wparam` is its serial.
@@ -227,6 +229,11 @@ pub struct Pane {
     pub hwnd: HWND,
     console: Arc<Console>,
     shared: Rc<Shared>,
+    /// A session's hirelings, a portrait each left of its grid.
+    retinue: RefCell<Option<Box<Retinue>>>,
+    /// How far right the grid starts for the retinue's column, in DIPs,
+    /// as last fitted, so drawing and the mouse agree with the grid's size.
+    inset: Cell<f32>,
     /// The session's name, for the header.
     name: RefCell<String>,
     lifted: Cell<bool>,
@@ -314,6 +321,9 @@ pub struct Pane {
     /// and the one the arrow keys are on.
     start_hover: Cell<Option<usize>>,
     start_pick: Cell<Option<usize>>,
+    /// The address field is being edited in the header, where it was
+    /// clicked, even on the start page, which otherwise holds it.
+    address_up: Cell<bool>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -365,6 +375,8 @@ impl Pane {
             hwnd: HWND::default(),
             console,
             shared,
+            retinue: RefCell::new(None),
+            inset: Cell::new(0.0),
             name: RefCell::new(name),
             lifted: Cell::new(false),
             held: Cell::new(false),
@@ -406,14 +418,16 @@ impl Pane {
             keyed: Cell::new(None),
             start_hover: Cell::new(None),
             start_pick: Cell::new(None),
+            address_up: Cell::new(false),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
-        let clip = if pane.console.web.is_some() || pane.console.folio.is_some() {
-            WS_CLIPCHILDREN
-        } else {
-            WINDOW_STYLE(0)
-        };
+        let clip =
+            if pane.console.web.is_some() || pane.console.folio.is_some() || pane.is_session() {
+                WS_CLIPCHILDREN
+            } else {
+                WINDOW_STYLE(0)
+            };
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let hwnd = CreateWindowExW(
@@ -436,6 +450,19 @@ impl Pane {
         }
         if let Some(key) = &pane.console.folio {
             folio::attach(key, &pane.shared, pane.hwnd);
+        }
+        // A Folio session has hirelings as a terminal one does; a hireling's
+        // own conversation, watched read only, has none of its own.
+        let folio_session = pane
+            .console
+            .folio
+            .as_deref()
+            .is_some_and(|k| !folio::is_watch(k));
+        if pane.is_session() || folio_session {
+            match Retinue::create(Rc::clone(&pane.shared), &pane.console.id, pane.hwnd) {
+                Ok(r) => *pane.retinue.borrow_mut() = Some(r),
+                Err(e) => eprintln!("horadric: no retinue for a pane: {e}"),
+            }
         }
         if let Some(key) = &pane.console.web {
             let (bounds, zoom) = pane.page_place();
@@ -604,6 +631,9 @@ impl Pane {
     pub fn reveal(&self) {
         self.shown.set(Some(Instant::now()));
         self.invalidate();
+        if let Some(key) = &self.console.folio {
+            folio::summon(key);
+        }
     }
 
     /// Moves the fades on to now and returns how much background to lay
@@ -682,6 +712,7 @@ impl Pane {
         // A start page's field takes the keyboard, never its hidden page.
         if self.start_key().is_some() {
             if self.address.borrow().is_none() {
+                self.address_up.set(false);
                 self.edit_address();
             } else {
                 unsafe {
@@ -707,12 +738,28 @@ impl Pane {
         self.console.web.as_deref().filter(|k| web::shows_start(k))
     }
 
-    /// Where the start page puts its parts, and the pages it lists, while
-    /// it is shown.
-    fn start_page(&self) -> Option<(new_tab::Layout, Vec<(String, String)>)> {
-        let rows = web::recent(self.start_key()?, new_tab::ROWS);
+    /// Where the start page puts its parts, and what it lists (the Forge,
+    /// files, pages), while it is shown.
+    fn start_page(&self) -> Option<(new_tab::Layout, Vec<new_tab::Entry>)> {
+        let rows = new_tab::entries(self.start_key()?);
         let l = new_tab::layout(self.page_glass(), rows.len());
         Some((l, rows))
+    }
+
+    /// Goes where a row of the start page leads: a page into this tab, or
+    /// the Forge, whose tab then takes this blank one's place.
+    fn start_go(&self, key: &str, pick: &new_tab::Pick) {
+        let blank = web::shown_tab(key).filter(|_| web::shows_start(key));
+        let file = match pick {
+            new_tab::Pick::Page(url) => return web::open(key, Some(url)),
+            new_tab::Pick::Forge => None,
+            new_tab::Pick::File(file) => Some(file.clone()),
+        };
+        app::push(Input::Forge {
+            key: Some(key.to_string()),
+            file,
+            replace: blank,
+        });
     }
 
     /// The arrow keys on the start page walk its list, the field showing
@@ -734,7 +781,7 @@ impl Pane {
         };
         self.start_pick.set(pick);
         let text = match pick {
-            Some(i) => rows[i].1.clone(),
+            Some(i) => rows[i].text.clone(),
             None => self.typed.borrow().clone(),
         };
         if let Some(f) = self.address.borrow_mut().as_mut() {
@@ -760,14 +807,14 @@ impl Pane {
             self.address.take();
             self.start_pick.set(None);
             self.start_hover.set(None);
-            web::open(key, Some(&rows[i].1));
+            self.start_go(key, &rows[i].pick);
             self.focus_page();
             self.invalidate();
             return true;
         }
         if new_tab::in_field(&l, x, y) && self.address.borrow().is_some() {
             if let Some(f) = self.address.borrow_mut().as_mut() {
-                if double {
+                if self.address_up.replace(false) || double {
                     f.select_all();
                 } else {
                     let caret = field::utf16_at(&f.text, f.caret);
@@ -874,7 +921,8 @@ impl Pane {
     /// terminal, with its timer kept running, and the pane's own pattern.
     fn rain(&self) -> Option<(u64, f32)> {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        if !theme::rains() || !self.is_session() {
+        // Rain is light that moves, which "show animations" off stills.
+        if !theme::rains() || !self.is_session() || !crate::backdrop::animations_on() {
             return None;
         }
         if !self.raining.replace(true) {
@@ -948,8 +996,9 @@ impl Pane {
             let [left, top, right, bottom] = self.glass();
             let scale = self.dpi_now() as f32 / 96.0;
             let px = |v: f32| (v * scale).round() as i32;
+            let inset = self.place_retinue();
             let glass = RECT {
-                left: px(left + 1.0),
+                left: px(left + 1.0 + inset),
                 top: px(top + 1.0),
                 right: px(right - 1.0),
                 bottom: px(bottom - 1.0),
@@ -972,12 +1021,80 @@ impl Pane {
         let scale = self.dpi_now() as f32 / 96.0;
         let cell = self.cell();
         let (w, h) = glyphs::grid_room(r.right as f32 / scale, r.bottom as f32 / scale);
+        let inset = self.place_retinue();
+        self.inset.set(inset);
+        let w = w - inset;
         let cols = (w / cell.w).floor().max(2.0);
         let rows = (h / cell.h).floor().max(1.0);
         self.console.resize(GridSize {
             cols: cols as u16,
             rows: rows as u16,
         });
+    }
+
+    /// Lays the retinue down the glass's left, or over all of it while it
+    /// is the war table, and says how much of the grid's width it takes,
+    /// in DIPs. The war table lies over the grid without resizing it, so
+    /// the program never redraws for a look.
+    fn place_retinue(&self) -> f32 {
+        let slot = self.retinue.borrow();
+        let Some(r) = slot.as_ref() else {
+            return 0.0;
+        };
+        let w = retinue::width(r.rows());
+        let [left, top, right, bottom] = self.glass();
+        let scale = self.dpi_now() as f32 / 96.0;
+        let px = |v: f32| (v * scale).round() as i32;
+        r.set_accent(self.accent.get());
+        let to = if r.table() {
+            right - 1.0
+        } else {
+            left + 1.0 + w
+        };
+        r.place([px(left + 1.0), px(top + 1.0), px(to), px(bottom - 1.0)]);
+        w
+    }
+
+    /// Alt+Down hands the retinue the keyboard; while it holds it, the
+    /// arrows walk it, Enter opens and Esc or Alt+Up give the keyboard
+    /// back. Any other key gives it back too and goes on to the program,
+    /// so typing is never swallowed. True when the key was the retinue's.
+    fn retinue_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
+        let slot = self.retinue.borrow();
+        let Some(r) = slot.as_ref() else {
+            return false;
+        };
+        let bare = !mods.ctrl && !mods.shift;
+        if !r.keyed() {
+            return vk == VK_DOWN && mods.alt && bare && r.take_keys();
+        }
+        match vk {
+            VK_UP | VK_DOWN if bare && !mods.alt => r.key(vk == VK_DOWN),
+            VK_RETURN if bare && !mods.alt => r.enter(),
+            VK_UP if bare && mods.alt => r.drop_keys(),
+            VK_ESCAPE => {
+                r.drop_keys();
+                if r.table() {
+                    drop(slot);
+                    self.war_table(Some(false));
+                }
+            }
+            // A modifier alone is the start of a chord, not a key.
+            VK_SHIFT | VK_CONTROL | VK_MENU => return false,
+            _ => {
+                r.drop_keys();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Opens the war table, lays it down, or with None turns it over.
+    fn war_table(&self, open: Option<bool>) {
+        if let Some(r) = self.retinue.borrow().as_ref() {
+            r.set_table(open.unwrap_or(!r.table()));
+        }
+        self.place_retinue();
     }
 
     fn paint(&self) {
@@ -1052,7 +1169,9 @@ impl Pane {
         if let Some(key) = &self.console.sky {
             detail = sanctuary::detail(key);
         }
-        if let Some(key) = &self.console.folio {
+        if let Some(key) = self.console.folio.as_deref().filter(|k| folio::is_watch(k)) {
+            detail = folio::watch_detail(key);
+        } else if let Some(key) = &self.console.folio {
             // The Folio's settings stand where the detail would, and its
             // runes already say whether Claude works.
             detail = String::new();
@@ -1074,8 +1193,8 @@ impl Pane {
         // On the start page the field is on the glass, not in the header.
         let start_key = self.start_key().map(str::to_string);
         let (edit, start_edit) = match start_key {
-            Some(_) => (None, edit),
-            None => (edit, None),
+            Some(_) if !self.address_up.get() => (None, edit),
+            _ => (edit, None),
         };
         let shown = match &edit {
             Some(f) => f.text.clone(),
@@ -1100,9 +1219,15 @@ impl Pane {
             .as_deref()
             .map(web::icons)
             .unwrap_or_default();
+        let forge_shown = self
+            .console
+            .web
+            .as_deref()
+            .and_then(crate::forge::bar::shown);
         let bar = self.console.web.as_deref().map(|key| {
             let (back, forward) = web::history(key);
             Bar {
+                forge: forge_shown.as_ref(),
                 tabs: &tab_names,
                 tab,
                 badges: &badges,
@@ -1133,9 +1258,9 @@ impl Pane {
         let start_rows: Vec<new_tab::Row> = start_key
             .as_deref()
             .map(|k| {
-                web::recent(k, new_tab::ROWS)
+                new_tab::entries(k)
                     .iter()
-                    .map(|(title, url)| new_tab::Row::new(title, url))
+                    .map(new_tab::Entry::row)
                     .collect()
             })
             .unwrap_or_default();
@@ -1174,6 +1299,7 @@ impl Pane {
             lifted: self.lifted.get(),
             close: true,
             zoom: self.zoom.get(),
+            inset: self.inset.get(),
             bar,
             places: self
                 .console
@@ -1235,7 +1361,11 @@ impl Pane {
             }
         }
         if let (true, Some((row, col))) = (self.focused.get(), at) {
-            let rect = glyphs::cell_rect(&cell, row, col, dpi as f32 / 96.0);
+            let scale = dpi as f32 / 96.0;
+            let mut rect = glyphs::cell_rect(&cell, row, col, scale);
+            let shift = (self.inset.get() * scale).round() as i32;
+            rect[0] += shift;
+            rect[2] += shift;
             if self.ime_at.replace(Some(rect)) != Some(rect) {
                 self.place_ime(rect);
             }
@@ -1650,10 +1780,10 @@ impl Pane {
     }
 
     /// Something picked elsewhere on the stage, pasted into this session.
+    /// A Folio has no program reading the pty, so it goes in its composer.
     pub fn hand(&self, text: &str) {
         match &self.console.folio {
-            // Typed at the composer's caret, as dictation is.
-            Some(key) => folio::dictated(key, text),
+            Some(key) => folio::handed(key, text),
             None => self.paste_text(text),
         }
     }
@@ -1724,15 +1854,34 @@ impl Pane {
                 CharAction::NewShell => app::push(Input::Shell(None)),
                 CharAction::Browse => app::push(Input::Browse),
                 CharAction::Sanctuary => app::push(Input::Sanctuary),
+                CharAction::Reopen => app::push(Input::Reopen),
+                CharAction::Forge => app::push(Input::Forge {
+                    key: None,
+                    file: None,
+                    replace: None,
+                }),
                 _ => folio::char(key, c, mods),
             }
             return;
         }
-        if self.console.sky.is_some() {
+        if let Some(key) = &self.console.sky {
             match keys::char_action(c, mods) {
                 CharAction::NewShell => app::push(Input::Shell(None)),
                 CharAction::Browse => app::push(Input::Browse),
                 CharAction::Sanctuary => app::push(Input::Sanctuary),
+                CharAction::Reopen => app::push(Input::Reopen),
+                CharAction::Forge => app::push(Input::Forge {
+                    key: None,
+                    file: None,
+                    replace: None,
+                }),
+                _ if matches!(c, 'm' | 'M')
+                    && !mods.ctrl
+                    && !mods.alt
+                    && sanctuary::toggle_mind(key) =>
+                {
+                    self.invalidate();
+                }
                 _ => {}
             }
             return;
@@ -1746,6 +1895,12 @@ impl Pane {
                 CharAction::NewShell => app::push(Input::Shell(None)),
                 CharAction::Browse => app::push(Input::Browse),
                 CharAction::Sanctuary => app::push(Input::Sanctuary),
+                CharAction::Reopen => app::push(Input::Reopen),
+                CharAction::Forge => app::push(Input::Forge {
+                    key: None,
+                    file: None,
+                    replace: None,
+                }),
                 _ => {}
             }
             return;
@@ -1764,12 +1919,18 @@ impl Pane {
             CharAction::NewShell => app::push(Input::Shell(None)),
             CharAction::Browse => app::push(Input::Browse),
             CharAction::Sanctuary => app::push(Input::Sanctuary),
+            CharAction::Reopen => app::push(Input::Reopen),
+            CharAction::Forge => app::push(Input::Forge {
+                key: None,
+                file: None,
+                replace: None,
+            }),
         }
     }
 
-    /// Ctrl+Space dictates into the session, and Esc drops what is being
-    /// heard. The chord types nothing, so it is the stage's in every
-    /// program.
+    /// Dictation's chord (Ctrl+Space unless Settings set another)
+    /// dictates into the session, and Esc drops what is being heard.
+    /// Ctrl+Space types nothing, so it is the stage's in every program.
     fn dictate_key(&self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
         let mods = Self::mods();
         if vk == VK_ESCAPE && dictate::cancel(self.hwnd) {
@@ -1778,12 +1939,25 @@ impl Pane {
             return true;
         }
         let ours = self.is_session() || self.console.folio.is_some();
-        if vk != VK_SPACE || !mods.ctrl || mods.alt || mods.shift || !ours {
+        let chord = dictate::chord();
+        let win = unsafe { GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 };
+        let held = (mods.ctrl, mods.alt, mods.shift, win)
+            == (
+                chord.mods.ctrl,
+                chord.mods.alt,
+                chord.mods.shift,
+                chord.mods.win,
+            );
+        if vk.0 != chord.key || !held || !ours {
             return false;
         }
         self.drop_char();
         if !repeat {
-            dictate::press(self.hwnd);
+            let before = match &self.console.folio {
+                Some(key) => folio::before_caret(key),
+                None => String::new(),
+            };
+            dictate::press(self.hwnd, self.console.cwd.as_deref(), &before);
         }
         true
     }
@@ -1793,7 +1967,7 @@ impl Pane {
     fn on_dictate(&self) {
         let done = dictate::take(self.hwnd);
         if let Some(key) = &self.console.folio {
-            folio::dictation(key, dictate::status(self.hwnd));
+            folio::dictation(key, dictate::notice(self.hwnd));
         }
         match done {
             Some(Ok(text)) if !text.is_empty() => match &self.console.folio {
@@ -1821,20 +1995,54 @@ impl Pane {
                 Chord::Focus(dir) => self.move_focus(dir),
                 Chord::Font(step) => app::push(Input::Font(step)),
                 Chord::Find if self.console.sky.is_some() => {}
-                // The conversation's own find bar, Ctrl+F's.
                 Chord::Find if self.console.folio.is_some() => {
                     if let Some(key) = &self.console.folio {
-                        folio::char(key, '\u{6}', Mods::default());
+                        folio::find(key);
                     }
                 }
                 Chord::Find => self.open_search(),
+                Chord::WarTable => self.war_table(None),
             }
+            return true;
+        }
+        if self.retinue_key(VIRTUAL_KEY(vk), mods) {
+            self.drop_char();
+            return true;
+        }
+        // Esc lays the war table down before the program hears it.
+        if vk == VK_ESCAPE.0 && self.retinue.borrow().as_ref().is_some_and(|r| r.table()) {
+            self.war_table(Some(false));
             return true;
         }
         let vk = VIRTUAL_KEY(vk);
         // Alt+F4 closes the stage. Windows passes it up from a child.
         if mods.alt && vk == VK_F4 {
             return false;
+        }
+        if let Some(key) = &self.console.folio {
+            // Shift+Insert and Ctrl+Insert are a terminal's paste and copy,
+            // so they are the Folio's Ctrl+V and Ctrl+C.
+            let clip = match (vk, mods.ctrl, mods.shift) {
+                (VK_INSERT, false, true) => Some('\u{16}'),
+                (VK_INSERT, true, false) => Some('\u{3}'),
+                _ => None,
+            };
+            if let Some(c) = clip.filter(|_| !mods.alt) {
+                let ctrl = Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                };
+                folio::char(key, c, ctrl);
+                return true;
+            }
+        }
+        if let Some(key) = self.console.folio.as_deref().filter(|k| folio::is_watch(k)) {
+            if vk == VK_ESCAPE && !mods.ctrl && !mods.alt && !mods.shift {
+                self.close();
+                return true;
+            }
+            return folio::key(key, vk.0, mods);
         }
         if let Some(key) = &self.console.folio {
             return folio::key(key, vk.0, mods);
@@ -1923,6 +2131,10 @@ impl Pane {
 
     /// The cross: a file view or a browser pane closes, a session ends.
     fn close(&self) {
+        if let Some(key) = self.console.folio.as_deref().filter(|k| folio::is_watch(k)) {
+            app::push(Input::CloseWatch(key.to_string()));
+            return;
+        }
         if let Some(key) = &self.console.folio {
             app::push(Input::CloseFolio(key.clone()));
             return;
@@ -2194,6 +2406,19 @@ impl Pane {
         glyphs::bar_hit(&self.bar_layout(), self.dip(lparam).0)
     }
 
+    /// While the shown tab is a file and no address is typed, the Forge's
+    /// bar stands in the address field: what of it is under a client
+    /// point, Some(None) for the file's name. None anywhere else.
+    fn forge_at(&self, lparam: LPARAM) -> Option<Option<crate::forge::bar::Button>> {
+        let key = self.console.web.as_deref()?;
+        if self.bar_at(lparam) != Some(BarHit::Field) || self.address.borrow().is_some() {
+            return None;
+        }
+        let shown = crate::forge::bar::shown(key)?;
+        let l = crate::forge::bar::layout(self.bar_layout().field, HEADER_H, &shown.buttons);
+        Some(crate::forge::bar::hit(&l, self.dip(lparam).0))
+    }
+
     /// The sanctuary's place button under a client point.
     fn place_at(&self, lparam: LPARAM) -> Option<DockSide> {
         if self.console.sky.is_none() || !self.in_header(lparam) {
@@ -2268,6 +2493,14 @@ impl Pane {
             (Some(TabHit::Tab(i)), false) => TabStep::Select(i),
             (Some(TabHit::Close(i)), false) => TabStep::Close(Some(i)),
             (Some(TabHit::New), false) => TabStep::New,
+            (Some(TabHit::Forge), false) => {
+                app::push(Input::Forge {
+                    key: Some(key.clone()),
+                    file: None,
+                    replace: None,
+                });
+                return true;
+            }
             _ => return true,
         };
         web::tab(key, step);
@@ -2350,10 +2583,19 @@ impl Pane {
         let Some(key) = &self.console.web else {
             return false;
         };
+        if let Some(hit) = self.forge_at(lparam) {
+            if let Some(b) = hit {
+                crate::forge::bar::press(b, key);
+            }
+            return true;
+        }
         let step = match self.bar_at(lparam) {
             None => return false,
             Some(BarHit::Field) => {
-                if self.address.borrow().is_some() {
+                // The start page's field moves up to the header clicked.
+                if !self.address_up.replace(true) && self.address.borrow().is_some() {
+                    self.edit_address();
+                } else if self.address.borrow().is_some() {
                     let l = self.bar_layout();
                     self.place_caret(self.dip(lparam).0 - l.field.0 - BAR_INSET, double);
                 } else {
@@ -2579,6 +2821,16 @@ impl Pane {
             return;
         };
         self.invalidate();
+        // The arrow keys rest on the Forge or one of its files: Enter goes
+        // there, not to what the field says.
+        if let (true, Some(i), Some(key)) = (go, self.start_pick.get(), self.start_key()) {
+            let pick = new_tab::entries(key).into_iter().nth(i).map(|e| e.pick);
+            if let Some(pick) = pick.filter(|p| !matches!(p, new_tab::Pick::Page(_))) {
+                self.start_pick.set(None);
+                self.start_go(key, &pick);
+                return;
+            }
+        }
         // Nothing to go to on the start page: the field keeps the keyboard.
         if go && self.start_key().is_some() && web::address(&f.text).is_none() {
             *self.address.borrow_mut() = Some(f);
@@ -2753,6 +3005,7 @@ impl Pane {
         let cell = self.cell();
         let size = self.console.size();
         let (ox, oy) = glyphs::grid_origin();
+        let ox = ox + self.inset.get();
         let colf = ((x - ox) / cell.w).max(0.0);
         let col = (colf as usize).min(size.cols as usize - 1);
         let side = if colf.fract() < 0.5 && (colf as usize) < size.cols as usize {
@@ -2771,7 +3024,7 @@ impl Pane {
             return None;
         }
         let (point, _) = self.cell_at(lparam);
-        let probe = |p: &Path| std::fs::metadata(p).ok().map(|m| m.is_dir());
+        let probe = links::disk;
         let (text, points, at, made) = {
             let s = self.console.screen.lock().ok()?;
             let (text, points, at) = links::line_at(&s.term, point)?;
@@ -2844,6 +3097,9 @@ impl Pane {
     /// The line for what in the header or the tab strip is under a client
     /// point, in the order a press there is taken.
     fn tip_at(&self, lparam: LPARAM) -> Option<&'static str> {
+        if let Some(hit) = self.forge_at(lparam) {
+            return hit.map(crate::forge::bar::tip);
+        }
         if let Some(hit) = self.bar_at(lparam) {
             if self.console.web.as_deref().is_some_and(web::is_popped) {
                 return tip::popped_bar(hit);
@@ -2990,8 +3246,10 @@ impl Pane {
     fn on_wheel(&self, wparam: WPARAM, lparam: LPARAM) {
         let raw = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
         if let Some(key) = &self.console.folio {
-            folio::wheel(key, raw);
-            return;
+            let mods = Self::mods();
+            if folio::wheel(key, raw, mods.ctrl, mods.shift) {
+                return;
+            }
         }
         if let Some(key) = &self.console.sky {
             // The wheel's point is on the screen, the zoom's in the glass.
@@ -3100,6 +3358,25 @@ impl Pane {
         self.invalidate();
     }
 
+    /// Whether the keyboard is in this pane, or in its page.
+    fn has_keyboard(&self) -> bool {
+        let focus = unsafe { GetFocus() };
+        focus == self.hwnd || unsafe { IsChild(self.hwnd, focus) }.as_bool()
+    }
+
+    fn grab(&self, had: bool) {
+        unsafe {
+            if let Ok(parent) = GetParent(self.hwnd) {
+                SendMessageW(
+                    parent,
+                    WM_PANE_GRAB,
+                    Some(WPARAM(self.serial())),
+                    Some(LPARAM(had as isize)),
+                );
+            }
+        }
+    }
+
     fn tell_stage(&self, msg: u32) {
         unsafe {
             if let Ok(parent) = GetParent(self.hwnd) {
@@ -3188,6 +3465,13 @@ impl Pane {
                 self.invalidate();
                 Some(LRESULT(0))
             }
+            retinue::WM_RETINUE_SHOWN => {
+                if !self.held.get() {
+                    self.fit_grid();
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
             sanctuary::WM_SKY_READY => {
                 self.invalidate();
                 Some(LRESULT(0))
@@ -3200,7 +3484,7 @@ impl Pane {
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == RAIN_TIMER => {
-                if theme::rains() {
+                if theme::rains() && crate::backdrop::animations_on() {
                     if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                         self.invalidate();
                     }
@@ -3243,6 +3527,9 @@ impl Pane {
                     // does.
                     self.invalidate();
                 }
+                if let Some(r) = self.retinue.borrow().as_ref() {
+                    r.drop_keys();
+                }
                 self.set_focus(false);
                 Some(LRESULT(0))
             }
@@ -3262,11 +3549,9 @@ impl Pane {
                 }
                 let at = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
                 if self.in_header(at) || self.in_tabs(at) {
-                    let cursor = if self.bar_at(at) == Some(BarHit::Field) {
-                        IDC_IBEAM
-                    } else {
-                        IDC_ARROW
-                    };
+                    let typed =
+                        self.bar_at(at) == Some(BarHit::Field) && self.forge_at(at).is_none();
+                    let cursor = if typed { IDC_IBEAM } else { IDC_ARROW };
                     unsafe {
                         SetCursor(LoadCursorW(None, cursor).ok());
                     }
@@ -3372,7 +3657,7 @@ impl Pane {
                 if wparam.0 == VK_CONTROL.0 as usize {
                     self.hover(None);
                 }
-                if wparam.0 == VK_CONTROL.0 as usize || wparam.0 == VK_SPACE.0 as usize {
+                if dictate::lets_go(wparam.0 as u16) {
                     dictate::release(self.hwnd);
                 }
                 self.on_key_up(wparam.0 as u16, Self::mods());
@@ -3403,6 +3688,7 @@ impl Pane {
                         return Some(LRESULT(0));
                     }
                 }
+                let had = self.has_keyboard();
                 self.focus();
                 if self.on_close(lparam) {
                     self.close();
@@ -3413,7 +3699,7 @@ impl Pane {
                     if msg == WM_LBUTTONDBLCLK && self.zoom.get().is_some() {
                         self.tell_stage(WM_PANE_ZOOM);
                     } else {
-                        self.tell_stage(WM_PANE_GRAB);
+                        self.grab(had);
                     }
                 } else if let Some(key) = &self.console.sky {
                     // A double click brings the whole picture back.
@@ -3608,6 +3894,15 @@ impl Pane {
             }
             WM_MOUSEWHEEL => {
                 self.on_wheel(wparam, lparam);
+                Some(LRESULT(0))
+            }
+            // A Folio's wide table slides first; anything else sideways is
+            // the file viewer's.
+            WM_MOUSEHWHEEL
+                if (self.console.folio.as_deref()).is_some_and(|k| {
+                    folio::hwheel(k, ((wparam.0 >> 16) & 0xffff) as i16 as i32)
+                }) =>
+            {
                 Some(LRESULT(0))
             }
             WM_MOUSEHWHEEL if self.console.is_view() => {

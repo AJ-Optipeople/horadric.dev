@@ -30,7 +30,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use horadric_core::Agent;
 use horadric_hooks::listener::{RecallCall, Reply, Tagged};
 use horadric_hooks::lore::{now, Place};
 use serde_json::{json, Value};
@@ -38,7 +37,6 @@ use serde_json::{json, Value};
 use crate::keeper::{Answer, CodeFile, Keeper, Theirs, Unasked};
 use crate::parts::{self, PieceSource, Tree};
 use crate::recall::{self, Ask};
-use crate::transcripts::Format;
 use crate::{models, Embedder, Kind};
 
 /// The model memory runs on, chosen on the yardstick.
@@ -69,6 +67,8 @@ const REST: Duration = Duration::from_millis(100);
 /// How long a project's code is left alone after a sync: looking is cheap
 /// (a stat of each file) but not free, and recalls come in bursts.
 const SYNC_EVERY: Duration = Duration::from_secs(30);
+
+pub use crate::transcripts::{set_secret_source, SecretSource};
 
 /// The code of the project a folder is in, as the memory keeps it.
 pub type CodeSource = fn(&Path) -> Result<Vec<CodeFile>, String>;
@@ -169,12 +169,41 @@ fn look_later(place: &Place) {
     });
 }
 
+/// Told what a recall found: the project asked in and the ids of the hits
+/// shown, so the mind's pane can light them.
+pub type Fired = fn(&str, &[String]);
+
+static FIRED: OnceLock<Fired> = OnceLock::new();
+
+pub fn set_fired(f: Fired) {
+    let _ = FIRED.set(f);
+}
+
+fn fired(project: &str, a: &Answer) {
+    if let Some(f) = FIRED.get() {
+        if !a.shown.is_empty() {
+            f(project, &a.shown);
+        }
+    }
+}
+
+/// The mind of the project `dir` is in: its memories that have a vector,
+/// each linked to its nearest in meaning, and the project's key the
+/// recalls are told by. Reads the whole store, so not on a window's
+/// thread.
+pub fn mind(dir: &Path) -> Result<(String, horadric_core::sanctuary::Graph), String> {
+    let place = Place::of(dir)?;
+    let state = horadric_hooks::state_dir().ok_or("no state folder")?;
+    let store = crate::store::Store::open(&state.join("memory")).map_err(|e| e.to_string())?;
+    let picked = crate::mind::pick(&store, MODEL.tag(), place.key(), crate::mind::MOST);
+    Ok((place.key().to_string(), crate::mind::graph(&picked)))
+}
+
 /// A transcript that has grown: a hook said so, with the folder the
 /// session is in.
 pub struct Keep {
     pub path: PathBuf,
     pub cwd: String,
-    pub format: Format,
 }
 
 /// Who a recall answers.
@@ -313,6 +342,15 @@ pub fn warm() {
 /// Keeps what a transcript gained, on the memory's thread. Told by the
 /// Stop, PreCompact and SessionEnd hooks.
 pub fn keep(job: Keep) {
+    // The path came from a hook event; what is read here ends up in the
+    // lore, and a share would stall this thread or leak the hash.
+    let trusted = job
+        .path
+        .to_str()
+        .and_then(horadric_hooks::transcript::trusted);
+    if trusted.is_none() {
+        return;
+    }
     let _ = sender().send(Msg::Keep(job));
 }
 
@@ -326,8 +364,7 @@ pub fn keep_hooked(t: &Tagged) {
 
 /// What a hook event asks the memory to keep: the session's transcript
 /// when its turn ended, its context is about to be compacted, or it is
-/// over. A subagent's hooks are its own, not the session's, and Grok's
-/// transcripts are not read.
+/// over. A subagent's hooks are its own, not the session's.
 pub fn keep_of(t: &Tagged) -> Option<Keep> {
     let e = &t.event;
     if !matches!(
@@ -338,15 +375,9 @@ pub fn keep_of(t: &Tagged) -> Option<Keep> {
     {
         return None;
     }
-    let format = match t.agent {
-        Agent::Claude => Format::Claude,
-        Agent::Codex => Format::Codex,
-        Agent::Grok => return None,
-    };
     Some(Keep {
         path: e.transcript_path.clone().into(),
         cwd: e.cwd.clone(),
-        format,
     })
 }
 
@@ -362,15 +393,9 @@ fn start() -> Sender<Msg> {
 
 /// What is on disk now, to keep once, newest first: the first start of
 /// the memory reads it a file at a time, resting between.
-fn backlog() -> Vec<(PathBuf, Format)> {
-    let claude = horadric_hooks::transcript::files()
-        .into_iter()
-        .map(|p| (p, Format::Claude));
-    let codex = horadric_hooks::codex::files()
-        .into_iter()
-        .map(|p| (p, Format::Codex));
+fn backlog() -> Vec<PathBuf> {
     // Reversed, since the loop takes from the end.
-    let mut all: Vec<_> = claude.chain(codex).collect();
+    let mut all = horadric_hooks::transcript::files();
     all.reverse();
     all
 }
@@ -384,7 +409,10 @@ impl Projects {
     fn of(&mut self, cwd: &str) -> Option<String> {
         self.0
             .entry(cwd.to_lowercase())
-            .or_insert_with(|| Place::of(Path::new(cwd)).ok().map(|p| p.key().to_string()))
+            .or_insert_with(|| {
+                crate::store::home(cwd)
+                    .or_else(|| Place::of(Path::new(cwd)).ok().map(|p| p.key().to_string()))
+            })
             .clone()
     }
 }
@@ -502,13 +530,7 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
                 behind = keeper.has_model() || !backlog.is_empty() || owed.is_some();
             }
             Some(Msg::Keep(job)) => {
-                kept(
-                    &mut keeper,
-                    &mut projects,
-                    &job.path,
-                    job.format,
-                    Some(&job.cwd),
-                );
+                kept(&mut keeper, &mut projects, &job.path, Some(&job.cwd));
             }
             Some(Msg::Model(Ok(model))) => {
                 keeper.set_model(*model);
@@ -527,8 +549,8 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
                     behind = true;
                     continue;
                 }
-                if let Some((path, format)) = backlog.pop() {
-                    kept(&mut keeper, &mut projects, &path, format, None);
+                if let Some(path) = backlog.pop() {
+                    kept(&mut keeper, &mut projects, &path, None);
                     behind = true;
                     continue;
                 }
@@ -559,14 +581,8 @@ fn sync_code(keeper: &mut Keeper<Embedder>, dir: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn kept(
-    keeper: &mut Keeper<Embedder>,
-    projects: &mut Projects,
-    path: &Path,
-    format: Format,
-    cwd: Option<&str>,
-) {
-    if let Err(e) = keeper.ingest(path, format, cwd, |c| projects.of(c), now()) {
+fn kept(keeper: &mut Keeper<Embedder>, projects: &mut Projects, path: &Path, cwd: Option<&str>) {
+    if let Err(e) = keeper.ingest(path, cwd, |c| projects.of(c), now()) {
         eprintln!("horadric: memory could not keep {}: {e}", path.display());
     }
 }
@@ -653,6 +669,7 @@ fn answer(
         if !a.text.is_empty() {
             a.text = format!("{}\n\n{}", recall::OFFERED, a.text);
         }
+        fired(place.key(), &a);
         return Ok(a);
     }
     let known: Vec<String> = body["known"]
@@ -664,7 +681,7 @@ fn answer(
                 .collect()
         })
         .unwrap_or_default();
-    keeper.recall(
+    let a = keeper.recall(
         place.key(),
         &lore,
         &ask,
@@ -673,7 +690,9 @@ fn answer(
         &tree,
         &known,
         None,
-    )
+    )?;
+    fired(place.key(), &a);
+    Ok(a)
 }
 
 #[cfg(test)]
@@ -681,7 +700,7 @@ mod tests {
     use super::*;
     use horadric_core::HookEvent;
 
-    fn tagged(hook: &str, agent: Agent, subagent: bool) -> Tagged {
+    fn tagged(hook: &str, subagent: bool) -> Tagged {
         Tagged {
             horadric_id: "s".into(),
             event: HookEvent {
@@ -691,7 +710,6 @@ mod tests {
                 agent_id: subagent.then(|| "sub".into()),
                 ..Default::default()
             },
-            agent,
             limits: None,
         }
     }
@@ -711,21 +729,17 @@ mod tests {
     #[test]
     fn a_turns_end_compaction_or_end_keeps_the_transcript() {
         for hook in ["Stop", "PreCompact", "SessionEnd"] {
-            let k = keep_of(&tagged(hook, Agent::Claude, false)).expect(hook);
+            let k = keep_of(&tagged(hook, false)).expect(hook);
             assert_eq!(k.path, PathBuf::from("/t/a.jsonl"));
             assert_eq!(k.cwd, "/p");
-            assert_eq!(k.format, Format::Claude);
         }
-        let codex = keep_of(&tagged("Stop", Agent::Codex, false)).unwrap();
-        assert_eq!(codex.format, Format::Codex);
     }
 
     #[test]
-    fn other_hooks_subagents_grok_and_no_transcript_keep_nothing() {
-        assert!(keep_of(&tagged("UserPromptSubmit", Agent::Claude, false)).is_none());
-        assert!(keep_of(&tagged("Stop", Agent::Claude, true)).is_none());
-        assert!(keep_of(&tagged("Stop", Agent::Grok, false)).is_none());
-        let mut none = tagged("Stop", Agent::Claude, false);
+    fn other_hooks_subagents_and_no_transcript_keep_nothing() {
+        assert!(keep_of(&tagged("UserPromptSubmit", false)).is_none());
+        assert!(keep_of(&tagged("Stop", true)).is_none());
+        let mut none = tagged("Stop", false);
         none.event.transcript_path.clear();
         assert!(keep_of(&none).is_none());
     }

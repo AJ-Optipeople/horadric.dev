@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::tasks::{Mark, Mode};
-use horadric_core::{format_age, Agent, Defaults, Registry, Session, Usage};
+use horadric_core::{format_age, Defaults, Registry, Session, Usage};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -42,10 +42,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::anim::{self, TileIn};
@@ -103,13 +104,10 @@ pub struct Shared {
     /// Claude's limits, written by the feeder thread as status lines
     /// arrive. They go with the account, see `accounts`.
     pub usage: Arc<Mutex<Option<Usage>>>,
-    /// The other agents' limits, written by the feeder thread as their
-    /// events bring them.
-    pub agent_usage: Arc<Mutex<BTreeMap<Agent, Usage>>>,
-    /// The account each agent uses, as the usage window names it.
-    pub account: RefCell<BTreeMap<Agent, String>>,
-    /// What each agent's sessions start with, from its own lists.
-    pub defaults: RefCell<BTreeMap<Agent, Defaults>>,
+    /// The account in use, as the usage window names it.
+    pub account: RefCell<Option<String>>,
+    /// What the sessions Horadric starts get.
+    pub defaults: RefCell<Defaults>,
     /// Each project's task list as last read, by project key.
     pub boards: RefCell<HashMap<String, Board>>,
     /// Each project's Runetome as last read, by project key, the empty
@@ -127,21 +125,14 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// What `agent`'s sessions start with.
-    pub fn defaults_of(&self, agent: Agent) -> Defaults {
-        self.defaults
-            .borrow()
-            .get(&agent)
-            .cloned()
-            .unwrap_or_default()
+    /// What the sessions Horadric starts get, now.
+    pub fn defaults(&self) -> Defaults {
+        self.defaults.borrow().clone()
     }
 
-    /// `agent`'s limits as last heard.
-    pub fn usage_of(&self, agent: Agent) -> Option<Usage> {
-        match agent {
-            Agent::Claude => self.usage.lock().ok()?.clone(),
-            _ => self.agent_usage.lock().ok()?.get(&agent).cloned(),
-        }
+    /// The limits as last heard.
+    pub fn usage_now(&self) -> Option<Usage> {
+        self.usage.lock().ok()?.clone()
     }
 }
 
@@ -172,6 +163,8 @@ pub struct Cluster {
     tracking: Cell<bool>,
     /// Where each tile has got to on its way somewhere.
     tiles: RefCell<anim::Tiles>,
+    /// How lit each bay button is, fading with the cursor.
+    glow: RefCell<anim::Glow>,
     /// Task rows done a moment ago, struck through and folding away.
     finishing: RefCell<anim::Finishing>,
     /// A finished row has folded away since the last layout.
@@ -182,6 +175,10 @@ pub struct Cluster {
     leaving: RefCell<anim::Leaving<(layout::Rect, Rc<Session>)>>,
     /// The frame interval the animation timer runs at, if it runs.
     frames: Cell<Option<Duration>>,
+    /// Frames were wanted but nobody could see them, so the timer was
+    /// stopped. The second's tick or the window being moved or shown
+    /// looks again.
+    asleep: Cell<bool>,
     /// Something besides the moving light changed, so the kept layer of
     /// what holds still has to be drawn again.
     dirty: Cell<bool>,
@@ -401,11 +398,13 @@ impl Cluster {
             pressed: Cell::new(None),
             tracking: Cell::new(false),
             tiles: RefCell::new(anim::Tiles::default()),
+            glow: RefCell::new(anim::Glow::default()),
             leaving: RefCell::new(anim::Leaving::default()),
             finishing: RefCell::new(anim::Finishing::default()),
             handoffs: RefCell::new(anim::Handoffs::default()),
             refit_due: Cell::new(false),
             frames: Cell::new(None),
+            asleep: Cell::new(false),
             dirty: Cell::new(true),
             drawn: RefCell::new(None),
             clock: RefCell::new(Vec::new()),
@@ -493,6 +492,19 @@ impl Cluster {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
             );
         }
+    }
+
+    /// Shows or hides the window, never activating it: the tiles go away
+    /// with the stage and come back with it.
+    pub fn set_shown(&self, shown: bool) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+
+    /// Whether any of it can be seen.
+    pub fn in_sight(&self) -> bool {
+        !out_of_sight(self.hwnd)
     }
 
     /// Brings the window above other windows without activating it. The
@@ -615,7 +627,7 @@ impl Cluster {
         }
         let s = self.scale();
         match layout::hit(&self.layout.borrow(), p.x as f32 / s, p.y as f32 / s) {
-            Hit::Tile(i) | Hit::Lamp(i) | Hit::Browser(i) | Hit::Code(i) => {
+            Hit::Tile(i) | Hit::Lamp(i) | Hit::Browser(i) | Hit::Code(i) | Hit::Band(i) => {
                 self.sessions().get(i).map(|s| s.id.clone())
             }
             _ => None,
@@ -653,7 +665,7 @@ impl Cluster {
                     note: board::row_note(t, &ready[i], state, now),
                     finish: None,
                     holder: t.holder.clone(),
-                    why: board::why(t).map(str::to_string),
+                    why: b.why(t),
                 }
             })
             .collect();
@@ -705,9 +717,27 @@ impl Cluster {
         )
     }
 
-    /// What the quests tile says of Warriv, and its ink.
+    /// What the quests tile says of Warriv, and its ink. Driving is told
+    /// by the mode key in gold, so the line keeps only what follows
+    /// "Warriv drives", and is gone when nothing does.
     fn warriv_line(&self) -> Option<(String, board::Ink)> {
-        self.shared.warriv_line.borrow().get(&self.key).cloned()
+        let (words, ink) = self.shared.warriv_line.borrow().get(&self.key).cloned()?;
+        if ink != board::Ink::Drives {
+            return Some((words, ink));
+        }
+        let rest = words.strip_prefix("Warriv drives").unwrap_or(&words);
+        let rest = rest.trim_start_matches([',', ' ']);
+        let rest = rest.strip_prefix("and ").unwrap_or(rest);
+        (!rest.is_empty()).then(|| (rest.to_string(), board::Ink::Quiet))
+    }
+
+    /// Whether Warriv drives the project, for the mode key's gold.
+    fn drives(&self) -> bool {
+        self.shared
+            .warriv_line
+            .borrow()
+            .get(&self.key)
+            .is_some_and(|(_, ink)| *ink == board::Ink::Drives)
     }
 
     /// The item on the `i`th row showing, counted from the top.
@@ -808,6 +838,18 @@ impl Cluster {
         changed
     }
 
+    /// A brother's project's files, as it served them: shown as a local
+    /// project's watcher would show them, on the same message, since a
+    /// brother's cluster has no watcher of its own.
+    pub fn far_tree(&self, tree: Tree) {
+        if let Ok(mut s) = self.files.borrow().slot.lock() {
+            *s = Some(tree);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLUSTER_FILES, WPARAM(0), LPARAM(0));
+        }
+    }
+
     /// Draws again if what it shows changed since it was last drawn.
     pub fn refresh(&self) {
         if self.drawn.borrow().as_ref() != Some(&self.still()) {
@@ -817,6 +859,7 @@ impl Cluster {
 
     /// Once a second: draws again only if an age or a trace moved.
     pub fn tick(&self) {
+        self.wake();
         let now = SystemTime::now();
         let clock: Vec<Clock> = self.sessions().iter().map(|s| Clock::of(s, now)).collect();
         if *self.clock.borrow() != clock {
@@ -1003,6 +1046,7 @@ impl Cluster {
                 summary: b.map_or_else(String::new, Board::summary),
                 mode: b.map_or_else(|| Mode::default().label().into(), Board::mode_key),
                 warriv: self.warriv_line(),
+                drives: self.drives(),
                 collapsed: t.collapsed,
                 astir: self.shared.astir.borrow().contains(&self.key),
             }
@@ -1046,7 +1090,8 @@ impl Cluster {
                     id: &s.id,
                     phase: &s.phase,
                     y: carried.filter(|_| is_held).map_or(r.y, |l| l.top),
-                    hot: is_held || (pressed.is_none() && hot == Hit::Tile(i)),
+                    hot: is_held
+                        || (pressed.is_none() && (hot == Hit::Tile(i) || hot == Hit::Band(i))),
                     held: is_held,
                     icon: theme::tile_icon(s),
                     context: s
@@ -1059,6 +1104,14 @@ impl Cluster {
             .collect();
         let now = Instant::now();
         let looks = self.tiles.borrow_mut().step(now, &inputs);
+        // Only the bays rise and sink; the other buttons are lit or not.
+        let bay = matches!(
+            hot,
+            Hit::Add | Hit::Shell | Hit::Folio | Hit::Web | Hit::Forge
+        ) && pressed.is_none();
+        self.glow.borrow_mut().step(now, bay.then_some(hot));
+        let glow = self.glow.borrow();
+        let glowing = glow.moving();
         let ambient = backdrop::animations_on();
         let breathing = ambient && tasks_scene.as_ref().is_some_and(|t| t.astir);
         let drawn = sessions
@@ -1078,8 +1131,20 @@ impl Cluster {
             .filter(|_| ambient)
             .map(|((r, s), t)| (r, Session::clone(&s), t))
             .collect();
-        // A tile on its way somewhere changes what holds still.
-        let moving = looks.iter().zip(&inputs).any(|(l, t)| l.moving(t.y));
+        // A tile on its way somewhere changes what holds still. An agent's
+        // rune stone is drawn afresh each frame over the kept layer, so its
+        // turning (`stir`, and `flip` for the glyph it stands in for) only
+        // wants frames, not the whole layer drawn again for each of them.
+        // The stone's test is `keycube::has_stone`.
+        let moving = looks.iter().zip(&inputs).zip(&sessions).any(|((l, t), s)| {
+            let stone = !s.shell && s.ssh.is_none();
+            let still = anim::Look {
+                stir: 0.0,
+                flip: if stone { 0.0 } else { l.flip },
+                ..*l
+            };
+            still.moving(t.y)
+        });
         let finishing = items
             .as_ref()
             .is_some_and(|items| items.iter().any(|i| i.finish.is_some()));
@@ -1122,7 +1187,8 @@ impl Cluster {
             })
             .collect();
         let finishing = finishing || !flights.is_empty();
-        let rebuild = self.dirty.replace(false) || moving || !ghosts.is_empty() || finishing;
+        let rebuild =
+            self.dirty.replace(false) || moving || glowing || !ghosts.is_empty() || finishing;
         if rebuild {
             *self.drawn.borrow_mut() = Some(self.still_of(sessions.clone(), items.clone()));
         }
@@ -1159,6 +1225,7 @@ impl Cluster {
             tome: tome_scene,
             hot: self.hot.get(),
             pressed: self.pressed.get(),
+            glow: &glow,
         };
         let result = slot
             .as_ref()
@@ -1174,6 +1241,7 @@ impl Cluster {
         // The quests tile's breath needs frames of its own, and only while
         // it breathes.
         let next = motion::sooner(next, breathing.then_some(motion::FRAME_BREATH));
+        let next = motion::sooner(next, (glowing && ambient).then_some(motion::FRAME_FAST));
         let beckoning = ambient
             && (refs.iter().zip(&parked)).any(|(s, &p)| anim::beckons(&s.phase, s.unread(), p));
         let next = motion::sooner(next, beckoning.then_some(motion::FRAME_BREATH));
@@ -1181,6 +1249,9 @@ impl Cluster {
         let now = SystemTime::now();
         let astir = ambient && refs.iter().any(|s| s.agents_alone(now) > 0);
         let next = motion::sooner(next, astir.then_some(motion::FRAME_ORBIT));
+        // A paint asked for by anything else picks up where it left off;
+        // the next frame finds out again whether anyone sees it.
+        self.asleep.set(false);
         self.schedule(if ghosts.is_empty() && !finishing {
             next
         } else {
@@ -1189,6 +1260,16 @@ impl Cluster {
         if self.refit_due.replace(false) {
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLUSTER_REFIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Takes up the frames it stopped while nobody could see it.
+    fn wake(&self) {
+        if self.asleep.get() && !out_of_sight(self.hwnd) {
+            self.asleep.set(false);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
     }
@@ -1225,16 +1306,25 @@ impl Cluster {
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
             // Only the light moved: the kept layer stays. Nobody sees the
-            // light of a cluster under another window, so it waits there,
-            // and moves on within a frame of coming back into view.
+            // light of a cluster under another window or behind a locked
+            // screen, so its frames stop there rather than ask every frame
+            // whether it is seen yet. It moves on within a second of coming
+            // back into view.
             WM_TIMER if wparam.0 == ANIM_TIMER => {
                 crate::vsync::took(self.hwnd, ANIM_TIMER);
-                if !out_of_sight(self.hwnd) {
+                if out_of_sight(self.hwnd) {
+                    self.schedule(None);
+                    self.asleep.set(true);
+                } else {
                     unsafe {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
                     }
                 }
                 Some(LRESULT(0))
+            }
+            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW => {
+                self.wake();
+                None
             }
             WM_CLUSTER_REFIT => {
                 self.refit();
@@ -1362,7 +1452,7 @@ impl Cluster {
                     });
                     return Some(LRESULT(0));
                 }
-                if let Hit::Tile(i) | Hit::Lamp(i) = hit {
+                if let Hit::Tile(i) | Hit::Lamp(i) | Hit::Band(i) = hit {
                     if self.start_lift(i, lparam) {
                         return Some(LRESULT(0));
                     }
@@ -1482,9 +1572,13 @@ impl Cluster {
                             app::push(Input::TileMenu(s.id.clone()));
                         }
                     }
-                    Hit::Header | Hit::Add | Hit::Shell | Hit::Folio | Hit::Page(_) => {
-                        app::push(Input::ProjectMenu(self.key.clone()))
-                    }
+                    Hit::Header
+                    | Hit::Add
+                    | Hit::Shell
+                    | Hit::Folio
+                    | Hit::Web
+                    | Hit::Forge
+                    | Hit::Page(_) => app::push(Input::ProjectMenu(self.key.clone())),
                     Hit::Task(i) | Hit::TaskApprove(i) => {
                         if let Some(item) = self.item_at(i) {
                             app::push(Input::TaskMenu(self.key.clone(), item.line, item.title));
@@ -1512,7 +1606,30 @@ impl Cluster {
         let s = self.scale();
         let x = (lparam.0 & 0xffff) as i16 as f32 / s;
         let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32 / s;
-        layout::hit(&self.layout.borrow(), x, y)
+        self.hit_at(x, y)
+    }
+
+    /// What is at `x`, `y` DIPs in. A tile's second line is its hirelings'
+    /// only while it counts them, which the layout does not know.
+    fn hit_at(&self, x: f32, y: f32) -> Hit {
+        let layout = self.layout.borrow();
+        let hit = layout::hit(&layout, x, y);
+        let Hit::Tile(i) = hit else {
+            return hit;
+        };
+        if !layout::band_slot(&layout, i).is_some_and(|r| r.contains(x, y)) {
+            return hit;
+        }
+        let now = std::time::SystemTime::now();
+        let counted = self
+            .sessions()
+            .get(i)
+            .is_some_and(|s| s.band.line(now).is_some());
+        if counted {
+            Hit::Band(i)
+        } else {
+            hit
+        }
     }
 
     /// What the cursor is over right now, wherever it is.
@@ -1523,7 +1640,7 @@ impl Cluster {
             let _ = ScreenToClient(self.hwnd, &mut p);
         }
         let s = self.scale();
-        layout::hit(&self.layout.borrow(), p.x as f32 / s, p.y as f32 / s)
+        self.hit_at(p.x as f32 / s, p.y as f32 / s)
     }
 
     /// Asks for a WM_MOUSELEAVE, which Windows sends once per asking.
@@ -1557,6 +1674,19 @@ impl Cluster {
             Hit::Task(i) => self
                 .item_at(i)
                 .map(|item| Cow::Owned(tip::quest(&item.title, item.why.as_deref()))),
+            Hit::Tile(i) | Hit::Band(i) => {
+                let now = std::time::SystemTime::now();
+                let hirelings = self
+                    .sessions()
+                    .into_iter()
+                    .nth(i)
+                    .map(|s| s.band.list(now))
+                    .filter(|l| !l.is_empty());
+                match hirelings {
+                    Some(l) => tip::cluster(hot).map(|t| Cow::Owned(format!("{l}\n\n{t}"))),
+                    None => tip::cluster(hot).map(Cow::Borrowed),
+                }
+            }
             _ => tip::cluster(hot).map(Cow::Borrowed),
         };
         tip::over_line(&self.shared, self.hwnd, line);
@@ -1715,6 +1845,12 @@ impl Cluster {
             Hit::Add => app::push(Input::Add(self.key.clone())),
             Hit::Shell => app::push(Input::Shell(Some(self.key.clone()))),
             Hit::Folio => app::push(Input::Folio(self.key.clone())),
+            Hit::Web => app::push(Input::Web(self.key.clone())),
+            Hit::Forge => app::push(Input::Forge {
+                key: Some(self.key.clone()),
+                file: None,
+                replace: None,
+            }),
             Hit::Header => app::push(Input::Toggle(self.hwnd.0 as isize)),
             Hit::FilesHeader => {
                 {
@@ -1759,7 +1895,9 @@ impl Cluster {
                     app::push(Input::TaskApprove(self.key.clone(), item.line, item.title));
                 }
             }
-            Hit::Tile(i) => {
+            // The hirelings' line is the tile too: a click meant for the
+            // session that opened the war table instead was a trap.
+            Hit::Tile(i) | Hit::Band(i) => {
                 // Tiles are laid out in registry order, the same order
                 // `sessions` returns.
                 if let Some(s) = self.sessions().get(i) {
@@ -1799,7 +1937,16 @@ impl Cluster {
             if !node.dir {
                 // A deleted file has nothing to open.
                 if node.change != Some(Change::Deleted) {
-                    if let Some(dir) = &self.dir {
+                    // A brother's file is read from it, never from a disk
+                    // here, and only to look at.
+                    if horadric_core::afar::split_key(&self.key).is_some() {
+                        app::push(Input::View(
+                            self.key.clone(),
+                            PathBuf::new(),
+                            node.path.clone(),
+                            None,
+                        ));
+                    } else if let Some(dir) = &self.dir {
                         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                         if ctrl {
                             watch::open(dir, &node.path);
@@ -1849,12 +1996,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// Whether nothing of `hwnd` can be seen: minimised, hidden, off every
-/// screen, or under one window that covers it whole, as a maximised one
-/// does. A window that may be see-through never counts as covering.
-fn out_of_sight(hwnd: HWND) -> bool {
+/// Whether nothing of `hwnd` can be seen: the screen locked or dark,
+/// minimised, hidden, on another desktop, off every screen, or under one
+/// window that covers it whole, as a maximised one does. A window that may
+/// be see-through never counts as covering.
+pub(crate) fn out_of_sight(hwnd: HWND) -> bool {
+    if crate::unseen::now() {
+        return true;
+    }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || cloaked(hwnd) {
             return true;
         }
         let mut mine = RECT::default();
@@ -1871,10 +2022,10 @@ fn out_of_sight(hwnd: HWND) -> bool {
             |ex: u32| ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 != 0 || ex & overlay == overlay;
         let mut above = GetWindow(hwnd, GW_HWNDPREV);
         while let Ok(w) = above {
+            // Cheapest first: most windows above are smaller than this
+            // one, and the cloak query is a call into DWM.
             let covers = IsWindowVisible(w).as_bool()
                 && !IsIconic(w).as_bool()
-                && !see_through(GetWindowLongW(w, GWL_EXSTYLE) as u32)
-                && !cloaked(w)
                 && {
                     let mut r = RECT::default();
                     GetWindowRect(w, &mut r).is_ok()
@@ -1882,7 +2033,9 @@ fn out_of_sight(hwnd: HWND) -> bool {
                         && r.top <= mine.top
                         && r.right >= mine.right
                         && r.bottom >= mine.bottom
-                };
+                }
+                && !see_through(GetWindowLongW(w, GWL_EXSTYLE) as u32)
+                && !cloaked(w);
             if covers {
                 return true;
             }

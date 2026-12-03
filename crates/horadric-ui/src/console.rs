@@ -34,7 +34,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor};
 use horadric_core::agent::Agent;
-use horadric_core::program_status::{self, Records, Scanner, Sequence};
+use horadric_core::program_status::{self, Progress, Records, Scanner, Sequence};
 use horadric_core::worktree::SETUP_ENV;
 use horadric_core::Phase;
 use horadric_hooks::{OWNER_ENV, SESSION_ENV};
@@ -198,7 +198,7 @@ pub struct Console {
     pub args: Vec<String>,
     /// A plain shell, not an agent.
     pub shell: bool,
-    /// Claude Code, not a shell or another agent put in its place with
+    /// Claude Code, not a shell or another program put in its place with
     /// `HORADRIC_AGENT`, so its slash commands work.
     pub claude: bool,
     /// Where the program started, or a view's file lives: what a relative
@@ -291,6 +291,9 @@ pub struct Launch {
     pub shell: bool,
     /// Added to the environment, the ports of a session's worktree.
     pub env: Vec<(String, String)>,
+    /// Removed from what it inherits: the machine's tokens, when the
+    /// project's identity speaks for it.
+    pub env_remove: Vec<String>,
     /// Run before the program, in its pane, by `horadric setup`: a new
     /// worktree's setup commands.
     pub setup: Vec<String>,
@@ -298,15 +301,12 @@ pub struct Launch {
 
 /// The program `agent` runs, from `PATH` or where its installers put it,
 /// the first `.exe` or `.cmd` in path order, as cmd.exe resolves it. The
-/// npm installs are `.cmd` shims, so `.exe` alone would skip them. For
-/// Claude, `HORADRIC_AGENT` wins when set, which is how a plain shell gets
-/// into a tile for testing.
+/// npm installs are `.cmd` shims, so `.exe` alone would skip them.
+/// `HORADRIC_AGENT` wins when set, which is how a plain shell gets into a
+/// tile for testing.
 pub fn agent_program(agent: Agent) -> Option<PathBuf> {
     let path = claude_search_path();
-    let chosen = std::env::var("HORADRIC_AGENT")
-        .ok()
-        .filter(|_| agent == Agent::Claude);
-    let name = chosen.unwrap_or_else(|| agent.program().into());
+    let name = std::env::var("HORADRIC_AGENT").unwrap_or_else(|_| agent.program().into());
     if Path::new(&name).is_absolute() {
         return Some(PathBuf::from(name));
     }
@@ -315,17 +315,11 @@ pub fn agent_program(agent: Agent) -> Option<PathBuf> {
 }
 
 /// Whether `program` is Claude Code, which takes Horadric's flags and slash
-/// commands. A shell or another agent put in with `HORADRIC_AGENT` does not.
+/// commands. A shell put in with `HORADRIC_AGENT` does not.
 pub fn is_claude(program: &Path) -> bool {
     program
         .file_stem()
         .is_some_and(|s| s.eq_ignore_ascii_case("claude"))
-}
-
-/// The agent `program` is, by its name: `codex.cmd` is Codex. None for a
-/// shell put in its place with `HORADRIC_AGENT`.
-pub fn agent_of(program: &Path) -> Option<Agent> {
-    Agent::from_name(&program.file_stem()?.to_string_lossy())
 }
 
 /// The shell a plain terminal runs: `HORADRIC_SHELL`, the login shell
@@ -387,9 +381,9 @@ fn claude_search_path() -> std::ffi::OsString {
     std::env::join_paths(std::env::split_paths(&path).chain(dirs)).unwrap_or(path)
 }
 
-/// Where the agents' installers put them on a Mac: Claude Code's native
-/// installer, npm's usual global prefixes, Homebrew on Apple Silicon and
-/// on Intel, Bun, and Grok Build's own.
+/// Where Claude Code's installers put it on a Mac: its native installer,
+/// npm's usual global prefixes, Homebrew on Apple Silicon and on Intel,
+/// and Bun.
 #[cfg(not(windows))]
 fn unix_install_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -402,14 +396,12 @@ fn unix_install_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
     dirs.push(PathBuf::from("/usr/local/bin"));
     if let Some(h) = home {
         dirs.push(h.join(".bun/bin"));
-        dirs.push(h.join(".grok/bin"));
     }
     dirs
 }
 
-/// The folders the agents' installers put them in: Claude Code's native
-/// one, npm's global folder, winget's links, Scoop's shims and Grok
-/// Build's own.
+/// The folders Claude Code's installers put it in: its native one, npm's
+/// global folder, winget's links and Scoop's shims.
 #[cfg(windows)]
 fn install_dirs(
     profile: Option<PathBuf>,
@@ -428,7 +420,6 @@ fn install_dirs(
     }
     if let Some(p) = profile {
         dirs.push(p.join("scoop").join("shims"));
-        dirs.push(p.join(".grok").join("bin"));
     }
     dirs
 }
@@ -527,6 +518,48 @@ fn host_file_name(len: u64, modified: u64) -> String {
     format!("{HOST_PREFIX}{len}-{modified}.exe")
 }
 
+/// `BROWSER` and the pane's tag for terminal `id`, a session's or a plain
+/// shell's, so a link a program in it opens comes up in the project's
+/// browser pane (`horadric open-url`, see `horadric_hooks::open_url`).
+/// `BROWSER` names the host's copy of this binary: the terminal's own host
+/// runs from it, so it stays as long as the terminal does, and it is this
+/// instance's build, dev or installed.
+#[cfg(windows)]
+pub(crate) fn pane_env(id: &str) -> Vec<(String, String)> {
+    use horadric_hooks::open_url::{self, Pane, PANE_ENV};
+    let pane = Pane {
+        port: horadric_hooks::port(),
+        key: crate::vault::run::mint_key(&open_url::key_name(id)),
+        id: id.to_string(),
+    };
+    let program = host_program();
+    vec![
+        (
+            "BROWSER".into(),
+            open_url::browser_value(&no_spaces(&program)),
+        ),
+        (PANE_ENV.into(), pane.to_env()),
+    ]
+}
+
+/// `path`'s 8.3 name when it has a space, which gh would split `BROWSER`
+/// at. Where the volume keeps no short names it stays as it is.
+#[cfg(windows)]
+fn no_spaces(path: &Path) -> PathBuf {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    if !path.to_string_lossy().contains(' ') {
+        return path.to_path_buf();
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetShortPathNameW(&wide, Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
 impl Console {
     /// Starts the agent in a session host and the thread that reads what
     /// the host sends. `notify` is the window that hears about output and
@@ -538,11 +571,7 @@ impl Console {
         };
         let claude = !launch.shell && is_claude(&launch.program);
         let mut program = launch.program;
-        let agent = agent_of(&program).filter(|_| !launch.shell);
-        let mut args = match agent {
-            Some(agent) => agent.line(&launch.extra, &launch.args),
-            None => [&launch.extra[..], &launch.args[..]].concat(),
-        };
+        let mut args = [&launch.extra[..], &launch.args[..]].concat();
         let mut env_set = if launch.shell {
             vec![]
         } else {
@@ -556,7 +585,19 @@ impl Console {
         // unanswered, which behind Windows' own pseudo console it always does.
         let fgbg = palette::colorfgbg(palette::background());
         env_set.push(("COLORFGBG".into(), fgbg.into()));
-        env_set.extend(agent.map(Agent::env).unwrap_or_default());
+        // OpenTelemetry tells each request a turn makes, which the status
+        // line only sums.
+        if claude {
+            let theirs =
+                |k: &str| std::env::var_os(k).is_some() || launch.env.iter().any(|(n, _)| n == k);
+            env_set.extend(horadric_hooks::otel::env(
+                &launch.id,
+                horadric_hooks::port(),
+                theirs,
+            ));
+        }
+        #[cfg(windows)]
+        env_set.extend(pane_env(&launch.id));
         env_set.extend(launch.env);
         // The setup runs in the pane, where its output can be read, and
         // the agent starts after it in the same console.
@@ -586,6 +627,7 @@ impl Console {
             }
             .into_iter()
             .map(String::from)
+            .chain(launch.env_remove)
             .collect(),
             cols: size.cols,
             rows: size.rows,
@@ -616,7 +658,6 @@ impl Console {
         serial: usize,
         args: Vec<String>,
         shell: bool,
-        agent: Agent,
         cwd: PathBuf,
         notify: Notify,
     ) -> io::Result<Arc<Console>> {
@@ -626,9 +667,7 @@ impl Console {
             serial,
             args,
             shell,
-            claude: !shell
-                && agent == Agent::Claude
-                && agent_program(agent).is_some_and(|p| is_claude(&p)),
+            claude: !shell && agent_program(Agent::Claude).is_some_and(|p| is_claude(&p)),
             cwd: Some(cwd),
             reattached: true,
         };
@@ -736,7 +775,7 @@ impl Console {
         post(notify, Note::Exit, self.serial);
     }
 
-    /// Takes the OSC 7501 sequences in output. The grid's parser passes them
+    /// Takes the OSC 7501 and OSC 9;4 sequences in output. The grid's parser passes them
     /// by, so they are read here, from the same bytes.
     fn hear_program(&self, seqs: impl Iterator<Item = Sequence>) {
         for seq in seqs {
@@ -762,6 +801,19 @@ impl Console {
         }
         let records = self.program.lock().ok()?;
         Some(records.summary().map(|r| (r.phase(), r.line())))
+    }
+
+    /// What the program says it runs beside its turn (OSC 7501).
+    pub fn background(&self) -> Option<String> {
+        self.program.lock().ok()?.background()
+    }
+
+    /// What the program last said with OSC 9;4, while it runs.
+    pub fn progress(&self) -> Option<Progress> {
+        if self.exit_code().is_some() {
+            return None;
+        }
+        self.program.lock().ok()?.progress()
     }
 
     /// A console with no program, showing the file at `path` read only.
@@ -831,9 +883,14 @@ impl Console {
     }
 
     /// An agent's session, which a pick can be handed to: not a shell, a
-    /// file view or a page. A Folio is one.
+    /// file view or a page. A Folio is one too, through its composer, but
+    /// not a hireling's, which is read only.
     pub fn is_agent(&self) -> bool {
-        (self.remote.is_some() && !self.shell) || self.folio.is_some()
+        #[cfg(windows)]
+        let folio = (self.folio.as_deref()).is_some_and(|k| !crate::folio::is_watch(k));
+        #[cfg(not(windows))]
+        let folio = false;
+        (self.remote.is_some() && !self.shell) || folio
     }
 
     /// A console with no program for the browser pane of project `key`.
@@ -1615,7 +1672,6 @@ mod tests {
                 r"C:\Users\x\AppData\Roaming\npm",
                 r"C:\Users\x\AppData\Local\Microsoft\WinGet\Links",
                 r"C:\Users\x\scoop\shims",
-                r"C:\Users\x\.grok\bin",
             ]
             .map(PathBuf::from)
         );
@@ -1636,7 +1692,6 @@ mod tests {
         let dirs = unix_install_dirs(Some(PathBuf::from("/Users/x")));
         assert_eq!(dirs[0], PathBuf::from("/Users/x/.local/bin"));
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
-        assert!(dirs.contains(&PathBuf::from("/Users/x/.grok/bin")));
         assert!(!unix_install_dirs(None).is_empty());
     }
 

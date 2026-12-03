@@ -11,9 +11,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use horadric_core::folio::{effort_line, prompt_line, ImageData, Priority};
+use horadric_core::folio::{
+    effort_line, prompt_line, shell_command, typed, Block, ImageData, Priority, Typed,
+};
+use horadric_core::forge::{pin_message, Pin};
+use horadric_hooks::transcript::Past;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -23,7 +27,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
 };
-use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_TEXT_RANGE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, MapWindowPoints, LOGFONTW};
 use windows::Win32::Graphics::Imaging::{
@@ -45,7 +49,7 @@ use windows_numerics::Vector2;
 
 use super::controls;
 use super::editor::{Editor, History};
-use super::picker::{self, Item, Menu, MenuKind};
+use super::picker::{self, Conversation, Held, Item, Menu, MenuKind};
 use super::view::{d2d, rounded, scroll_by, view_of, Gfx, Hit, Palette, View, CARET_W};
 use super::{redraw, with, Chat};
 use crate::clipboard;
@@ -67,6 +71,9 @@ pub(super) const STRIP_H: f32 = 22.0;
 /// The round key at the right of the field that sends, or stops Claude.
 const KEY: f32 = 26.0;
 const THUMB: f32 = 52.0;
+/// A Forge pin waiting to go, as a chip above the text.
+const CHIP_H: f32 = 24.0;
+const CHIP_TEXT_MAX: f32 = 220.0;
 const ROW_H: f32 = 26.0;
 const MENU_ROW: f32 = 30.0;
 /// A thumbnail is decoded this big, in pixels, and drawn smaller.
@@ -81,10 +88,13 @@ const IMAGE_MAX: u64 = 5 * 1024 * 1024 / 4 * 3;
 const TOO_BIG: &str = "That image is too big to send whole (the most is 3.75 MB).";
 /// History entries longer than this are not kept, so the file stays small.
 const HISTORY_ENTRY_MAX: usize = 20_000;
+/// Earlier conversations the history list offers at most, so a search
+/// reaches weeks back, not only the last few days.
+const PAST_MAX: usize = 300;
 
-const PLACEHOLDER: &str = "Message Claude. Shift+Enter for a new line, / for commands, @ for files";
-const PLACEHOLDER_BUSY: &str =
-    "Claude is working. Enter steers it, Ctrl+Enter stops it and sends at once, Esc stops it";
+const PLACEHOLDER: &str =
+    "Write to the Horadrim. Shift+Enter for a new line, / for commands, @ for files";
+const PLACEHOLDER_BUSY: &str = "Enter steers, Ctrl+Enter sends now, Esc stops";
 const PLACEHOLDER_ENDED: &str = "This session has ended.";
 
 /// What a click on the composer does.
@@ -97,18 +107,21 @@ pub(super) enum Act {
     Dictate,
     Settings,
     Pick(usize),
-    /// An image waiting to go, to the system's viewer.
+    /// An image waiting to go, opened over the glass.
     Open(usize),
     Unattach(usize),
+    /// A Forge pin's chip, taken back.
+    Unpin(usize),
     Unqueue(usize),
+    /// Stops the turn so what waits runs at once, rather than at the
+    /// turn's next step or its end.
+    SendNow,
 }
 
 /// An image waiting to go with the prompt.
 struct Attached {
     data: ImageData,
     thumb: Option<Thumb>,
-    /// The file it was read from, opened when the thumbnail is clicked.
-    path: Option<PathBuf>,
 }
 
 struct Thumb {
@@ -146,6 +159,9 @@ struct Saved {
     /// Prompts queued while Claude worked, so a reload loses none.
     #[serde(default)]
     queue: Vec<SavedPrompt>,
+    /// Each edit waits for the human, see [`Folio::review`].
+    #[serde(default)]
+    review: bool,
 }
 
 /// A queued prompt as it is kept, its images as the API takes them.
@@ -155,6 +171,19 @@ struct SavedPrompt {
     #[serde(default)]
     images: Vec<(String, String)>,
 }
+
+/// An earlier prompt taken back into the composer to change: sent, it
+/// forks the conversation there.
+struct Editing {
+    /// The prompt's block.
+    block: usize,
+    /// What the composer held before, which comes back after.
+    draft: String,
+}
+
+/// What the line above the composer says while a prompt is edited.
+const EDITING: &str =
+    "Editing an earlier prompt: sending forks the conversation there, the files put back too. Esc lets it be.";
 
 /// One session's composer.
 pub(super) struct Input {
@@ -168,10 +197,16 @@ pub(super) struct Input {
     /// A menu closed with Esc stays closed for the word it was for.
     quiet: Option<(MenuKind, usize)>,
     images: Vec<Attached>,
+    /// Pins from the Forge, sent with the next message as their text and
+    /// their crops. Not kept with the draft: the runes on the file are
+    /// what lasts.
+    pins: Vec<Pin>,
     queue: Vec<Waiting>,
     notice: Option<String>,
     files: Arc<Mutex<Listing>>,
     files_seen: u64,
+    /// The model's titles made when the history list was read.
+    titles_seen: u64,
     hover: Option<Act>,
     tracking: bool,
     /// The level last picked; the CLI does not say.
@@ -183,6 +218,9 @@ pub(super) struct Input {
     busy_was: bool,
     /// Stopped by the human: the queue comes back at the turn's end.
     held: bool,
+    /// Stopped by the human to send what waits at once: it runs as one
+    /// prompt once the turn ends, instead of coming back into the text.
+    flush: bool,
     /// The queue came back from disk: once the session is live it waits
     /// for the turn running, or with none it goes back into the text.
     restored: bool,
@@ -192,6 +230,15 @@ pub(super) struct Input {
     /// Where the open menu was last drawn, for the wheel over it.
     pub(super) menu_at: Option<Rect>,
     ime: Option<[i32; 4]>,
+    editing: Option<Editing>,
+    /// Each edit waits for the human; kept with the draft.
+    pub(super) review: bool,
+    /// The folder's earlier conversations while the history list is
+    /// open, read once as it opens rather than on every key.
+    past: Option<(Vec<Conversation>, Vec<Past>)>,
+    /// What the composer held when a tile's menu opened the history list,
+    /// back once the list closes.
+    aside: Option<Editor>,
 }
 
 impl Input {
@@ -204,10 +251,12 @@ impl Input {
             menu: None,
             quiet: None,
             images: Vec::new(),
+            pins: Vec::new(),
             queue: Vec::new(),
             notice: None,
             files: Arc::default(),
             files_seen: 0,
+            titles_seen: 0,
             hover: None,
             tracking: false,
             effort: None,
@@ -215,11 +264,16 @@ impl Input {
             bypass: false,
             busy_was: false,
             held: false,
+            flush: false,
             restored: false,
             dirty: false,
             top: 0.0,
             menu_at: None,
             ime: None,
+            editing: None,
+            review: false,
+            past: None,
+            aside: None,
         }
     }
 
@@ -244,6 +298,7 @@ impl Input {
             self.ed = Editor::from_parts(&saved.draft, saved.pastes);
         }
         self.history = History::new(saved.history);
+        self.review = saved.review;
         if self.queue.is_empty() && !saved.queue.is_empty() {
             self.restored = true;
             self.queue = (saved.queue.into_iter())
@@ -253,7 +308,6 @@ impl Input {
                         .map(|(media_type, base64)| Attached {
                             data: ImageData { media_type, base64 },
                             thumb: None,
-                            path: None,
                         })
                         .collect(),
                 })
@@ -278,6 +332,7 @@ impl Input {
                         .collect(),
                 })
                 .collect(),
+            review: self.review,
         };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -306,12 +361,36 @@ impl Input {
         self.dirty
     }
 
+    /// Whether nothing waits to be sent: no text, no images, no pins.
+    pub(super) fn bare(&self) -> bool {
+        self.ed.is_empty() && self.images.is_empty() && self.pins.is_empty()
+    }
+
     /// The session is gone for good: so is what was kept of it.
     pub(super) fn forget(&mut self) {
         self.dirty = false;
         if let Some(path) = self.key.take().as_deref().and_then(path_of) {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// What waits becomes one prompt, so a burst of corrections is one turn.
+    fn merge_queue(&mut self) {
+        if self.queue.len() < 2 {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.queue);
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        for w in waiting {
+            texts.push(w.text);
+            images.extend(w.images);
+        }
+        self.queue.push(Waiting {
+            text: texts.join("\n\n"),
+            images,
+        });
+        self.changed();
     }
 
     /// What waits goes back into the text, as when Claude is stopped.
@@ -374,7 +453,7 @@ fn write(chat: &mut Chat, line: &str) -> bool {
     match h.send_line(line) {
         Ok(()) => true,
         Err(e) => {
-            chat.error = Some(format!("Claude did not get that: {e}"));
+            chat.error = Some(format!("That did not go through: {e}"));
             false
         }
     }
@@ -385,6 +464,7 @@ fn write(chat: &mut Chat, line: &str) -> bool {
 /// the next queued prompt. Called as lines are read and as it paints.
 pub(super) fn tend(id: &str, chat: &mut Chat) {
     chat.input.ensure(id);
+    chat.folio.review = chat.input.review;
     if chat.hosted.is_none() || chat.ended {
         return;
     }
@@ -393,37 +473,40 @@ pub(super) fn tend(id: &str, chat: &mut Chat) {
         chat.input.busy_was = chat.folio.busy;
         // Taken back when it happened, and kept in the draft since.
         chat.folio.dropped.clear();
+        // Sent again when it happened: the replay holds that line too.
+        chat.folio.relayed_dropped.clear();
         return;
     }
     // Stopped before the CLI took them up: what was typed comes back.
     if !chat.folio.dropped.is_empty() {
         for q in std::mem::take(&mut chat.folio.dropped) {
             let images = (q.images.into_iter())
-                .map(|data| Attached {
-                    data,
-                    thumb: None,
-                    path: None,
-                })
+                .map(|data| Attached { data, thumb: None })
                 .collect();
             chat.input.queue.push(Waiting {
                 text: q.text,
                 images,
             });
         }
-        chat.input.fold_queue();
+        if chat.input.flush {
+            chat.input.merge_queue();
+        } else {
+            chat.input.fold_queue();
+        }
     }
     // Once per claude.exe: a reattach's replay says whether it went.
     if chat.live && !chat.folio.initialized {
         let line = chat.folio.initialize();
         write(chat, &line);
     }
+    // The session's orders, as a terminal's went in on its command line.
+    if !chat.folio.busy {
+        if let Some(text) = chat.first.take() {
+            deliver(chat, &text, &[]);
+        }
+    }
     if chat.folio.permission_mode() == "bypassPermissions" {
         chat.input.bypass = true;
-    }
-    if !chat.folio.busy {
-        if let Some(first) = chat.first.take() {
-            deliver(chat, &first, &[]);
-        }
     }
     let busy = chat.folio.busy;
     if chat.input.restored && chat.live && chat.loading.is_none() {
@@ -437,8 +520,13 @@ pub(super) fn tend(id: &str, chat: &mut Chat) {
     if chat.input.busy_was && !busy {
         let line = chat.folio.get_context_usage();
         write(chat, &line);
+        // Headless, the CLI names no conversation by itself.
+        if let Some(line) = chat.folio.ask_title() {
+            write(chat, &line);
+        }
         // Claude was stopped: what waited goes back into the composer
         // rather than run, as the CLI does.
+        chat.input.flush = false;
         if std::mem::take(&mut chat.input.held) {
             chat.input.fold_queue();
         } else if !chat.input.queue.is_empty() {
@@ -446,6 +534,21 @@ pub(super) fn tend(id: &str, chat: &mut Chat) {
             chat.input.changed();
             let images: Vec<ImageData> = next.images.into_iter().map(|a| a.data).collect();
             deliver(chat, &next.text, &images);
+        }
+    }
+    // Horadric's own prompts a stop dropped go again by themselves, never
+    // through the draft. Only once Claude rests, so the stop has settled
+    // and cannot drop them a second time. A session on its way to a
+    // terminal ends instead, and the Folio says what did not run.
+    if !chat.folio.busy && !chat.to_terminal && !chat.folio.relayed_dropped.is_empty() {
+        for (i, line) in chat.folio.resend_relayed().iter().enumerate() {
+            let went = match i {
+                0 => started(chat, line),
+                _ => write(chat, line),
+            };
+            if !went {
+                break;
+            }
         }
     }
     chat.input.busy_was = chat.folio.busy;
@@ -459,21 +562,114 @@ pub(super) fn hold(chat: &mut Chat) {
     }
 }
 
-/// Starts a turn with `text` and `images`.
-fn deliver(chat: &mut Chat, text: &str, images: &[ImageData]) {
+/// Stops Claude for what waits, which then runs as the next prompt: a
+/// correction that cannot wait for the turn's next step.
+fn send_now(chat: &mut Chat) {
+    if !chat.folio.busy {
+        return;
+    }
+    chat.input.held = false;
+    chat.input.flush = true;
+    chat.input.merge_queue();
+    if let Some(h) = &chat.hosted {
+        let _ = h.interrupt();
+    }
+}
+
+/// Starts a turn with `text` and `images`. False when it did not go.
+fn deliver(chat: &mut Chat, text: &str, images: &[ImageData]) -> bool {
+    let text = &format!("{}{text}", chat.folio.shell_context());
     let line = if images.is_empty() {
         chat.folio.push_prompt(text);
         prompt_line(text)
     } else {
         chat.folio.push_prompt_with_images(text, images)
     };
-    if !write(chat, &line) {
+    started(chat, &line)
+}
+
+/// Writes `line`, a prompt that starts a turn and is drawn already. False
+/// when it did not go.
+fn started(chat: &mut Chat, line: &str) -> bool {
+    let went = write(chat, line);
+    if !went {
         // No turn started, so none will end with a result.
         chat.folio.end();
     }
     chat.input.busy_was = chat.folio.busy;
     chat.follow = true;
     chat.note_busy();
+    went
+}
+
+/// Who a line [`prompt`] carries out is from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum From {
+    /// The human, typed elsewhere, as `/all` in another chat.
+    Human,
+    /// Horadric on its own: a quest's nudge, Warriv's answer, a runeword.
+    /// Claude Code is told so (`Folio::relay_prompt`), since it otherwise
+    /// counts every message as the human's own word.
+    Horadric,
+}
+
+/// Carries out a line the app sends the session, the way the composer
+/// would had the human typed it. The composer's draft is the human's and
+/// stays as it is. While Claude works the human's prompt steers the turn,
+/// as typing into a busy terminal does, and Horadric's waits for its end.
+/// False when the session cannot take it yet: ended, handed to a
+/// terminal, its history or replay still coming, or a command only the
+/// terminal runs.
+pub(super) fn prompt(chat: &mut Chat, text: &str, from: From) -> bool {
+    if chat.ended || chat.to_terminal || chat.hosted.is_none() {
+        return false;
+    }
+    if chat.loading.is_some() || !chat.live {
+        return false;
+    }
+    match typed(text) {
+        Typed::Model(model) => {
+            let line = chat.folio.set_model(model);
+            let went = write(chat, &line);
+            if went {
+                chat.input.model = Some(model.to_string());
+            }
+            went
+        }
+        Typed::Effort(level) => {
+            set_effort(chat, level);
+            true
+        }
+        Typed::Prompt("") => false,
+        Typed::Prompt(text) if terminal_command(text).is_some() => false,
+        Typed::Prompt(text) if from == From::Horadric => {
+            // Without the `!` runs waiting to go: those are the human's,
+            // and go with the human's next prompt.
+            let starts = !chat.folio.busy;
+            let line = chat.folio.relay_prompt(text);
+            if starts {
+                return started(chat, &line);
+            }
+            chat.follow = true;
+            write(chat, &line)
+        }
+        Typed::Prompt(text) if !chat.folio.busy => deliver(chat, text, &[]),
+        Typed::Prompt(text) => {
+            let line = chat.folio.queue_prompt(text, &[], Priority::Next);
+            chat.follow = true;
+            write(chat, &line)
+        }
+    }
+}
+
+/// Stops Claude's turn as Esc does. False when no turn runs or the
+/// request did not go.
+pub(super) fn stop(chat: &mut Chat) -> bool {
+    if !chat.folio.busy {
+        return false;
+    }
+    hold(chat);
+    chat.hosted.as_ref().is_some_and(|h| h.interrupt().is_ok())
 }
 
 /// Sends what the composer holds. While Claude works it goes to the CLI
@@ -481,11 +677,52 @@ fn deliver(chat: &mut Chat, text: &str, images: &[ImageData]) {
 /// stops the turn for it.
 pub(super) fn send(chat: &mut Chat, now: bool) {
     // While the history loads, a prompt would land above it.
-    if chat.ended || chat.to_terminal || chat.hosted.is_none() || chat.loading.is_some() {
+    if chat.to_terminal || chat.loading.is_some() {
         return;
     }
     let text = chat.input.ed.expanded().trim().to_string();
-    if text.is_empty() && chat.input.images.is_empty() {
+    if text.is_empty() && chat.input.images.is_empty() && chat.input.pins.is_empty() {
+        return;
+    }
+    // Whatever the human sends, the session is theirs from now on, and a
+    // compaction is theirs to ask for.
+    chat.compaction.human = true;
+    if let Some(block) = chat.input.editing.as_ref().map(|e| e.block) {
+        if !text.is_empty() && fork(chat, block, Some(&text)) {
+            chat.input.history.push(&text);
+            let draft = chat
+                .input
+                .editing
+                .take()
+                .map(|e| e.draft)
+                .unwrap_or_default();
+            put(chat, &draft);
+            chat.input.save();
+        }
+        return;
+    }
+    // Before the session's own checks: a login is what one that ended
+    // for want of it needs.
+    if let Some(name) = native_command(&text) {
+        chat.input.ed.clear();
+        chat.input.menu = None;
+        chat.input.save();
+        run_native(chat, name, &text);
+        return;
+    }
+    // Horadric runs it, not Claude, so it needs no session.
+    if let Some(command) = shell_command(&text) {
+        let command = command.to_string();
+        if text.len() <= HISTORY_ENTRY_MAX {
+            chat.input.history.push(&text);
+        }
+        chat.input.ed.clear();
+        chat.input.menu = None;
+        chat.input.save();
+        super::slash::run_shell(chat, &command);
+        return;
+    }
+    if chat.ended || chat.hosted.is_none() {
         return;
     }
     if let Some(name) = terminal_command(&text) {
@@ -496,26 +733,52 @@ pub(super) fn send(chat: &mut Chat, now: bool) {
         chat.input.history.push(&text);
     }
     let images = std::mem::take(&mut chat.input.images);
+    let pins = std::mem::take(&mut chat.input.pins);
     chat.input.ed.clear();
     chat.input.scroll = 0.0;
     chat.input.menu = None;
     chat.input.notice = None;
     chat.input.save();
-    let data: Vec<ImageData> = images.into_iter().map(|a| a.data).collect();
+    let mut data: Vec<ImageData> = images.into_iter().map(|a| a.data).collect();
+    let text = with_pins(&pins, &chat.dir, text, &mut data);
     if !chat.folio.busy {
         deliver(chat, &text, &data);
     } else {
         // Held back until the turn's end, a correction would come too late.
         let priority = if now { Priority::Now } else { Priority::Next };
+        let text = format!("{}{text}", chat.folio.shell_context());
         let line = chat.folio.queue_prompt(&text, &data, priority);
         write(chat, &line);
         chat.follow = true;
     }
 }
 
+/// The pins' text ahead of the human's own words, and each crop that
+/// is small enough as an image beside them. The text names the crop's
+/// path too, for one that is not.
+fn with_pins(pins: &[Pin], dir: &Path, text: String, images: &mut Vec<ImageData>) -> String {
+    if pins.is_empty() {
+        return text;
+    }
+    for crop in pins.iter().filter_map(|p| p.crop.as_deref()) {
+        let read = small_enough(crop)
+            .then(|| std::fs::read(crop).ok())
+            .flatten();
+        if let Some(data) = read.as_deref().and_then(ImageData::from_bytes) {
+            images.push(data);
+        }
+    }
+    let told = pin_message(pins, dir);
+    if text.is_empty() {
+        told
+    } else {
+        format!("{told}\n{text}")
+    }
+}
+
 /// A command only the terminal runs: the session goes on in a terminal,
 /// where it can be typed again, once Claude rests.
-fn to_terminal(chat: &mut Chat, command: &str) {
+pub(super) fn to_terminal(chat: &mut Chat, command: &str) {
     let idle = !chat.folio.busy && chat.folio.pending_asks().is_empty();
     match chat.input.key.clone() {
         Some(id) if idle && chat.folio.session_id.is_some() => {
@@ -526,10 +789,164 @@ fn to_terminal(chat: &mut Chat, command: &str) {
         }
         _ => {
             chat.input.notice = Some(format!(
-                "{command} runs in the terminal. Open it there once Claude rests."
+                "{command} runs in the terminal. Open it there once the work rests."
             ));
         }
     }
+}
+
+/// The command a prompt runs, when it is one the Folio runs itself.
+fn native_command(text: &str) -> Option<&'static str> {
+    let name = text.strip_prefix('/')?.split_whitespace().next()?;
+    picker::NATIVE.iter().map(|(n, _)| *n).find(|n| *n == name)
+}
+
+/// Runs a command in [`picker::NATIVE`] for this session, without its
+/// CLI. `text` is all that was typed, the command's words after its name.
+fn run_native(chat: &mut Chat, name: &str, text: &str) {
+    let Some(id) = chat.input.key.clone() else {
+        return;
+    };
+    chat.input.notice = None;
+    let words = text
+        .trim_start_matches('/')
+        .strip_prefix(name)
+        .unwrap_or("")
+        .trim();
+    match name {
+        "btw" if words.is_empty() => notice(chat, "Say /btw and the question."),
+        "btw" if chat.ended || chat.hosted.is_none() => {
+            notice(chat, "/btw needs the session running.");
+        }
+        "btw" => {
+            let line = chat.folio.side_question(words);
+            if !write(chat, &line) {
+                chat.folio.blocks.pop();
+            }
+            chat.follow = true;
+        }
+        "all" if words.is_empty() => notice(chat, "Say /all and the prompt."),
+        "all" => crate::app::push(crate::app::Input::FolioAll(
+            chat.key.clone(),
+            id.clone(),
+            words.to_string(),
+        )),
+        "login" => super::sign_in::log_in(chat, &id, None),
+        "mcp" => super::mcp::show(chat),
+        "logout" => super::sign_in::log_out(chat, &id),
+        // Sent with no row to pick, as when nothing matched: the list
+        // comes back with the words, to be typed on.
+        "history" | "resume" => {
+            put(chat, &format!("/{name} {words}"));
+            chat.input.quiet = None;
+            follow_menu(chat);
+        }
+        _ => super::slash::run(chat, &id, name, words),
+    }
+}
+
+/// The session's id, which its tile and stage know it by.
+pub(super) fn session_id(chat: &Chat) -> Option<String> {
+    chat.input.key.clone()
+}
+
+/// Says one line above the composer, as a terminal command's notice does.
+/// An empty one takes the last away.
+pub(super) fn notice(chat: &mut Chat, text: &str) {
+    chat.input.notice = (!text.is_empty()).then(|| text.to_string());
+}
+
+/// Opens a native command's list under the header, or says `empty` when
+/// it has no rows.
+pub(super) fn choose(chat: &mut Chat, items: Vec<Item>, empty: &str) {
+    if items.is_empty() {
+        notice(chat, empty);
+        chat.input.menu = None;
+        return;
+    }
+    chat.input.notice = None;
+    chat.input.menu = Some(Menu::new(MenuKind::Choice, items, 0));
+}
+
+/// Takes the prompt at `block` of session `key` back into the composer to
+/// change and send again, keeping what the composer held for after.
+pub(super) fn edit_prompt(key: &str, block: usize) {
+    with(key, |chat| {
+        chat.input.ensure(key);
+        let Some(Block::Prompt(text)) = chat.folio.blocks.get(block) else {
+            return;
+        };
+        if !chat.between_turns() {
+            chat.input.notice = Some("A prompt can be edited once Claude rests.".into());
+            return;
+        }
+        let text = text.clone();
+        let draft = match chat.input.editing.take() {
+            Some(e) => e.draft,
+            None => chat.input.ed.expanded(),
+        };
+        put(chat, &text);
+        chat.input.editing = Some(Editing { block, draft });
+        chat.input.notice = Some(EDITING.into());
+    });
+    redraw(key);
+}
+
+/// Session `key`'s conversation and files go back to before the prompt
+/// at `block`, which waits in the composer to be sent again, as Claude
+/// Code's rewind leaves it.
+pub(super) fn rewind_to(key: &str, block: usize) {
+    with(key, |chat| {
+        chat.input.ensure(key);
+        let text = match chat.folio.blocks.get(block) {
+            Some(Block::Prompt(t)) => t.clone(),
+            _ => return,
+        };
+        if fork(chat, block, None) && chat.input.editing.is_none() {
+            if chat.input.ed.expanded().trim().is_empty() {
+                put(chat, &text);
+            }
+            chat.input.save();
+        }
+    });
+    redraw(key);
+}
+
+/// Asks the app to fork the conversation at the prompt at `block`, going
+/// on with `resend` when given. Says why not above the composer when it
+/// cannot now.
+fn fork(chat: &mut Chat, block: usize, resend: Option<&str>) -> bool {
+    let Some(id) = chat.input.key.clone() else {
+        return false;
+    };
+    let Some(Block::Prompt(text)) = chat.folio.blocks.get(block) else {
+        chat.input.editing = None;
+        chat.input.notice = Some("That prompt is no longer on the page.".into());
+        return false;
+    };
+    if !chat.between_turns() {
+        chat.input.notice = Some("That can be done once Claude rests.".into());
+        return false;
+    }
+    let back = (chat.folio.blocks[block..].iter())
+        .filter(|b| matches!(b, Block::Prompt(_)))
+        .count();
+    crate::app::push(crate::app::Input::FolioFork {
+        id,
+        back,
+        text: text.clone(),
+        resend: resend.map(str::to_string),
+    });
+    chat.input.notice = None;
+    true
+}
+
+/// Puts `text` in the composer for the human to finish, caret at its end.
+pub(super) fn put(chat: &mut Chat, text: &str) {
+    chat.input.ed.clear();
+    let at = chat.input.ed.field.caret;
+    chat.input.ed.replace(at, at, text);
+    chat.input.edited();
 }
 
 /// The command a prompt runs, when it is one only the terminal can.
@@ -544,6 +961,11 @@ fn follow_menu(chat: &mut Chat) {
     if inp.menu.as_ref().is_some_and(|m| m.kind.is_picker()) {
         return;
     }
+    if let Some(words) = picker::history_command(inp.ed.text()).map(str::to_string) {
+        follow_history(chat, &words);
+        return;
+    }
+    inp.past = None;
     let (start, word) = inp.ed.word_at_caret();
     let word = word.to_string();
     let kind = if start == 0 && word.starts_with('/') {
@@ -581,6 +1003,123 @@ fn follow_menu(chat: &mut Chat) {
         return;
     }
     inp.menu = Some(Menu::new(kind, items, start));
+}
+
+/// Opens or filters the history list by the `words` typed after
+/// `/history` or `/resume`.
+fn follow_history(chat: &mut Chat, words: &str) {
+    if chat.input.quiet == Some((MenuKind::History, 0)) {
+        return;
+    }
+    chat.input.quiet = None;
+    if chat.input.past.is_none() {
+        load_history(chat, &crate::app::conversations_held());
+    }
+    let items = match &chat.input.past {
+        Some((all, _)) if !all.is_empty() => picker::history_items(all, words),
+        _ => {
+            chat.input.menu = None;
+            notice(chat, "No earlier conversations in this folder.");
+            return;
+        }
+    };
+    chat.input.menu = Some(Menu::new(MenuKind::History, items, 0));
+}
+
+/// Reads the folder's earlier conversations for the history list, each
+/// marked by whether this chat or another tile holds it, `held` being the
+/// ones tiles hold. Subagents' transcripts sit in folders of their own and
+/// are never among them.
+fn load_history(chat: &mut Chat, held: &[String]) {
+    let dir = chat.dir.to_string_lossy().into_owned();
+    let here = chat.folio.session_id.clone();
+    chat.input.titles_seen = crate::titler::made();
+    let past = horadric_hooks::transcript::history(&dir, &[], PAST_MAX);
+    crate::titler::want(&past, chat.view.map_or(0, |v| v.0 as isize));
+    let now = SystemTime::now();
+    let all = (past.iter())
+        .map(|p| {
+            let ago = now.duration_since(p.modified).unwrap_or_default();
+            let ago = crate::history::label("", ago)
+                .split_once('\t')
+                .map(|(_, a)| a.to_string())
+                .unwrap_or_default();
+            Conversation {
+                id: p.id.clone(),
+                title: p.title.text.clone(),
+                asked: p.asked.clone(),
+                ago,
+                held: if here.as_deref() == Some(p.id.as_str()) {
+                    Held::Here
+                } else if held.contains(&p.id) {
+                    Held::Open
+                } else {
+                    Held::No
+                },
+            }
+        })
+        .collect();
+    chat.input.past = Some((all, past));
+}
+
+/// The open history list read again for titles the model made since,
+/// filtered as before and on the same row.
+fn retitled(chat: &mut Chat) {
+    let held: Vec<String> = match &chat.input.past {
+        Some((all, _)) => (all.iter())
+            .filter(|c| c.held == Held::Open)
+            .map(|c| c.id.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    load_history(chat, &held);
+    let words = picker::history_command(chat.input.ed.text())
+        .unwrap_or("")
+        .to_string();
+    let Some((all, _)) = &chat.input.past else {
+        return;
+    };
+    let items = picker::history_items(all, &words);
+    let (selected, top) = (chat.input.menu.as_ref()).map_or((0, 0), |m| (m.selected, m.top));
+    let mut menu = Menu::new(MenuKind::History, items, 0);
+    if selected < menu.items.len() {
+        menu.selected = selected;
+        menu.top = top;
+    }
+    chat.input.menu = Some(menu);
+}
+
+/// Opens the history list in session `key`'s composer, as typing
+/// `/history` does, for a tile's menu. `held` are the conversations tiles
+/// hold, given since the app is busy asking. What the composer held waits
+/// aside until the list closes.
+pub fn open_history(key: &str, held: &[String]) {
+    with(key, |chat| {
+        chat.input.ensure(key);
+        let inp = &mut chat.input;
+        let typed = picker::history_command(inp.ed.text()).is_some();
+        if !typed && !inp.ed.is_empty() && inp.aside.is_none() {
+            inp.aside = Some(std::mem::take(&mut inp.ed));
+        }
+        inp.menu = None;
+        inp.quiet = None;
+        load_history(chat, held);
+        put(chat, "/history ");
+        follow_menu(chat);
+    });
+    redraw(key);
+}
+
+/// What the composer held before the history list opened, back in it.
+fn bring_back_aside(chat: &mut Chat) {
+    match chat.input.aside.take() {
+        Some(ed) => {
+            chat.input.ed = ed;
+            chat.input.edited();
+        }
+        None => put(chat, ""),
+    }
+    chat.input.past = None;
 }
 
 /// Lists the project's files in the background, unless a list is fresh.
@@ -686,6 +1225,22 @@ fn pick(chat: &mut Chat, how: How) -> bool {
                 to_terminal(chat, &item.label);
                 return true;
             }
+            // The list opens as the command is put in, to be filtered.
+            if picker::HISTORY_COMMANDS.contains(&item.value.as_str()) {
+                chat.input
+                    .ed
+                    .replace(menu.start, caret, &format!("/{} ", item.value));
+                chat.input.edited();
+                follow_menu(chat);
+                return true;
+            }
+            let needs_words = picker::native_hint(&item.value).is_some_and(|(_, n)| n);
+            if let Some(name) = native_command(&format!("/{}", item.value)).filter(|_| !needs_words)
+            {
+                chat.input.ed.replace(menu.start, caret, "");
+                run_native(chat, name, &format!("/{name}"));
+                return true;
+            }
             let put = if item.value.starts_with('@') {
                 format!("{} ", item.value)
             } else {
@@ -716,15 +1271,57 @@ fn pick(chat: &mut Chat, how: How) -> bool {
             }
         }
         MenuKind::Effort => set_effort(chat, &item.value),
-        MenuKind::Tasks => {}
+        MenuKind::Tasks => show_task(chat, &item.value),
+        MenuKind::Choice => super::slash::act(chat, &item.value),
+        MenuKind::History => {
+            let past = (chat.input.past.as_ref())
+                .and_then(|(_, all)| all.iter().find(|p| p.id == item.value).cloned());
+            let here = chat.folio.session_id.as_deref() == Some(item.value.as_str());
+            bring_back_aside(chat);
+            if here {
+                notice(chat, "That is this chat.");
+            } else if let Some(p) = past {
+                crate::app::push(crate::app::Input::Resume(chat.dir.clone(), p));
+            }
+        }
         MenuKind::Settings => match item.value.as_str() {
             "mode" => open_picker(chat, MenuKind::Mode),
             "model" => open_picker(chat, MenuKind::Model),
             "effort" => open_picker(chat, MenuKind::Effort),
             "tasks" => open_picker(chat, MenuKind::Tasks),
             "context" => {
+                let rows: Vec<Item> = (chat.folio.context.as_ref())
+                    .map(controls::context_rows)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(label, detail)| Item {
+                        label,
+                        detail,
+                        ..Default::default()
+                    })
+                    .collect();
+                choose(chat, rows, "The context is not measured yet.");
+                // Fresh for the next look.
                 let line = chat.folio.get_context_usage();
                 write(chat, &line);
+            }
+            "review" => {
+                chat.input.review = !chat.input.review;
+                chat.folio.review = chat.input.review;
+                chat.input.changed();
+                // A claude that has not got the hook yet starts again.
+                super::wake();
+                chat.input.notice = Some(
+                    match chat.input.review {
+                        true => "Each Edit and Write now waits for you as a diff to allow, change or deny.",
+                        false => "Edits land as the permission mode says again.",
+                    }
+                    .into(),
+                );
+            }
+            "verbose" => {
+                let st = &mut chat.tr.state;
+                st.verbose = !st.verbose;
             }
             "terminal" => {
                 if let Some(id) = chat.input.key.clone() {
@@ -818,10 +1415,22 @@ fn settings_items(chat: &Chat) -> Vec<Item> {
             controls::meter(ctx.used, ctx.limit).1,
         ));
     }
+    let verbose = if chat.tr.state.verbose { "On" } else { "Off" };
+    items.push(row(
+        "verbose",
+        "Verbose",
+        format!("{verbose}: every step open, with its time"),
+    ));
     let tasks = chat.folio.background.len();
     if tasks > 0 {
         items.push(row("tasks", "Tasks", controls::tasks_line(tasks)));
     }
+    let review = if chat.input.review {
+        "Each edit waits for you"
+    } else {
+        "Edits land as the mode says"
+    };
+    items.push(row("review", "Review edits", review.to_string()));
     if terminal_ready(chat) {
         items.push(row(
             "terminal",
@@ -830,6 +1439,29 @@ fn settings_items(chat: &Chat) -> Vec<Item> {
         ));
     }
     items
+}
+
+/// Opens the step that started an agent's task down to its lane, and
+/// scrolls to it, as Claude Code opens a subagent picked from its list.
+fn show_task(chat: &mut Chat, task_id: &str) {
+    let Some((i, path)) = chat.folio.find_task(task_id) else {
+        return;
+    };
+    chat.open.insert(i);
+    let st = &mut chat.tr.state;
+    if let Block::Tools(steps) = &chat.folio.blocks[i] {
+        super::transcript::open_path(st, steps, &path);
+    }
+    let turns: Vec<usize> = (chat.folio.blocks.iter().enumerate())
+        .filter(|(_, b)| matches!(b, Block::Prompt(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let from = st.from.unwrap_or(0);
+    if i < from {
+        st.from = Some(turns.iter().rev().find(|&&p| p <= i).copied().unwrap_or(0));
+    }
+    st.reveal = Some(i);
+    chat.follow = false;
 }
 
 /// Opens one of the pickers under the header's button, or closes it when
@@ -924,6 +1556,13 @@ pub(super) fn on_char(key: &str, c: char, mods: Mods) {
                 set_mode(chat, next);
                 edit = false;
             }
+            // Takes the CLI's guess at what comes next.
+            '\t' if chat.input.menu.is_none() && chat.input.ed.is_empty() => {
+                if let Some(s) = chat.folio.suggestion.clone().filter(|_| !chat.folio.busy) {
+                    put(chat, &s);
+                }
+                edit = false;
+            }
             '\t' => {
                 pick(chat, How::Tab);
                 edit = false;
@@ -931,13 +1570,20 @@ pub(super) fn on_char(key: &str, c: char, mods: Mods) {
             '\u{1b}' => {
                 edit = false;
                 if let Some(m) = chat.input.menu.take() {
-                    if matches!(m.kind, MenuKind::Slash | MenuKind::Files) {
+                    if m.kind == MenuKind::History && chat.input.aside.is_some() {
+                        bring_back_aside(chat);
+                    } else if matches!(
+                        m.kind,
+                        MenuKind::Slash | MenuKind::Files | MenuKind::History
+                    ) {
                         chat.input.quiet = Some((m.kind, m.start));
                     }
                 } else if !chat.input.ed.field.selected().is_empty() {
                     // A selection goes first; a second Esc stops Claude.
                     let f = &mut chat.input.ed.field;
                     f.set_caret(f.caret, false);
+                } else if let Some(e) = chat.input.editing.take() {
+                    put(chat, &e.draft);
                 } else if chat.folio.busy {
                     hold(chat);
                     if let Some(h) = &chat.hosted {
@@ -1002,7 +1648,7 @@ fn paste(chat: &mut Chat) {
         }
         let added = std::fs::read(&path)
             .ok()
-            .is_some_and(|bytes| attach(chat, &bytes, &path));
+            .is_some_and(|bytes| attach(chat, &bytes));
         if !added {
             chat.input.notice = Some("That image could not be read.".to_string());
         }
@@ -1025,16 +1671,12 @@ fn small_enough(path: &Path) -> bool {
 
 /// Adds an image from a file's bytes. False when it is not one the API
 /// takes.
-fn attach(chat: &mut Chat, bytes: &[u8], path: &Path) -> bool {
+fn attach(chat: &mut Chat, bytes: &[u8]) -> bool {
     let Some(data) = ImageData::from_bytes(bytes) else {
         return false;
     };
     let thumb = unsafe { decode_thumb(bytes) };
-    chat.input.images.push(Attached {
-        data,
-        thumb,
-        path: Some(path.to_path_buf()),
-    });
+    chat.input.images.push(Attached { data, thumb });
     true
 }
 
@@ -1053,7 +1695,7 @@ fn add_paths(chat: &mut Chat, paths: &[PathBuf]) {
         // One too big to send goes as its path, for Claude to read.
         if image && !small_enough(p) {
             too_big = true;
-        } else if image && std::fs::read(p).ok().is_some_and(|b| attach(chat, &b, p)) {
+        } else if image && std::fs::read(p).ok().is_some_and(|b| attach(chat, &b)) {
             continue;
         }
         let shown = p
@@ -1097,92 +1739,76 @@ pub fn dictated(key: &str, text: &str) {
     redraw(key);
 }
 
-/// Says `text` to session `id` from outside its composer (a Runetome
-/// stone, a quest, Warriv, a hand-off): a turn starts with it, or while
-/// Claude works it goes into the turn at its next step. What the human
-/// has typed stays where it is. False when the session cannot take it.
-pub fn say(id: &str, text: &str) -> bool {
-    let said = with(id, |chat| {
-        if chat.ended || chat.to_terminal || chat.hosted.is_none() || chat.loading.is_some() {
-            return false;
-        }
-        let text = text.trim();
-        if text.is_empty() {
-            return false;
-        }
-        if !chat.folio.busy {
-            deliver(chat, text, &[]);
-        } else {
-            let line = chat.folio.queue_prompt(text, &[], Priority::Next);
-            if !write(chat, &line) {
-                return false;
-            }
-            chat.follow = true;
-        }
-        true
-    })
-    .unwrap_or(false);
-    redraw(id);
-    said
+/// A pin from the Forge, gathered as a chip to go with the next message.
+pub fn pinned(key: &str, pin: Pin) {
+    with(key, |chat| {
+        chat.input.ensure(key);
+        chat.input.pins.push(pin);
+    });
+    redraw(key);
 }
 
-/// Keys typed at session `id` as a terminal gets them, from a Runetome
-/// stone or the phone. Text goes into the composer and Enter sends it.
-/// With the composer empty and an ask waiting, Enter and the digits
-/// answer it as the terminal's numbered menu does. Esc and Ctrl+C stop
-/// Claude, Shift+Tab moves the mode on. False when it is not running.
-pub fn keys(id: &str, bytes: &[u8]) -> bool {
-    if !super::running(id) {
-        return false;
+/// Whether the Folio `key` still holds `pin` as a chip, unsent. A Folio
+/// that is gone holds nothing.
+pub fn holds_pin(key: &str, pin: &Pin) -> bool {
+    with(key, |chat| chat.input.pins.contains(pin)).unwrap_or(false)
+}
+
+/// What a pin's chip says: the file and the human's words, short.
+fn chip_label(pin: &Pin) -> String {
+    const WORDS: usize = 40;
+    let name = match &pin.url {
+        Some(url) => crate::pick::site(url),
+        None => (pin.file.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    let words = pin.words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = match words.char_indices().nth(WORDS) {
+        Some((i, _)) => format!("{}...", &words[..i]),
+        None => words,
+    };
+    match pin.at.slide {
+        Some(n) => format!("{name}, slide {n}: {words}"),
+        None => format!("{name}: {words}"),
     }
-    let plain = Mods::default();
-    match bytes {
-        b"\x1b" | b"\x03" => {
-            with(id, |chat| {
-                if chat.folio.busy {
-                    hold(chat);
-                    if let Some(h) = &chat.hosted {
-                        let _ = h.interrupt();
-                    }
-                }
-            });
-            return true;
-        }
-        b"\x1b[Z" => {
-            on_char(
-                id,
-                '\t',
-                Mods {
-                    shift: true,
-                    ..plain
-                },
-            );
-            return true;
-        }
-        // Arrows and the rest of the escapes move a terminal's cursor;
-        // here they would only type their letters.
-        [0x1b, ..] => return true,
-        _ => {}
+}
+
+/// A pick handed from elsewhere on the stage, put in at the caret as one
+/// step, set off by spaces so it never runs into a word.
+pub fn handed(key: &str, text: &str) {
+    if text.is_empty() {
+        return;
     }
-    for c in String::from_utf8_lossy(bytes).chars() {
-        let empty = with(id, |chat| chat.input.ed.expanded().trim().is_empty()).unwrap_or(false);
-        let pick = match c {
-            '\r' | '\n' => Some(1),
-            '1'..='9' => c.to_digit(10).map(|d| d as usize),
-            _ => None,
-        };
-        if let Some(pick) = pick.filter(|_| empty) {
-            if super::pick_oldest(id, pick) {
-                continue;
-            }
-        }
-        match c {
-            '\n' => on_char(id, '\r', plain),
-            c if (c as u32) < 0x20 && c != '\r' => {}
-            c => on_char(id, c, plain),
-        }
-    }
-    true
+    with(key, |chat| {
+        chat.input.ensure(key);
+        let ed = &mut chat.input.ed;
+        let f = &ed.field;
+        // A selection is replaced, so what touches the pick is outside it.
+        let (lo, hi) = (f.caret.min(f.anchor), f.caret.max(f.anchor));
+        let lead = f.text[..lo].ends_with(|c: char| !c.is_whitespace());
+        let tail = !f.text[hi..].starts_with(char::is_whitespace);
+        let text = format!(
+            "{}{text}{}",
+            if lead { " " } else { "" },
+            if tail { " " } else { "" }
+        );
+        ed.insert(&text);
+        chat.input.edited();
+        follow_menu(chat);
+    });
+    redraw(key);
+}
+
+/// The text ahead of the caret, which dictation gives Whisper to read so
+/// the speech goes on from it.
+pub fn before_caret(key: &str) -> String {
+    with(key, |chat| {
+        chat.input.ensure(key);
+        let f = &chat.input.ed.field;
+        f.text[..f.caret].to_string()
+    })
+    .unwrap_or_default()
 }
 
 /// What dictation says above the composer while it listens, None once
@@ -1331,15 +1957,15 @@ unsafe fn decode_thumb(bytes: &[u8]) -> Option<Thumb> {
 /// glass, lit along its top and casting its shadow down, with the field
 /// the text is written in sunk into it like the pane's own glass. Nothing
 /// lights up when it has the keys: a real field shows that by its caret.
-unsafe fn faceplate(gfx: &Gfx, r: &Rect, pal: &Palette) {
+unsafe fn faceplate(gfx: &Gfx, gpu: &Gpu, r: &Rect, pal: &Palette) {
     let p = crate::theme::palette();
     let black = crate::theme::Color::rgb(0);
     let white = crate::theme::Color::rgb(0xFFFFFF);
-    for i in 1..=4 {
-        let s = i as f32 * 1.5;
-        let fall = Rect::new(r.x - s, r.y + 2.0 + s, r.w + 2.0 * s, r.h);
-        gfx.fill_round(&fall, PLATE_R + s, p.cast.fade(0.12));
-    }
+    // Its shadow falling down off the plate, a real blur of its shape.
+    let fall = r.inset(-3.0);
+    let shadow = p.cast.fade(0.4);
+    gfx.shading
+        .cast(gpu, &gfx.rt, &fall, PLATE_R + 3.0, (0.0, 5.0), 8.0, shadow);
     let side = Rect::new(r.x, r.y + 2.0, r.w, r.h);
     gfx.fill_round(&side, PLATE_R, p.surface.mix(black, 0.6));
     gfx.fill_round(r, PLATE_R, p.surface.mix(white, 0.02));
@@ -1390,16 +2016,14 @@ unsafe fn edge(
 /// A small round key raised out of the field, cut from the same stuff as
 /// the plate: a soft cast below, a lit top rim and a shaded bottom one.
 /// Pressed while the mouse is on it, so it sinks a little.
-unsafe fn round_key(gfx: &Gfx, b: &Rect, lit: bool) {
+unsafe fn round_key(gfx: &Gfx, gpu: &Gpu, b: &Rect, lit: bool) {
     let p = crate::theme::palette();
     let white = crate::theme::Color::rgb(0xFFFFFF);
     let rad = b.h / 2.0;
     let drop = if lit { 0.5 } else { 1.5 };
-    for i in 1..=2 {
-        let s = i as f32;
-        let fall = Rect::new(b.x - s * 0.5, b.y + drop + s * 0.5, b.w + s, b.h);
-        gfx.fill_round(&fall, rad + s * 0.5, p.cast.fade(0.18));
-    }
+    let shadow = p.cast.fade(0.35);
+    gfx.shading
+        .cast(gpu, &gfx.rt, b, rad, (0.0, drop + 1.0), 3.0, shadow);
     let face = p.surface.mix(white, if lit { 0.09 } else { 0.05 });
     gfx.fill_round(b, rad, face);
     let half = b.h / 2.0;
@@ -1439,8 +2063,30 @@ impl View {
         // The text stops short of the keys at the right.
         let keys = if chat.ended { KEY } else { 2.0 * KEY + 6.0 };
         let inner_w = (cw - 2.0 * PAD - keys - 8.0).max(10.0);
-        let empty = chat.input.ed.is_empty();
-        let shown = if empty { "M" } else { chat.input.ed.text() };
+        // Words being dictated stand at the caret, dimmed, until they are
+        // final and typed in for real.
+        let draft = crate::dictate::draft(self.pane()).map(|d| {
+            let f = &chat.input.ed.field;
+            let joins = f.text[..f.caret]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace());
+            (f.caret, if joins { format!(" {d}") } else { d })
+        });
+        let empty = chat.input.ed.is_empty() && draft.is_none();
+        let text_shown = match &draft {
+            Some((at, d)) => {
+                let t = chat.input.ed.text();
+                format!("{}{d}{}", &t[..*at], &t[*at..])
+            }
+            None => chat.input.ed.text().to_string(),
+        };
+        // A place in the field's text as a place in what is shown.
+        let past = |i: usize| match &draft {
+            Some((at, d)) if i >= *at => i + d.len(),
+            _ => i,
+        };
+        let shown = if empty { "M" } else { text_shown.as_str() };
         let Ok(l) = render::wrapped(gpu, &gfx.text, shown, inner_w) else {
             return Rect::new(cx, h, cw, 0.0);
         };
@@ -1454,13 +2100,18 @@ impl View {
         } else {
             THUMB + 10.0
         };
-        let bh = PAD + images_h + view_h + PAD;
+        let pins_h = if chat.input.pins.is_empty() {
+            0.0
+        } else {
+            CHIP_H + 8.0
+        };
+        let bh = PAD + images_h + pins_h + view_h + PAD;
         let r = Rect::new(cx, h - BOTTOM - bh, cw, bh);
         chat.input.top = r.y;
         // A card's field or the find bar may have the keys instead: one
         // caret on the glass, never two.
         let focused = self.has_keyboard() && chat.tr.state.focus.is_none();
-        faceplate(gfx, &r, pal);
+        faceplate(gfx, gpu, &r, pal);
         hits.push((r, Hit::Input(Act::Text)));
 
         // Images waiting to go, each with a cross to take it back.
@@ -1492,15 +2143,54 @@ impl View {
             x += THUMB + 8.0;
         }
 
-        let (ox, oy) = (r.x + PAD, r.y + PAD + images_h);
+        // Forge pins waiting to go, each a chip with a cross. Those past
+        // the box's edge are still sent, as a count says.
+        let mut x = r.x + PAD;
+        let chip_y = r.y + PAD + images_h;
+        let edge = r.right() - PAD - keys;
+        let count = chat.input.pins.len();
+        for (i, pin) in chat.input.pins.iter().enumerate() {
+            let label = chip_label(pin);
+            let tw = width_of(gpu, &gfx.small, &label).min(CHIP_TEXT_MAX);
+            let chip = Rect::new(x, chip_y, 10.0 + tw + 6.0 + 16.0 + 4.0, CHIP_H);
+            if i > 0 && chip.right() > edge {
+                let more = format!("and {} more", count - i);
+                let mw = width_of(gpu, &gfx.small, &more);
+                let at = Rect::new(x, chip_y, mw + 2.0, CHIP_H);
+                gfx.text_in(&more, &gfx.small, &at, pal.faint);
+                break;
+            }
+            gfx.fill_round(&chip, CHIP_H / 2.0, pal.fg.with_alpha(0.08));
+            let words = Rect::new(chip.x + 10.0, chip.y, tw + 2.0, CHIP_H);
+            gfx.text_in(&label, &gfx.small, &words, pal.fg.fade(0.85));
+            let close = Rect::new(
+                chip.right() - 20.0,
+                chip.y + (CHIP_H - 16.0) / 2.0,
+                16.0,
+                16.0,
+            );
+            let hot = chat.input.hover == Some(Act::Unpin(i));
+            if hot {
+                gfx.fill_round(&close, 8.0, pal.bg.with_alpha(0.95));
+            }
+            let ink = pal.fg.fade(if hot { 1.0 } else { 0.6 });
+            gfx.text_in("\u{E711}", &gfx.icon, &close, ink);
+            hits.push((close, Hit::Input(Act::Unpin(i))));
+            x = chip.right() + 6.0;
+        }
+
+        let (ox, oy) = (r.x + PAD, r.y + PAD + images_h + pins_h);
         let text_box = Rect::new(ox, oy, inner_w, view_h);
         if empty {
+            let guess = (chat.folio.suggestion.as_deref())
+                .filter(|_| !chat.ended && !chat.folio.busy)
+                .map(|s| format!("{s}    Tab"));
             let hint = if chat.ended {
                 PLACEHOLDER_ENDED
             } else if chat.folio.busy {
                 PLACEHOLDER_BUSY
             } else {
-                PLACEHOLDER
+                guess.as_deref().unwrap_or(PLACEHOLDER)
             };
             gfx.text_in(
                 hint,
@@ -1512,16 +2202,19 @@ impl View {
             chat.input.scroll = 0.0;
         } else {
             let f = &chat.input.ed.field;
-            let caret = render::caret_at(&l, field::utf16_at(&f.text, f.caret));
+            let caret = render::caret_at(&l, field::utf16_at(shown, past(f.caret)));
             chat.input.scroll = field::follow(chat.input.scroll, caret.y, caret.h, view_h, th);
         }
         let sy = oy - chat.input.scroll;
         gfx.rt
             .PushAxisAlignedClip(&d2d(&text_box), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if !empty {
-            let text = chat.input.ed.text();
+            let text = shown;
             for (a, b) in chat.input.ed.chips() {
-                let (a16, b16) = (field::utf16_at(text, a), field::utf16_at(text, b));
+                let (a16, b16) = (
+                    field::utf16_at(text, past(a)),
+                    field::utf16_at(text, past(b)),
+                );
                 for s in render::range_rects(&l, a16, b16 - a16) {
                     gfx.fill_round(
                         &Rect::new(ox + s.x - 2.0, sy + s.y + 1.0, s.w + 4.0, s.h - 2.0),
@@ -1531,12 +2224,28 @@ impl View {
                 }
             }
             let (a, b) = chat.input.ed.field.selection();
-            let (a16, b16) = (field::utf16_at(text, a), field::utf16_at(text, b));
+            let (a16, b16) = (
+                field::utf16_at(text, past(a)),
+                field::utf16_at(text, past(b)),
+            );
             for s in render::range_rects(&l, a16, b16 - a16) {
                 gfx.fill(
                     &Rect::new(ox + s.x, sy + s.y, s.w, s.h),
                     pal.accent.with_alpha(0.35),
                 );
+            }
+            if let Some((at, d)) = &draft {
+                let from = field::utf16_at(text, *at);
+                let to = field::utf16_at(text, at + d.len());
+                if let Ok(dim) = gfx.rt.CreateSolidColorBrush(&render::color(pal.dim), None) {
+                    let _ = l.SetDrawingEffect(
+                        &dim,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: from,
+                            length: to - from,
+                        },
+                    );
+                }
             }
             gfx.layout_at(&l, ox, sy, pal.fg);
         }
@@ -1547,7 +2256,7 @@ impl View {
                 if empty {
                     0
                 } else {
-                    field::utf16_at(&f.text, f.caret)
+                    field::utf16_at(shown, past(f.caret))
                 },
             )
         };
@@ -1561,7 +2270,8 @@ impl View {
         if focused {
             self.place_ime(chat, ox + caret.x, sy + caret.y, caret.h);
         }
-        *self.composer.borrow_mut() = (!empty).then_some((l, ox, sy));
+        // A click lands on the field's text, which the draft has moved.
+        *self.composer.borrow_mut() = (!empty && draft.is_none()).then_some((l, ox, sy));
         self.send_key(gfx, chat, pal, &r, line_h, empty, hits);
 
         let top = self.above(gfx, chat, pal, cx, cw, r.y, hits);
@@ -1591,9 +2301,9 @@ impl View {
         let b = Rect::new(r.right() - WELL_INSET - margin - KEY, y, KEY, KEY);
         let busy = chat.folio.busy;
         let act = if busy { Act::Stop } else { Act::Send };
-        let ready = busy || !empty || !chat.input.images.is_empty();
+        let ready = busy || !empty || !chat.input.images.is_empty() || !chat.input.pins.is_empty();
         let lit = ready && chat.input.hover == Some(act);
-        round_key(gfx, &b, lit);
+        round_key(gfx, &self.shared.gpu, &b, lit);
         let ink = match (ready, lit) {
             (false, _) => pal.faint.fade(0.45),
             (true, true) => pal.fg,
@@ -1608,7 +2318,13 @@ impl View {
         if ready {
             hits.push((b, Hit::Input(act)));
         }
-        self.mic_key(gfx, chat, pal, &Rect::new(b.x - KEY - 6.0, y, KEY, KEY), hits);
+        self.mic_key(
+            gfx,
+            chat,
+            pal,
+            &Rect::new(b.x - KEY - 6.0, y, KEY, KEY),
+            hits,
+        );
     }
 
     /// The microphone left of send: lit while it listens, dim while the
@@ -1623,16 +2339,25 @@ impl View {
     ) {
         let hot = chat.input.hover == Some(Act::Dictate);
         let ink = match crate::dictate::shown(self.pane()) {
-            Some(crate::dictate::Shown::Listening) => {
-                gfx.fill_round(b, KEY / 2.0, pal.accent.with_alpha(0.22));
+            Some(crate::dictate::Shown::Listening(level)) => {
+                gfx.fill_round(b, KEY / 2.0, pal.accent.with_alpha(0.14));
+                // The voice's loudness, a disc that swells and falls inside
+                // the key, so a dead microphone shows before any words.
+                let r = KEY / 2.0 * (0.4 + 0.6 * level);
+                let c = (b.x + KEY / 2.0, b.y + KEY / 2.0);
+                gfx.fill_round(
+                    &Rect::new(c.0 - r, c.1 - r, 2.0 * r, 2.0 * r),
+                    r,
+                    pal.accent.with_alpha(0.3),
+                );
                 pal.accent
             }
             Some(_) => {
-                round_key(gfx, b, false);
+                round_key(gfx, &self.shared.gpu, b, false);
                 pal.faint
             }
             None => {
-                round_key(gfx, b, hot);
+                round_key(gfx, &self.shared.gpu, b, hot);
                 if hot {
                     pal.fg
                 } else {
@@ -1680,6 +2405,26 @@ impl View {
         hits.push((b, Hit::Input(Act::Settings)));
     }
 
+    /// A queued row's send button, at its right end: the turn stops and
+    /// what waits goes at once.
+    unsafe fn send_now_button(
+        &self,
+        gfx: &Gfx,
+        chat: &Chat,
+        pal: &Palette,
+        row: &Rect,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let b = Rect::new(row.right() - 26.0, row.y + 3.0, 20.0, 20.0);
+        let hot = chat.input.hover == Some(Act::SendNow);
+        if hot {
+            gfx.fill_round(&b, 10.0, pal.fg.with_alpha(0.1));
+        }
+        let color = if hot { pal.accent } else { pal.dim };
+        gfx.text_in("\u{E724}", &gfx.icon, &b, color);
+        hits.push((b, Hit::Input(Act::SendNow)));
+    }
+
     /// The notice and the queued prompts, stacked up from `bottom`.
     /// Returns the top of what it drew.
     #[allow(clippy::too_many_arguments)]
@@ -1711,9 +2456,10 @@ impl View {
             gfx.text_in(
                 &one_line(&q.text),
                 &gfx.small,
-                &Rect::new(row.x + 28.0, y, row.w - 36.0, ROW_H),
+                &Rect::new(row.x + 28.0, y, row.w - 64.0, ROW_H),
                 pal.dim,
             );
+            self.send_now_button(gfx, chat, pal, &row, hits);
         }
         for (i, q) in chat.input.queue.iter().enumerate().rev() {
             y -= ROW_H + 4.0;
@@ -1733,12 +2479,18 @@ impl View {
                     if q.images.len() == 1 { "" } else { "s" }
                 );
             }
+            let busy = chat.folio.busy;
+            let room = if busy { 92.0 } else { 64.0 };
             gfx.text_in(
                 &said,
                 &gfx.small,
-                &Rect::new(row.x + 28.0, y, row.w - 64.0, ROW_H),
+                &Rect::new(row.x + 28.0, y, row.w - room, ROW_H),
                 pal.dim,
             );
+            if busy {
+                let left = Rect::new(row.x, row.y, row.w - 26.0, row.h);
+                self.send_now_button(gfx, chat, pal, &left, hits);
+            }
             let x = Rect::new(row.right() - 26.0, y + 3.0, 20.0, 20.0);
             if chat.input.hover == Some(Act::Unqueue(i)) {
                 gfx.fill_round(&x, 10.0, pal.fg.with_alpha(0.1));
@@ -1751,7 +2503,11 @@ impl View {
             y -= 8.0;
             let track = Rect::new(inset, y + 2.0, w, 4.0);
             gfx.fill_round(&track, 2.0, pal.fg.with_alpha(0.08));
-            gfx.fill_round(&Rect::new(track.x, track.y, track.w * f, track.h), 2.0, pal.accent);
+            gfx.fill_round(
+                &Rect::new(track.x, track.y, track.w * f, track.h),
+                2.0,
+                pal.accent,
+            );
         }
         if let Some(n) = &chat.input.notice {
             y -= ROW_H;
@@ -1771,6 +2527,11 @@ impl View {
         cw: f32,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
+        if crate::titler::made() != chat.input.titles_seen
+            && (chat.input.menu.as_ref()).is_some_and(|m| m.kind == MenuKind::History)
+        {
+            retitled(chat);
+        }
         // A file list that came after the menu opened is filtered now.
         let made = chat.input.files.lock().map(|l| l.made).unwrap_or(0);
         if made != chat.input.files_seen
@@ -1795,6 +2556,7 @@ impl View {
             let glass_w = gfx.rt.GetSize().width;
             let w: f32 = match menu.kind {
                 MenuKind::Model | MenuKind::Tasks => 340.0,
+                MenuKind::Choice => 440.0,
                 MenuKind::Settings => 280.0,
                 _ => 220.0,
             };
@@ -1967,12 +2729,14 @@ impl View {
         let key = self.key.clone();
         let mut select = false;
         if act == Act::Dictate {
-            crate::dictate::press(self.pane());
+            let dir = with(&key, |c| c.dir.clone());
+            crate::dictate::press(self.pane(), dir.as_deref(), &before_caret(&key));
             redraw(&key);
             return;
         }
-        // Opened outside the borrow: the shell may pump messages back here.
+        // Opened outside the borrow, which the lightbox takes again.
         let mut open = None;
+        let mut unpinned = None;
         with(&key, |chat| {
             if !matches!(act, Act::Pick(_) | Act::Settings | Act::Text) {
                 chat.input.menu = None;
@@ -2002,13 +2766,19 @@ impl View {
                     pick(chat, How::Click);
                 }
                 Act::Open(i) => {
-                    open = (chat.input.images.get(i)).map(|a| (a.path.clone(), a.data.clone()));
+                    open = (chat.input.images.get(i)).map(|a| a.data.base64.clone());
                 }
                 Act::Unattach(i) => {
                     if i < chat.input.images.len() {
                         chat.input.images.remove(i);
                     }
                 }
+                Act::Unpin(i) => {
+                    if i < chat.input.pins.len() {
+                        unpinned = Some(chat.input.pins.remove(i));
+                    }
+                }
+                Act::SendNow => send_now(chat),
                 Act::Unqueue(i) => {
                     if i < chat.input.queue.len() {
                         chat.input.queue.remove(i);
@@ -2023,8 +2793,12 @@ impl View {
                 }
             }
         });
-        if let Some((path, d)) = open {
-            super::rich::open_image(path.as_deref(), &d.media_type, &d.base64);
+        if let Some(base64) = open {
+            super::lightbox::open(&key, &base64);
+        }
+        // Its rune on the file goes with it.
+        if let Some(pin) = unpinned {
+            crate::forge::pins::unpin(&pin);
         }
         if select {
             if let Some(at) = self.composer_at(x, y) {

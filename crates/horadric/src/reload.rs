@@ -134,7 +134,7 @@ fn swap_inner(pid: u32, log: &mut Log) -> Result<(), String> {
                 format!("install failed ({e}), and the old build did not come up")
             });
         }
-        hooks(&dir, log);
+        hooks(log);
     }
 
     if start_and_check(&dir, log)? {
@@ -156,18 +156,21 @@ fn swap_inner(pid: u32, log: &mut Log) -> Result<(), String> {
     }
 }
 
-/// The Claude Code and Grok hooks, as `horadric install` writes them, in
-/// case the new build changed them. A failure is logged, not fatal: the old
-/// hooks still reach Horadric.
-fn hooks(dir: &Path, log: &mut Log) {
-    if let Err(e) = install::grok_hooks(&dir.join(BINARIES[0])) {
-        log.line(&format!("Grok hooks not updated: {e}"));
+/// The Claude Code hooks, as `horadric install` writes them, in case the
+/// new build changed them, and an older Horadric's Grok hook taken out. A
+/// failure is logged, not fatal: the old hooks still reach Horadric.
+fn hooks(log: &mut Log) {
+    if let Err(e) = horadric_hooks::install::forget_grok() {
+        log.line(&format!("old Grok hook not removed: {e}"));
     }
     let Some(settings) = horadric_hooks::install::settings_path() else {
         return;
     };
     if let Err(e) = horadric_hooks::install::install(&settings, horadric_hooks::port()) {
         log.line(&format!("hooks not updated: {e}"));
+    }
+    for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
+        log.line(&format!("town hooks not updated: {e}"));
     }
 }
 
@@ -177,14 +180,18 @@ fn hooks(dir: &Path, log: &mut Log) {
 fn start_and_check(dir: &Path, log: &mut Log) -> Result<bool, String> {
     let app = dir.join(BINARIES[0]);
     log.line(&format!("starting {}", app.display()));
-    let mut child = crate::detach(horadric_hooks::no_window(
-        Command::new(&app).args(["app", "--reload"]),
-    ))
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|e| format!("could not start {}: {e}", app.display()))?;
+    let mut command = Command::new(&app);
+    command.args(["app", "--reload"]);
+    // This chain may go back to an app started inside a session: its
+    // identity would become every project's, its removed tokens stay gone.
+    #[cfg(windows)]
+    horadric_ui::vault::identity::user_env_for(&mut command);
+    let mut child = crate::detach(horadric_hooks::no_window(&mut command))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", app.display()))?;
     let up = came_up(&mut child);
     if !up {
         let _ = child.kill();

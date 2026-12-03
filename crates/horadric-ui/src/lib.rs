@@ -29,7 +29,7 @@
 //! app can work down the list by itself ([`board`], `horadric_core::tasks`).
 //!
 //! [`anim`], [`art`], [`board`], [`columns`], [`field`], [`files`], [`find`], [`layout`], [`theme`], [`palette`], [`paste`],
-//! [`keys`], [`frame`], [`icon`], [`inbox`], [`joining`], [`loot`], [`motion`], [`paths`], [`viewer`],
+//! [`keys`], [`frame`], [`icon`], [`inbox`], [`joining`], [`loot`], [`motion`], [`particles`], [`paths`], [`viewer`],
 //! [`highlight`], [`history`], [`hotkey`], [`screens`], [`shell`] and [`sky`] are pure and tested, and so is
 //! the list logic in `recent`.
 //! `update` is the updater's crypto through CNG, tested with keys made in
@@ -39,11 +39,16 @@
 pub mod anim;
 pub mod art;
 pub mod board;
+pub mod browse;
+pub use browse::AGENT_PROMPT;
 pub mod columns;
+pub mod crashlog;
 pub mod field;
 pub mod files;
 pub mod find;
 pub mod folio_look;
+pub mod folio_text;
+pub mod forge_office;
 pub mod frame;
 pub mod glide;
 pub mod highlight;
@@ -62,6 +67,7 @@ pub mod loot;
 pub mod mac_keys;
 pub mod motion;
 pub mod palette;
+pub mod particles;
 pub mod paste;
 pub mod paths;
 pub mod pick;
@@ -76,10 +82,12 @@ pub mod shell;
 pub mod sky;
 pub mod sparks;
 pub mod spectator;
+pub mod turning;
 pub use horadric_core::standing;
 pub mod summon;
 pub mod symbols;
 pub mod theme;
+pub mod tilecube;
 pub mod viewer;
 pub mod viewport;
 
@@ -110,8 +118,6 @@ mod browsers;
 #[cfg(windows)]
 mod caption;
 #[cfg(windows)]
-mod catchup;
-#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod contextpanel;
@@ -124,15 +130,19 @@ mod console;
 #[cfg(windows)]
 pub mod credential;
 #[cfg(windows)]
-#[cfg(windows)]
 mod dialog;
 #[cfg(windows)]
 mod dictate;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod discord;
 #[cfg(windows)]
+mod haiku;
+#[cfg(windows)]
+mod titler;
+#[cfg(windows)]
+pub mod vault;
+#[cfg(windows)]
 pub use dialog::error_alone;
-pub use store::exe_command;
 /// For `horadric quest`, which writes the chronicle from a session's shell
 /// under the same project key the app uses.
 pub use {
@@ -150,6 +160,8 @@ mod far_node;
 #[cfg(windows)]
 mod far_phone;
 #[cfg(windows)]
+mod forge;
+#[cfg(windows)]
 mod glows;
 #[cfg(windows)]
 mod glyphs;
@@ -164,8 +176,24 @@ mod link_interop;
 pub use horadric_memory::service as memory;
 #[cfg(windows)]
 mod folio;
+#[cfg(any(windows, target_os = "macos"))]
+mod folio_session;
+// Ungated: `folio_text` reads it, and builds everywhere.
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod folio_cli;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod folio_review;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod folio_rewind;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod folio_slash;
 #[cfg(windows)]
 mod menu;
+#[cfg(windows)]
+mod mind;
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
@@ -174,6 +202,8 @@ mod new_tab;
 mod pane;
 #[cfg(windows)]
 mod picker;
+#[cfg(windows)]
+mod portal_ask;
 #[cfg(windows)]
 pub mod portal_crypto;
 #[cfg(windows)]
@@ -185,12 +215,28 @@ pub mod portal_push;
 mod project;
 #[cfg(windows)]
 mod questlog;
+// The quest log runner and Warriv, shared by both apps.
+#[cfg(windows)]
+pub mod desk;
+#[cfg(windows)]
+pub mod companion;
+#[cfg(windows)]
+mod light;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod quests;
 #[cfg(windows)]
 mod recent;
 #[cfg(windows)]
+mod remote_gate;
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
+mod retinue;
+#[cfg(windows)]
 pub mod sanctuary;
+#[cfg(windows)]
+mod screen_share;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -199,8 +245,10 @@ mod snapping;
 mod sound;
 #[cfg(windows)]
 mod start;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod town;
+#[cfg(windows)]
+mod town_settings;
 // The journal, the chronicle and the MCP config wait for the Mac's quest log
 // and browser pane.
 #[cfg(windows)]
@@ -210,6 +258,8 @@ mod store;
 #[cfg(windows)]
 mod suggest;
 #[cfg(windows)]
+mod takeover_mode;
+#[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
 mod tip;
@@ -217,6 +267,8 @@ mod tip;
 mod toast;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod unseen;
 #[cfg(windows)]
 pub mod update;
 #[cfg(windows)]
@@ -227,13 +279,15 @@ mod vsync;
 mod watch;
 #[cfg(windows)]
 mod web;
-#[cfg(windows)]
-pub use web::AGENT_PROMPT;
+// WebKit's stand in for the DevTools protocol, pure and tested on Windows.
 #[cfg(windows)]
 mod web_window;
+#[cfg(any(test, target_os = "macos"))]
+mod webkit_devtools;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]
 pub mod workos;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod worktree;

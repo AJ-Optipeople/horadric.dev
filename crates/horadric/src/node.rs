@@ -187,6 +187,38 @@ impl Serve for Machine {
         wire::projects(n.registry.all(), &n.recent)
     }
 
+    fn changes(&self, id: &str, path: Option<&str>) -> Job {
+        let session = lock(&self.node)
+            .registry
+            .get(id)
+            .map(|s| (PathBuf::from(&s.cwd), s.worktree.clone()));
+        let (id, path) = (id.to_string(), path.map(str::to_string));
+        Box::new(move || match session {
+            Some((cwd, tree)) => {
+                horadric_core::changes::changes_reply(&id, &cwd, tree.as_ref(), path.as_deref())
+            }
+            None => json!({"t": "error", "text": "That session is not on this node."}),
+        })
+    }
+
+    fn tree(&self, project: &str) -> Job {
+        let dir = self.project_dir(project);
+        let project = project.to_string();
+        Box::new(move || match dir {
+            Some(dir) => horadric_core::afar_files::tree(&project, &dir),
+            None => horadric_core::serving::afar_files_error(&project, "", NOT_SHOWN),
+        })
+    }
+
+    fn read(&self, project: &str, path: &str) -> Job {
+        let dir = self.project_dir(project);
+        let (project, path) = (project.to_string(), path.to_string());
+        Box::new(move || match dir {
+            Some(dir) => horadric_core::afar_files::read(&project, &dir, &path),
+            None => horadric_core::serving::afar_files_error(&project, &path, NOT_SHOWN),
+        })
+    }
+
     fn folders(&self) -> Value {
         let listed = folder_roots(&self.node)
             .into_iter()
@@ -214,7 +246,6 @@ impl Serve for Machine {
                 name: None,
                 cwd: project.to_string(),
                 args: Vec::new(),
-                agent: Agent::Claude,
             },
         )
     }
@@ -396,6 +427,20 @@ impl Serve for Machine {
     }
 }
 
+/// Why a brother may not read a project's files.
+const NOT_SHOWN: &str = "That project is not on this node.";
+
+impl Machine {
+    /// The folder of one of the projects this node lists, as `projects`
+    /// spelled it: a brother reads the files of those and of nothing else.
+    fn project_dir(&self, project: &str) -> Option<PathBuf> {
+        let n = lock(&self.node);
+        let known =
+            n.registry.all().any(|s| s.cwd == project) || n.recent.iter().any(|r| r == project);
+        (known && !project.is_empty()).then(|| PathBuf::from(project))
+    }
+}
+
 /// The folders sessions here work and worked in, a worktree's as its
 /// main checkout.
 fn project_dirs(node: &Shared) -> Vec<String> {
@@ -446,25 +491,8 @@ fn subfolders(root: &Path) -> Vec<wire::Folder> {
 /// Tells Claude Code it may trust `dir`, since nobody sits at a server to
 /// answer its trust prompt.
 fn trust(dir: &Path) {
-    let Some(home) = horadric_hooks::home() else {
-        return;
-    };
-    let path = Path::new(&home).join(".claude.json");
-    let mut config: Value = match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            // Half written by Claude Code: not ours to replace with less.
-            Err(_) => return,
-        },
-        Err(_) => Value::Null,
-    };
-    let key = horadric_core::trust::project_key(&dir.to_string_lossy());
-    if horadric_core::trust::trust(&mut config, &key) {
-        let tmp = path.with_extension("json.horadric-tmp");
-        let text = serde_json::to_string_pretty(&config).unwrap_or_default();
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    if let Some(home) = horadric_hooks::home() {
+        horadric_core::trust::trust_folder(Path::new(&home), dir);
     }
 }
 
@@ -641,10 +669,7 @@ fn serve() -> Result<(), String> {
             continue;
         }
         // A turn's end is when the keeper is sent the snapshot.
-        if t.agent == Agent::Claude
-            && t.event.hook_event_name == "Stop"
-            && t.event.agent_id.is_none()
-        {
+        if t.event.hook_event_name == "Stop" && t.event.agent_id.is_none() {
             keeping::turn_ended(&t.horadric_id, &t.event.transcript_path);
         }
         let mut n = lock(&node);
@@ -686,9 +711,7 @@ fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
     }
     // Nobody sits at a server to answer Claude Code's trust prompt, and it
     // asks again for a folder below one already trusted.
-    if asked.agent == Agent::Claude {
-        trust(&cwd);
-    }
+    trust(&cwd);
     let base = asked
         .name
         .clone()
@@ -705,12 +728,10 @@ fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
         }
         id
     };
-    let line = asked.agent.line(&[], &asked.args);
-    let attached = launch(&id, cwd, asked.agent, line)?;
+    let attached = launch(&id, cwd, asked.args.clone())?;
     {
         let mut n = lock(node);
-        let mut s = Session::new(&id, asked.name.unwrap_or(base), asked.cwd.clone());
-        s.agent = asked.agent;
+        let s = Session::new(&id, asked.name.unwrap_or(base), asked.cwd.clone());
         n.registry.add(s);
         n.args.insert(id.clone(), asked.args);
         n.recent = node_state::with_recent(&n.recent, &asked.cwd);
@@ -720,33 +741,28 @@ fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
     Ok(id)
 }
 
-/// Runs `agent` with `args` in `cwd`, in a host of its own for session
+/// Runs `claude` with `args` in `cwd`, in a host of its own for session
 /// `id`.
-fn launch(id: &str, cwd: PathBuf, agent: Agent, args: Vec<String>) -> Result<Attached, String> {
+fn launch(id: &str, cwd: PathBuf, args: Vec<String>) -> Result<Attached, String> {
     let instance = horadric_hooks::instance();
     if !cwd.is_dir() {
         return Err(format!("{} is not a folder here", cwd.display()));
     }
-    let program =
-        agent_program(agent).ok_or_else(|| format!("`{}` is not on PATH", agent.program()))?;
+    let program = agent_program().ok_or("`claude` is not on PATH")?;
     let exe = exe()?;
-    // Its agent gets the lore tools, as the app's do; a shell put in its
+    // Claude gets the lore tools, as the app's do; a shell put in its
     // place with `HORADRIC_AGENT` would take the flags for a script.
-    let mut line = if wire::is_agent(&program, agent) {
+    let mut line = if wire::is_claude(&program) {
         let config = mcp_config(&exe);
-        agent.mcp_args(
-            &exe.to_string_lossy(),
-            config.as_deref().and_then(Path::to_str),
-        )
+        Agent::Claude.mcp_args(config.as_deref().and_then(Path::to_str))
     } else {
         Vec::new()
     };
     line.extend(args);
-    let mut env_set = vec![
+    let env_set = vec![
         (SESSION_ENV.to_string(), id.to_string()),
         (OWNER_ENV.to_string(), horadric_hooks::port().to_string()),
     ];
-    env_set.extend(agent.env());
     let spec = Spec {
         pipe: pipe_name(&instance, id),
         command: horadric_pty::Command {
@@ -785,7 +801,7 @@ fn mcp_config(exe: &Path) -> Option<PathBuf> {
 /// Carries a paused session on in its folder: its conversation resumed,
 /// with what it was started with.
 fn resume(node: &Shared, id: &str) -> Result<(), String> {
-    let (cwd, agent, carry) = {
+    let (cwd, carry) = {
         let n = lock(node);
         if n.hosted.contains_key(id) {
             return Ok(());
@@ -795,11 +811,10 @@ fn resume(node: &Shared, id: &str) -> Result<(), String> {
         let args = n.args.get(id).cloned().unwrap_or_default();
         (
             PathBuf::from(&s.cwd),
-            s.agent,
-            s.agent.carry_on(conversation, &args),
+            Agent::Claude.carry_on(conversation, &args),
         )
     };
-    let attached = launch(id, cwd, agent, agent.line(&[], &carry))?;
+    let attached = launch(id, cwd, carry)?;
     {
         let mut n = lock(node);
         if let Some(s) = n.registry.get_mut(id) {
@@ -812,18 +827,18 @@ fn resume(node: &Shared, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The program for `agent`, `HORADRIC_AGENT` in Claude Code's place as in
-/// the app, found on `PATH` unless it is a full path.
-fn agent_program(agent: Agent) -> Option<PathBuf> {
-    let chosen = std::env::var("HORADRIC_AGENT")
+/// The program a session runs, `claude`, or `HORADRIC_AGENT` in its
+/// place as in the app, found on `PATH` unless it is a full path.
+fn agent_program() -> Option<PathBuf> {
+    let name = std::env::var("HORADRIC_AGENT")
         .ok()
-        .filter(|a| !a.is_empty() && agent == Agent::Claude);
-    let name = chosen.unwrap_or_else(|| agent.program().into());
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| Agent::Claude.program().into());
     if Path::new(&name).is_absolute() {
         return Some(PathBuf::from(name));
     }
-    // systemd gives a user service a bare PATH, without the folders the
-    // agents' own installers put them in.
+    // systemd gives a user service a bare PATH, without the folders
+    // Claude Code's own installers put it in.
     let path = std::env::var("PATH").unwrap_or_default();
     let path = wire::search_path(&path, horadric_hooks::home().as_deref());
     horadric_pty::find_program(
@@ -984,6 +999,7 @@ fn serving(mut machine: Machine, heard: mpsc::Receiver<Event>, events: Sender<Ev
         Some(Link::Relay(ch)) => {
             relay::reply(*ch, msg);
         }
+        Some(Link::Phone(ch)) => relay::phone_reply(*ch, msg),
         None => {}
     };
     loop {
@@ -1094,6 +1110,9 @@ enum Link {
     Pipe(Sender<Vec<u8>>),
     /// A brother over the relay, on this relay channel, sealed.
     Relay(u32),
+    /// A phone the word vouches for, on this relay channel, sealed with
+    /// the key derived for it.
+    Phone(u32),
 }
 
 /// What the relay link said of a brother's channel, done on the serving
@@ -1145,15 +1164,44 @@ fn relayed(
             machine.kin.heard.remove(&id);
         }
         relay::Said::Moved { owners } => machine.keeping_moved(owners),
+        relay::Said::Phone { ch, id, mut msg } => {
+            let ich = relay::inner(ch);
+            // A phone's key opened it, whatever its hello says it is.
+            if msg["t"] == "hello" {
+                msg["kind"] = json!("phone");
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = links.entry(ich) {
+                server.open(ich);
+                e.insert(Link::Phone(ch));
+            }
+            let who = format!("{}{id}", relay::PHONE);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let back = server.heard(ich, &who, &msg, now.as_micros() as u64, || {
+                wire::fresh_s(now.as_nanos(), ich)
+            });
+            for m in back {
+                relay::phone_reply(ch, &m);
+            }
+        }
+        relay::Said::PhoneDown { ch } => {
+            let ich = relay::inner(ch);
+            if links.remove(&ich).is_some() {
+                server.close(ich);
+            }
+        }
     }
 }
 
 /// What the node calls itself in its hello and on the relay:
-/// `HORADRIC_PC_NAME`, as a PC's, else the machine's host name.
+/// `HORADRIC_PC_NAME`, as a PC's, else the name chosen with `horadric
+/// name`, else the machine's host name.
 fn machine_name() -> String {
     let env = std::env::var("HORADRIC_PC_NAME").ok();
+    let chosen = horadric_hooks::state_dir().and_then(|d| horadric_core::naming::chosen(&d));
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
-    wire::node_name(env.as_deref(), host.as_deref())
+    wire::node_name(env.as_deref(), chosen.as_deref(), host.as_deref())
 }
 
 /// `horadric node --stdio`: the preamble, then frames both ways between

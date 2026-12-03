@@ -51,9 +51,12 @@ instance. b64url is base64url without padding. Times are Unix seconds.
 - The stage's caption has a Town Portal key beside the window's keys: a
   rolled scroll while the portal is off, a blue portal once it is on,
   swirling while a paired phone is connected. Clicked while off, it does
-  what `horadric portal` does without the wait; while on, it offers
-  "Pair a phone..." and "Close the portal" (off, and the open ticket
-  dropped).
+  what `horadric portal` does without the wait; while on, it is the menu
+  of the brotherhood and its phones: the brothers as the tray lists them
+  (each joined one with "Can control this PC" and "Cast out..."), every
+  phone known here with the brother that vouched for it and "Forget
+  everywhere...", "Pair a phone...", "Phones can type here" and "Close
+  the portal" (off, and the open ticket dropped). See "Pairing v3".
 
 Trading the ticket, sealed with the ticket's key:
 
@@ -390,6 +393,49 @@ with a body only the phone can read.
   `error`, so a phone reads only what the session changed.
 - Both run git away from the UI, so the answer may come after other
   messages. A PC before 0.24 ignores both, and the page shows no list.
+
+## Added in 0.39: Folios
+
+A Folio, the chat that drives Claude Code headless, has no terminal, so
+it is served as one: a phone or a brother that knows nothing of Folios
+watches, types into and answers it unchanged.
+
+- `sessions` entries of a Folio gain `"folio":true`. A client may draw
+  it as a chat; one that does not know the field treats it as any
+  session.
+- `screen` of a Folio is its conversation as plain lines, the newest
+  500, no `styles` runs: a prompt after `> `, Claude's reply as its
+  markdown, one line a tool step with a mark (`…` running, `✓` done,
+  `✗` failed with the end of its output, `■` stopped), thinking folded
+  to one line, a footer line a turn. What was typed from afar and not
+  yet sent is the last line, after `> `. `cols` and `rows` are 100 and
+  40, or the size a brother holds. The cursor is after the last line.
+- `attach` streams the same lines as a terminal paints them: the screen
+  cleared, then the lines. Whenever they change the stream starts over
+  with a replay (`reset`), so a viewer holds no more than one screen.
+- A waiting Folio's `ask` is the request it waits on, with options whose
+  `keys` answer it: a permission's `1` Yes, `2` Always (when it has
+  rules to add) and Escape No; a question's choices by number when it
+  is one question picking one; a plan's `1` Approve, `2` Approve and
+  accept edits, Escape Keep planning. A push carries them as for a
+  terminal.
+- `input` of a Folio is read as keys, as Claude Code's own prompt reads
+  them. A message of one digit, with nothing typed before it, picks
+  that choice of what waits. Other text is typed into a draft. Enter
+  (`
+`) sends the draft as a prompt, folded into the turn running when
+  there is one; while a request waits, the draft is the answer's words
+  instead (a permission denied with them as the reason, a question
+  answered with them one line a question, a plan sent back with them),
+  and Enter with no draft picks the first choice. Escape declines what
+  waits, or else stops the turn; Ctrl+C stops the turn. Backspace and
+  Ctrl+U edit the draft; other escape sequences, such as arrows, do
+  nothing.
+- `start` and `create` start a Folio when the PC's Settings open new
+  Claude sessions as chats, a terminal otherwise, as a tile's own new
+  session does.
+- A PC before 0.39 serves no Folio: `watch` answers the "Open this
+  session once on the PC" error, and `input` "not running on the PC".
 
 ## Protocol v3: raw streams
 
@@ -1018,3 +1064,204 @@ holds that id under that very key shows the node as that brother: one
 cluster, one tray line. The relay link is preferred; the `ssh` link waits
 ready behind it and serves only while the relay link is down. Two
 brothers that share a name are shown with the start of their keys.
+
+## Pairing v3: one portal for every brother
+
+Added after 0.38 (the lore has the reasoning). A phone pairs
+once, with any brother, and every brother serves it.
+
+- **The phone has a key pair.** The page makes an ECDH P-256 key pair
+  with WebCrypto (the private half not extractable, kept in IndexedDB)
+  and sends its public half when it pairs: `{"t":"pair","v":3,"name",
+  "key":"<b64url of the 65 byte point>"}`, sealed with the ticket.
+- **The PC answers with its own public key**, never a key:
+  `{"t":"paired","phone":"<id>","brother":"<its relay id>","bkey":"<its
+  public key>"}`. Both sides derive the key they share: SHA-256 over the
+  label `"horadric phone key v1"`, then each part led by its length as 4
+  bytes big endian: the ECDH secret (the x coordinate, 32 bytes), the
+  phone's public key, the brother's public key, the phone's id and the
+  brother's relay id (both as the strings travel). `portal.json` keeps
+  the derived key as the phone's `key`, with `"public"` beside it. A PC
+  with no key pair yet (it never joined a brother) answers the v2 way.
+- **The PC vouches for the phone** in its signed word (`vouches`, see
+  "Protocol v3: signed word" and docs/plan/brotherhood-ownership.md,
+  "phones"). Every brother that takes the word derives its own key with
+  the phone and opens the phone's frames with it, on a channel the relay
+  opened as `/phone?id=<that brother's relay id>`. A Linux node serves
+  phones only so; it pairs none. No brother passes on another's
+  sessions.
+- **After hello**, and again whenever it changes, a brother sends a
+  phone with a key pair `{"t":"brothers","list":[{"id","name","key",
+  "mark","state"}]}`: each member in, its relay id, name, public key,
+  colour (0xRRGGBB, where the brother draws one) and how this brother
+  finds it now, `live`, `asleep` or `away`. The page opens a socket to
+  each. One that has not heard the vouch yet opens none of the phone's
+  frames, and the page shows it as not reached yet.
+- **A hello is a phone's** whatever `kind` it says: a phone's key opened
+  it.
+- **Upgrading.** A brother with a key pair answers the hello of a phone
+  paired the v2 way with `"brotherhood":true`. The page may then send
+  `{"t":"upgrade","key":"<its public key>"}`; the PC vouches for it as if
+  it paired, answers `{"t":"upgraded","phone","brother","bkey"}` under
+  the old key and seals with the derived key from then on. The old key
+  (`"was"` in `portal.json`) still opens the phone's frames.
+- **Forgetting.** `{"t":"forget"}` from the phone, "Forget everywhere"
+  on any brother's portal menu or `horadric portal forget N` signs
+  `forgets` for the phone's key; every brother that takes it sends the
+  phone `unpaired` and drops it within 2 seconds. A phone not seen for
+  30 days by the brother it paired with is forgotten by that brother's
+  word. A phone paired the v2 way is forgotten on its one PC as before.
+- **Phones can type here**, a switch in `standing.json`
+  (`"phones_watch_only": true` when off), on by default. Off, a phone's
+  control is off: it sees this machine's tiles and screens and changes
+  nothing.
+- **Push** stays with the brother a phone paired with: only its
+  subscription is kept, by `portal.json`'s phones.
+
+## Protocol v3: a brother's files
+
+Added in 0.39. Between linked brothers only; a phone's are ignored. Read
+only, so a brother that may only watch is answered too.
+
+- `{"t":"tree","project"}`, `project` a path from the machine's own
+  `projects`. The answer is
+  `{"t":"tree","project","git":true,"files":[..],"changes":[[path,letter]],"cut"}`:
+  every file git lists in the project folder (tracked, or untracked and
+  not ignored), relative to it with forward slashes, and each changed
+  file with the letter its files tile shows (`M A D R U C`). At most
+  20,000 files and 640 KB of paths, `cut` true when more were left out.
+  A project outside git answers `"git":false` and no files.
+- `{"t":"read","project","path"}`, `path` from that tree. The answer is
+  `{"t":"file","project","path","text","cut"}`, at most 512 KB cut at the
+  end of a line. A path that is absolute, holds `..`, `.`, `\`, `:` or
+  an empty part, or that git does not list (an ignored `.env`, a file
+  made up) answers `{"t":"error","for":"read","project","path","text"}`,
+  as does a file that is not UTF-8 text. A project not on the machine's
+  tiles answers the same error, `"for":"tree"` for a tree.
+- A session entry in `sessions` carries `"worktree":true` when the
+  session works in a worktree of its own. A brother asks such a session's
+  `changes` (above, "what a session changed") to show its `+12 −3` on
+  its tile, and `diff` for a file picked from its tile menu.
+- A client asks again only after the brother's sessions moved on (phase,
+  line or since changed), at most every 3 seconds per project or
+  session, one ask at a time, given up after 30 seconds unanswered. A
+  machine older than this ignores both asks and its tiles show no files.
+
+## Pairing v4: signed in, let in on a PC
+
+Added after 0.39.1 (docs/plan/one-portal.md, "Signing in"). A phone
+pairs without a QR code: it signs in, picks one of its human's PCs, and
+that PC's human lets it in after comparing a six digit code. **The login
+only finds the PCs; it is never what they trust.** What the PC trusts is
+its human's yes, given after the code on the PC matched the code on the
+phone, which a relay in the middle cannot make match. The QR code (v3)
+stays for anyone not signed in.
+
+**Signing in, on the page.** The page makes a PKCE verifier (32 random
+bytes, b64url) and a `state` (16 random bytes, b64url), keeps both in
+`sessionStorage`, and goes to
+`/signin?challenge=<b64url SHA-256 of the verifier>&state=<state>`. The
+relay answers 302 to
+`https://api.workos.com/user_management/authorize?client_id=<its page
+client>&redirect_uri=<its origin>/&response_type=code&provider=authkit
+&code_challenge=<challenge>&code_challenge_method=S256&state=<state>`.
+The page client is `WORKOS_PAGE_CLIENT_ID`, else the first of
+`WORKOS_CLIENT_ID`; the origin is `PUBLIC_ORIGIN`, else
+`https://portal.horadric.dev`. WorkOS sends the browser back to
+`/?code=<code>&state=<state>`; the page drops a `state` it did not make,
+wipes both from the address bar and goes on with the code. Nothing of
+the login is kept on the phone: the code is used once, right away.
+
+**`/ask`, on the relay.** The page opens `wss://<relay>/ask` and sends,
+as text, `{"code","verifier"}`. The relay posts
+`{"client_id","grant_type":"authorization_code","code","code_verifier"}`
+(and `"client_secret"` when `WORKOS_API_KEY` is set) to
+`https://api.workos.com/user_management/authenticate`, checks the
+access token it gets as it checks a PC's, and answers
+`{"machines":[{"id","name"}],"email"}`: every PC connected now signed in
+as the same user that said it takes asks (it dialled `/pc` with
+`asks=1`). Or `{"error":"<why>"}` and it closes. A socket that sends no
+good code in 30 seconds is closed; one is closed 5 minutes after it
+opened, whatever it is doing. `{"list":1}` asks for the machines again.
+
+- `{"ask":"<pc id>"}` from the phone, for a PC in that list: the relay
+  opens a channel on it and tells it, as text, `{"ask":<ch>,"email"}`
+  (never `open`, so a PC knows this channel is an ask). From then on
+  the phone's binary frames go to that channel and the PC's frames on it
+  come back to the phone, as a phone channel's do, but never a broadcast.
+  A second `ask` closes the first channel (`{"close":<ch>}` to its PC).
+  The socket closing closes it too, and the PC's socket going tells the
+  phone `{"relay":"offline"}`.
+- A PC dials `/pc` with `asks=1` only while it is signed in and runs
+  this version, so an older PC or a Linux node is never listed.
+
+**The handshake, on the ask channel.** Frames are binary, UTF-8 JSON,
+plain until the key. Byte strings are b64url. Keys are P-256
+uncompressed points (65 bytes), nonces 16 random bytes. `derive(label,
+parts)` is joining's: SHA-256 over the label's bytes, then each part led
+by its length as 4 bytes big endian.
+
+1. Phone: `{"t":"ask","v":1,"name":"<what the phone calls itself>",
+   "commit":"<derive('horadric ask commit v1', [phone pub, phone nonce])>"}`.
+2. PC: `{"t":"asking","v":1,"name":"<pc name>","brother":"<its relay
+   id>","pub":"<its public key>","nonce"}`. A PC with no key pair yet
+   makes one first (the one `brothers.json` keeps as `me`).
+3. Phone: `{"t":"reveal","pub","nonce"}`. The PC answers
+   `{"t":"refused"}` and closes the channel if it does not hash to
+   `commit`, or if `pub` is its own.
+4. Both: the ECDH secret `s` (the x coordinate, 32 bytes). With
+   `parts = [s, phone pub, phone nonce, pc pub, pc nonce]`, the code is
+   the first 4 bytes of `derive('horadric ask code v1', parts)`, big
+   endian, mod 1,000,000, as six digits in two groups ("587 941"), and
+   the ask key is `derive('horadric ask key v1', parts)`.
+5. The PC asks its human with the code first, on a line of its own,
+   then the phone's name and email (stripped of line breaks, control and
+   direction marks, since the relay chooses them and could otherwise put
+   a code of its own above the real one). The box is OK and Cancel,
+   Cancel the default, never Yes and No: Yes answers to a bare "y", and
+   a box that opens while the human types in a session takes the keys. The
+   phone shows the same code, "Desktop asks you about this phone. Say
+   yes there only if it shows the same code", and Yes and No of its own.
+   Its human must say yes on the phone too: otherwise a relay playing
+   the PC would be believed.
+6. On the PC's yes it pairs the phone as a v3 pairing does (a new phone
+   id, the key derived with the phone's public key, `portal.json`,
+   vouched for in the signed word) and sends `{"t":"paired","phone",
+   "brother","bkey"}` sealed with the ask key (AES-256-GCM as every
+   sealed frame, no additional data). On no it sends plain
+   `{"t":"refused"}`. The phone, whose own human also said yes, takes
+   `paired` only if the ask key opens it, then keeps the PC as a v3
+   pairing keeps it, closes `/ask` and dials `/phone?id=` as ever. A
+   phone whose human said no sends plain `{"t":"refused"}` and closes.
+7. The PC drops an ask channel's state when it closes, when 5 minutes
+   pass, or on any frame out of order. It holds at most 3 asks at once
+   and refuses more.
+
+## Teams
+
+A WorkOS organization's people as one brotherhood. The relay, which
+alone sees whose login each machine is, reads the organization from the
+access token's `org_id` claim and marks a machine signed in as another
+person of the same organization with `"kin":"team"`, in its `brothers`
+list entries and on the `join` and `link` frames. It does so only
+between machines that dial `/pc` with `team=1` (`relaying::knowing_teams`):
+a Horadric from before teams, and the Mac and the Linux node today, would
+take a teammate's machine for the human's own, so the relay never lists
+one to them nor them to one. A fresh token whose organization changed
+moves the machine, and its channels to former teammates close. A machine keeps the ids it was told in `team.json` beside
+`standing.json`, and never drops one, so a relay rolled back cannot give
+a teammate the rights of the human's own machines. A teammate's machine
+joins with the six digit code as any brother does, then:
+
+- it only watches this machine (its "Can control this PC" starts off);
+- lore crosses only for a project whose "Teammates get its notes" is on
+  (the project menu, kept in `team.json` as `shared`), and then only the
+  notes and quest summaries the sending machine wrote itself: a passage
+  of dialogue goes as its number alone, so the other side's count still
+  moves past it. What a teammate's machine sends is taken only for
+  writers whose dialogue this machine does not hold, so a teammate cannot
+  write, replace or forget as the human's own brothers. Each side's
+  switch rules what it asks for and what it answers.
+
+A machine the relay does not mark is the human's own, so a relay without
+teams changes nothing.

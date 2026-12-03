@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Deck title</title>
+<!--
+  Restyle: change the variables at the top of deck.css (accent, colours,
+  fonts, type size, spacing). Dark: <html lang="en" class="dark">, or
+  class="slide dark" on one slide.
+  Add a slide: copy a <section> whose layout fits and change its words.
+  The second class names the layout: title, section, split, cards, stat,
+  chart, table, quote, image, end, or none for a heading and points.
+  Speaker notes go in <aside class="notes"> inside the slide.
+-->
+<link rel="stylesheet" href="deck.css">
+</head>
+<body>
+
+<section class="slide title">
+  <p class="kicker">Project or team</p>
+  <h1>The deck's title in one clear line</h1>
+  <p class="lead">A subtitle that says what the audience gets from it.</p>
+  <p class="small">November 2026, presenter's name</p>
+  <aside class="notes">Speaker notes go in an aside like this one, inside the slide. They show only when presenting.</aside>
+</section>
+
+<section class="slide">
+  <p class="kicker">Context</p>
+  <h2>A heading that states the point</h2>
+  <ul>
+    <li>One point per line, short enough to read at a glance</li>
+    <li>Three to five points, never a wall of text</li>
+    <li>The detail belongs in the notes</li>
+  </ul>
+  <aside class="notes">A slide with no layout class: a kicker, a heading and a few points.</aside>
+</section>
+
+<section class="slide section">
+  <p class="kicker">Part two</p>
+  <h1>A section break names what comes next</h1>
+</section>
+
+<section class="slide split">
+  <div class="cols">
+    <div>
+      <p class="kicker">The problem</p>
+      <h2>A claim on the left</h2>
+      <p class="lead">One or two lines that frame it.</p>
+    </div>
+    <ul>
+      <li>The evidence on the right</li>
+      <li>Each point backs the claim</li>
+      <li>Swap the list for a paragraph or a card</li>
+    </ul>
+  </div>
+</section>
+
+<section class="slide cards">
+  <p class="kicker">Options</p>
+  <h2>Three ways to go</h2>
+  <div class="cols">
+    <div class="card">
+      <p class="kicker">Option A</p>
+      <h3>The first</h3>
+      <p>What it is, what it costs and what it gives.</p>
+    </div>
+    <div class="card">
+      <p class="kicker">Option B</p>
+      <h3>The second</h3>
+      <p>The same, so the options compare line for line.</p>
+    </div>
+    <div class="card">
+      <p class="kicker">Option C</p>
+      <h3>The third</h3>
+      <p>Two cards or four work too: the columns follow.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide stat">
+  <p class="kicker">The result</p>
+  <h2>Numbers that make the case</h2>
+  <div class="cols">
+    <div><strong>42%</strong><p>What the first number means</p></div>
+    <div><strong>3.5x</strong><p>Why the second one matters</p></div>
+    <div><strong>12 wk</strong><p>Keep one to three of them</p></div>
+  </div>
+  <aside class="notes">One number alone is the strongest version: delete the other two columns.</aside>
+</section>
+
+<section class="slide chart">
+  <p class="kicker">Over time</p>
+  <h2>A chart makes one point</h2>
+  <div class="bars">
+    <div style="--v: 38%"><span>Last year</span><i></i><b>38</b></div>
+    <div style="--v: 52%"><span>First half</span><i></i><b>52</b></div>
+    <div style="--v: 61%"><span>Second half</span><i></i><b>61</b></div>
+    <div class="hi" style="--v: 84%"><span>This year</span><i></i><b>84</b></div>
+  </div>
+  <p class="small">Source: where the numbers come from.</p>
+  <aside class="notes">Each bar's length is the --v on its row. The row with class hi is lit in the accent.</aside>
+</section>
+
+<section class="slide table">
+  <p class="kicker">The numbers</p>
+  <h2>A table for what needs comparing</h2>
+  <table>
+    <thead><tr><th>Option</th><th>What it gives</th><th class="num">Cost</th><th class="num">Weeks</th></tr></thead>
+    <tbody>
+      <tr><td>The first</td><td>The quick win</td><td class="num">12,000</td><td class="num">3</td></tr>
+      <tr class="hi"><td>The second</td><td>The one we recommend</td><td class="num">28,500</td><td class="num">6</td></tr>
+      <tr><td>The third</td><td>Everything, later</td><td class="num">64,000</td><td class="num">14</td></tr>
+    </tbody>
+  </table>
+  <p class="small">Prices in EUR, excluding VAT.</p>
+</section>
+
+<section class="slide quote">
+  <blockquote>“A customer's own words say more than our summary of them.”</blockquote>
+  <p class="small"><b>Name Surname</b>, role at company</p>
+</section>
+
+<section class="slide image">
+  <p class="kicker">In practice</p>
+  <h2>A picture and what to see in it</h2>
+  <p class="lead">Two lines that point at what the picture shows.</p>
+  <figure>
+    <!-- Replace this text with <img src="picture.png" alt="What it shows"> -->
+    Picture, filling the right half
+  </figure>
+</section>
+
+<section class="slide end">
+  <p class="kicker">Next step</p>
+  <h1>The ask, in one line</h1>
+  <p class="lead">Who does what, by when.</p>
+  <p class="small"><a href="mailto:name@company.com">name@company.com</a></p>
+</section>
+
+</body>
+</html>

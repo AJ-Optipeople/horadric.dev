@@ -5,17 +5,29 @@
 
 mod app;
 pub mod autostart;
+mod brothers;
 mod cluster;
 mod delegate;
 mod dialog;
+mod far;
+mod files;
+mod folio;
+mod folio_commands;
+mod folio_forms;
+mod handing;
+mod keeping;
 mod look;
 mod menu;
+mod microphone;
 mod paint;
 mod path;
 mod queue;
+mod settings;
 mod snapshot;
 mod stage;
 mod update;
+mod usage;
+mod web;
 
 use crate::console::Note;
 

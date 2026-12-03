@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, Result, PCWSTR};
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
@@ -15,45 +15,50 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1BitmapRenderTarget, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_CAP_STYLE_ROUND,
-    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-};
-use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetUpdateRect, InvalidateRect, ScreenToClient, SetWindowRgn, ValidateRect,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, GetUpdateRect, InvalidateRect, ScreenToClient, SetWindowRgn, UpdateWindow,
+    ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_NEXT, VK_PRIOR, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetAncestor, GetClientRect, GetCursorPos, GetParent,
     GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassW,
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW, CS_DBLCLKS, GA_ROOT,
-    GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOACTIVATE, SWP_NOZORDER,
-    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, SWP_NOACTIVATE,
+    SWP_NOZORDER, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows_numerics::Vector2;
 
+use super::banish::{self, Ghost};
 use super::composer::{self, Act, STRIP_H};
+use super::lightbox;
 use super::{answer, interrupt, redraw, select, transcript, with, Chat, CHATS};
 use crate::app::{self, Input};
 use crate::clipboard;
 use crate::folio_look as look;
-use crate::keys::{self, Mods};
+use crate::keys::Mods;
 use crate::layout::Rect;
 use crate::motion;
 use crate::render::{self, color, Gpu};
@@ -70,19 +75,29 @@ const BLINK: usize = 2;
 pub(super) const SETTLE: usize = 3;
 /// The caret in every field that can hold the keys.
 pub(super) const CARET_W: f32 = 1.5;
+/// Emoji in a reply or a prompt draw in their own colours, not as flat
+/// outlines in the ink's.
+pub(super) const TEXT_OPTIONS: D2D1_DRAW_TEXT_OPTIONS = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 /// Between frames while the background moves. It drifts slowly, so this is
 /// smooth enough and costs a third of the display's rate.
 const FRAME_MS: u32 = 40;
+/// Between frames while a cleared page burns away, which moves fast.
+const BANISH_MS: u32 = 16;
 /// The glass's corner, less the line of its rim the conversation leaves.
 const CORNER: f32 = 7.0;
 
 pub(super) const FONT: PCWSTR = w!("Segoe UI Variable Text");
 /// The size prose is read in, in the conversation and the composer alike.
-pub(super) const READ: f32 = 16.0;
+/// On screens, text a little above the usual 16 reads faster and is
+/// understood better.
+pub(super) const READ: f32 = 17.0;
+/// How far the words' white is softened toward the background. Near white
+/// on near black glows at the strokes' edges, worst with astigmatism; a
+/// touch off white keeps the contrast well past what reading needs.
+const SOFTEN: f32 = 0.09;
 /// Prose lines this many times their size apart. DirectWrite's own spacing
 /// is set for interfaces and packs a long answer too tight to follow.
 const LEADING: f32 = 1.6;
-const MONO: PCWSTR = w!("Cascadia Mono");
 const ICONS: PCWSTR = w!("Segoe Fluent Icons");
 
 /// Not in the windows crate's WindowsAndMessaging.
@@ -95,6 +110,10 @@ const NOTCH: f32 = 54.0;
 /// glass's top and bottom.
 const BAR_W: f32 = 14.0;
 const BAR_INSET: f32 = 8.0;
+/// The widest a footnote shown on hover is set, to read as a note.
+const PEEK_NOTE_W: f32 = 380.0;
+/// The widest a link's address shown on hover is set.
+const PEEK_LINK_W: f32 = 560.0;
 
 pub fn register_class() -> Result<()> {
     unsafe {
@@ -135,7 +154,10 @@ fn make(key: &str, shared: &Rc<Shared>, parent: HWND, bar: bool) -> Option<HWND>
         gfx: RefCell::new(None),
         hits: RefCell::new(Vec::new()),
         composer: RefCell::new(None),
-        ticking: Cell::new(false),
+        ticking: Cell::new(0),
+        banished: Cell::new(None),
+        summon_asked: Cell::new(false),
+        summoned: Cell::new(None),
         caret_since: Cell::new(Instant::now()),
         caret_was: Cell::new(0),
         last: Cell::new(None),
@@ -145,7 +167,9 @@ fn make(key: &str, shared: &Rc<Shared>, parent: HWND, bar: bool) -> Option<HWND>
         track: Cell::new(None),
         grab: Cell::new(None),
         bar_lit: Cell::new(false),
+        table_grab: RefCell::new(None),
         dots: Cell::new(None),
+        live: RefCell::new((Rect::new(0.0, 0.0, 0.0, 0.0), Vec::new())),
     });
     let hwnd = unsafe {
         let Ok(instance) = GetModuleHandleW(None) else {
@@ -243,9 +267,67 @@ pub fn keyboard_moved(key: &str) {
     super::redraw(key);
 }
 
+/// The terminal font changed, which the conversation is zoomed by and
+/// sets its code in. Nothing else would redraw the child window.
+pub fn refont(key: &str) {
+    super::redraw(key);
+}
+
+/// `/clear` emptied the conversation of session `key`: the page as last
+/// drawn burns away over the empty one. Called before the repaint that
+/// draws the empty page, while the kept layer still holds the old.
+pub(super) fn banish(key: &str) {
+    let Some(view) = view_of(key) else {
+        return;
+    };
+    let Some(bottom) = with(key, |c| c.tr.state.area.bottom()) else {
+        return;
+    };
+    let Ok(mut slot) = view.gfx.try_borrow_mut() else {
+        return;
+    };
+    let Some(gfx) = slot.as_mut() else {
+        return;
+    };
+    unsafe {
+        let Some(page) = gfx.kept().and_then(|l| l.GetBitmap().ok()) else {
+            return;
+        };
+        let w = gfx.win.GetSize().width;
+        // The next frame draws the empty page into a layer of its own.
+        gfx.layer = None;
+        gfx.ghost = Some(Ghost {
+            page,
+            area: Rect::new(0.0, 0.0, w, bottom),
+            since: Instant::now(),
+        });
+    }
+    view.banished.set(Some(Instant::now()));
+    view.clock(true);
+}
+
+/// The Folio of session `key` was called up from its tile: its page is
+/// summoned onto the glass (see [`summon`]).
+pub fn summon(key: &str) {
+    if !crate::backdrop::animations_on() {
+        return;
+    }
+    let Some(view) = view_of(key) else {
+        return;
+    };
+    view.summon_asked.set(true);
+    unsafe {
+        let _ = InvalidateRect(Some(view.hwnd()), None, false);
+        // Its first frame, with the page still shut, drawn now: a stage
+        // coming up from behind otherwise shows the page whole for a frame
+        // before the opening begins.
+        let _ = UpdateWindow(view.hwnd());
+    }
+}
+
 /// A key that makes a character, from the pane: the composer's.
 pub fn char(key: &str, c: char, mods: Mods) {
-    if select::char(key, c, mods) {
+    if select::char(key, c, mods) || super::is_watch(key) {
         return;
     }
     composer::on_char(key, c, mods);
@@ -254,11 +336,27 @@ pub fn char(key: &str, c: char, mods: Mods) {
 /// A key that makes no character, from the pane. False leaves it to the
 /// pane.
 pub fn key(key: &str, vk: u16, mods: Mods) -> bool {
+    // Before the composer, whose Esc would stop Claude.
+    if lightbox::key(key, vk) {
+        return true;
+    }
     if select::key(key, vk, mods) {
         return true;
     }
-    let page = with(key, |c| c.view_h * 0.85).unwrap_or(0.0);
+    let (page, empty) =
+        with(key, |c| (c.view_h * 0.85, c.input.ed.is_empty())).unwrap_or((0.0, true));
+    // With nothing typed, Ctrl+Home and Ctrl+End have no text to move
+    // through and go to either end of the conversation, as in a reader.
+    let ends = mods.ctrl && !mods.shift && !mods.alt && (empty || super::is_watch(key));
     let done = match vk {
+        v if ends && v == VK_HOME.0 => {
+            scroll_by(key, -f32::MAX);
+            true
+        }
+        v if ends && v == VK_END.0 => {
+            scroll_by(key, f32::MAX);
+            true
+        }
         v if v == VK_PRIOR.0 => {
             scroll_by(key, -page);
             true
@@ -267,6 +365,8 @@ pub fn key(key: &str, vk: u16, mods: Mods) -> bool {
             scroll_by(key, page);
             true
         }
+        // A hireling's conversation has no composer to type into.
+        _ if super::is_watch(key) => false,
         _ => return composer::on_key(key, vk, mods),
     };
     if done {
@@ -275,15 +375,32 @@ pub fn key(key: &str, vk: u16, mods: Mods) -> bool {
     done
 }
 
-/// The wheel, from the pane, in Windows' units of 120 a notch.
-pub fn wheel(key: &str, delta: i32) {
+/// The wheel, from the pane, in Windows' units of 120 a notch. False
+/// leaves it to the pane: with Ctrl held, outside an open image, it zooms
+/// the font as over a terminal.
+///
+/// With Shift held, over a table too wide for its view, it slides the
+/// table instead; the plain wheel always scrolls the page, so a reader
+/// scrolling past a table is never caught in it.
+pub fn wheel(key: &str, delta: i32, ctrl: bool, shift: bool) -> bool {
+    if lightbox::wheel(key, delta) {
+        return true;
+    }
+    if ctrl {
+        return false;
+    }
+    // Down slides right, as a sideways wheel's right does.
+    if shift && slide_table(key, -delta) {
+        redraw(key);
+        return true;
+    }
+    let s = view_of(key).map_or(1.0, |v| v.scale());
     // Over an open menu the wheel scrolls the menu, not the conversation.
     let on_menu = with(key, |c| {
         let (Some(at), Some(view)) = (c.input.menu_at, c.view) else {
             return false;
         };
         let mut p = POINT::default();
-        let s = dpi(view) as f32 / 96.0;
         let inside = unsafe {
             GetCursorPos(&mut p).is_ok()
                 && ScreenToClient(view, &mut p).as_bool()
@@ -300,12 +417,100 @@ pub fn wheel(key: &str, delta: i32) {
         scroll_by(key, -delta as f32 / 120.0 * NOTCH);
     }
     redraw(key);
+    true
+}
+
+/// The sideways wheel, in Windows' units of 120 a notch, more than nought
+/// to the right. False when no table under the pointer moved, leaving it
+/// to the pane.
+pub fn hwheel(key: &str, delta: i32) -> bool {
+    let moved = slide_table(key, delta);
+    if moved {
+        redraw(key);
+    }
+    moved
+}
+
+/// Slides the table under the pointer by `delta` wheel units. False when
+/// there is none, or it is already at that end.
+fn slide_table(key: &str, delta: i32) -> bool {
+    let Some(view) = view_of(key) else {
+        return false;
+    };
+    let mut p = POINT::default();
+    let inside =
+        unsafe { GetCursorPos(&mut p).is_ok() && ScreenToClient(view.hwnd(), &mut p).as_bool() };
+    if !inside {
+        return false;
+    }
+    let (x, y) = (p.x as f32 / view.scale(), p.y as f32 / view.scale());
+    let table = (view.hits.borrow().iter().rev()).find_map(|(r, h)| match h {
+        Hit::Tr(transcript::Act::Table(k)) if r.contains(x, y) => Some(k.clone()),
+        _ => None,
+    });
+    table.is_some_and(|k| super::table::wheel(&k, delta))
 }
 
 pub(super) fn scroll_by(key: &str, by: f32) {
     with(key, |c| {
         c.scroll = look::clamp_scroll(c.scroll + by, c.content_h, c.view_h);
         c.follow = look::at_bottom(c.scroll, c.content_h, c.view_h);
+    });
+}
+
+fn is_table(h: &Hit) -> bool {
+    matches!(h, Hit::Tr(transcript::Act::Table(_)))
+}
+
+/// Before a fold toggles from a click at height `y`: a click in the lower
+/// half of its block (a code block's "show less" foot) keeps the block's
+/// bottom where it is, so the page does not jump by what folded. From the
+/// upper half the block's top already stays put, as nothing above moves.
+fn anchor_fold(key: &str, y: f32) {
+    with(key, |c| {
+        let st = &c.tr.state;
+        let top = st.area.y - c.scroll;
+        let Some(i) = st.tops.partition_point(|t| top + t <= y).checked_sub(1) else {
+            return;
+        };
+        let (Some(&t), Some(h)) = (st.tops.get(i), c.tr.cache.height(i)) else {
+            return;
+        };
+        let (block_top, bottom) = (top + t, top + t + h);
+        c.follow = false;
+        if y > (block_top + bottom) / 2.0 {
+            c.tr.state.anchor = Some((i, bottom));
+        }
+    });
+}
+
+/// Scrolls the reply holding the footnote mark clicked at height `y` to
+/// its note, a third down the view as a find's match is. The note is the
+/// reply's last piece of text that reads as it does, since the notes come
+/// at its end.
+fn to_note(key: &str, y: f32, note: &str) {
+    with(key, |c| {
+        let st = &c.tr.state;
+        let top = st.area.y - c.scroll;
+        let Some(block) = st.tops.partition_point(|t| top + t <= y).checked_sub(1) else {
+            return;
+        };
+        let Some(&block_top) = st.tops.get(block) else {
+            return;
+        };
+        let mut at = None;
+        let mut k = 0;
+        while let Some(u) = c.tr.cache.unit(block, k) {
+            if u.text == note {
+                at = Some(u.y);
+            }
+            k += 1;
+        }
+        if let Some(uy) = at {
+            let target = block_top + uy - c.view_h / 3.0;
+            c.scroll = look::clamp_scroll(target, c.content_h, c.view_h);
+            c.follow = false;
+        }
     });
 }
 
@@ -320,6 +525,9 @@ pub(super) enum Hit {
     Trust(bool),
     /// The transcript's own buttons and links.
     Tr(transcript::Act),
+    /// A footnote mark in a reply, with its note's text:
+    /// the note shows on hover, and a click goes down to it.
+    Note(String),
 }
 
 pub(super) struct Gfx {
@@ -330,6 +538,8 @@ pub(super) struct Gfx {
     /// The conversation as last drawn (see [`View::draw`]), with the
     /// pixel size and DPI it was made for.
     layer: Option<(ID2D1BitmapRenderTarget, (u32, u32), u32)>,
+    /// The page before a `/clear`, burning away over the new one.
+    ghost: Option<Ghost>,
     /// The window's DPI the target draws at. Moving to another monitor
     /// changes the window's, and the target is told.
     pub(super) dpi: u32,
@@ -337,17 +547,23 @@ pub(super) struct Gfx {
     pub(super) shade: ID2D1LinearGradientBrush,
     pub(super) round: ID2D1StrokeStyle,
     pub(super) accent: Color,
-    /// The text scale its formats were made at.
-    pub(super) scale: f32,
+    /// The terminal font's family, which code is set in here too.
+    pub(super) family: String,
     pub(super) text: IDWriteTextFormat,
     pub(super) line: IDWriteTextFormat,
     pub(super) italic: IDWriteTextFormat,
     pub(super) small: IDWriteTextFormat,
+    /// Small and wrapping, for what a link or a footnote shows on hover.
+    pub(super) peek: IDWriteTextFormat,
     pub(super) title: IDWriteTextFormat,
     pub(super) mono: IDWriteTextFormat,
     pub(super) button: IDWriteTextFormat,
     pub(super) icon: IDWriteTextFormat,
     pub(super) big: IDWriteTextFormat,
+    /// The embers' and the working dots' light, bloomed over each frame.
+    pub(super) light: crate::light::Light,
+    /// The composer's shadow, through the GPU's shadow effect.
+    pub(super) shading: render::Shading,
 }
 
 pub(super) struct View {
@@ -361,7 +577,16 @@ pub(super) struct View {
     /// The composer's text laid out and where it was drawn, in DIPs, for
     /// placing the caret by a click or an arrow.
     pub(super) composer: RefCell<Option<(IDWriteTextLayout, f32, f32)>>,
-    pub(super) ticking: Cell<bool>,
+    /// The frame clock's interval in ms, 0 while it is stopped.
+    pub(super) ticking: Cell<u32>,
+    /// When the page was last cleared, for the clock to run fast while
+    /// it burns.
+    pub(super) banished: Cell<Option<Instant>>,
+    /// Asked to play the opening, which starts with the next full paint:
+    /// a pane just made may not be shown for a frame or two yet.
+    pub(super) summon_asked: Cell<bool>,
+    /// When the opening began, while it plays.
+    pub(super) summoned: Cell<Option<Instant>>,
     /// When the caret last moved or the keyboard came, which restarts its
     /// blink lit, and what it was then.
     pub(super) caret_since: Cell<Instant>,
@@ -380,11 +605,27 @@ pub(super) struct View {
     pub(super) grab: Cell<Option<f32>>,
     /// The mouse is over the scroll bar.
     pub(super) bar_lit: Cell<bool>,
+    /// A wide table's indicator thumb being dragged: the table's slide
+    /// key, the indicator's band on the glass when grabbed, and how far
+    /// into the thumb it was taken.
+    pub(super) table_grab: RefCell<Option<(String, Rect, f32)>>,
     /// Where the dots that pulse while Claude works go, and the area they
     /// are clipped to: they move on every frame, so they are not in the
     /// kept layer.
     pub(super) dots: Cell<Option<(Vector2, Rect)>>,
+    /// The runes in view that turn while what they stand for runs, and
+    /// the area they are clipped to. Like the dots they move on every
+    /// frame, so they are not in the kept layer either.
+    pub(super) live: RefCell<(Rect, Vec<LiveRune>)>,
 }
+
+/// A rune that turns on the frame clock: its first number, where it is
+/// (in the window's DIPs once in [`View::live`], else in its scene), its
+/// size, ink and stroke width, as `Gfx::rune` takes them.
+pub(super) type LiveRune = (usize, f32, f32, f32, Color, f32);
+
+/// How many times a second a live rune turns over to the next.
+const RUNE_TURNS: f32 = 3.0;
 
 pub(super) fn view_of(key: &str) -> Option<&'static View> {
     let hwnd = with(key, |c| c.view)??;
@@ -396,30 +637,7 @@ pub(super) fn view_of(key: &str) -> Option<&'static View> {
     }
 }
 
-thread_local! {
-    /// How much bigger than at the default the Folios' text is drawn: the
-    /// stage's font size, Ctrl+Plus and Ctrl+Minus, sizes them as it does
-    /// the terminals. One for all, as the stage has one font.
-    static SCALE: Cell<f32> = const { Cell::new(1.0) };
-}
-
-fn scale() -> f32 {
-    SCALE.with(Cell::get)
-}
-
-/// A format at `size` as the stage's font size scales it.
 pub(super) unsafe fn text_format(
-    gpu: &Gpu,
-    family: PCWSTR,
-    size: f32,
-    weight: DWRITE_FONT_WEIGHT,
-    italic: bool,
-    one_line: bool,
-) -> Result<IDWriteTextFormat> {
-    exact_format(gpu, family, size * scale(), weight, italic, one_line)
-}
-
-unsafe fn exact_format(
     gpu: &Gpu,
     family: PCWSTR,
     size: f32,
@@ -462,8 +680,7 @@ pub(super) unsafe fn reading(
     size: f32,
     weight: DWRITE_FONT_WEIGHT,
 ) -> Result<IDWriteTextFormat> {
-    let size = size * scale();
-    let f = exact_format(gpu, FONT, size, weight, false, false)?;
+    let f = text_format(gpu, FONT, size, weight, false, false)?;
     // Segoe UI's ascent and descent, as fractions of its size.
     let (ascent, descent) = (1.079, 0.251);
     let line = (size * LEADING).round();
@@ -490,10 +707,15 @@ pub(super) fn rounded(r: &Rect, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 impl Gfx {
-    pub(super) unsafe fn new(gpu: &Gpu, hwnd: HWND, key: &str) -> Result<Gfx> {
+    pub(super) unsafe fn new(
+        gpu: &Gpu,
+        hwnd: HWND,
+        dpi: u32,
+        key: &str,
+        family: &str,
+    ) -> Result<Gfx> {
         let mut r = RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
-        let dpi = dpi(hwnd);
         let win = render::hwnd_target(gpu, hwnd, r.right as u32, r.bottom as u32, dpi, false)?;
         let rt: ID2D1RenderTarget = win.cast()?;
         let brush = rt.CreateSolidColorBrush(&color(theme::palette().term_fg), None)?;
@@ -535,28 +757,34 @@ impl Gfx {
         )?;
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+        let mono = HSTRING::from(family);
         let button = text_format(gpu, FONT, 13.0, semi, false, true)?;
         button.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let icon = text_format(gpu, ICONS, 12.0, normal, false, true)?;
         icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let big = text_format(gpu, FONT, 20.0, semi, false, true)?;
         big.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let shading = render::Shading::new(&rt)?;
         Ok(Gfx {
+            light: crate::light::Light::default(),
+            shading,
             win,
             rt,
             layer: None,
+            ghost: None,
             dpi,
             brush,
             shade,
             round,
             accent,
-            scale: scale(),
+            family: family.to_string(),
             text: reading(gpu, READ, normal)?,
             line: text_format(gpu, FONT, 14.0, normal, false, true)?,
             italic: text_format(gpu, FONT, 14.0, normal, true, false)?,
             small: text_format(gpu, FONT, 12.5, normal, false, true)?,
+            peek: text_format(gpu, FONT, 12.5, normal, false, false)?,
             title: text_format(gpu, FONT, 14.5, semi, false, true)?,
-            mono: text_format(gpu, MONO, 13.0, normal, false, false)?,
+            mono: text_format(gpu, PCWSTR(mono.as_ptr()), 13.0, normal, false, false)?,
             button,
             icon,
             big,
@@ -621,19 +849,15 @@ impl Gfx {
             f,
             &d2d(r),
             &self.brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            TEXT_OPTIONS,
             Default::default(),
         );
     }
 
     pub(super) unsafe fn layout_at(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color) {
         self.brush.SetColor(&color(c));
-        self.rt.DrawTextLayout(
-            Vector2 { X: x, Y: y },
-            l,
-            &self.brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
+        self.rt
+            .DrawTextLayout(Vector2 { X: x, Y: y }, l, &self.brush, TEXT_OPTIONS);
     }
 
     /// A rune of the rim's, `size` tall with its top at `y`, centred on `x`.
@@ -646,11 +870,24 @@ impl Gfx {
         c: Color,
         width: f32,
     ) {
+        self.rune_on(&self.rt, which, (x, y), size, c, width);
+    }
+
+    /// [`Gfx::rune`] on `to`, the light layer as well as the window.
+    pub(super) unsafe fn rune_on(
+        &self,
+        to: &ID2D1RenderTarget,
+        which: usize,
+        (x, y): (f32, f32),
+        size: f32,
+        c: Color,
+        width: f32,
+    ) {
         self.brush.SetColor(&color(c));
         for stroke in RUNES[which % RUNES.len()] {
             for pair in stroke.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
-                self.rt.DrawLine(
+                to.DrawLine(
                     Vector2 {
                         X: x + a.0 * size,
                         Y: y + a.1 * size,
@@ -689,7 +926,20 @@ impl View {
     }
 
     pub(super) fn scale(&self) -> f32 {
-        dpi(self.hwnd()) as f32 / 96.0
+        self.dpi() as f32 / 96.0
+    }
+
+    /// The window's DPI grown by the terminal's font zoom, so Ctrl+= sizes
+    /// a Folio as it does a terminal, its layout with its text as a
+    /// browser's zoom does. The header row keeps its height, as a
+    /// terminal pane's does.
+    pub(super) fn dpi(&self) -> u32 {
+        let raw = dpi(self.hwnd());
+        if self.bar {
+            return raw;
+        }
+        let zoom = self.shared.font.size() / crate::keys::FONT_DEFAULT;
+        (raw as f32 * zoom).round().max(48.0) as u32
     }
 
     pub(super) fn dip(&self, lparam: LPARAM) -> (f32, f32) {
@@ -752,10 +1002,16 @@ impl View {
     /// and stops it otherwise.
     pub(super) fn clock(&self, moving: bool) {
         let on = moving && self.seen();
-        if self.ticking.replace(on) != on {
+        let fast = self.burning() || self.summoning() || lightbox::moving(&self.key);
+        let rate = match (on, fast) {
+            (false, _) => 0,
+            (true, true) => BANISH_MS,
+            (true, false) => FRAME_MS,
+        };
+        if self.ticking.replace(rate) != rate {
             unsafe {
-                if on {
-                    SetTimer(Some(self.hwnd()), TICK, FRAME_MS, None);
+                if rate > 0 {
+                    SetTimer(Some(self.hwnd()), TICK, rate, None);
                 } else {
                     let _ = KillTimer(Some(self.hwnd()), TICK);
                 }
@@ -772,18 +1028,15 @@ impl View {
         // The session's id is the key here; its colour is its project's.
         let project = with(&self.key, |c| c.key.clone()).unwrap_or_default();
         let accent = theme::accent(&project);
-        let scale = self.shared.font.size() / keys::FONT_DEFAULT;
-        SCALE.with(|s| s.set(scale));
-        if slot.as_ref().is_some_and(|g| g.scale != scale) {
-            // The laid out text and its formats were made at the old size.
-            with(&self.key, |c| c.tr.cache = Default::default());
-            *slot = None;
-        }
-        if slot.as_ref().is_some_and(|g| g.accent != accent) {
+        let family = self.shared.font.family();
+        if slot
+            .as_ref()
+            .is_some_and(|g| g.accent != accent || g.family != family)
+        {
             *slot = None;
         }
         if slot.is_none() {
-            match unsafe { Gfx::new(&self.shared.gpu, hwnd, &project) } {
+            match unsafe { Gfx::new(&self.shared.gpu, hwnd, self.dpi(), &project, &family) } {
                 Ok(g) => *slot = Some(g),
                 Err(e) => {
                     eprintln!("horadric: folio render target: {e}");
@@ -794,7 +1047,7 @@ impl View {
         let Some(gfx) = slot.as_mut() else {
             return;
         };
-        let now = dpi(hwnd);
+        let now = self.dpi();
         if gfx.dpi != now {
             unsafe { gfx.win.SetDpi(now as f32, now as f32) };
             gfx.dpi = now;
@@ -859,12 +1112,34 @@ impl View {
         }
     }
 
+    /// The opening is still playing, and how far into it, in seconds.
+    fn summoning(&self) -> bool {
+        self.summon_at().is_some()
+    }
+
+    fn summon_at(&self) -> Option<f32> {
+        let t = self.summoned.get()?.elapsed().as_secs_f32();
+        (t < super::summon::LENGTH).then_some(t)
+    }
+
+    /// A cleared page is still burning away.
+    fn burning(&self) -> bool {
+        (self.banished.get()).is_some_and(|t| t.elapsed().as_secs_f32() < banish::LENGTH)
+    }
+
     /// Moves the runes' clocks on while they move, and starts or stops the
     /// frame clock. The clock and the heat.
     fn advance(&self, chat: &mut Chat, now: Instant) -> (f32, f32) {
         chat.note_busy();
         let heat = chat.heat();
-        let moving = chat.busy_was || heat > 0.0;
+        // The embers and the turning runes are light that moves, which
+        // "show animations" off stills; a page burning away or opening
+        // still runs its course.
+        let drifting = chat.busy_was || heat > 0.0 || !self.live.borrow().1.is_empty();
+        let moving = drifting && crate::backdrop::animations_on()
+            || self.burning()
+            || self.summoning()
+            || lightbox::moving(&self.key);
         if moving {
             let dt = self
                 .last
@@ -877,13 +1152,22 @@ impl View {
         (self.clock.get(), heat)
     }
 
+    /// The rune this Folio flares as it opens, its own for as long as the
+    /// session keeps its id.
+    fn sigil(&self) -> u32 {
+        self.key.bytes().fold(0x811C_9DC5u32, |h, b| {
+            (h ^ b as u32).wrapping_mul(0x0100_0193)
+        })
+    }
+
     fn palette(gfx: &Gfx) -> Palette {
         let p = theme::palette();
+        let fg = p.term_fg.mix(p.term_bg, SOFTEN);
         Palette {
             bg: p.term_bg,
-            fg: p.term_fg,
-            dim: p.term_fg.with_alpha(0.68),
-            faint: p.term_fg.with_alpha(0.46),
+            fg,
+            dim: fg.with_alpha(0.7),
+            faint: fg.with_alpha(0.5),
             accent: gfx.accent,
         }
     }
@@ -900,6 +1184,9 @@ impl View {
             return self.draw_bar(gfx, chat);
         }
         let now = Instant::now();
+        if self.summon_asked.take() {
+            self.summoned.set(Some(now));
+        }
         chat.tr.state.keys = self.has_keyboard();
         chat.tr.state.caret_lit = self.blink(chat, now);
         let (t, heat) = self.advance(chat, now);
@@ -907,7 +1194,14 @@ impl View {
             return false;
         };
         gfx.rt = layer;
-        self.still(gfx, chat) && self.frame(gfx, t, heat)
+        if !self.still(gfx, chat) {
+            return false;
+        }
+        // Runes that came into view start the clock that turns them.
+        if !self.live.borrow().1.is_empty() && crate::backdrop::animations_on() {
+            self.clock(true);
+        }
+        self.frame(gfx, t, heat)
     }
 
     /// The conversation and the composer, into the kept layer.
@@ -919,6 +1213,7 @@ impl View {
         let (cx, cw) = look::column(w);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
         self.dots.set(None);
+        self.live.borrow_mut().1.clear();
 
         rt.BeginDraw();
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -927,8 +1222,19 @@ impl View {
         // The composer first, since the conversation ends above it.
         // Its hits go last, so they win over a block's under the composer.
         let mut composer_hits: Vec<(Rect, Hit)> = Vec::new();
-        let composer = self.composer(gfx, chat, &pal, cx, cw, h, &mut composer_hits);
-        let area = Rect::new(0.0, 0.0, w, (composer.y - 10.0).max(0.0));
+        let composer = if chat.watch.is_some() {
+            Rect::new(cx, h, cw, 0.0)
+        } else {
+            self.composer(gfx, chat, &pal, cx, cw, h, &mut composer_hits)
+        };
+        let top = if chat.watch.is_some() {
+            composer.y
+        } else {
+            let top =
+                super::band::draw(gfx, &self.shared.gpu, &pal, &chat.band, cx, cw, composer.y);
+            super::mcp::notice(gfx, &pal, chat, cx, cw, top, &mut composer_hits)
+        };
+        let area = Rect::new(0.0, 0.0, w, (top - 10.0).max(0.0));
         self.transcript(gfx, &pal, chat, cx, cw, &area, &mut hits);
         // What scrolls up fades out into the glass's top edge, not cut.
         if chat.scroll > 0.0 {
@@ -947,7 +1253,19 @@ impl View {
         if chat.pending.is_some() {
             self.trust_card(gfx, &pal, chat, cx, cw, &area, &mut composer_hits);
         }
-        self.composer_menu(gfx, chat, &pal, cx, cw, &mut composer_hits);
+        if chat.watch.is_none() {
+            self.composer_menu(gfx, chat, &pal, cx, cw, &mut composer_hits);
+        }
+
+        self.lit_table_bar(gfx, &pal, &hits, &area, chat.tr.state.mouse);
+        // Last, so it sits over the composer when it has to go below.
+        if let Some((mx, my)) = chat.tr.state.mouse {
+            let on_composer = composer_hits.iter().any(|(r, _)| r.contains(mx, my));
+            let lit = (hits.iter().rev()).find(|(r, _)| r.contains(mx, my));
+            if let (false, Some((at, hit))) = (on_composer, lit) {
+                self.peek(gfx, &pal, hit, at, &Rect::new(0.0, 0.0, w, h));
+            }
+        }
 
         hits.extend(composer_hits);
         *self.hits.borrow_mut() = hits;
@@ -960,6 +1278,9 @@ impl View {
         let Some(still) = gfx.kept().and_then(|l| l.GetBitmap().ok()) else {
             return false;
         };
+        if gfx.ghost.as_ref().is_some_and(Ghost::over) {
+            gfx.ghost = None;
+        }
         let Ok(win) = gfx.win.cast() else {
             return false;
         };
@@ -973,17 +1294,25 @@ impl View {
         rt.Clear(Some(&color(pal.bg)));
         let view = (size.width, size.height);
         self.background(gfx, &pal, view, (t, self.warp.get()), heat);
-        rt.DrawBitmap(
-            &still,
-            None,
-            1.0,
-            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            None,
-        );
+        let summoning = self.summon_at();
+        if summoning.is_none() {
+            self.summoned.set(None);
+        }
+        match (&gfx.ghost, summoning) {
+            (Some(g), _) => banish::draw(gfx, &pal, &still, g),
+            (None, Some(t)) => super::summon::draw(gfx, &pal, &still, t, self.sigil()),
+            (None, None) => rt.DrawBitmap(
+                &still,
+                None,
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            ),
+        }
         if let Some((at, area)) = self.dots.get() {
             rt.PushAxisAlignedClip(&d2d(&area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             for k in 0..3 {
-                let pulse = ((t * 4.0 - k as f32 * 0.7).sin() * 0.5 + 0.5).powf(1.5);
+                let pulse = super::backdrop::pulse(t, k);
                 gfx.brush.SetColor(&color(
                     pal.accent.mix(pal.fg, 0.3).with_alpha(0.25 + 0.75 * pulse),
                 ));
@@ -1000,6 +1329,22 @@ impl View {
             }
             rt.PopAxisAlignedClip();
         }
+        let live = self.live.borrow();
+        // Over a page burning away or the opening they would float loose.
+        if gfx.ghost.is_none() && summoning.is_none() && !live.1.is_empty() {
+            rt.PushAxisAlignedClip(&d2d(&live.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let turn = (t * RUNE_TURNS) as usize;
+            for &(n, x, y, size, c, w) in &live.1 {
+                gfx.rune(n.wrapping_add(turn), x, y, size, c, w);
+            }
+            rt.PopAxisAlignedClip();
+        }
+        drop(live);
+        // Light adds over the frame; a failed bloom leaves it without its
+        // glow, never without the frame.
+        let calm = gfx.ghost.is_none() && summoning.is_none();
+        let _ = self.shine(gfx, &pal, view, (t, self.warp.get()), heat, calm);
+        lightbox::draw(gfx, &pal, &self.key);
         rt.EndDraw(None, None).is_ok()
     }
 
@@ -1077,6 +1422,75 @@ impl View {
         gfx.fill_round(&r, w / 2.0, pal.fg.with_alpha(alpha));
     }
 
+    /// A press on a wide table's indicator: on the thumb it takes it where
+    /// it was pressed; beside it, the thumb's middle jumps there first.
+    /// The pointer is held, so the drag goes on outside the table.
+    fn grab_table(&self, key: String, x: f32, y: f32) {
+        let Some(band) = self.hit_rect(x, y) else {
+            return;
+        };
+        let Some((tx, tw)) = super::table::thumb_of(&key) else {
+            return;
+        };
+        let into = x - band.x - tx;
+        let into = if (0.0..=tw).contains(&into) {
+            into
+        } else {
+            tw / 2.0
+        };
+        *self.table_grab.borrow_mut() = Some((key, band, into));
+        unsafe { SetCapture(self.hwnd()) };
+        self.drag_table(x);
+        redraw(&self.key);
+    }
+
+    fn drag_table(&self, x: f32) {
+        let grab = self.table_grab.borrow().clone();
+        let Some((key, band, into)) = grab else {
+            return;
+        };
+        if super::table::slide_thumb(&key, x - band.x - into) {
+            redraw(&self.key);
+        }
+    }
+
+    /// A wide table's indicator under the pointer or being dragged, drawn
+    /// again a little thicker over the thin one, so it shows it can be
+    /// taken. Only inside the conversation's glass, as the table is.
+    unsafe fn lit_table_bar(
+        &self,
+        gfx: &Gfx,
+        pal: &Palette,
+        hits: &[(Rect, Hit)],
+        area: &Rect,
+        mouse: Option<(f32, f32)>,
+    ) {
+        let held = self.table_grab.borrow().clone();
+        let lit = match held {
+            Some((key, ..)) => (hits.iter())
+                .find(|(_, h)| matches!(h, Hit::Tr(transcript::Act::TableBar(k)) if *k == key)),
+            None => {
+                let Some((mx, my)) = mouse else {
+                    return;
+                };
+                (hits.iter().rev()).find(|(r, _)| r.contains(mx, my))
+            }
+        };
+        let Some((band, Hit::Tr(transcript::Act::TableBar(key)))) = lit else {
+            return;
+        };
+        let Some((tx, tw)) = super::table::thumb_of(key) else {
+            return;
+        };
+        if look::clip(band, area).is_none() {
+            return;
+        }
+        let cy = band.y + band.h / 2.0;
+        const THICK: f32 = 6.0;
+        let thumb = Rect::new(band.x + tx, cy - THICK / 2.0, tw, THICK);
+        gfx.fill_round(&thumb, THICK / 2.0, pal.fg.with_alpha(0.42));
+    }
+
     fn over_bar(&self, x: f32, y: f32) -> bool {
         self.track.get().is_some_and(|t| t.contains(x, y))
     }
@@ -1090,7 +1504,11 @@ impl View {
         let into = with(&self.key, |c| {
             let (at, len) = look::thumb(c.scroll, c.content_h, c.view_h, track.h)?;
             let into = y - track.y - at;
-            Some(if (0.0..=len).contains(&into) { into } else { len / 2.0 })
+            Some(if (0.0..=len).contains(&into) {
+                into
+            } else {
+                len / 2.0
+            })
         });
         let Some(Some(into)) = into else {
             return false;
@@ -1141,7 +1559,7 @@ impl View {
             pal.fg,
         );
         gfx.text_in(
-            "Claude will run its hooks and MCP servers.",
+            "Its hooks and MCP servers will run.",
             &gfx.small,
             &Rect::new(inner, y + 42.0, iw, 18.0),
             pal.dim,
@@ -1178,6 +1596,47 @@ impl View {
         hits.push((cancel, Hit::Trust(false)));
     }
 
+    /// What the link or footnote mark under the pointer leads to, on a
+    /// small plate under it (over it when there is no room below): a
+    /// link's address, a file's path and line, a footnote's text. A link's
+    /// words may say anything, so where it goes is shown before a click.
+    unsafe fn peek(&self, gfx: &Gfx, pal: &Palette, hit: &Hit, at: &Rect, window: &Rect) {
+        let (text, ink) = match hit {
+            Hit::Tr(transcript::Act::Link(url)) => (url.clone(), pal.dim),
+            Hit::Tr(transcript::Act::Path(path, Some(n))) => (format!("{path}:{n}"), pal.dim),
+            Hit::Tr(transcript::Act::Path(path, None)) => (path.clone(), pal.dim),
+            Hit::Note(note) if !note.trim().is_empty() => (note.clone(), pal.fg.with_alpha(0.85)),
+            _ => return,
+        };
+        const PAD_X: f32 = 9.0;
+        const PAD_Y: f32 = 5.0;
+        const GAP: f32 = 4.0;
+        let most = if matches!(hit, Hit::Note(..)) {
+            PEEK_NOTE_W
+        } else {
+            PEEK_LINK_W
+        };
+        let room = (window.w - 16.0 - 2.0 * PAD_X).clamp(40.0, most);
+        let Ok(l) = render::wrapped(&self.shared.gpu, &gfx.peek, &text, room) else {
+            return;
+        };
+        // An address has few places to break, so it breaks anywhere.
+        let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+        let (tw, th) = render::text_size(&l);
+        let (bw, bh) = (tw.min(room) + 2.0 * PAD_X, th + 2.0 * PAD_Y);
+        let x = at.x.min(window.right() - 8.0 - bw).max(window.x + 8.0);
+        let below = at.bottom() + GAP;
+        let y = if below + bh <= window.bottom() - 4.0 {
+            below
+        } else {
+            (at.y - GAP - bh).max(window.y + 4.0)
+        };
+        let plate = Rect::new(x, y, bw, bh);
+        gfx.fill_round(&plate, 6.0, pal.bg.mix(pal.fg, 0.09));
+        gfx.stroke_round(&plate, 6.0, pal.fg.with_alpha(0.14), 1.0);
+        gfx.layout_at(&l, x + PAD_X, y + PAD_Y, ink);
+    }
+
     /// Whether the keyboard is in the pane this conversation is laid in.
     pub(super) fn has_keyboard(&self) -> bool {
         unsafe {
@@ -1186,17 +1645,19 @@ impl View {
         }
     }
 
+    /// What a click at a point does. A table's frame is only for the
+    /// wheel: under it a click selects, so it is no hit here.
     pub(super) fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         // Buttons are pushed after what they sit on, so the last wins.
         (self.hits.borrow().iter().rev())
-            .find(|(r, _)| r.contains(x, y))
+            .find(|(r, h)| r.contains(x, y) && !is_table(h))
             .map(|(_, h)| h.clone())
     }
 
     /// The button under a point, for lighting it.
     pub(super) fn hit_rect(&self, x: f32, y: f32) -> Option<Rect> {
         (self.hits.borrow().iter().rev())
-            .find(|(r, _)| r.contains(x, y))
+            .find(|(r, h)| r.contains(x, y) && !is_table(h))
             .map(|(r, _)| *r)
     }
 
@@ -1210,6 +1671,9 @@ impl View {
             }
         }
         let (x, y) = self.dip(lparam);
+        if !self.bar && lightbox::press(self, x, y) {
+            return;
+        }
         if !self.bar && self.grab_bar(x, y) {
             return;
         }
@@ -1227,7 +1691,13 @@ impl View {
         select::unfocus(&key, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
         match hit {
             Some(Hit::Answer(id, allow)) => answer(&key, &id, allow),
+            Some(Hit::Tr(a @ transcript::Act::All(_))) => {
+                anchor_fold(&key, y);
+                select::act(&key, a);
+            }
+            Some(Hit::Tr(transcript::Act::TableBar(k))) => self.grab_table(k, x, y),
             Some(Hit::Tr(a)) => select::act(&key, a),
+            Some(Hit::Note(note)) => to_note(&key, y, &note),
             Some(Hit::Fold(i)) => {
                 with(&key, |c| {
                     if !c.open.remove(&i) {
@@ -1256,8 +1726,15 @@ impl View {
 
     pub(super) fn on_drag(&self, lparam: LPARAM) {
         let (x, y) = self.dip(lparam);
+        if !self.bar && lightbox::drag(self, x, y) {
+            return;
+        }
         if self.grab.get().is_some() {
             self.drag_bar(y);
+            return;
+        }
+        if self.table_grab.borrow().is_some() {
+            self.drag_table(x);
             return;
         }
         let over = self.over_bar(x, y);
@@ -1277,8 +1754,14 @@ impl View {
             let _ = ScreenToClient(self.hwnd(), &mut p);
         }
         let s = self.scale();
+        let boxed = (!self.bar)
+            .then(|| lightbox::cursor(self, p.x as f32 / s, p.y as f32 / s))
+            .flatten();
         let id = match self.hit_at(p.x as f32 / s, p.y as f32 / s) {
+            _ if boxed.is_some() => boxed.unwrap_or(IDC_ARROW),
             _ if self.over_bar(p.x as f32 / s, p.y as f32 / s) => IDC_ARROW,
+            _ if self.table_grab.borrow().is_some() => IDC_SIZEWE,
+            Some(Hit::Tr(transcript::Act::TableBar(_))) => IDC_SIZEWE,
             Some(Hit::Input(Act::Text)) => IDC_IBEAM,
             Some(_) => IDC_HAND,
             None if !self.bar && select::over_text(&self.key, p.x as f32 / s, p.y as f32 / s) => {
@@ -1344,7 +1827,11 @@ impl View {
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                if self.grab.take().is_some() {
+                let (x, y) = self.dip(lparam);
+                if !self.bar && lightbox::release(self, x, y) {
+                    return Some(LRESULT(0));
+                }
+                if self.grab.take().is_some() || self.table_grab.take().is_some() {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -1382,8 +1869,12 @@ impl View {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                lightbox::lost_capture(&self.key);
                 self.selecting.set(false);
                 self.grab.set(None);
+                if self.table_grab.take().is_some() {
+                    redraw(&self.key);
+                }
                 Some(LRESULT(0))
             }
             WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {

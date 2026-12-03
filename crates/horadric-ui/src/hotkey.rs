@@ -1,4 +1,4 @@
-//! The app's three global shortcuts: what each does, the chord it has
+//! The app's shortcuts, global but for dictation's in Horadric: what each does, the chord it has
 //! until the human sets another, and a chord as state.json keeps it and
 //! the Settings window shows it ("Ctrl+Alt+Space"), both the same text.
 //!
@@ -11,19 +11,66 @@
 pub enum Action {
     /// Brings up the session that has waited on you longest.
     Next,
-    /// The catch-up on demand, "Stay a while and listen".
+    /// The away card on demand, "Stay a while and listen".
     Listen,
     /// Stops every drive of Warriv's at once.
     Stop,
     /// The list of Claude accounts to switch to.
     Account,
+    /// Dictates into the stage pane or Folio with the keyboard. Not
+    /// global: other programs keep the chord, Ctrl+Space in an editor.
+    Dictate,
+    /// Dictates into whatever program has the keyboard.
+    DictateAnywhere,
+    /// Puts the terminal and the tiles away, or brings them back.
+    Toggle,
+    /// Hands what the human works on to the companion, with a spoken
+    /// instruction.
+    CompanionTakeOver,
+    /// Types the text the companion offered where the caret is.
+    CompanionType,
+    /// Stops the companion watching, or lets it watch again.
+    CompanionPause,
 }
 
-/// How many global shortcuts there are.
-pub const COUNT: usize = 4;
+/// How many shortcuts there are.
+pub const COUNT: usize = 10;
 
 impl Action {
-    pub const ALL: [Action; COUNT] = [Action::Next, Action::Listen, Action::Stop, Action::Account];
+    pub const ALL: [Action; COUNT] = [
+        Action::Next,
+        Action::Listen,
+        Action::Stop,
+        Action::Account,
+        Action::Dictate,
+        Action::DictateAnywhere,
+        Action::Toggle,
+        Action::CompanionTakeOver,
+        Action::CompanionType,
+        Action::CompanionPause,
+    ];
+
+    /// Registered with Windows for every program, rather than read by the
+    /// stage's own panes.
+    pub fn is_global(self) -> bool {
+        self != Action::Dictate
+    }
+
+    /// One of the companion's three shortcuts.
+    pub fn is_companions(self) -> bool {
+        matches!(
+            self,
+            Action::CompanionTakeOver | Action::CompanionType | Action::CompanionPause
+        )
+    }
+
+    /// Whether Windows is given its chord now. The companion's are held
+    /// only while the companion is on: a global chord is taken from
+    /// every program, and AltGr with a letter types a character on some
+    /// layouts, which nobody should lose to a feature they have off.
+    pub fn registers(self, companion_on: bool) -> bool {
+        self.is_global() && (companion_on || !self.is_companions())
+    }
 
     /// Its place in [`Action::ALL`], which is also its hotkey id less one.
     pub fn index(self) -> usize {
@@ -46,6 +93,12 @@ impl Action {
             Action::Listen => "listen",
             Action::Stop => "stop",
             Action::Account => "account",
+            Action::Dictate => "dictate",
+            Action::DictateAnywhere => "dictate_anywhere",
+            Action::Toggle => "toggle",
+            Action::CompanionTakeOver => "companion_take_over",
+            Action::CompanionType => "companion_type",
+            Action::CompanionPause => "companion_pause",
         }
     }
 
@@ -55,6 +108,12 @@ impl Action {
             Action::Listen => "Stay a while and listen",
             Action::Stop => "Stop Warriv",
             Action::Account => "Switch account",
+            Action::Dictate => "Dictate",
+            Action::DictateAnywhere => "Dictate in any program",
+            Action::Toggle => "Show or hide Horadric",
+            Action::CompanionTakeOver => "Hand this to the companion",
+            Action::CompanionType => "Type the companion's answer",
+            Action::CompanionPause => "Pause the companion",
         }
     }
 
@@ -62,12 +121,32 @@ impl Action {
     /// so it never fights the installed Horadric for it. AltGr is
     /// Ctrl+Alt, and AltGr+Space or AltGr+K types nothing on the layouts
     /// that matter here, where AltGr+A types a letter in Polish.
+    /// Dictation in Horadric is Ctrl+Space, which types nothing in a
+    /// terminal; it is no global, so dev and installed share it.
+    /// The companion's letters, G, J and B, type nothing with AltGr on
+    /// the Danish, German and Polish layouts, and Word has no shortcut
+    /// of its own on Ctrl+Alt with any of them.
     pub fn default_chord(self, dev: bool) -> Chord {
+        if self == Action::Dictate {
+            return Chord {
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                key: VK_SPACE,
+            };
+        }
         let key = match self {
             Action::Next => VK_SPACE,
             Action::Listen => VK_HOME,
             Action::Stop => u16::from(b'W'),
             Action::Account => u16::from(b'K'),
+            Action::DictateAnywhere => u16::from(b'D'),
+            Action::Toggle => u16::from(b'H'),
+            Action::CompanionTakeOver => u16::from(b'G'),
+            Action::CompanionType => u16::from(b'J'),
+            Action::CompanionPause => u16::from(b'B'),
+            Action::Dictate => VK_SPACE,
         };
         Chord {
             mods: Mods {
@@ -289,7 +368,13 @@ mod tests {
                 "Ctrl+Alt+Space",
                 "Ctrl+Alt+Home",
                 "Ctrl+Alt+W",
-                "Ctrl+Alt+K"
+                "Ctrl+Alt+K",
+                "Ctrl+Space",
+                "Ctrl+Alt+D",
+                "Ctrl+Alt+H",
+                "Ctrl+Alt+G",
+                "Ctrl+Alt+J",
+                "Ctrl+Alt+B"
             ]
         );
         assert_eq!(
@@ -393,9 +478,36 @@ mod tests {
         assert_eq!(clash(&chords, Action::Listen, home), None);
         let fresh = Chord {
             mods: CTRL_ALT,
-            key: u16::from(b'J'),
+            key: u16::from(b'Q'),
         };
         assert_eq!(clash(&chords, Action::Next, fresh), None);
+    }
+
+    #[test]
+    fn no_two_defaults_share_a_chord() {
+        for dev in [false, true] {
+            let chords = Action::ALL.map(|a| a.default_chord(dev));
+            for a in Action::ALL {
+                assert_eq!(clash(&chords, a, chords[a.index()]), None, "{a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_companions_chords_are_held_only_while_it_is_on() {
+        for a in Action::ALL {
+            let companions = matches!(
+                a,
+                Action::CompanionTakeOver | Action::CompanionType | Action::CompanionPause
+            );
+            assert_eq!(a.is_companions(), companions, "{a:?}");
+            assert_eq!(a.registers(true), a != Action::Dictate, "{a:?}");
+            assert_eq!(
+                a.registers(false),
+                a != Action::Dictate && !companions,
+                "{a:?}"
+            );
+        }
     }
 
     #[test]

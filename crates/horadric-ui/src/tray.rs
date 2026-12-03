@@ -8,7 +8,6 @@
 //! be one click and in plain sight.
 
 use std::ffi::c_void;
-use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -23,12 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICONINFO, SM_CXICON, SM_CXSMICON,
 };
 
+use horadric_core::experience;
 use horadric_core::warriv::Drive;
-use horadric_core::{experience, Agent};
 
 use crate::joining;
 use crate::menu::{self, Item};
-use crate::{hotkey, icon, motion, recent};
+use crate::{hotkey, icon, recent};
 
 const ID: u32 = 1;
 
@@ -36,30 +35,36 @@ pub struct Tray {
     hwnd: HWND,
     callback: u32,
     icon: HICON,
-    /// The breathing light, one icon per step, made once and kept.
+    /// The runes burning while a session works, one icon per step, made
+    /// once and kept.
     frames: Vec<HICON>,
-    /// The same breath at the taskbar's size, for the stage's button.
+    /// The same fire at the taskbar's size, for the stage's button.
     big: Vec<HICON>,
-    /// The frame showing while it breathes, `None` while it rests.
+    /// The steady light at the taskbar's size.
+    big_rest: HICON,
+    /// The frame showing while it burns, `None` while it rests.
     frame: Option<usize>,
     tip: String,
 }
 
-/// How many steps one breath takes. At [`BREATH_STEP_MS`] each, a breath
-/// lasts about two seconds, slow enough to read as calm work.
-pub const BREATH_FRAMES: usize = 24;
-pub const BREATH_STEP_MS: u32 = 80;
-
-/// How bright the light is at this step of a breath: full at the start and
-/// end, dimmest halfway. The same curve as a waiting tile's breath.
-pub fn breath(step: usize) -> f32 {
-    let at = Duration::from_millis((step as u64) * BREATH_STEP_MS as u64);
-    let period = Duration::from_millis((BREATH_FRAMES as u64) * BREATH_STEP_MS as u64);
-    1.0 - 0.6 * motion::breathe(at, period)
-}
+/// How many frames one loop of the burning runes takes. Stepping
+/// [`FLAME_STRIDE`] of them each [`FLAME_STEP_MS`] a loop lasts about two
+/// seconds, and the flames are drawn to meet themselves at the end, so the
+/// seam does not show.
+pub const FLAME_FRAMES: usize = 32;
+/// Each step goes through the shell and repaints the taskbar, so a 16 px
+/// fire gets 8 of them a second, which it does not look the poorer for.
+pub const FLAME_STEP_MS: u32 = 120;
+const FLAME_STRIDE: usize = 2;
 
 /// What the user picked from the menu.
 pub enum Choice {
+    /// A line of the agent's desk's menu, which `desk::window` reads.
+    Desk(usize),
+    /// A line of takeover's menu, which `takeover_mode` reads.
+    Takeover(usize),
+    /// A line of the companion's menu, which `companion::link` reads.
+    Companion(usize),
     /// Start a session in a folder chosen with the picker.
     New,
     /// Start a session in this recent project.
@@ -94,13 +99,15 @@ pub enum Choice {
     ShipsPublic(String, bool),
     /// Stop every drive at once.
     StopWarriv,
-    /// Switch this agent to its account at this place in the list given.
-    Account(Agent, usize),
-    /// Log this agent in to another account.
-    AddAccount(Agent),
+    /// Switch to the account at this place in the list given.
+    Account(usize),
+    /// Log in to another account.
+    AddAccount,
     /// Sign in to WorkOS, so this PC finds its brothers.
     SignIn,
     SignOut,
+    /// Choose what this PC is called among its brothers and phones.
+    Rename,
     /// Hand every session to this brother, or with None stop doing so.
     Leave(Option<String>),
     /// Who keeps this PC's sessions if it falls silent, by id, or no one.
@@ -128,13 +135,12 @@ impl Tray {
         let tray = Tray {
             hwnd,
             callback,
-            icon: make_icon(small, 1.0),
-            frames: (0..BREATH_FRAMES)
-                .map(|i| make_icon(small, breath(i)))
+            icon: make_icon(small, None),
+            frames: (0..FLAME_FRAMES)
+                .map(|i| make_icon(small, Some(i)))
                 .collect(),
-            big: (0..BREATH_FRAMES)
-                .map(|i| make_icon(big, breath(i)))
-                .collect(),
+            big: (0..FLAME_FRAMES).map(|i| make_icon(big, Some(i))).collect(),
+            big_rest: make_icon(big, None),
             frame: None,
             tip: "Horadric".into(),
         };
@@ -160,7 +166,7 @@ impl Tray {
         }
     }
 
-    /// Starts or stops the light breathing. Returns the new state when it
+    /// Starts or stops the runes burning. Returns the new state when it
     /// changed, so the caller starts or stops the timer that steps it.
     pub fn breathe(&mut self, on: bool) -> Option<bool> {
         if on == self.frame.is_some() {
@@ -171,21 +177,24 @@ impl Tray {
         Some(on)
     }
 
-    /// Moves the breath on one frame.
+    /// Moves the fire on, unless the screen is locked or dark, when
+    /// nobody would see it.
     pub fn step(&mut self) {
+        if crate::unseen::now() {
+            return;
+        }
         if let Some(f) = self.frame {
-            self.frame = Some((f + 1) % self.frames.len().max(1));
+            self.frame = Some((f + FLAME_STRIDE) % self.frames.len().max(1));
             self.refresh();
         }
     }
 
-    /// The icon for the stage's taskbar button, breathing with the tray's.
-    /// At rest it is the first frame, which is the light at full.
+    /// The icon for the stage's taskbar button, burning with the tray's.
+    /// At rest it is the steady light.
     pub fn taskbar_icon(&self) -> HICON {
-        self.big
-            .get(self.frame.unwrap_or(0))
-            .copied()
-            .unwrap_or_default()
+        self.frame
+            .and_then(|f| self.big.get(f).copied())
+            .unwrap_or(self.big_rest)
     }
 
     fn refresh(&self) {
@@ -219,6 +228,7 @@ impl Drop for Tray {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
             let _ = DestroyIcon(self.icon);
+            let _ = DestroyIcon(self.big_rest);
             for f in self.frames.iter().chain(&self.big) {
                 let _ = DestroyIcon(*f);
             }
@@ -237,16 +247,9 @@ const QUEST_LOG: usize = 1000;
 const DRIVE: usize = 5000;
 const PUBLIC: usize = 6000;
 
-/// Where the Account menu's ids start: a hundred for each agent, its
-/// accounts and then Add account.
+/// Where the Account menu's ids start: the accounts, then Add account.
 const ACCOUNT: usize = 7000;
 const ADD_ACCOUNT: usize = 99;
-
-/// One agent's kept accounts, as the Account menu lists them.
-pub struct Logins {
-    pub agent: Agent,
-    pub accounts: Vec<Pick>,
-}
 
 /// One account in the Account menu.
 pub struct Pick {
@@ -263,22 +266,36 @@ pub struct Driven {
     pub drive: Option<Drive>,
 }
 
-/// The tray menu. `hotkeys` are the shortcuts for the next waiting
-/// session, the catch-up and stopping Warriv, where they have one.
-/// `update` is a newer release's version, when a check found one. `xp` is
-/// the experience counted from git, None until the first count is back.
-/// `logins` are the accounts to switch between, a click away. `sessions`
-/// is how many there are and how many wait on you.
-pub fn menu(
-    recent_projects: &[String],
-    sessions: (usize, usize),
-    hotkeys: [Option<&str>; hotkey::COUNT],
-    driven: &[Driven],
-    logins: &[Logins],
-    terminal: bool,
-    update: Option<&str>,
-    xp: Option<u64>,
-) -> Option<Choice> {
+/// What the tray menu shows.
+pub struct Menu<'a> {
+    pub recent_projects: &'a [String],
+    /// How many sessions there are and how many wait on you.
+    pub sessions: (usize, usize),
+    /// The shortcuts for the next waiting session, the away card and
+    /// stopping Warriv, where they have one.
+    pub hotkeys: [Option<&'a str>; hotkey::COUNT],
+    pub driven: &'a [Driven],
+    /// The kept accounts to switch between, a click away.
+    pub logins: &'a [Pick],
+    pub terminal: bool,
+    /// A newer release's version, when a check found one.
+    pub update: Option<&'a str>,
+    /// The experience counted from git, None until the first count is back.
+    pub xp: Option<u64>,
+}
+
+/// The tray menu.
+pub fn menu(m: Menu) -> Option<Choice> {
+    let Menu {
+        recent_projects,
+        sessions,
+        hotkeys,
+        driven,
+        logins,
+        terminal,
+        update,
+        xp,
+    } = m;
     const NEW: usize = 1;
     const QUIT: usize = 2;
     const SETTINGS: usize = 3;
@@ -296,6 +313,7 @@ pub fn menu(
     const ADD_NODE: usize = 18;
     const SHOW_HIDDEN: usize = 19;
     const CONTEXT: usize = 20;
+    const RENAME: usize = 21;
     const RECENT: usize = 100;
     let mut items = Vec::new();
     // What the icon is for, status, comes first. The level rides along
@@ -371,6 +389,7 @@ pub fn menu(
                     None => d.name.clone(),
                 },
                 checked: d.drive.is_some(),
+                bold: false,
             })
             .collect();
         let public: Vec<Item> = driven
@@ -381,6 +400,7 @@ pub fn menu(
                     id: PUBLIC + i,
                     label: d.name.clone(),
                     checked: d.drive.as_ref()?.ships_public,
+                    bold: false,
                 })
             })
             .collect();
@@ -410,36 +430,21 @@ pub fn menu(
         items.push(Item::Submenu("Accounts".into(), account_items(logins)));
     }
 
-    // Every other PC, and every way of linking to one, under one line.
+    // Signing in, handing off, keeping and Linux nodes. The brothers
+    // themselves are in the Town Portal key's menu only, since finding
+    // them takes the portal open anyway.
     let mut machines = Vec::new();
-    let mut brothers = Vec::new();
     let keeping = crate::app::keeping_tray();
-    let standing = horadric_hooks::state_dir()
-        .map(|d| crate::standing::Standing::load(&d))
-        .unwrap_or_default();
-    let joined: Vec<(String, String, bool)> = keeping
-        .0
-        .iter()
-        .map(|(id, name)| (id.clone(), name.clone(), standing.controls(id)))
-        .collect();
     let user = crate::workos::user();
     if let Some(user) = &user {
         machines.push(Item::Disabled(format!("Signed in as {}", user.email)));
         machines.push(Item::Separator);
-        let listed = crate::brothers::listed();
-        machines.extend(brother_items(
-            listed.as_deref(),
-            &joined,
-            &crate::far_node::folded_ids(),
-        ));
-        brothers = listed.unwrap_or_default();
         let mut handing: Vec<Item> = crate::app::leaving_menu().into_iter().collect();
         handing.extend(keeping_items(&keeping));
         if !handing.is_empty() {
-            machines.push(Item::Separator);
             machines.extend(handing);
+            machines.push(Item::Separator);
         }
-        machines.push(Item::Separator);
     }
     let nodes = horadric_hooks::state_dir()
         .map(|d| crate::far_node::load(&d))
@@ -456,11 +461,18 @@ pub fn menu(
         "Linux nodes".into(),
         node_items(&lines, ADD_NODE),
     ));
+    machines.push(Item::action(
+        RENAME,
+        format!("Name this PC\u{2026}\t{}", crate::portal_pair::pc_name()),
+    ));
     machines.push(match user {
         Some(_) => Item::action(SIGN_OUT, "Sign out"),
         None => Item::action(SIGN_IN, "Sign in to find your other PCs\u{2026}"),
     });
     items.push(Item::Submenu("Other PCs".into(), machines));
+    items.push(crate::desk::window::tray_item());
+    items.push(crate::takeover_mode::tray_item());
+    items.push(crate::companion::link::tray_item());
     items.push(Item::Separator);
 
     items.push(Item::action(SETTINGS, "Settings\u{2026}"));
@@ -476,6 +488,9 @@ pub fn menu(
         NEW => Some(Choice::New),
         QUIT => Some(Choice::Quit),
         SETTINGS => Some(Choice::Settings),
+        i if crate::desk::window::tray_owns(i) => Some(Choice::Desk(i)),
+        i if crate::takeover_mode::tray_owns(i) => Some(Choice::Takeover(i)),
+        i if crate::companion::link::tray_owns(i) => Some(Choice::Companion(i)),
         CONTEXT => Some(Choice::Context),
         TIDY => Some(Choice::Tidy),
         NEXT => Some(Choice::NextWaiting),
@@ -489,14 +504,9 @@ pub fn menu(
         STOP => Some(Choice::StopWarriv),
         SIGN_IN => Some(Choice::SignIn),
         SIGN_OUT => Some(Choice::SignOut),
+        RENAME => Some(Choice::Rename),
         NO_KEEPER => Some(Choice::Keeper(None)),
         AUTO_TAKEOVER => Some(Choice::AutoTakeover(!keeping.2)),
-        i if (CONTROL..CONTROL + RIGHTS).contains(&i) => joined
-            .get(i - CONTROL)
-            .map(|(id, _, on)| Choice::Control(id.clone(), !on)),
-        i if (CAST_OUT..CAST_OUT + RIGHTS).contains(&i) => joined
-            .get(i - CAST_OUT)
-            .map(|(id, name, _)| Choice::CastOut(id.clone(), name.clone())),
         i if (KEEPER..KEEPER + KEEPERS).contains(&i) => keeping
             .0
             .get(i - KEEPER)
@@ -508,25 +518,16 @@ pub fn menu(
         i if (NODE..BROTHER).contains(&i) => nodes
             .get(i - NODE)
             .map(|n| Choice::ForgetNode(n.name.clone())),
-        i if (ACCOUNT..ACCOUNT + 100 * Agent::ALL.len()).contains(&i) => {
-            let agent = Agent::ALL[(i - ACCOUNT) / 100];
-            match (i - ACCOUNT) % 100 {
-                ADD_ACCOUNT => Some(Choice::AddAccount(agent)),
-                n => Some(Choice::Account(agent, n)),
-            }
-        }
+        i if (ACCOUNT..=ACCOUNT + ADD_ACCOUNT).contains(&i) => match i - ACCOUNT {
+            ADD_ACCOUNT => Some(Choice::AddAccount),
+            n => Some(Choice::Account(n)),
+        },
         i if i >= PUBLIC => driven.get(i - PUBLIC).map(|d| {
             Choice::ShipsPublic(
                 d.key.clone(),
                 !d.drive.as_ref().is_some_and(|d| d.ships_public),
             )
         }),
-        i if (BROTHER..QUEST_LOG).contains(&i) => {
-            if let Some(b) = brothers.get(i - BROTHER) {
-                crate::brothers::ask(&b.id);
-            }
-            None
-        }
         i if i >= DRIVE => driven
             .get(i - DRIVE)
             .map(|d| Choice::Drive(d.key.clone(), d.drive.is_none())),
@@ -537,6 +538,70 @@ pub fn menu(
             .get(i - RECENT)
             .map(|p| Choice::Recent(p.clone())),
         _ => None,
+    }
+}
+
+/// The brothers' lines for the Town Portal key's menu, which holds the
+/// brothers and the phones together, and what a pick among them means.
+pub(crate) struct BrotherLines {
+    pub items: Vec<Item>,
+    joined: Vec<(String, String, bool)>,
+    listed: Vec<joining::Listed>,
+}
+
+impl BrotherLines {
+    pub(crate) fn now() -> BrotherLines {
+        let keeping = crate::app::keeping_tray();
+        let standing = horadric_hooks::state_dir()
+            .map(|d| crate::standing::Standing::load(&d))
+            .unwrap_or_default();
+        let joined: Vec<(String, String, bool)> = keeping
+            .0
+            .iter()
+            .map(|(id, name)| (id.clone(), name.clone(), standing.controls(id)))
+            .collect();
+        let listed = crate::brothers::listed();
+        let team: Vec<String> = horadric_hooks::state_dir()
+            .map(|d| {
+                horadric_core::team::Team::load(&d)
+                    .mates
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let items = brother_items(
+            listed.as_deref(),
+            &joined,
+            &crate::far_node::folded_ids(),
+            &team,
+        );
+        BrotherLines {
+            items,
+            joined,
+            listed: listed.unwrap_or_default(),
+        }
+    }
+
+    /// What picking line `i` asks for. A brother not joined yet is asked
+    /// in at once, which asks nothing more of the caller.
+    pub(crate) fn pick(&self, i: usize) -> Option<Choice> {
+        match i {
+            i if (CONTROL..CONTROL + RIGHTS).contains(&i) => self
+                .joined
+                .get(i - CONTROL)
+                .map(|(id, _, on)| Choice::Control(id.clone(), !on)),
+            i if (CAST_OUT..CAST_OUT + RIGHTS).contains(&i) => self
+                .joined
+                .get(i - CAST_OUT)
+                .map(|(id, name, _)| Choice::CastOut(id.clone(), name.clone())),
+            i if (BROTHER..QUEST_LOG).contains(&i) => {
+                if let Some(b) = self.listed.get(i - BROTHER) {
+                    crate::brothers::ask(&b.id);
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -552,12 +617,24 @@ const RIGHTS: usize = 80;
 /// `None` is a portal that is closed or not through yet. `joined` is
 /// (id, name, whether it may control this PC). `ssh` are the brothers
 /// that are a Linux node reached over `ssh` too: one machine, one line,
-/// which says the `ssh` link waits behind the relay one.
+/// which says the `ssh` link waits behind the relay one. `team` are the
+/// machines the relay said are a teammate's, each line saying so, since
+/// such a machine gets less here and its human is someone else.
 fn brother_items(
     listed: Option<&[joining::Listed]>,
     joined: &[(String, String, bool)],
     ssh: &[String],
+    team: &[String],
 ) -> Vec<Item> {
+    let mate = |id: &str, label: String| {
+        if !team.iter().any(|t| t == id) {
+            return label;
+        }
+        match label.split_once('\t') {
+            Some((name, how)) => format!("{name}\tteammate, {how}"),
+            None => format!("{label}\tteammate"),
+        }
+    };
     let joined = &joined[..joined.len().min(RIGHTS)];
     let rights = |j: usize, label: String| {
         let (_, name, on) = &joined[j];
@@ -568,6 +645,7 @@ fn brother_items(
                     id: CONTROL + j,
                     label: "Can control this PC".into(),
                     checked: *on,
+                    bold: false,
                 },
                 Item::Separator,
                 Item::action(CAST_OUT + j, format!("Cast out {name}\u{2026}")),
@@ -588,6 +666,7 @@ fn brother_items(
                 } else {
                     b.label()
                 };
+                let label = mate(&b.id, label);
                 match (at(&b.id), b.joined || b.linked) {
                     (Some(j), _) => rights(j, label),
                     (None, true) => Item::Disabled(label),
@@ -607,7 +686,7 @@ fn brother_items(
             } else {
                 "joined"
             };
-            rights(j, format!("{name}\t{how}"))
+            rights(j, mate(id, format!("{name}\t{how}")))
         })
         .collect();
     if !away.is_empty() {
@@ -615,6 +694,38 @@ fn brother_items(
         items.extend(away);
     }
     items
+}
+
+/// The project menu's switch for sharing the notes of the project in
+/// `dir` with teammates, as an item with id `id`, and the project's lore
+/// key to flip. Only once the relay has said some machine is a teammate's,
+/// so a human without a team never sees it.
+pub(crate) fn team_share(dir: &std::path::Path, id: usize) -> Option<(Item, String)> {
+    let team = horadric_core::team::Team::load(&horadric_hooks::state_dir()?);
+    if team.mates.is_empty() {
+        return None;
+    }
+    let key = horadric_hooks::lore::Place::of(dir).ok()?.key().to_string();
+    let item = Item::Action {
+        id,
+        label: "Teammates get its notes".into(),
+        checked: team.shares(&key),
+        bold: false,
+    };
+    Some((item, key))
+}
+
+/// Flips [`team_share`]'s switch for the project of lore key `key`.
+pub(crate) fn flip_team_share(key: &str) {
+    let Some(dir) = horadric_hooks::state_dir() else {
+        return;
+    };
+    let mut team = horadric_core::team::Team::load(&dir);
+    let on = !team.shares(key);
+    team.set_shared(key, on);
+    if let Err(e) = team.save(&dir) {
+        eprintln!("horadric: cannot keep what teammates get: {e}");
+    }
 }
 
 /// Where the keeping lines' ids start, past the Leaving menu's.
@@ -640,6 +751,7 @@ fn keeping_items(keeping: &(Vec<(String, String)>, Option<String>, bool)) -> Vec
             id: KEEPER + i,
             label: name.clone(),
             checked: keeper.as_deref() == Some(id.as_str()),
+            bold: false,
         })
         .collect();
     picks.push(Item::Separator);
@@ -647,6 +759,7 @@ fn keeping_items(keeping: &(Vec<(String, String)>, Option<String>, bool)) -> Vec
         id: NO_KEEPER,
         label: "No one".into(),
         checked: keeper.is_none(),
+        bold: false,
     });
     let mut items = vec![Item::Submenu("Keeps my sessions".into(), picks)];
     if keeper.is_some() {
@@ -654,6 +767,7 @@ fn keeping_items(keeping: &(Vec<(String, String)>, Option<String>, bool)) -> Vec
             id: AUTO_TAKEOVER,
             label: "Take over by itself after 10 minutes".into(),
             checked: *auto,
+            bold: false,
         });
     }
     items
@@ -692,45 +806,47 @@ fn node_items(lines: &[(String, String, Option<String>)], add: usize) -> Vec<Ite
     items
 }
 
-/// The Account menu: each agent's accounts with what each has left, a
-/// pick switching to it, and Add account. An agent's name heads its own
-/// only when there are several.
-fn account_items(logins: &[Logins]) -> Vec<Item> {
-    let mut items = Vec::new();
-    for l in logins {
-        let place = Agent::ALL.iter().position(|a| *a == l.agent).unwrap_or(0);
-        let base = ACCOUNT + 100 * place;
-        if logins.len() > 1 {
-            if !items.is_empty() {
-                items.push(Item::Separator);
-            }
-            items.push(Item::Disabled(l.agent.provider().to_string()));
-        }
-        items.extend(
-            l.accounts
-                .iter()
-                .take(ADD_ACCOUNT)
-                .enumerate()
-                .map(|(i, p)| Item::Action {
-                    id: base + i,
-                    label: p.label.clone(),
-                    checked: p.live,
-                }),
-        );
-        items.push(Item::action(base + ADD_ACCOUNT, "Add account"));
-    }
+/// The Account menu: the accounts with what each has left, a pick
+/// switching to it, and Add account.
+fn account_items(logins: &[Pick]) -> Vec<Item> {
+    let mut items: Vec<Item> = logins
+        .iter()
+        .take(ADD_ACCOUNT)
+        .enumerate()
+        .map(|(i, p)| Item::Action {
+            id: ACCOUNT + i,
+            label: p.label.clone(),
+            checked: p.live,
+            bold: false,
+        })
+        .collect();
+    items.push(Item::action(ACCOUNT + ADD_ACCOUNT, "Add account"));
     items
 }
 
-/// Turns the drawn pixels into a `size` pixel icon, its light dimmed to
-/// `bright`.
-fn make_icon(size: i32, bright: f32) -> HICON {
+/// Turns the drawn pixels into a `size` pixel icon: the steady light, or
+/// this frame of the fire.
+fn make_icon(size: i32, flame: Option<usize>) -> HICON {
     let light = if horadric_hooks::dev() {
         icon::ERROR
     } else {
         icon::GOLD
     };
-    let pixels = icon::lit(size as u32, dim(light, bright));
+    let pixels = match flame {
+        Some(f) => icon::burning(size as u32, light, f as f32 / FLAME_FRAMES as f32),
+        None => icon::lit(size as u32, light),
+    };
+    from_pixels(size, &pixels)
+}
+
+/// The badge on the stage's taskbar button while a session waits: the
+/// waiting amber, ringed dark so it reads over the gold of the cube.
+pub fn badge_icon() -> HICON {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    from_pixels(size, &icon::badge(size as u32))
+}
+
+fn from_pixels(size: i32, pixels: &[u32]) -> HICON {
     unsafe {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -765,14 +881,6 @@ fn make_icon(size: i32, bright: f32) -> HICON {
         let _ = DeleteObject(mask.into());
         icon
     }
-}
-
-/// A `0xRRGGBB` colour with each channel scaled by `k`.
-fn dim(rgb: u32, k: f32) -> u32 {
-    [16, 8, 0].iter().fold(0, |acc, shift| {
-        let c = ((rgb >> shift) & 0xff) as f32 * k.clamp(0.0, 1.0);
-        acc | (c.round() as u32) << shift
-    })
 }
 
 #[cfg(test)]
@@ -842,7 +950,7 @@ mod tests {
             ("d".to_string(), "Desktop".to_string(), false),
             ("v".to_string(), "Vps".to_string(), true),
         ];
-        let items = brother_items(Some(&listed), &joined, &[]);
+        let items = brother_items(Some(&listed), &joined, &[], &[]);
         let Item::Submenu(label, rights) = &items[0] else {
             panic!("a joined brother is a submenu");
         };
@@ -874,13 +982,17 @@ mod tests {
                 ..
             }
         ));
-        let closed = brother_items(None, &joined, &[]);
+        let closed = brother_items(None, &joined, &[], &[]);
         assert_eq!(closed.len(), 4);
-        assert!(brother_items(Some(&[]), &[], &[]).len() == 1);
+        assert!(brother_items(Some(&[]), &[], &[], &[]).len() == 1);
         // A brother that is a node over ssh too says so, once.
-        let both = brother_items(Some(&listed), &joined, &["d".into(), "v".into()]);
+        let both = brother_items(Some(&listed), &joined, &["d".into(), "v".into()], &[]);
         assert!(matches!(&both[0], Item::Submenu(l, _) if l == "Desktop\tlinked, ssh standby"));
         assert!(matches!(&both[3], Item::Submenu(l, _) if l == "Vps\tover ssh"));
+        // A teammate's machine says whose it is.
+        let mates = brother_items(Some(&listed), &joined, &[], &["d".into(), "v".into()]);
+        assert!(matches!(&mates[0], Item::Submenu(l, _) if l == "Desktop\tteammate, linked"));
+        assert!(matches!(&mates[3], Item::Submenu(l, _) if l == "Vps\tteammate, joined"));
     }
 
     const BROTHER_1: usize = BROTHER + 1;
@@ -916,20 +1028,5 @@ mod tests {
         assert!(
             matches!(&forget[2], Item::Action { id, label, .. } if *id == NODE + 2 && label == "lab\tssh to brother Lab")
         );
-    }
-
-    #[test]
-    fn a_breath_starts_bright_dips_halfway_and_comes_back() {
-        assert_eq!(breath(0), 1.0);
-        assert!((breath(BREATH_FRAMES / 2) - 0.4).abs() < 1e-5);
-        assert_eq!(breath(BREATH_FRAMES), breath(0));
-        assert!(breath(3) > breath(6), "dims smoothly on the way down");
-    }
-
-    #[test]
-    fn dimming_scales_each_channel() {
-        assert_eq!(dim(0xE8B04A, 1.0), 0xE8B04A);
-        assert_eq!(dim(0xFF8040, 0.5), 0x804020);
-        assert_eq!(dim(0xFFFFFF, 0.0), 0);
     }
 }

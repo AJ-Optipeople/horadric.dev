@@ -9,11 +9,20 @@ use std::time::{Duration, Instant};
 
 use horadric_core::Phase;
 
+use crate::layout::Hit;
 use crate::motion::{
-    self, ARRIVAL, ENTER, FLIP, FRAME_BREATH, FRAME_FAST, FRAME_ORBIT, HOVER, SETTLE,
+    self, ARRIVAL, ENTER, FLIP, FRAME_BREATH, FRAME_FAST, FRAME_ORBIT, HOVER, SETTLE, STONE_TURN,
 };
 use crate::theme;
+use crate::tilecube;
 
+/// How long a bay's key takes to rise: slower than a fade, since it is a
+/// stone being lifted.
+pub const BAY: Duration = Duration::from_millis(260);
+/// Dust shaken loose as the key lands at the top: how long after the
+/// cursor arrives it starts to fall, and how long it falls.
+const DUST_DELAY: Duration = Duration::from_millis(190);
+const DUST: Duration = Duration::from_millis(560);
 /// How fast a tile slides to a new place: half the way every this long.
 const SLIDE: Duration = Duration::from_millis(60);
 /// How fast a context bar finds a new level: half the way every this long.
@@ -59,6 +68,14 @@ pub struct Look {
     pub flip: f32,
     /// The icon it is turning over from.
     pub was_icon: char,
+    /// How its rune stone stands this frame: spinning slowly while its
+    /// agent works, turning aside or rolling away for each new tool.
+    pub stone: tilecube::Pose,
+    /// Where that leaves it, for a frame drawn without motion.
+    pub rest: tilecube::Stand,
+    /// How much of a new tool's move is still to come: 1 the moment the
+    /// icon changed, 0 once the stone stands again.
+    pub stir: f32,
     /// How full its context bar stands, rising and falling to the level
     /// the status line gave like a liquid finding its level.
     pub context: f32,
@@ -104,6 +121,7 @@ impl Look {
             || self.arrival > 0.0
             || self.settle > 0.0
             || self.flip > 0.0
+            || self.stir > 0.0
             || self.context != self.context_to
             || (self.hover > 0.0 && self.hover < 1.0)
             || self.y != y
@@ -121,6 +139,9 @@ impl Look {
             was: Stance::of(&Phase::Idle),
             flip: 0.0,
             was_icon: ' ',
+            stone: tilecube::Pose::Spun(tilecube::STANDING),
+            rest: tilecube::STANDING,
+            stir: 0.0,
             context: 0.0,
             context_to: 0.0,
         }
@@ -132,6 +153,12 @@ struct State {
     was: Phase,
     icon: char,
     was_icon: char,
+    /// Where its stone has come to, where it stood when the last tool
+    /// came, and how that tool moved it: picked at random, so the moves
+    /// do not fall into a beat.
+    stand: tilecube::Stand,
+    stood: tilecube::Stand,
+    moved: tilecube::Move,
     flipped: Instant,
     context: f32,
     changed: Instant,
@@ -144,6 +171,17 @@ struct State {
 pub struct Tiles {
     states: HashMap<String, State>,
     last: Option<Instant>,
+}
+
+/// Heads or tails, from the hasher's per-process random keys: a stone's
+/// moves want to look unplanned, not be unguessable.
+fn coin() -> bool {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        & 1
+        == 1
 }
 
 impl Tiles {
@@ -171,6 +209,9 @@ impl Tiles {
                         was: t.phase.clone(),
                         icon: t.icon,
                         was_icon: t.icon,
+                        stand: tilecube::STANDING,
+                        stood: tilecube::STANDING,
+                        moved: tilecube::Move::Aside,
                         flipped: long_ago,
                         // Already there on the first frame; a new session's
                         // first reading fills up from empty.
@@ -187,6 +228,13 @@ impl Tiles {
                 }
                 if s.icon != t.icon {
                     s.was_icon = std::mem::replace(&mut s.icon, t.icon);
+                    s.stood = s.stand;
+                    s.moved = if coin() {
+                        tilecube::Move::Away
+                    } else {
+                        tilecube::Move::Aside
+                    };
+                    s.stand = tilecube::after(s.stood, s.moved);
                     s.flipped = now;
                 }
                 // A tile born this frame starts where it was put.
@@ -203,6 +251,21 @@ impl Tiles {
                 }
                 s.hover = motion::fade(s.hover, if t.hot { 1.0 } else { 0.0 }, dt, HOVER);
                 let since = now.duration_since(s.changed);
+                // The stone spins while its agent works, but holds still for
+                // a tool's move, so it never turns on two axes at once.
+                let stirred = now.duration_since(s.flipped);
+                if *t.phase == Phase::Working && stirred >= STONE_TURN {
+                    // A long gap between frames is time nothing was drawn,
+                    // not time it spun.
+                    let dt = dt.min(Duration::from_millis(100)).as_secs_f32();
+                    s.stand.yaw = (s.stand.yaw + tilecube::SPIN * dt).rem_euclid(360.0);
+                }
+                let stone = if stirred >= STONE_TURN {
+                    tilecube::Pose::Spun(s.stand)
+                } else {
+                    let p = stirred.as_secs_f32() / STONE_TURN.as_secs_f32();
+                    tilecube::pose(s.stood, s.moved, p)
+                };
                 Look {
                     y: s.y,
                     enter: motion::ease_out(motion::progress(now.duration_since(s.born), ENTER)),
@@ -213,6 +276,9 @@ impl Tiles {
                     was: Stance::of(&s.was),
                     flip: 1.0 - motion::progress(now.duration_since(s.flipped), FLIP),
                     was_icon: s.was_icon,
+                    stone,
+                    rest: s.stand,
+                    stir: 1.0 - motion::progress(stirred, STONE_TURN),
                     context: s.context,
                     context_to: level,
                 }
@@ -244,6 +310,103 @@ impl Tiles {
             None
         }
     }
+}
+
+/// How lit each button is under the cursor, 0 to 1, so a button lights
+/// over [`BAY`] instead of snapping. Only the ones on their way somewhere
+/// or lit are kept.
+#[derive(Default)]
+pub struct Glow {
+    lit: Vec<(Hit, f32)>,
+    hot: Option<Hit>,
+    /// When the cursor came onto the button it is on.
+    entered: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Glow {
+    /// Moves every button on to `now`, `hot` being the one under the
+    /// cursor, if any.
+    pub fn step(&mut self, now: Instant, hot: Option<Hit>) {
+        // Nothing was drawn while it all held still, so the time since the
+        // last frame is no measure of how far a fade should go.
+        let dt = match self.last {
+            Some(l) if self.moving() => now.duration_since(l),
+            _ => Duration::ZERO,
+        };
+        self.last = Some(now);
+        if hot != self.hot {
+            self.entered = hot.map(|_| now);
+        }
+        self.hot = hot;
+        if let Some(h) = hot {
+            if !self.lit.iter().any(|(b, _)| *b == h) {
+                self.lit.push((h, 0.0));
+            }
+        }
+        for (b, v) in &mut self.lit {
+            let target = if Some(*b) == hot { 1.0 } else { 0.0 };
+            *v = motion::fade(*v, target, dt, BAY);
+        }
+        self.lit.retain(|(b, v)| *v > 0.0 || Some(*b) == hot);
+    }
+
+    pub fn of(&self, which: Hit) -> f32 {
+        self.lit
+            .iter()
+            .find(|(b, _)| *b == which)
+            .map_or(0.0, |(_, v)| *v)
+    }
+
+    /// Whether `which` is on its way up rather than down.
+    pub fn rising(&self, which: Hit) -> bool {
+        self.hot == Some(which)
+    }
+
+    /// How far the dust shaken off `which` has fallen, 0 to 1, while it
+    /// falls. Only under the cursor: a stone set down sheds none.
+    pub fn dust(&self, which: Hit) -> Option<f32> {
+        match (self.entered, self.last) {
+            (Some(at), Some(now)) if self.hot == Some(which) => dust_at(now.duration_since(at)),
+            _ => None,
+        }
+    }
+
+    /// Whether a button is still on its way, so the frame after needs
+    /// drawing.
+    pub fn moving(&self) -> bool {
+        let target = |b: Hit| if Some(b) == self.hot { 1.0 } else { 0.0 };
+        let settled = DUST_DELAY + DUST;
+        let ringing = match (self.entered, self.last) {
+            (Some(at), Some(now)) => now.duration_since(at) < settled,
+            _ => false,
+        };
+        ringing || self.lit.iter().any(|&(b, v)| v != target(b))
+    }
+}
+
+fn dust_at(since: Duration) -> Option<f32> {
+    let t = since.checked_sub(DUST_DELAY)?;
+    let u = motion::progress(t, DUST);
+    (u < 1.0).then_some(u)
+}
+
+/// How high a bay's key stands, `lit` of the way through its fade. Going
+/// up it is a stone lifted: slow to start, a touch past the top as its
+/// weight carries it, then down onto its rest. Going down it just drops,
+/// gathering speed.
+pub fn heft(lit: f32, rising: bool) -> f32 {
+    let lit = lit.clamp(0.0, 1.0);
+    if !rising {
+        return lit * lit;
+    }
+    let up = motion::ease_in_out(lit / 0.8);
+    let carry = if lit > 0.6 {
+        0.07 * (std::f32::consts::PI * (lit - 0.6) / 0.4).sin()
+    } else {
+        0.0
+    };
+    up + carry
 }
 
 /// Whether a tile's lamp flashes for you: its pane is parked off the
@@ -707,5 +870,46 @@ mod tests {
         // Back again, it is new and rises in.
         let l = t.step(now + ms(32), &[tile("a", &Phase::Idle, 0.0, false)]);
         assert_eq!(l[0].enter, 0.0);
+    }
+
+    #[test]
+    fn a_button_fades_up_under_the_cursor_and_back_down() {
+        let now = Instant::now();
+        let mut g = Glow::default();
+        // Long after the last frame: the fade starts now, it does not jump.
+        g.step(now, None);
+        g.step(now + BAY * 10, Some(Hit::Folio));
+        assert_eq!(g.of(Hit::Folio), 0.0);
+        let now = now + BAY * 10;
+        g.step(now + BAY / 2, Some(Hit::Folio));
+        assert!(g.moving() && g.of(Hit::Folio) > 0.4 && g.of(Hit::Folio) < 0.6);
+        g.step(now + BAY * 2, Some(Hit::Folio));
+        assert_eq!(g.of(Hit::Folio), 1.0);
+        // Lit, and once the glyph's wiggle has rung down, still.
+        g.step(now + BAY * 4, Some(Hit::Folio));
+        assert!(!g.moving());
+        // The cursor moves to the next button: one sinks as the other rises.
+        g.step(now + BAY * 5, Some(Hit::Add));
+        g.step(now + BAY * 5 + BAY / 2, Some(Hit::Add));
+        assert!(g.of(Hit::Folio) > 0.4 && g.of(Hit::Add) > 0.4);
+        g.step(now + BAY * 6, None);
+        assert_eq!((g.of(Hit::Folio), g.of(Hit::Add)), (0.0, 0.0));
+        assert!(g.lit.is_empty());
+    }
+
+    #[test]
+    fn a_lifted_key_carries_past_its_rest_and_settles() {
+        assert_eq!(heft(0.0, true), 0.0);
+        assert!(heft(0.85, true) > 1.0);
+        assert!((heft(1.0, true) - 1.0).abs() < 1e-5);
+        // Set down, it never goes above where it was.
+        assert!((0..=10).all(|i| heft(i as f32 / 10.0, false) <= 1.0));
+    }
+
+    #[test]
+    fn dust_falls_once_after_the_key_lands() {
+        assert_eq!(dust_at(Duration::ZERO), None);
+        assert!(dust_at(DUST_DELAY + DUST / 2).is_some());
+        assert_eq!(dust_at(DUST_DELAY + DUST), None);
     }
 }

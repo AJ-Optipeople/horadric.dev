@@ -9,7 +9,6 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
-use horadric_core::diff::FileDiff;
 // The frame crypto is Windows CNG, so the Mac build has no portal yet.
 #[cfg(windows)]
 use horadric_core::portal::{key32, Config};
@@ -18,6 +17,7 @@ use horadric_core::Session;
 use serde_json::{json, Value};
 
 // The messages a headless node builds too live in core.
+pub use horadric_core::changes::{changes_message, changes_reply, diff_message};
 pub use horadric_core::portal::{
     asked_size, fingerprint, newly_waiting, out_messages, phase_word, projects_message,
     session_entry, session_name, size_message, NAME_MAX, OUT_CHUNK,
@@ -140,18 +140,28 @@ pub enum Sender {
 }
 
 /// Opens a frame from a channel not yet known: with each paired phone's
-/// key, then with the ticket's while it lasts. `None` when no key opens
-/// it, which is every frame from a phone that was forgotten.
+/// key (and the key it had before it upgraded to a key pair), then with
+/// each key derived for a phone another brother vouched for (`served`,
+/// id and key), then with the ticket's while it lasts. `None` when no key
+/// opens it, which is every frame from a phone that was forgotten.
 #[cfg(windows)]
-pub fn identify(config: &Config, sealed: &[u8], now: u64) -> Option<(Sender, Value)> {
+pub fn identify(
+    config: &Config,
+    served: &[(String, [u8; 32])],
+    sealed: &[u8],
+    now: u64,
+) -> Option<(Sender, Value)> {
     let read = |key: &[u8; 32]| -> Option<Value> {
         serde_json::from_slice(&crate::portal_crypto::open(key, sealed)?).ok()
     };
-    for phone in &config.phones {
-        if let Some(key) = key32(&phone.key) {
-            if let Some(msg) = read(&key) {
-                return Some((Sender::Phone(phone.id.clone(), key), msg));
-            }
+    let paired = config
+        .phones
+        .iter()
+        .flat_map(|p| [(&p.id, &p.key), (&p.id, &p.was)])
+        .filter_map(|(id, k)| Some((id.clone(), key32(k)?)));
+    for (id, key) in paired.chain(served.iter().cloned()) {
+        if let Some(msg) = read(&key) {
+            return Some((Sender::Phone(id, key), msg));
         }
     }
     let key = config.ticket_key(now)?;
@@ -175,35 +185,6 @@ pub struct Screen {
     /// line has none.
     pub styles: Vec<Vec<Run>>,
     pub cursor: (usize, usize),
-}
-
-impl Screen {
-    /// Text with terminal colours in it as an uncoloured screen, the
-    /// cursor at its end: a Folio's, which has no terminal of its own.
-    pub fn plain(text: &str) -> Screen {
-        let mut bare = String::with_capacity(text.len());
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            if c == '\u{1b}' {
-                // A CSI sequence ends at its first letter.
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else if c != '\r' {
-                bare.push(c);
-            }
-        }
-        let lines: Vec<String> = bare.split('\n').map(String::from).collect();
-        let last = lines.len().saturating_sub(1);
-        let col = lines.last().map_or(0, |l| l.chars().count());
-        Screen {
-            styles: vec![Vec::new(); lines.len()],
-            lines,
-            cursor: (last, col),
-        }
-    }
 }
 
 /// A terminal's text: up to [`HISTORY`] lines of scrollback, then the
@@ -402,50 +383,6 @@ pub fn bad_project_name(name: &str) -> Option<&'static str> {
         return Some("Windows keeps that name for a device.");
     }
     None
-}
-
-/// The most of one file's diff a phone is sent. A generated file or a
-/// lock file can be megabytes, and a frame is at most 1 MB.
-pub const DIFF_MAX: usize = 200 * 1024;
-
-/// The changes message: each file the session changed, with the lines it
-/// added and removed, `null` for both in a binary file.
-pub fn changes_message(id: &str, files: &[FileDiff]) -> Value {
-    let list: Vec<Value> = files
-        .iter()
-        .map(|f| {
-            let (added, removed) = f.lines.unzip();
-            json!({"path": f.path, "added": added, "removed": removed})
-        })
-        .collect();
-    json!({"t": "changes", "id": id, "files": list})
-}
-
-/// The diff message for one file: its diff, cut at [`DIFF_MAX`] at the end
-/// of a line, and whether it was cut.
-pub fn diff_message(id: &str, path: &str, text: &str) -> Value {
-    let (text, cut) = cut_diff(text, DIFF_MAX);
-    json!({"t": "diff", "id": id, "path": path, "text": text, "cut": cut})
-}
-
-/// `text` whole when it fits in `max` bytes, else up to the last line that
-/// does, so the phone never draws half a line or half a character.
-pub fn cut_diff(text: &str, max: usize) -> (&str, bool) {
-    if text.len() <= max {
-        return (text, false);
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let end = text[..end].rfind('\n').map_or(end, |i| i + 1);
-    (&text[..end], true)
-}
-
-/// Whether a phone may see `path`'s diff: only a file the session changed,
-/// so a path the phone makes up reads nothing else on the PC.
-pub fn listed(files: &[FileDiff], path: &str) -> bool {
-    files.iter().any(|f| f.path == path)
 }
 
 /// How long a photo sent from the phone is kept: long enough for the
@@ -679,18 +616,24 @@ mod tests {
         let hi = br#"{"t":"hello"}"#;
         let sealed = |k: u8| crate::portal_crypto::seal(&[k; 32], hi);
         assert_eq!(
-            identify(&c, &sealed(1), 100),
+            identify(&c, &[], &sealed(1), 100),
             Some((Sender::Phone(phone, [1; 32]), json!({"t":"hello"})))
         );
         assert_eq!(
-            identify(&c, &sealed(8), 100),
+            identify(&c, &[], &sealed(8), 100),
             Some((Sender::Pairing([8; 32]), json!({"t":"hello"})))
+        );
+        // A phone another brother vouched for, by the key derived for it.
+        let served = [("far".to_string(), [5; 32])];
+        assert_eq!(
+            identify(&c, &served, &sealed(5), 100),
+            Some((Sender::Phone("far".into(), [5; 32]), json!({"t":"hello"})))
         );
         // The ticket's key opens nothing once it ran out, nor does the
         // old shared key or any other.
-        assert_eq!(identify(&c, &sealed(8), 400), None);
-        assert_eq!(identify(&c, &sealed(9), 100), None);
-        assert_eq!(identify(&c, b"short", 100), None);
+        assert_eq!(identify(&c, &[], &sealed(8), 400), None);
+        assert_eq!(identify(&c, &[], &sealed(9), 100), None);
+        assert_eq!(identify(&c, &[], b"short", 100), None);
     }
 
     #[test]
@@ -759,51 +702,6 @@ mod tests {
             assert!(bad_project_name(bad).is_some(), "{bad}");
         }
         assert!(bad_project_name(&"a".repeat(65)).is_some());
-    }
-
-    fn changed(path: &str, lines: Option<(u32, u32)>) -> FileDiff {
-        FileDiff {
-            path: path.into(),
-            lines,
-        }
-    }
-
-    #[test]
-    fn changes_message_counts_lines_and_leaves_binaries_blank() {
-        let m = changes_message(
-            "s1",
-            &[
-                changed("src/a.rs", Some((12, 3))),
-                changed("logo.png", None),
-            ],
-        );
-        assert_eq!(m["t"], "changes");
-        assert_eq!(m["id"], "s1");
-        assert_eq!(m["files"][0]["path"], "src/a.rs");
-        assert_eq!(m["files"][0]["added"], 12);
-        assert_eq!(m["files"][0]["removed"], 3);
-        assert!(m["files"][1]["added"].is_null());
-        assert!(m["files"][1]["removed"].is_null());
-    }
-
-    #[test]
-    fn a_long_diff_is_cut_at_the_end_of_a_line() {
-        assert_eq!(cut_diff("+a\n+b\n", 100), ("+a\n+b\n", false));
-        assert_eq!(cut_diff("+a\n+bcd\n", 5), ("+a\n", true));
-        // No line ends in reach: cut at a character, never inside one.
-        assert_eq!(cut_diff("+\u{e6}\u{e6}", 2), ("+", true));
-        let m = diff_message("s1", "a", &"+x\n".repeat(DIFF_MAX));
-        assert_eq!(m["cut"], true);
-        assert!(m["text"].as_str().unwrap().len() <= DIFF_MAX);
-        assert_eq!(m["path"], "a");
-    }
-
-    #[test]
-    fn only_a_changed_file_may_be_diffed() {
-        let files = [changed("src/a.rs", Some((1, 0)))];
-        assert!(listed(&files, "src/a.rs"));
-        assert!(!listed(&files, "../secret.txt"));
-        assert!(!listed(&files, "src/b.rs"));
     }
 
     #[test]

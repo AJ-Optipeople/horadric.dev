@@ -15,11 +15,12 @@ use std::process::{Command, Stdio};
 
 use horadric_core::chronicle::{self, Happened, WakeEnd};
 use horadric_core::runeword::{self, Armed, Clocked, Event, Rune, Runeword, Step, Stone, Tick};
-use horadric_core::{ship, warriv, Agent};
+use horadric_core::{ship, warriv};
 
 use super::cast_key;
-use crate::app::{self, unix_now, App, Run};
+use crate::app::{self, unix_now, App, SessionSpec};
 use crate::dialog::{Dialog, Tone};
+use crate::quests::{Runner as _, Warriv as _};
 use crate::store;
 use crate::toast::Kind;
 use crate::window::project_name;
@@ -93,13 +94,13 @@ impl App {
 
     /// The event errands with `"on"` are cast at happened, in the project
     /// with this key, or with None in every project. Each armed one that
-    /// hears it is due from now until it is cast. A landing and the human
-    /// leaving bring Warriv's round too, where it drives.
+    /// hears it is due from now until it is cast. A landing reads the
+    /// shipping rails too, where Warriv drives.
     pub(in crate::app) fn errand_event(&mut self, key: Option<&str>, event: Event) {
-        match event {
-            Event::Landed => self.round_for(key, warriv::Why::Landed),
-            Event::Away => self.round_for(key, warriv::Why::Left),
-            Event::Shipped | Event::Back => {}
+        if let (Event::Landed, Some(k)) = (event, key) {
+            if self.drives.contains_key(k) {
+                self.ship_rails(k);
+            }
         }
         let now = unix_now();
         let armed: Vec<String> = self
@@ -197,9 +198,12 @@ impl App {
             .values()
             .filter_map(|a| a.session.clone().filter(|_| a.running))
             .filter(|id| {
-                self.consoles
-                    .get(id)
-                    .is_some_and(|c| c.exit_code().is_some())
+                let chat_ended = self.folios.contains_key(id) && !crate::folio::running(id);
+                chat_ended
+                    || self
+                        .consoles
+                        .get(id)
+                        .is_some_and(|c| c.exit_code().is_some())
             })
             .collect();
         for id in quit {
@@ -404,19 +408,25 @@ impl App {
         label: &str,
         runes: Vec<Rune>,
     ) -> Result<(), String> {
+        // Keys only a terminal takes, an arrow or a Tab, keep it one.
+        let chat = self.chat_sessions && !runeword::needs_terminal(&runes);
         let mut word = Runeword::new(label, runes);
+        let mut prompt = None;
         if let Some(Rune::Say(first)) = word.runes.first() {
-            self.tasks.prompts.insert(id.to_string(), first.clone());
+            prompt = Some(first.clone());
             word.step = Step::Told {
                 at: std::time::SystemTime::now(),
                 heard: None,
             };
         }
-        let run = Run::Agent(Agent::Claude);
-        if let Err(e) = self.launch(id, label, dir, Vec::new(), run, false) {
-            self.tasks.prompts.remove(id);
-            return Err(e);
-        }
+        let spec = SessionSpec {
+            id: Some(id.to_string()),
+            name: Some(label.to_string()),
+            prompt,
+            quiet: true,
+            ..SessionSpec::new(dir, chat)
+        };
+        self.start_session(spec)?;
         self.set_runeword(id, Some(word));
         Ok(())
     }

@@ -188,7 +188,7 @@ pub fn radius(kind: Kind, weight: u32) -> f32 {
     let r = 2.0 + (weight as f32).sqrt().min(12.0) * 0.9;
     match kind {
         Kind::File => r,
-        Kind::Note | Kind::Quest => r * 0.7,
+        Kind::Note | Kind::Quest | Kind::Dialogue | Kind::Code => r * 0.7,
     }
 }
 
@@ -231,7 +231,7 @@ pub fn hubs(g: &Graph, most: usize) -> Vec<usize> {
 pub fn short_label(kind: Kind, label: &str) -> String {
     match kind {
         Kind::File => cut(label.rsplit('/').next().unwrap_or(label)),
-        Kind::Note | Kind::Quest => cut(label),
+        Kind::Note | Kind::Quest | Kind::Dialogue | Kind::Code => cut(label),
     }
 }
 
@@ -595,7 +595,12 @@ mod tests {
 
     #[test]
     fn the_near_side_is_drawn_larger_and_in_front() {
-        let v = View::fit(&[[0.0, 0.0, -50.0], [0.0, 0.0, 50.0]], [0.0, 0.0, 400.0, 400.0], 0.0, 0.0);
+        let v = View::fit(
+            &[[0.0, 0.0, -50.0], [0.0, 0.0, 50.0]],
+            [0.0, 0.0, 400.0, 400.0],
+            0.0,
+            0.0,
+        );
         let (near, far) = (v.see([0.0, 0.0, -50.0]), v.see([0.0, 0.0, 50.0]));
         assert!(near.grow > 1.0 && far.grow < 1.0);
         assert!(near.depth < far.depth);
@@ -757,7 +762,14 @@ mod tests {
             [10.0, 10.0, 0.0],
         ];
         let v = flat(50.0, 50.0);
-        let f = frame(&g, &pts, &v, None, [0.0, 0.0, 100.0, 100.0], &Light::default());
+        let f = frame(
+            &g,
+            &pts,
+            &v,
+            None,
+            [0.0, 0.0, 100.0, 100.0],
+            &Light::default(),
+        );
         let depths: Vec<f32> = f.dots.iter().map(|d| d.depth).collect();
         assert!(depths.windows(2).all(|w| w[0] >= w[1]), "{depths:?}");
         assert_eq!(f.dots.last().unwrap().kind, Kind::File);

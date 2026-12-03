@@ -11,19 +11,22 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use horadric_core::markdown::{Align, Inline, Style};
-use windows::core::{Interface, Result, PCWSTR};
+use horadric_core::markdown::{Align, Callout, Inline, Style};
+use windows::core::{Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1Bitmap, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_METRICS,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_ALIGNMENT_CENTER,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTypography,
+    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_FEATURE_TAG_SUBSCRIPT,
+    DWRITE_FONT_FEATURE_TAG_SUPERSCRIPT, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
     DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -35,23 +38,13 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
-use super::flow::{self, Font, Kind, Para};
+use super::flow::{self, Font, Kind, Marker, Para};
 use super::transcript::Act;
 use super::view::{d2d, reading, text_format, Gfx, Hit, Palette, FONT, READ};
 use crate::layout::Rect;
 use crate::render::{self, color, Gpu};
 use crate::theme::Color;
 
-const MONO: PCWSTR = windows::core::w!("Cascadia Mono");
-
-/// A code block's padding and its header with the language and Copy.
-const CODE_PAD: f32 = 12.0;
-const CODE_HEAD: f32 = 28.0;
-/// A table cell's padding.
-const CELL_X: f32 = 10.0;
-const CELL_Y: f32 = 6.0;
-/// The narrowest a table column gets.
-const CELL_LEAST: f32 = 64.0;
 /// One line of a diff or of shell output, the same for every line so
 /// rows line up with their backgrounds.
 pub(super) const MONO_LINE: f32 = 19.0;
@@ -76,6 +69,8 @@ pub(super) enum Item {
     Text(IDWriteTextLayout, f32, f32, Color),
     Line(String, F, Rect, Color),
     Image(ID2D1Bitmap, Rect),
+    /// A rune of the rim's: which, its centre x, its top, height, ink, stroke.
+    Rune(usize, f32, f32, f32, Color, f32),
     Clip(Rect),
     Unclip,
 }
@@ -88,6 +83,7 @@ impl Clone for Item {
             Item::Text(l, x, y, c) => Item::Text(l.clone(), *x, *y, *c),
             Item::Line(s, f, r, c) => Item::Line(s.clone(), *f, *r, *c),
             Item::Image(b, r) => Item::Image(b.clone(), *r),
+            Item::Rune(n, x, y, h, c, w) => Item::Rune(*n, *x, *y, *h, *c, *w),
             Item::Clip(r) => Item::Clip(*r),
             Item::Unclip => Item::Unclip,
         }
@@ -132,6 +128,7 @@ impl Item {
             Item::Text(l, x, y, c) => Item::Text(l.clone(), x + dx, y + dy, *c),
             Item::Line(s, f, r, c) => Item::Line(s.clone(), *f, shift(r, dx, dy), *c),
             Item::Image(b, r) => Item::Image(b.clone(), shift(r, dx, dy)),
+            Item::Rune(n, x, y, h, c, w) => Item::Rune(*n, x + dx, y + dy, *h, *c, *w),
             Item::Clip(r) => Item::Clip(shift(r, dx, dy)),
             Item::Unclip => Item::Unclip,
         }
@@ -197,6 +194,14 @@ pub(super) struct Fonts {
     pub(super) h1: IDWriteTextFormat,
     pub(super) h2: IDWriteTextFormat,
     pub(super) h3: IDWriteTextFormat,
+    /// Levels 4 to 6: a small label, set in capitals and spaced out.
+    pub(super) h4: IDWriteTextFormat,
+    /// Every figure the same width, for list numbers that line up.
+    pub(super) tnum: Option<IDWriteTypography>,
+    /// The font's own raised and lowered glyphs, for `<sup>`, `<sub>`
+    /// and footnote marks.
+    pub(super) sups: Option<IDWriteTypography>,
+    pub(super) subs: Option<IDWriteTypography>,
     /// A code block's text: it breaks long lines rather than hiding them.
     pub(super) code: IDWriteTextFormat,
     /// Diffs and shell output: one line a row, never wrapped.
@@ -204,15 +209,18 @@ pub(super) struct Fonts {
     pub(super) right: IDWriteTextFormat,
     pub(super) centre: IDWriteTextFormat,
     pub(super) small_wrap: IDWriteTextFormat,
+    /// The terminal font's family, which code is set in.
+    pub(super) family: HSTRING,
 }
 
 impl Fonts {
-    pub(super) unsafe fn new(gpu: &Gpu) -> Result<Fonts> {
+    pub(super) unsafe fn new(gpu: &Gpu, family: &str) -> Result<Fonts> {
         let n = DWRITE_FONT_WEIGHT_NORMAL;
-        let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
-        let code = text_format(gpu, MONO, 13.5, n, false, false)?;
+        let family = HSTRING::from(family);
+        let mono = PCWSTR(family.as_ptr());
+        let code = text_format(gpu, mono, 13.5, n, false, false)?;
         code.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
-        let rows = text_format(gpu, MONO, 13.0, n, false, false)?;
+        let rows = text_format(gpu, mono, 13.0, n, false, false)?;
         rows.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         rows.SetLineSpacing(
             DWRITE_LINE_SPACING_METHOD_UNIFORM,
@@ -223,27 +231,57 @@ impl Fonts {
         right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let centre = text_format(gpu, FONT, 12.5, n, false, true)?;
         centre.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let typography = |tag: DWRITE_FONT_FEATURE_TAG| -> Option<IDWriteTypography> {
+            let t = gpu.dw.CreateTypography().ok()?;
+            t.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: tag,
+                parameter: 1,
+            })
+            .ok()?;
+            Some(t)
+        };
+        let tnum = typography(DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES);
+        let sups = typography(DWRITE_FONT_FEATURE_TAG_SUPERSCRIPT);
+        let subs = typography(DWRITE_FONT_FEATURE_TAG_SUBSCRIPT);
         Ok(Fonts {
             body: reading(gpu, READ, n)?,
-            h1: reading(gpu, 23.0, semi)?,
-            h2: reading(gpu, 19.5, semi)?,
-            h3: reading(gpu, 17.0, semi)?,
+            h1: heading(gpu, 24.0, 1.3)?,
+            h2: heading(gpu, 20.0, 1.35)?,
+            h3: heading(gpu, 17.5, 1.45)?,
+            h4: heading(gpu, 13.0, 1.6)?,
+            tnum,
+            sups,
+            subs,
             code,
             rows,
             right,
             centre,
             small_wrap: text_format(gpu, FONT, 13.5, n, false, false)?,
+            family,
         })
     }
 
-    fn of(&self, f: Font) -> &IDWriteTextFormat {
+    pub(super) fn of(&self, f: Font) -> &IDWriteTextFormat {
         match f {
             Font::Body => &self.body,
             Font::H1 => &self.h1,
             Font::H2 => &self.h2,
             Font::H3 => &self.h3,
+            Font::H4 => &self.h4,
         }
     }
+}
+
+/// A heading's format: semibold, its lines closer than prose's so a title
+/// that wraps still reads as one, the baseline centred as in [`reading`].
+unsafe fn heading(gpu: &Gpu, size: f32, leading: f32) -> Result<IDWriteTextFormat> {
+    let f = text_format(gpu, FONT, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false)?;
+    // Segoe UI's ascent and descent, as fractions of its size.
+    let (ascent, descent) = (1.079, 0.251);
+    let line = (size * leading).round();
+    let baseline = (line - size * (ascent + descent)) / 2.0 + size * ascent;
+    f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, baseline)?;
+    Ok(f)
 }
 
 /// What building a scene needs: the frame, its colours, the formats and
@@ -256,9 +294,14 @@ pub(super) struct Ctx<'a> {
     pub(super) brushes: &'a RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
     /// The project's folder, for showing paths inside it short.
     pub(super) dir: &'a std::path::Path,
+    /// Step result images, decoded once.
+    pub(super) thumbs: &'a StepThumbs,
 }
 
-fn range(r: std::ops::Range<u32>) -> DWRITE_TEXT_RANGE {
+/// Decoded thumbnails by key, None where one would not decode.
+pub(super) type StepThumbs = RefCell<HashMap<String, Option<(ID2D1Bitmap, u32, u32)>>>;
+
+pub(super) fn range(r: std::ops::Range<u32>) -> DWRITE_TEXT_RANGE {
     DWRITE_TEXT_RANGE {
         startPosition: r.start,
         length: r.end - r.start,
@@ -333,18 +376,52 @@ impl Ctx<'_> {
         ink: Color,
         align: Align,
     ) -> (f32, f32) {
-        let Some(l) = self.layout(f, &inl.text, width) else {
+        self.inline_as(s, inl, f, (x, y, width), ink, align, Look::default())
+    }
+
+    /// [`Ctx::inline`], with the text shown as `look` says.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn inline_as(
+        &self,
+        s: &mut Scene,
+        inl: &Inline,
+        f: &IDWriteTextFormat,
+        (x, y, width): (f32, f32, f32),
+        ink: Color,
+        align: Align,
+        look: Look<'_>,
+    ) -> (f32, f32) {
+        let caps;
+        let shown = if look.caps {
+            caps = capitals(&inl.text);
+            &caps
+        } else {
+            &inl.text
+        };
+        let Some(l) = self.layout(f, shown, width) else {
             return (0.0, 0.0);
         };
+        let wide: Vec<u16> = shown.encode_utf16().collect();
+        let all = range(0..wide.len() as u32);
         let a = match align {
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             _ => DWRITE_TEXT_ALIGNMENT_LEADING,
         };
         let _ = l.SetTextAlignment(a);
+        if let Some(weight) = look.weight {
+            let _ = l.SetFontWeight(weight, all);
+        }
+        if look.track > 0.0 {
+            if let Ok(l1) = l.cast::<IDWriteTextLayout1>() {
+                let _ = l1.SetCharacterSpacing(0.0, look.track, 0.0, all);
+            }
+        }
         let size = f.GetFontSize();
         let mut code_runs = Vec::new();
+        let mut keys = Vec::new();
         let mut links = Vec::new();
+        let mut images = Vec::new();
         for (r, style) in inl.utf16_spans() {
             let dr = range(r.clone());
             match style {
@@ -358,256 +435,594 @@ impl Ctx<'_> {
                     let _ = l.SetStrikethrough(true, dr);
                 }
                 Style::Code => {
-                    let _ = l.SetFontFamilyName(MONO, dr);
+                    let _ = l.SetFontFamilyName(PCWSTR(self.fonts.family.as_ptr()), dr);
                     let _ = l.SetFontSize(size * 0.88, dr);
+                    pad(&l, &wide, r.clone(), CODE_PAD);
                     self.paint(&l, r.clone(), self.code_ink());
                     code_runs.push(r);
+                }
+                Style::Key => {
+                    let _ = l.SetFontFamilyName(FONT, dr);
+                    let _ = l.SetFontSize(size * 0.8, dr);
+                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_MEDIUM, dr);
+                    pad(&l, &wide, r.clone(), KEY_PAD);
+                    self.paint(&l, r.clone(), self.pal.fg.with_alpha(0.9));
+                    keys.push(r);
                 }
                 Style::Link(url) => {
                     let _ = l.SetUnderline(true, dr);
                     self.paint(&l, r.clone(), self.link_ink());
-                    links.push((r, Act::Link(url.clone())));
+                    links.push((r, Hit::Tr(Act::Link(url.clone()))));
                 }
                 Style::Path { path, line } => {
                     self.paint(&l, r.clone(), self.link_ink());
-                    links.push((r, Act::Path(path.clone(), *line)));
+                    links.push((r, Hit::Tr(Act::Path(path.clone(), *line))));
+                }
+                Style::Sup | Style::Sub => {
+                    let t = if *style == Style::Sup {
+                        &self.fonts.sups
+                    } else {
+                        &self.fonts.subs
+                    };
+                    if let Some(t) = t {
+                        let _ = l.SetTypography(t, dr);
+                    }
+                }
+                Style::Footnote(label) => {
+                    if let Some(t) = &self.fonts.sups {
+                        let _ = l.SetTypography(t, dr);
+                    }
+                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, dr);
+                    pad_sides(&l, &wide, r.clone(), 1.5, 0.0);
+                    self.paint(&l, r.clone(), self.pal.accent.mix(self.pal.fg, 0.2));
+                    // A mark whose note has not streamed in yet is only text.
+                    if let Some((_, note)) = look.notes.iter().find(|(n, _)| n == label) {
+                        links.push((r, Hit::Note(note.clone())));
+                    }
+                }
+                Style::Image(src) => {
+                    let _ = l.SetFontSize(size * 0.9, dr);
+                    pad_sides(&l, &wide, r.clone(), IMAGE_ICON, CODE_PAD + 2.0);
+                    self.paint(&l, r.clone(), self.link_ink());
+                    let act = if horadric_core::markdown::is_web_link(src) {
+                        Act::Link(src.clone())
+                    } else {
+                        Act::Path(src.clone(), None)
+                    };
+                    images.push(r.clone());
+                    links.push((r, Hit::Tr(act)));
                 }
             }
         }
-        // Inline code sits on a faint plate, drawn before the text.
+        // The "+" between two keys of a shortcut is only a joint.
+        for pair in keys.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if b.start == a.end + 1 && wide.get(a.end as usize) == Some(&(b'+' as u16)) {
+                self.paint(&l, a.end..b.start, self.pal.faint);
+            }
+        }
+        // Plates sit on the text's own band of the line, not its whole
+        // height, so code on two lines running does not merge into a bar.
+        let plate = |b: &Rect, inset: f32, h: f32| {
+            let cy = b.y + b.h / 2.0 + 0.12 * size;
+            Rect::new(x + b.x + inset, y + cy - h / 2.0, b.w - 2.0 * inset, h)
+        };
+        let code_h = (0.86 * size + 5.0).round();
         for r in code_runs {
             for b in render::range_rects(&l, r.start, r.end - r.start) {
-                s.fill(
-                    Rect::new(x + b.x - 2.0, y + b.y + 1.0, b.w + 4.0, b.h - 2.0),
-                    3.0,
-                    self.pal.fg.with_alpha(0.08),
-                );
+                s.fill(plate(&b, 0.5, code_h), 4.0, self.pal.fg.with_alpha(0.075));
             }
         }
-        for (r, act) in links {
+        let key_h = (0.8 * size + 7.0).round();
+        for r in keys {
             for b in render::range_rects(&l, r.start, r.end - r.start) {
-                s.hit(Rect::new(x + b.x, y + b.y, b.w, b.h), Hit::Tr(act.clone()));
+                let k = plate(&b, KEY_PAD - KEY_INNER, key_h);
+                s.fill(k, 4.0, self.pal.fg.with_alpha(0.05));
+                s.stroke(k, 4.0, self.pal.fg.with_alpha(0.2), 1.0);
             }
         }
+        // An image that cannot be shown here is a chip: a picture icon and
+        // its alt text on a plate, opening where it points.
+        let chip_h = (0.9 * size + 9.0).round();
+        for r in images {
+            for (k, b) in render::range_rects(&l, r.start, r.end - r.start)
+                .iter()
+                .enumerate()
+            {
+                let p = plate(b, 0.5, chip_h);
+                s.fill(p, 5.0, self.pal.fg.with_alpha(0.06));
+                s.stroke(p, 5.0, self.pal.fg.with_alpha(0.12), 1.0);
+                if k == 0 {
+                    let icon = Rect::new(p.x + 5.0, p.y, IMAGE_ICON - 6.0, p.h);
+                    s.line("\u{EB9F}", F::Icon, icon, self.link_ink());
+                }
+            }
+        }
+        for (r, hit) in links {
+            for b in render::range_rects(&l, r.start, r.end - r.start) {
+                s.hit(Rect::new(x + b.x, y + b.y, b.w, b.h), hit.clone());
+            }
+        }
+        // Selection and find read the text as written, not as shown.
         s.unit(&l, x, y, ink, &inl.text);
         let (_, h) = render::text_size(&l);
         (h, first_line(&l).unwrap_or(h))
+    }
+
+    /// A reply's image that is a file on this machine, decoded once. A
+    /// web address is never fetched, and a path to another machine
+    /// (`\\host\share`) never read, as reading it would reach out to it.
+    fn local_image(&self, src: &str) -> Option<(ID2D1Bitmap, u32, u32)> {
+        let src = src.strip_prefix("file:///").unwrap_or(src);
+        let b = src.as_bytes();
+        let remote = b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\');
+        if remote || src.contains("://") || (src.contains(':') && !is_drive(src)) {
+            return None;
+        }
+        let ext = src.rsplit_once('.')?.1.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
+            return None;
+        }
+        let p = std::path::Path::new(src);
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.dir.join(p)
+        };
+        let key = format!("file:{}", p.display());
+        if let Some(got) = self.thumbs.borrow().get(&key) {
+            return got.clone();
+        }
+        let got = std::fs::metadata(&p)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= IMAGE_BYTES)
+            .and_then(|_| std::fs::read(&p).ok())
+            .and_then(|bytes| decode_bytes(&bytes, IMAGE_PX))
+            .and_then(|(px, w, h)| Some((bitmap(&self.gfx.rt, &px, w, h)?, w, h)));
+        self.thumbs.borrow_mut().insert(key, got.clone());
+        got
+    }
+
+    /// The colour a callout of `kind` is drawn in: the theme's colours
+    /// for states where one fits, the project's own for what matters.
+    fn callout_ink(&self, kind: Callout) -> Color {
+        let t = crate::theme::palette();
+        let c = match kind {
+            Callout::Note => t.working,
+            Callout::Tip => t.done,
+            Callout::Important => self.pal.accent,
+            Callout::Warning => t.waiting,
+            Callout::Caution => t.error,
+        };
+        c.mix(self.pal.fg, 0.15)
     }
 
     /// One paragraph of a reply, `width` wide from its own indent.
     pub(super) unsafe fn para(&self, p: &Para, width: f32) -> Scene {
         let mut s = Scene::default();
         let x = p.indent;
-        let w = (width - x).max(40.0);
+        let w = (width - x - p.right).max(40.0);
+        // The marker's line: its format and the band it is centred in.
+        let mut mark_font = &self.fonts.body;
+        let mut mark_line = (0.0, 28.0);
         match &p.kind {
-            Kind::Text {
-                font,
-                inline,
-                marker,
-            } => {
+            Kind::Text { font, inline, term } => {
+                let done = p.marker == Some(Marker::Task(true));
                 let ink = match font {
+                    Font::Body if done => self.pal.fg.with_alpha(0.5),
+                    Font::Body if p.quoted() => self.pal.fg.with_alpha(0.74),
                     Font::Body => self.pal.fg.with_alpha(0.92),
+                    Font::H4 => self.pal.fg.with_alpha(0.62),
                     _ => self.pal.fg,
                 };
-                let (h, first) = self.inline(
-                    &mut s,
-                    inline,
-                    self.fonts.of(*font),
-                    x,
-                    0.0,
-                    w,
-                    ink,
-                    Align::None,
-                );
-                if let Some(m) = marker {
-                    let r = Rect::new(x - p.marker_w, 0.0, p.marker_w - 7.0, first);
-                    s.line(m.clone(), F::Right, r, self.pal.dim);
+                let f = self.fonts.of(*font);
+                let (mut tx, mut ty, mut tw) = (x, 0.0, w);
+                let mut term_h = 0.0;
+                if let Some(t) = term {
+                    let left = x - p.term_w;
+                    let look = Look {
+                        weight: Some(DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                        notes: &p.notes,
+                        ..Look::default()
+                    };
+                    let ink = self.pal.fg.with_alpha(if done { 0.55 } else { 1.0 });
+                    if w >= TERM_ROOM {
+                        let tw = p.term_w - flow::TERM_GAP + 8.0;
+                        (term_h, _) =
+                            self.inline_as(&mut s, t, f, (left, 0.0, tw), ink, Align::None, look);
+                    } else {
+                        // Too narrow for two columns: the term goes above.
+                        let (th, _) = self.inline_as(
+                            &mut s,
+                            t,
+                            f,
+                            (left, 0.0, w + p.term_w),
+                            ink,
+                            Align::None,
+                            look,
+                        );
+                        (tx, ty, tw) = (left, th, w + p.term_w);
+                    }
                 }
-                if *font == Font::H1 || *font == Font::H2 {
+                let look = Look {
+                    caps: *font == Font::H4,
+                    track: if *font == Font::H4 { 0.9 } else { 0.0 },
+                    notes: &p.notes,
+                    ..Look::default()
+                };
+                let (h, first) =
+                    self.inline_as(&mut s, inline, f, (tx, ty, tw), ink, Align::None, look);
+                if let Some((key, shut)) = &p.fold {
+                    self.fold_mark(&mut s, key, *shut, (tx, ty, first));
+                }
+                mark_font = f;
+                mark_line = (
+                    0.0,
+                    if term.is_some() && ty > 0.0 {
+                        ty
+                    } else {
+                        first
+                    },
+                );
+                // A term that wraps beside a short text must not run into
+                // the next item.
+                s.h = flow::hang_height(ty, h, term_h);
+                if *font == Font::H1 {
                     s.fill(
-                        Rect::new(x, h + 5.0, w, 1.0),
+                        Rect::new(x, s.h + 6.0, w, 1.0),
                         0.0,
-                        self.pal.fg.with_alpha(0.08),
+                        self.pal.fg.with_alpha(0.07),
                     );
-                    s.h = h + 8.0;
-                } else {
-                    s.h = h;
+                    s.h += 7.0;
                 }
             }
-            Kind::Code { lang, text } => {
-                s = self.code(lang, text, w);
+            Kind::Callout { kind, title } => {
+                let c = self.callout_ink(*kind);
+                let y = flow::CARD_PAD;
+                let lh = 22.0;
+                s.line(callout_icon(*kind), F::Icon, Rect::new(x, y, 14.0, lh), c);
+                let label = if title.text.trim().is_empty() {
+                    kind.label()
+                } else {
+                    title.text.as_str()
+                };
+                s.line(label, F::Title, Rect::new(x + 21.0, y, w - 21.0, lh), c);
+                s.h = y + lh;
+            }
+            Kind::Code { info, text } => {
+                s = self.code(info, text, w);
                 s = moved(s, x);
             }
+            Kind::Details { summary, key, open } => {
+                let plain;
+                let summary = if summary.text.trim().is_empty() {
+                    plain = Inline {
+                        text: "Details".into(),
+                        spans: Vec::new(),
+                    };
+                    &plain
+                } else {
+                    summary
+                };
+                let look = Look {
+                    weight: Some(DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                    ..Look::default()
+                };
+                let ink = self.pal.fg.with_alpha(0.92);
+                let f = &self.fonts.body;
+                let (h, first) = self.inline_as(
+                    &mut s,
+                    summary,
+                    f,
+                    (x + 22.0, 0.0, w - 22.0),
+                    ink,
+                    Align::None,
+                    look,
+                );
+                let chevron = if *open { "\u{E70D}" } else { "\u{E76C}" };
+                s.line(
+                    chevron,
+                    F::Icon,
+                    Rect::new(x, 0.0, 14.0, first),
+                    self.pal.faint,
+                );
+                s.h = h;
+                s.hit(Rect::new(x, 0.0, w, h), Hit::Tr(Act::All(key.clone())));
+            }
+            Kind::Footnote { label, text, first } => {
+                let top = if *first {
+                    let rule = Rect::new(x, 0.0, NOTE_RULE.min(w), 1.0);
+                    s.fill(rule, 0.0, self.pal.fg.with_alpha(0.12));
+                    12.0
+                } else {
+                    0.0
+                };
+                let f = &self.fonts.small_wrap;
+                let ink = self.pal.dim;
+                // The number, from the parser; a figure more than two
+                // gets the room of one more.
+                let col = NOTE_COL + label.chars().count().saturating_sub(2) as f32 * 7.0;
+                let (h, line) =
+                    self.inline(&mut s, text, f, x + col, top, w - col, ink, Align::None);
+                let n = Rect::new(x, top, col - 7.0, line);
+                s.line(format!("{label}."), F::Right, n, self.pal.faint);
+                s.h = top + h;
+            }
+            Kind::Image { alt, src } => match self.local_image(src) {
+                Some((bmp, pw, ph)) => {
+                    let k = (0.5f32).min(w / pw as f32);
+                    let r = Rect::new(x, 2.0, pw as f32 * k, ph as f32 * k);
+                    s.items.push(Item::Image(bmp, r));
+                    s.stroke(r, 0.0, self.pal.fg.with_alpha(0.1), 1.0);
+                    s.hit(r, Hit::Tr(Act::Path(src.clone(), None)));
+                    s.h = r.h + 4.0;
+                    if alt.text != "image" && !alt.text.trim().is_empty() {
+                        let cap = Rect::new(x, s.h, w, CAPTION);
+                        s.line(alt.text.clone(), F::Small, cap, self.pal.dim);
+                        s.h += CAPTION;
+                    }
+                }
+                None => {
+                    let ink = self.pal.fg.with_alpha(0.92);
+                    let (h, _) =
+                        self.inline(&mut s, alt, &self.fonts.body, x, 0.0, w, ink, Align::None);
+                    s.h = h;
+                }
+            },
             Kind::Table {
                 header,
                 align,
                 rows,
             } => {
                 s = self.table(header, align, rows, w);
+                // First, so the links and buttons in its cells win a click.
+                if let Some((key, frame)) = super::table::slider(header, rows) {
+                    s.hits.insert(0, (frame, Hit::Tr(Act::Table(key))));
+                }
                 s = moved(s, x);
             }
             Kind::Rule => {
-                s.fill(Rect::new(x, 8.0, w, 1.0), 0.0, self.pal.fg.with_alpha(0.14));
-                s.h = 17.0;
+                s.fill(Rect::new(x, 14.0, w, 1.0), 0.0, self.pal.fg.with_alpha(0.1));
+                s.h = 28.0;
             }
         }
-        // A quote's bars run the paragraph's height and the gap above it.
-        for q in 0..p.quotes {
-            let bx = x - flow::QUOTE_INDENT * (p.quotes - q) as f32 + 2.0;
-            let r = Rect::new(bx, -p.gap, 3.0, s.h + p.gap);
-            s.items
-                .insert(0, Item::Fill(r, 1.5, self.pal.accent.with_alpha(0.45)));
+        if let Some(m) = &p.marker {
+            self.marker(&mut s, m, p, mark_font, mark_line);
         }
+        let ends = (p.bars.iter())
+            .filter(|b| b.end && b.callout.is_some())
+            .count();
+        s.h += ends as f32 * flow::CARD_PAD;
+        let under = self.bars(p, width, s.h);
+        s.items.splice(0..0, under);
         s
     }
 
-    /// A fenced code block: the language and a copy button on a header,
-    /// the code coloured as the file viewer colours it.
-    pub(super) unsafe fn code(&self, lang: &str, text: &str, w: f32) -> Scene {
-        let mut s = Scene::default();
-        let inner = w - 2.0 * CODE_PAD;
-        let Some(l) = self.layout(&self.fonts.code, text, inner) else {
-            return s;
-        };
-        colour_code(self, &l, lang, text);
-        let (_, th) = render::text_size(&l);
-        let h = CODE_HEAD + th + CODE_PAD;
-        let plate = Rect::new(0.0, 0.0, w, h);
-        s.fill(plate, 8.0, Color::rgb(0).with_alpha(0.32));
-        s.stroke(plate, 8.0, self.pal.fg.with_alpha(0.07), 1.0);
-        s.fill(
-            Rect::new(0.0, CODE_HEAD - 1.0, w, 1.0),
-            0.0,
-            self.pal.fg.with_alpha(0.06),
-        );
-        let label = if lang.is_empty() { "code" } else { lang };
-        s.line(
-            label,
-            F::Small,
-            Rect::new(CODE_PAD, 0.0, w / 2.0, CODE_HEAD),
-            self.pal.faint,
-        );
-        let copy = Rect::new(w - 70.0, 3.0, 64.0, CODE_HEAD - 6.0);
-        s.line(
-            "\u{E8C8}",
-            F::Icon,
-            Rect::new(copy.x + 4.0, copy.y, 16.0, copy.h),
-            self.pal.dim,
-        );
-        s.line(
-            "Copy",
-            F::Small,
-            Rect::new(copy.x + 24.0, copy.y, 40.0, copy.h),
-            self.pal.dim,
-        );
-        s.hit(copy, Hit::Tr(Act::Copy(text.to_string())));
-        s.unit(
-            &l,
-            CODE_PAD,
-            CODE_HEAD + 6.0,
-            self.pal.fg.with_alpha(0.9),
-            text,
-        );
-        s.h = h + 6.0;
-        s
+    /// A heading that folds its section: a click on its words toggles
+    /// it. The chevron in the margin shows on hover while it is open, so
+    /// a reply with many headings is not lined with them, and always once
+    /// it is folded, so a hidden section is never lost.
+    fn fold_mark(&self, s: &mut Scene, key: &str, shut: bool, (x, y, line): (f32, f32, f32)) {
+        let text_w = (s.units.last()).map_or(0.0, |u| render::text_size(&u.layout).0);
+        let hit = Hit::Tr(Act::All(key.to_string()));
+        s.hit(Rect::new(x, y, text_w.max(8.0), line), hit.clone());
+        let mark = Rect::new(x - FOLD_MARGIN, y, FOLD_MARGIN - 4.0, line);
+        if shut {
+            s.line("\u{E76C}", F::Icon, mark, self.pal.faint);
+            s.hit(mark, hit);
+        } else {
+            let ink = self.pal.faint.with_alpha(0.6);
+            (s.hover).push(Item::Line("\u{E70D}".into(), F::Icon, mark, ink));
+            s.hover_hits.push((mark, hit));
+        }
     }
 
-    /// A table: columns as wide as their widest cell, the wide ones
-    /// wrapping when the table does not fit.
-    unsafe fn table(
+    /// A list item's bullet, number or box, in the column left of its
+    /// text (and of its term, when it has one), on the line `band` gives
+    /// as top and height.
+    unsafe fn marker(
         &self,
-        header: &[Inline],
-        align: &[Align],
-        rows: &[Vec<Inline>],
-        w: f32,
-    ) -> Scene {
-        let mut s = Scene::default();
-        let cols = header.len();
-        if cols == 0 {
-            return s;
-        }
-        let all = || std::iter::once(header).chain(rows.iter().map(Vec::as_slice));
-        let mut natural = vec![0.0f32; cols];
-        for row in all() {
-            for (c, cell) in row.iter().enumerate().take(cols) {
-                if let Some(l) = self.one_line(&self.fonts.body, &cell.text) {
-                    let bold = row.as_ptr() == header.as_ptr();
-                    if bold {
-                        let _ =
-                            l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range(0..u32::MAX / 2));
-                    }
-                    natural[c] = natural[c].max(render::text_size(&l).0 + 2.0 * CELL_X + 2.0);
-                }
-            }
-        }
-        let widths = flow::table_widths(&natural, CELL_LEAST, w);
-        let mut y = 0.0;
-        let total_w: f32 = widths.iter().sum();
-        for (k, row) in all().enumerate() {
-            let head = k == 0;
-            let mut cell_scene = Scene::default();
-            let mut rh: f32 = 0.0;
-            let mut x = 0.0;
-            for (c, cell) in row.iter().enumerate().take(cols) {
-                let cw = widths[c];
-                let ink = if head {
-                    self.pal.fg
+        s: &mut Scene,
+        m: &Marker,
+        p: &Para,
+        f: &IDWriteTextFormat,
+        (top, line): (f32, f32),
+    ) {
+        let right = p.indent - p.term_w - MARKER_GAP;
+        let left = p.indent - p.term_w - p.marker_w;
+        let size = f.GetFontSize();
+        let (glyph, ink) = match m {
+            Marker::Task(done) => {
+                let cy = top + line / 2.0 + 0.1 * size;
+                let r = Rect::new(right - BOX, cy - BOX / 2.0, BOX, BOX);
+                if *done {
+                    s.fill(
+                        r,
+                        4.0,
+                        self.pal.accent.mix(self.pal.fg, 0.25).with_alpha(0.85),
+                    );
+                    s.line("\u{E73E}", F::Icon, r, self.pal.bg);
                 } else {
-                    self.pal.fg.with_alpha(0.88)
-                };
-                let a = align.get(c).copied().unwrap_or(Align::None);
-                let mark = cell_scene.units.len();
-                let (h, _) = self.inline(
-                    &mut cell_scene,
-                    cell,
-                    &self.fonts.body,
-                    x + CELL_X,
-                    y + CELL_Y,
-                    cw - 2.0 * CELL_X,
-                    ink,
-                    a,
-                );
-                if head {
-                    if let Some(u) = cell_scene.units.get(mark) {
-                        let _ = u.layout.SetFontWeight(
-                            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                            range(0..u.text.encode_utf16().count() as u32),
-                        );
-                    }
+                    s.fill(r, 4.0, self.pal.fg.with_alpha(0.03));
+                    s.stroke(r, 4.0, self.pal.fg.with_alpha(0.35), 1.25);
                 }
-                rh = rh.max(h + 2.0 * CELL_Y);
-                x += cw;
+                return;
             }
-            if head {
-                s.fill(
-                    Rect::new(0.0, y, total_w, rh),
-                    0.0,
-                    self.pal.fg.with_alpha(0.06),
-                );
-            } else if k % 2 == 0 {
-                s.fill(
-                    Rect::new(0.0, y, total_w, rh),
-                    0.0,
-                    self.pal.fg.with_alpha(0.025),
-                );
-            }
-            s.append(&cell_scene, 0.0, 0.0);
-            y += rh;
-            s.fill(
-                Rect::new(0.0, y - 1.0, total_w, 1.0),
-                0.0,
-                self.pal.fg.with_alpha(0.09),
-            );
+            Marker::Bullet(c) => (c.to_string(), self.pal.accent.with_alpha(0.7)),
+            Marker::Number(n) => (
+                n.clone(),
+                self.pal.accent.mix(self.pal.fg, 0.35).with_alpha(0.85),
+            ),
+        };
+        let Some(l) = self.layout(f, &glyph, (right - left).max(1.0)) else {
+            return;
+        };
+        let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if let (Marker::Number(_), Some(t)) = (m, &self.fonts.tnum) {
+            let _ = l.SetTypography(t, range(0..glyph.encode_utf16().count() as u32));
         }
-        s.stroke(
-            Rect::new(0.0, 0.0, total_w, y),
-            6.0,
-            self.pal.fg.with_alpha(0.14),
-            1.0,
-        );
-        s.h = y + 4.0;
-        s
+        // In the text's own format its baseline is the first line's; a
+        // block that is not text centres it on its header instead.
+        let own = first_line(&l).unwrap_or(line);
+        let y = if matches!(p.kind, Kind::Text { .. }) {
+            top
+        } else {
+            top + (line - own) / 2.0
+        };
+        s.text(&l, left, y, ink);
     }
+
+    /// What is drawn under a paragraph for the quotes and callouts it is
+    /// inside, `h` tall: a quote's bar, or its slice of a callout's card.
+    /// A card is one rounded plate across many paragraphs, so each draws
+    /// the whole card clipped to its own band, and the corners show only
+    /// where the card really starts and ends.
+    fn bars(&self, p: &Para, width: f32, h: f32) -> Vec<Item> {
+        let mut out = Vec::new();
+        for (q, bar) in p.bars.iter().enumerate() {
+            let Some(kind) = bar.callout else {
+                let r = Rect::new(bar.x + 2.0, -p.gap, 3.0, h + p.gap);
+                out.push(Item::Fill(r, 1.5, self.pal.accent.with_alpha(0.4)));
+                continue;
+            };
+            let first = q + 1 == p.bars.len() && matches!(p.kind, Kind::Callout { .. });
+            let top = if first { 0.0 } else { -p.gap };
+            let card_top = if first { 0.0 } else { top - 2.0 * CARD_R };
+            let card_bottom = if bar.end { h } else { h + 2.0 * CARD_R };
+            let cw = (width - bar.right - bar.x).max(1.0);
+            let card = Rect::new(bar.x, card_top, cw, card_bottom - card_top);
+            let c = self.callout_ink(kind);
+            out.push(Item::Clip(Rect::new(bar.x, top, cw, h - top)));
+            out.push(Item::Fill(card, CARD_R, c.with_alpha(0.07)));
+            out.push(Item::Clip(Rect::new(bar.x, top, 3.0, h - top)));
+            out.push(Item::Fill(card, CARD_R, c.with_alpha(0.8)));
+            out.push(Item::Unclip);
+            out.push(Item::Unclip);
+        }
+        out
+    }
+}
+
+/// How a run of text is shown beyond its own styles.
+#[derive(Default, Clone, Copy)]
+struct Look<'a> {
+    /// In capitals, though selected and copied as written.
+    caps: bool,
+    /// Extra room after each character.
+    track: f32,
+    /// A weight for the whole run.
+    weight: Option<DWRITE_FONT_WEIGHT>,
+    /// The footnotes the run's marks may name, by label, for a mark to
+    /// show its note on hover.
+    notes: &'a [(String, String)],
+}
+
+/// Room each side of inline code, inside its plate.
+const CODE_PAD: f32 = 3.5;
+/// Room each side of a key, and how much of it is inside the key's cap;
+/// the rest keeps two caps and the "+" between them apart.
+const KEY_PAD: f32 = 6.0;
+const KEY_INNER: f32 = 4.5;
+/// A task's box, and the room between a marker and its text.
+const BOX: f32 = 15.0;
+const MARKER_GAP: f32 = 9.0;
+/// A callout card's corner.
+const CARD_R: f32 = 6.0;
+/// Below this, a hanging term goes above its text rather than beside it.
+const TERM_ROOM: f32 = 220.0;
+/// Room before an image chip's text for its icon.
+const IMAGE_ICON: f32 = 24.0;
+/// A reply's image: decoded to this many pixels on its longest side, and
+/// drawn at half that, so it stays sharp at 200%.
+const IMAGE_PX: u32 = 760;
+/// The largest image file a reply may show, so a stray path to a huge
+/// one does not stall the frame that reads it.
+const IMAGE_BYTES: u64 = 40 << 20;
+/// A footnote's number column, and its rule's width.
+const NOTE_COL: f32 = 24.0;
+const NOTE_RULE: f32 = 140.0;
+/// An image's alt text under it, when it has one of its own.
+const CAPTION: f32 = 20.0;
+
+/// How far left of a heading its fold chevron sits, in the column's margin.
+const FOLD_MARGIN: f32 = 20.0;
+
+/// `s` in capitals, a character kept as it is where its capital would
+/// change how many UTF-16 units it takes, so the spans still fit.
+fn capitals(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) if u.len_utf16() == c.len_utf16() => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Room before the first character of `r` and after its last, which
+/// DirectWrite counts in the run's own width, so a plate drawn to the
+/// run's box clears the text around it.
+fn pad(l: &IDWriteTextLayout, wide: &[u16], r: std::ops::Range<u32>, room: f32) {
+    pad_sides(l, wide, r, room, room);
+}
+
+/// [`pad`] with its own room before and after.
+fn pad_sides(
+    l: &IDWriteTextLayout,
+    wide: &[u16],
+    r: std::ops::Range<u32>,
+    before: f32,
+    after: f32,
+) {
+    if r.is_empty() {
+        return;
+    }
+    let Ok(l1) = l.cast::<IDWriteTextLayout1>() else {
+        return;
+    };
+    let surrogate = |u: u16| (0xD800..0xE000).contains(&u);
+    let first_end = if surrogate(wide[r.start as usize]) {
+        r.start + 2
+    } else {
+        r.start + 1
+    };
+    let last_start = if surrogate(wide[r.end as usize - 1]) {
+        r.end - 2
+    } else {
+        r.end - 1
+    };
+    unsafe {
+        if last_start <= r.start {
+            let _ = l1.SetCharacterSpacing(before, after, 0.0, range(r));
+        } else {
+            let _ = l1.SetCharacterSpacing(before, 0.0, 0.0, range(r.start..first_end.min(r.end)));
+            let _ = l1.SetCharacterSpacing(0.0, after, 0.0, range(last_start..r.end));
+        }
+    }
+}
+
+/// A callout's icon, from Segoe Fluent Icons.
+fn callout_icon(kind: Callout) -> &'static str {
+    match kind {
+        Callout::Note => "\u{E946}",
+        Callout::Tip => "\u{EA80}",
+        Callout::Important => "\u{E8C9}",
+        Callout::Warning => "\u{E7BA}",
+        Callout::Caution => "\u{E783}",
+    }
+}
+
+/// `C:\` or `C:/` at the start, the one colon a local path may have.
+fn is_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+        && !s[2..].contains(':')
 }
 
 fn moved(s: Scene, dx: f32) -> Scene {
@@ -697,6 +1112,7 @@ pub(super) unsafe fn draw(gfx: &Gfx, fonts: &Fonts, s: &Scene, ox: f32, oy: f32,
                     None,
                 );
             }
+            Item::Rune(n, x, y, h, c, w) => gfx.rune(*n, ox + x, oy + y, *h, *c, *w),
             Item::Clip(r) => gfx
                 .rt
                 .PushAxisAlignedClip(&d2d(&shift(r, ox, oy)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
@@ -712,12 +1128,23 @@ const THUMB_PX: u32 = 360;
 /// A prompt's image, base64 PNG, JPEG, GIF or WebP, decoded by WIC and
 /// made a bitmap of the frame's, with its size in pixels once scaled.
 pub(super) fn thumbnail(gfx: &Gfx, base64: &str) -> Option<(ID2D1Bitmap, u32, u32)> {
-    let bytes = horadric_core::release::base64_decode(base64)?;
+    let (pixels, w, h) = decode(base64, THUMB_PX)?;
+    Some((bitmap(&gfx.rt, &pixels, w, h)?, w, h))
+}
+
+/// An image's premultiplied BGRA pixels and size, scaled down so its
+/// longest side is at most `max` pixels.
+pub(super) fn decode(base64: &str, max: u32) -> Option<(Vec<u8>, u32, u32)> {
+    decode_bytes(&horadric_core::release::base64_decode(base64)?, max)
+}
+
+/// [`decode`] from the image file's own bytes.
+pub(super) fn decode_bytes(bytes: &[u8], max: u32) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = factory.CreateStream().ok()?;
-        stream.InitializeFromMemory(&bytes).ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
@@ -727,7 +1154,7 @@ pub(super) fn thumbnail(gfx: &Gfx, base64: &str) -> Option<(ID2D1Bitmap, u32, u3
         if w == 0 || h == 0 {
             return None;
         }
-        let k = (THUMB_PX as f32 / w.max(h) as f32).min(1.0);
+        let k = (max as f32 / w.max(h) as f32).min(1.0);
         let (tw, th) = (
             ((w as f32 * k).round() as u32).max(1),
             ((h as f32 * k).round() as u32).max(1),
@@ -751,6 +1178,13 @@ pub(super) fn thumbnail(gfx: &Gfx, base64: &str) -> Option<(ID2D1Bitmap, u32, u3
         converter
             .CopyPixels(std::ptr::null(), tw * 4, &mut pixels)
             .ok()?;
+        Some((pixels, tw, th))
+    }
+}
+
+/// Premultiplied BGRA pixels made a bitmap of target `rt`'s.
+pub(super) fn bitmap(rt: &ID2D1RenderTarget, pixels: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap> {
+    unsafe {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -760,63 +1194,15 @@ pub(super) fn thumbnail(gfx: &Gfx, base64: &str) -> Option<(ID2D1Bitmap, u32, u3
             dpiY: 96.0,
         };
         let size = D2D_SIZE_U {
-            width: tw,
-            height: th,
+            width: w,
+            height: h,
         };
-        let bitmap = gfx
-            .rt
-            .CreateBitmap(
-                size,
-                Some(pixels.as_ptr() as *const std::ffi::c_void),
-                tw * 4,
-                &props,
-            )
-            .ok()?;
-        Some((bitmap, tw, th))
-    }
-}
-
-/// Opens an image in the system's viewer: the file it came from while it
-/// is still there, else its bytes written to the temp folder, named by
-/// what they hold so a second click opens the same copy.
-pub(super) fn open_image(path: Option<&std::path::Path>, media_type: &str, base64: &str) {
-    use std::hash::{Hash, Hasher};
-    use std::os::windows::ffi::OsStrExt;
-
-    let path = match path.filter(|p| p.is_file()) {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let Some(bytes) = horadric_core::release::base64_decode(base64) else {
-                return;
-            };
-            let ext = match media_type {
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                _ => "png",
-            };
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            base64.hash(&mut h);
-            // Pasted images are kept here too, and go after a day.
-            let dir = std::env::temp_dir().join("Horadric");
-            let path = dir.join(format!("image-{:016x}.{ext}", h.finish()));
-            if !path.is_file()
-                && (std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, bytes).is_err())
-            {
-                return;
-            }
-            path
-        }
-    };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    unsafe {
-        windows::Win32::UI::Shell::ShellExecuteW(
-            None,
-            windows::core::w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        );
+        rt.CreateBitmap(
+            size,
+            Some(pixels.as_ptr() as *const std::ffi::c_void),
+            w * 4,
+            &props,
+        )
+        .ok()
     }
 }

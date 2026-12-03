@@ -1,7 +1,7 @@
 //! `horadric run` and `horadric new`: the two ways to start a session.
 //!
-//! `new` asks the running app to start `claude`, or with `--agent` another
-//! agent, in a terminal of its own, which is the normal way. `run` starts
+//! `new` asks the running app to start `claude` in a terminal of its own,
+//! which is the normal way. `run` starts
 //! `claude` right here, in the terminal you called it from, tagged so its
 //! tile still shows up. Clicking that tile does nothing, since Horadric does
 //! not own the terminal.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use horadric_core::{session_id, Agent, HookEvent};
+use horadric_core::{session_id, HookEvent};
 use horadric_hooks::listener::NewSession;
 use horadric_hooks::{
     client, COMMAND_HEADER, HOOK_PATH, NEW_PATH, OWNER_ENV, SESSION_ENV, SESSION_HEADER,
@@ -23,14 +23,12 @@ struct Options {
     name: Option<String>,
     cwd: PathBuf,
     passthrough: Vec<String>,
-    agent: Agent,
 }
 
 fn parse(args: &[String], command: &str) -> Result<Options, String> {
     let mut name: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
-    let mut agent = Agent::Claude;
 
     let mut i = 0;
     while i < args.len() {
@@ -41,13 +39,6 @@ fn parse(args: &[String], command: &str) -> Result<Options, String> {
             }
             "--cwd" => {
                 cwd = args.get(i + 1).map(PathBuf::from);
-                i += 2;
-            }
-            "--agent" if command == "new" => {
-                let name = args.get(i + 1).map_or("", String::as_str);
-                agent = Agent::from_name(name).ok_or_else(|| {
-                    format!("no agent called `{name}`, try claude, codex or grok")
-                })?;
                 i += 2;
             }
             "--" => {
@@ -68,7 +59,6 @@ fn parse(args: &[String], command: &str) -> Result<Options, String> {
         name,
         cwd,
         passthrough,
-        agent,
     })
 }
 
@@ -79,7 +69,6 @@ pub fn new(args: &[String]) -> Result<(), String> {
         name: o.name,
         cwd: o.cwd.to_string_lossy().to_string(),
         args: o.passthrough,
-        agent: o.agent,
     };
     let port = horadric_hooks::port();
     let state = horadric_hooks::state_header();
@@ -166,10 +155,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Not through the app, so the hosts are told here. The task list is
     // not: an item is only ever worked by a session the app started.
     let mut command = Command::new(program);
+    // The project's identity too, as an app session gets it, after what
+    // another project's session left in this terminal is taken out. No
+    // secret key: the app did not start this one, so `horadric secret`
+    // refuses it.
     #[cfg(windows)]
-    if let Some(prompt) = horadric_ui::app::ssh_prompt(&cwd) {
-        command.arg("--append-system-prompt").arg(prompt);
+    {
+        let identity = horadric_ui::vault::identity::session_env(&cwd);
+        for name in &identity.remove {
+            command.env_remove(name);
+        }
+        command.envs(identity.set);
+        let mut system: Vec<String> = horadric_ui::app::ssh_prompt(&cwd).into_iter().collect();
+        system.extend(horadric_ui::vault::identity::prompt_lines(&cwd));
+        if !system.is_empty() {
+            command
+                .arg("--append-system-prompt")
+                .arg(system.join("\n\n"));
+        }
     }
+    // The tile's context bar and cost come from the status line, so this
+    // `claude` gets the one the app's own get, unless it was handed
+    // settings of its own: Claude Code takes one `--settings`.
+    #[cfg(windows)]
+    if let Some(settings) = horadric_ui::app::status_settings_file().filter(|_| {
+        !passthrough
+            .iter()
+            .any(|a| a == "--settings" || a.starts_with("--settings="))
+    }) {
+        command.arg("--settings").arg(settings);
+    }
+    let theirs = |k: &str| std::env::var_os(k).is_some();
+    command.envs(horadric_hooks::otel::env(
+        &id,
+        horadric_hooks::port(),
+        theirs,
+    ));
     let status = command
         .args(&passthrough)
         .current_dir(&cwd)
@@ -220,15 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn new_takes_an_agent_and_run_does_not() {
-        let o = parse(&args("--agent Codex --cwd C:/p -- -m gpt"), "new").unwrap();
-        assert_eq!(o.agent, Agent::Codex);
-        assert_eq!(o.passthrough, args("-m gpt"));
-        assert_eq!(
-            parse(&args("--cwd C:/p"), "new").unwrap().agent,
-            Agent::Claude
-        );
-        assert!(parse(&args("--agent gemini"), "new").is_err());
-        assert!(parse(&args("--agent codex"), "run").is_err());
+    fn new_passes_on_what_follows_and_takes_no_agent() {
+        let o = parse(&args("--cwd C:/p -- --model opus"), "new").unwrap();
+        assert_eq!(o.passthrough, args("--model opus"));
+        assert!(parse(&args("--agent codex"), "new").is_err());
     }
 }

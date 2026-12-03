@@ -18,7 +18,7 @@ use horadric_core::lore::{Lore, Note, Past};
 use crate::horadrim::{self, Tongue, MARK, TOLD};
 use crate::recall::{self, Ask, Candidate, Now, Source};
 use crate::store::{Chunk, ChunkId, FileMark, Kind, Store};
-use crate::transcripts::{self, Format};
+use crate::transcripts;
 use crate::Embedder;
 
 /// What the keeper embeds with: the model, or a stand in for tests.
@@ -365,15 +365,19 @@ impl<E: Embed> Keeper<E> {
         let mut cosine: HashMap<usize, f32> = HashMap::new();
         let meaning: Vec<usize> = match &query {
             Some((tag, q)) => {
-                let mut close: Vec<(f32, usize)> = cands
+                let ids: Vec<(usize, ChunkId)> = cands
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, c)| {
-                        let id = match (c.note_of(), c.source) {
-                            (Some(n), _) => copies[&n.id],
-                            (None, Source::Chunk(id, _)) => id,
-                            (None, _) => return None,
-                        };
+                    .filter_map(|(i, c)| match (c.note_of(), c.source) {
+                        (Some(n), _) => Some((i, copies[&n.id])),
+                        (None, Source::Chunk(id, _)) => Some((i, id)),
+                        (None, _) => None,
+                    })
+                    .collect();
+                let mut close: Vec<(f32, usize)> = store
+                    .worth_scoring(tag, q, ids, recall::MOST_BY_MEANING)
+                    .into_iter()
+                    .filter_map(|(i, id)| {
                         let cos = store.cosine(tag, id, q)?;
                         (cos >= recall::LEAST_COSINE).then_some((cos, i))
                     })
@@ -390,11 +394,24 @@ impl<E: Embed> Keeper<E> {
         });
         let offering = unasked.is_some();
         if let Some(u) = unasked {
-            found = recall::offered(
-                &found,
-                |i| cosine.get(&i).copied(),
-                |i| u.seen.contains(&recall::id_of(&cands[i])),
-            );
+            // A hit found by its words alone may have been left out of the
+            // meaning shortlist, so its cosine is asked for here.
+            let cosine_of = |i: usize| {
+                cosine.get(&i).copied().or_else(|| {
+                    let (tag, q) = query.as_ref()?;
+                    let id = match (cands[i].note_of(), cands[i].source) {
+                        (Some(n), _) => copies[&n.id],
+                        (None, Source::Chunk(id, _)) => id,
+                        (None, _) => return None,
+                    };
+                    store
+                        .cosine(tag, id, q)
+                        .filter(|&c| c >= recall::LEAST_COSINE)
+                })
+            };
+            found = recall::offered(&found, cosine_of, |i| {
+                u.seen.contains(&recall::id_of(&cands[i]))
+            });
             if found.is_empty() {
                 return Ok(Answer::default());
             }
@@ -502,14 +519,13 @@ impl<E: Embed> Keeper<E> {
     pub fn ingest(
         &mut self,
         path: &Path,
-        format: Format,
         cwd: Option<&str>,
         project_of: impl FnOnce(&str) -> Option<String>,
         now: u64,
     ) -> Result<usize, String> {
         let key = path.to_string_lossy().to_lowercase();
         let from = self.cursors.get(&key).copied().unwrap_or(0);
-        let mut scan = transcripts::scan(path, format, from).map_err(|e| e.to_string())?;
+        let mut scan = transcripts::scan(path, from).map_err(|e| e.to_string())?;
         // A path read for the first time may hold a conversation already
         // kept from another path: a handed off session's moved transcript.
         if let (0, Some(session)) = (from, scan.session.as_deref()) {
@@ -1274,24 +1290,15 @@ mod tests {
         .unwrap();
         let mut k: Keeper<Topics> = Keeper::open(&dir).unwrap();
         let project = |cwd: &str| Some(cwd.to_lowercase());
-        assert_eq!(
-            k.ingest(&file, Format::Claude, None, project, NOW).unwrap(),
-            1
-        );
-        assert_eq!(
-            k.ingest(&file, Format::Claude, None, project, NOW).unwrap(),
-            0
-        );
+        assert_eq!(k.ingest(&file, None, project, NOW).unwrap(), 1);
+        assert_eq!(k.ingest(&file, None, project, NOW).unwrap(), 0);
         let mut text = fs::read_to_string(&file).unwrap();
         text += &line("user", "and a dog");
         fs::write(&file, text).unwrap();
         // A restart remembers how far it had read.
         drop(k);
         let mut k: Keeper<Topics> = Keeper::open(&dir).unwrap();
-        assert_eq!(
-            k.ingest(&file, Format::Claude, None, project, NOW).unwrap(),
-            1
-        );
+        assert_eq!(k.ingest(&file, None, project, NOW).unwrap(), 1);
         let kept: Vec<&Chunk> = k.store.chunks().map(|(_, c)| c).collect();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].project, "c:\\proj");
@@ -1306,16 +1313,8 @@ mod tests {
         // A transcript no project claims is passed over, and not read again.
         let other = dir.with_extension("other.jsonl");
         fs::write(&other, line("user", "hello")).unwrap();
-        assert_eq!(
-            k.ingest(&other, Format::Claude, None, |_| None, NOW)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            k.ingest(&other, Format::Claude, None, project, NOW)
-                .unwrap(),
-            0
-        );
+        assert_eq!(k.ingest(&other, None, |_| None, NOW).unwrap(), 0);
+        assert_eq!(k.ingest(&other, None, project, NOW).unwrap(), 0);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_file(&file).unwrap();
         fs::remove_file(&other).unwrap();
@@ -1336,7 +1335,7 @@ mod tests {
         fs::write(&a, &old).unwrap();
         let mut k: Keeper<Topics> = Keeper::open(&dir).unwrap();
         let project = |cwd: &str| Some(cwd.to_lowercase());
-        assert_eq!(k.ingest(&a, Format::Claude, None, project, NOW).unwrap(), 1);
+        assert_eq!(k.ingest(&a, None, project, NOW).unwrap(), 1);
         // Filed under a new folder with its cwd moved, then a turn there.
         let b = dir.with_extension("b.jsonl");
         let moved = line(r"C:\b", "2026-10-23T10:00:00Z", "the codeword is HELIX");
@@ -1345,7 +1344,7 @@ mod tests {
             moved + &line(r"C:\b", "2026-10-23T11:00:00Z", "what was it?"),
         )
         .unwrap();
-        assert_eq!(k.ingest(&b, Format::Claude, None, project, NOW).unwrap(), 1);
+        assert_eq!(k.ingest(&b, None, project, NOW).unwrap(), 1);
         let kept: Vec<&Chunk> = k.store.chunks().map(|(_, c)| c).collect();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].project, r"c:\a");
@@ -1398,12 +1397,18 @@ mod tests {
         assert_eq!(k.sync_code("p", &v1, NOW).unwrap(), 2);
         k.catch_up(10).unwrap();
         assert_eq!(embedded(&k), 2);
-        let v2 = [file(2, &["fn feed(cat: Cat, fish: Fish)", "fn walk(dog: Dog)"])];
+        let v2 = [file(
+            2,
+            &["fn feed(cat: Cat, fish: Fish)", "fn walk(dog: Dog)"],
+        )];
         assert_eq!(k.sync_code("p", &v2, NOW).unwrap(), 2);
         assert_eq!(k.catch_up(10).unwrap(), 1);
         assert_eq!(embedded(&k), 3);
         let texts: Vec<&str> = k.store().chunks().map(|(_, c)| c.text.as_str()).collect();
-        assert_eq!(texts, ["fn feed(cat: Cat, fish: Fish)", "fn walk(dog: Dog)"]);
+        assert_eq!(
+            texts,
+            ["fn feed(cat: Cat, fish: Fish)", "fn walk(dog: Dog)"]
+        );
         // The copied vector is the one the model made, and a reader that
         // opens the store after sees only the new version.
         let again = Store::open(&dir).unwrap();

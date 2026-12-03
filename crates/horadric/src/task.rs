@@ -34,6 +34,10 @@ usage: horadric quest done [\"summary\"]  The quest this session works is comple
              [--on-cmd \"command\"]     a command (cmd.exe) exits 0,
              [--until <+30m|UTC time>] or a time comes: then it goes on
              [--on-outside \"what\"]    or something outside nothing here checks
+             [--on-secret NAME]        or until the human keeps that secret or
+                                        web login for this project
+             [--on-login TOOL]         or until the project's identity has a
+                                        login for that tool (gh, npm, vercel)
        horadric quest ask \"title\" \"what the human would do\"
                                         Say it for a quest blocked on the human
        horadric quest drop \"title\" \"why\"  The human dropped a blocked quest: it closes
@@ -345,6 +349,30 @@ fn why_and_wait(args: &[String], now: u64) -> Result<(String, Option<On>), Strin
                 "--on-file" => On::Check(Wait::File(value)),
                 "--on-cmd" => On::Check(Wait::Cmd(value)),
                 "--on-outside" => On::Check(Wait::Outside(tasks::you_line(&value))),
+                "--on-secret" => {
+                    let name = value.trim();
+                    if !horadric_core::vault::secret::valid_name(name) {
+                        return Err(format!(
+                            "--on-secret takes a secret's name, upper case letters, digits and _, \
+                             a letter first, not {name}"
+                        ));
+                    }
+                    On::Check(Wait::Secret(name.to_string()))
+                }
+                "--on-login" => {
+                    let Some(tool) = horadric_core::vault::identity::Tool::from_name(&value) else {
+                        let known: Vec<&str> = horadric_core::vault::identity::Tool::ALL
+                            .iter()
+                            .map(|t| t.name())
+                            .collect();
+                        return Err(format!(
+                            "--on-login takes a tool Horadric logs in to ({}), not {}",
+                            known.join(", "),
+                            value.trim()
+                        ));
+                    };
+                    On::Check(Wait::Login(tool.name().to_lowercase()))
+                }
                 "--until" => On::Check(Wait::Until(tasks::parse_when(&value, now).ok_or(
                     format!(
                         "--until takes +30m (or s, h, d), Unix seconds or a UTC time like \
@@ -400,6 +428,14 @@ fn report(cwd: &Path, blocked: Option<Blocked>, summary: &str) -> Result<(), Str
     .map_err(|e| format!("{}: {e}", file::file(&project).display()))?;
     if !changed {
         return Err(format!("the quest held by {id} is already completed"));
+    }
+    // A wait a session set on this machine is the local agent's own
+    // command, so it needs no second consent; only text pulled in from
+    // the repo does.
+    if let Some(On::Check(Wait::Cmd(c))) = &wait {
+        if let Err(e) = file::approve(&project, c) {
+            eprintln!("could not approve the wait command: {e}");
+        }
     }
     sweep(&project);
     tell_app(&project);
@@ -910,6 +946,11 @@ fn spend(cwd: &Path) -> Result<(), String> {
     }
     let quests = chronicle::quests(&horadric_ui::chronicle_all(), &[], &key, &list);
     println!("{}", pack::compare(&quests));
+    println!("{}", pack::uptake(&quests).line("Packs as given"));
+    println!(
+        "{}",
+        pack::replay(&quests, &pack::TUNING).line("Packs as drawn now")
+    );
     println!("\n{}", recall_uptake(&project, &quests));
     Ok(())
 }
@@ -1002,20 +1043,20 @@ fn start(cwd: &Path) -> Result<(), String> {
             chars(&horadric_core::heavy::system_prompt(horadric)),
         ),
     ];
-    // The browser pane and the MCP server exist on Windows only.
-    #[cfg(windows)]
+    // The browser pane and the MCP server exist on Windows and the Mac.
+    #[cfg(any(windows, target_os = "macos"))]
     pieces.extend([
         (
             "Horadric's browser pane prompt".into(),
             chars(horadric_ui::AGENT_PROMPT),
         ),
         (
-            "Horadric's MCP server instructions (browser, lore)".into(),
-            chars(crate::mcp::INSTRUCTIONS) + chars(crate::mcp::LORE),
+            "Horadric's MCP server instructions (browser, desk, takeover, lore)".into(),
+            chars(&crate::mcp::instructions()) + chars(crate::mcp::LORE),
         ),
         (
             "Horadric's MCP tool list, when not deferred".into(),
-            chars(&crate::mcp::tool_list().to_string()),
+            chars(&crate::mcp::tool_list(true).to_string()),
         ),
     ]);
     let home = std::env::var_os("USERPROFILE")
@@ -1451,6 +1492,17 @@ mod tests {
             w(&["x", "--on-outside", "the", "reply"]),
             Ok(("x".into(), check(Wait::Outside("the reply".into()))))
         );
+        assert_eq!(
+            w(&["x", "--on-secret", "GITHUB_TOKEN"]),
+            Ok(("x".into(), check(Wait::Secret("GITHUB_TOKEN".into()))))
+        );
+        assert_eq!(
+            w(&["--on-login", "Gh"]),
+            Ok(("waits".into(), check(Wait::Login("gh".into()))))
+        );
+        assert!(w(&["x", "--on-secret", "github_token"]).is_err());
+        assert!(w(&["x", "--on-secret", "MY", "TOKEN"]).is_err());
+        assert!(w(&["x", "--on-login", "gitlab"]).is_err());
     }
 
     #[test]

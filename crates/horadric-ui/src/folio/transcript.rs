@@ -1,63 +1,61 @@
 //! The conversation's blocks: each built once into a [`Scene`] and kept
 //! until it changes, measured from those, and only the ones in view
 //! drawn. Over them the selection, what a find matched and the hover;
-//! above them the find bar, and the todo list on the composer.
+//! above them the todo list and the find bar.
 //!
 //! A reply is markdown ([`flow`], [`rich`]); a run of tool steps folds to
 //! one line and opens to a line a step, each opening to its command and
 //! output, its diff or its subagent's lane; asks, questions and plans are
 //! cards ([`cards`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use horadric_core::folio::{Block, Ending, Lane, Step, StepState, TodoStatus};
+use horadric_core::folio::{
+    timeline, turn_map, Block, Ending, Lane, ShellRun, Step, StepState, TodoStatus,
+};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
-use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING;
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 use windows_numerics::Vector2;
 
 use super::cards;
 use super::flow::{self, Pos, Pos2};
-use super::rich::{self, Ctx, Fonts, Scene, F, MONO_LINE};
+use super::rich::{self, Ctx, Fonts, Item, Scene, F};
 use super::view::{self, d2d, text_format, Gfx, Hit, Palette, View, CARET_W, FONT};
 use super::Chat;
 use crate::field::Field;
-use crate::folio_look::{self as look, RunState};
+use crate::folio_look as look;
 use crate::layout::Rect;
 use crate::render;
 use crate::theme::{self, Color};
 
-/// The todo list's line, and each of its items, open.
-const TODO_HEAD: f32 = 28.0;
-const TODO_ROW: f32 = 20.0;
-/// At most this many items show open; the rest scroll with the work.
-const TODO_ROWS: usize = 6;
 const TOP: f32 = 18.0;
 const GAP: f32 = 18.0;
-const LINE_H: f32 = 26.0;
-const STEP_H: f32 = 26.0;
+pub(super) const LINE_H: f32 = 26.0;
+/// The Resume button under an ended session, with the gap above it.
+const RESUME_H: f32 = 38.0;
+pub(super) const STEP_H: f32 = 26.0;
 const FOOTER_H: f32 = 18.0;
 /// A prompt's plate: the room around its text, and how much of the
 /// column it may take, so the human's turn always sits off to the right.
-const PLATE_X: f32 = 14.0;
-const PLATE_Y: f32 = 9.0;
+const PLATE_X: f32 = 20.0;
+const PLATE_Y: f32 = 14.0;
 const PLATE_SHARE: f32 = 0.72;
 /// How far a step's detail and a lane sit in from their line.
-const NEST: f32 = 22.0;
+pub(super) const NEST: f32 = 22.0;
 /// Shell output shows its last lines until "show all".
-const OUTPUT_LINES: usize = 14;
+pub(super) const OUTPUT_LINES: usize = 14;
 /// A diff shows its first rows until "show all".
-const DIFF_ROWS: usize = 40;
+pub(super) const DIFF_ROWS: usize = 40;
 /// A prompt's thumbnail fits in this, in DIPs.
-const THUMB_W: f32 = 180.0;
-const THUMB_H: f32 = 135.0;
+pub(super) const THUMB_W: f32 = 180.0;
+pub(super) const THUMB_H: f32 = 135.0;
 /// What a raw line shows of itself.
 const RAW_MAX: usize = 400;
 /// The find bar's width.
@@ -70,6 +68,13 @@ pub(super) const SHOWN: usize = 300;
 const SETTLE_AFTER: Duration = Duration::from_millis(120);
 /// Room for that line at the top.
 const EARLIER_H: f32 = 30.0;
+/// How long a Copy button says Copied after its click.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+/// The todo list's head, and each of its rows when open.
+const TODO_HEAD: f32 = 34.0;
+const TODO_ROW: f32 = 22.0;
+/// The todo list's progress bar, slim enough to read as a measure.
+const TODO_BAR_W: f32 = 72.0;
 
 /// What a click on a part of the transcript does, beyond folding a block
 /// and answering an ask once.
@@ -84,10 +89,24 @@ pub(super) enum Act {
     Image(usize, usize),
     /// A step opened or closed, by its tool use id.
     Step(String),
+    /// A folded run's agent at work: the run and that step opened.
+    Agent(usize, String),
     /// All of a step's output or diff, or back to its end.
     All(String),
     /// Ask: allow, and add its suggested rules.
     Always(String),
+    /// Edit ask: open the field holding the text it writes, or let it
+    /// land with what the field holds.
+    Change(String),
+    /// Edit ask: a row of its diff, by its place in the rows, clicked to
+    /// comment on (with Shift, stretching the comment being written).
+    Line(String, usize),
+    /// Edit ask: keep the comment being written.
+    Note(String),
+    /// Edit ask: drop comment `.1`, or the one being written when None.
+    Unnote(String, Option<usize>),
+    /// Edit ask: deny it with its comments as the reason.
+    SendNotes(String),
     /// Ask: open the reason field, or deny with what it holds.
     Deny(String),
     /// Ask or plan: close the field without answering.
@@ -102,16 +121,52 @@ pub(super) enum Act {
     /// A text field takes the keyboard.
     Field(String),
     Todos,
+    /// Sign-in card, by its block: log in, open its page, send the code
+    /// in its field, close it.
+    SignIn(usize),
+    SignInPage(usize),
+    SignInCode(usize),
+    SignInCancel(usize),
+    /// On an MCP card or an MCP server's question.
+    Mcp(super::mcp::Do),
+    /// A table wider than its view, by its slide key: the wheel over it
+    /// slides it sideways. A click on it does nothing of its own, so a
+    /// selection still starts on its cells.
+    Table(String),
+    /// A wide table's scroll indicator, by its slide key: its thumb is
+    /// dragged, and a press beside it jumps there. The view handles it.
+    TableBar(String),
     /// More of the conversation above what shows.
     Earlier,
     FindPrev,
     FindNext,
     FindClose,
+    /// An ended session starts again on its conversation.
+    Resume,
+    /// A prompt, by its block, taken back into the composer to change and
+    /// send again as a fork of the conversation there.
+    Edit(usize),
+    /// The conversation and its files go back to before a prompt, by its
+    /// block, which waits in the composer.
+    Rewind(usize),
+    /// A step on a turn's map: its run and the steps down to it opened,
+    /// by the run's block and the path of step ids.
+    MapStep(usize, Vec<String>),
+    /// A turn's files lit in the Arcane Sanctuary, by the turn's footer.
+    Light(usize),
+    /// An image a step's result carried, by the step's id and its place.
+    StepImage(String, usize),
 }
 
 /// A text field on a card or the find bar's, by its id.
 pub(super) fn deny_field(id: &str) -> String {
     format!("deny:{id}")
+}
+pub(super) fn change_field(id: &str) -> String {
+    format!("change:{id}")
+}
+pub(super) fn note_field(id: &str) -> String {
+    format!("note:{id}")
 }
 pub(super) fn keep_field(id: &str) -> String {
     format!("keep:{id}")
@@ -152,13 +207,28 @@ pub(super) struct State {
     /// Asks whose deny reason is open, plans whose feedback is.
     pub(super) denying: HashSet<String>,
     pub(super) keeping: HashSet<String>,
+    /// Edit asks whose text is open to change.
+    pub(super) changing: HashSet<String>,
+    /// Edit asks' line comments, by request id.
+    pub(super) reviews: HashMap<String, super::comments::Review>,
     /// Per question card, per question, the options picked.
     pub(super) picks: HashMap<String, Vec<BTreeSet<usize>>>,
+    /// The question card number keys go to this frame, by request id, so
+    /// it alone shows its key caps.
+    pub(super) keyed: Option<String>,
     pub(super) todos_open: bool,
+    /// Every block and step open, each step with when it ran.
+    pub(super) verbose: bool,
     pub(super) sel: Option<(Pos, Pos)>,
     pub(super) dragging: bool,
     pub(super) mouse: Option<(f32, f32)>,
     pub(super) find: Option<Find>,
+    /// A block to bring to the top of the view once it is measured.
+    pub(super) reveal: Option<usize>,
+    /// A block folded or opened from near its end, and where on the glass
+    /// its bottom was: it is kept there, so what was clicked stays under
+    /// the pointer rather than the page jumping by the fold.
+    pub(super) anchor: Option<(usize, f32)>,
     /// The first block shown, None until the first frame picks one.
     pub(super) from: Option<usize>,
     /// From the last frame: each block's top in the content, the prompts'
@@ -167,6 +237,52 @@ pub(super) struct State {
     pub(super) prompts: Vec<usize>,
     pub(super) shown: Vec<(Rect, usize, u32)>,
     pub(super) area: Rect,
+    /// The last thing a Copy button copied, so the button can say so.
+    pub(super) copied: Option<Copied>,
+}
+
+/// What a Copy button copied, from which block, and when.
+pub(super) struct Copied {
+    key: u64,
+    block: Option<usize>,
+    at: Instant,
+}
+
+impl Copied {
+    pub(super) fn new(text: &str, block: Option<usize>, at: Instant) -> Copied {
+        Copied {
+            key: copy_key(text),
+            block,
+            at,
+        }
+    }
+}
+
+thread_local! {
+    /// The copy whose button still says Copied, by [`copy_key`]. Set by
+    /// the transcript before it builds, since a block's scene is built
+    /// from its text alone, as code's fold state is.
+    static COPIED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn copy_key(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// How much longer a copy made `at` is shown as made, None once it is not.
+fn copy_left(at: Instant, now: Instant) -> Option<Duration> {
+    COPIED_FOR
+        .checked_sub(now.saturating_duration_since(at))
+        .filter(|d| !d.is_zero())
+}
+
+/// Whether a Copy button for `text` should say Copied now. Only the block
+/// the copy was made in is built again when it starts and stops, so this
+/// is read while building.
+pub(super) fn copied(text: &str) -> bool {
+    COPIED.get() == Some(copy_key(text))
 }
 
 impl State {
@@ -188,6 +304,32 @@ struct Built {
     /// A reply's paragraphs, each with its scene, so a streaming reply
     /// lays out only the paragraph that changed.
     paras: Vec<(flow::Para, Scene)>,
+    /// The code blocks open when it was built: its paragraphs are not
+    /// kept once that changes, a code block's fold being in its scene.
+    code_open: u64,
+    /// Built while a Copy button in it said Copied.
+    copy: bool,
+    /// Its runes that turn while what they stand for runs, taken out of
+    /// the scene: the view turns them on its clock, where the scene would
+    /// only move on when content arrived.
+    live: Vec<view::LiveRune>,
+}
+
+/// Marks a rune for [`live_runes`] to take out of its scene: its number
+/// with the top bit set, a bit no rune's own number reaches.
+pub(super) const LIVE: usize = 1 << (usize::BITS - 1);
+
+/// Takes the runes marked [`LIVE`] out of `s`, their numbers unmarked.
+fn live_runes(s: &mut Scene) -> Vec<view::LiveRune> {
+    let mut live = Vec::new();
+    s.items.retain(|item| match *item {
+        Item::Rune(n, x, y, size, c, w) if n & LIVE != 0 => {
+            live.push((n & !LIVE, x, y, size, c, w));
+            false
+        }
+        _ => true,
+    });
+    live
 }
 
 /// Decoded thumbnails by block and image, None where one would not decode.
@@ -197,7 +339,7 @@ type Thumbs = HashMap<(usize, usize), Option<(ID2D1Bitmap, u32, u32)>>;
 #[derive(Default)]
 pub(super) struct Cache {
     /// The render target and colours the scenes were built for.
-    made_for: (usize, [u32; 2]),
+    made_for: (usize, [u32; 2], String),
     /// The column width the scenes were built at, and the last one asked
     /// for with when it changed, to tell a drag from a settled size.
     built_w: f32,
@@ -208,9 +350,16 @@ pub(super) struct Cache {
     blocks: Vec<Option<Built>>,
     /// Decoded thumbnails by block and image.
     thumbs: Thumbs,
+    /// A step's result images, decoded, by step id and place.
+    step_thumbs: rich::StepThumbs,
 }
 
 impl Cache {
+    /// How tall block `block` was last built, None when it is not built.
+    pub(super) fn height(&self, block: usize) -> Option<f32> {
+        Some(self.blocks.get(block)?.as_ref()?.scene.h)
+    }
+
     pub(super) fn unit(&self, block: usize, unit: u32) -> Option<&rich::Unit> {
         let b = self.blocks.get(block)?.as_ref()?;
         b.scene.units.get(unit as usize)
@@ -238,6 +387,25 @@ pub(super) struct Ui {
     pub(super) cache: Cache,
 }
 
+impl Ui {
+    /// The conversation was emptied: nothing kept by block, step or field
+    /// applies to what comes next.
+    pub(super) fn forget(&mut self) {
+        let st = &self.state;
+        self.state = State {
+            keys: st.keys,
+            caret_lit: st.caret_lit,
+            mouse: st.mouse,
+            area: st.area,
+            todos_open: st.todos_open,
+            verbose: st.verbose,
+            ..State::default()
+        };
+        self.cache.blocks.clear();
+        self.cache.thumbs.clear();
+    }
+}
+
 fn key_of(c: Color) -> u32 {
     let k = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
     k(c.r) << 24 | k(c.g) << 16 | k(c.b) << 8 | k(c.a)
@@ -252,6 +420,12 @@ fn hash_step(h: &mut DefaultHasher, s: &Step, st: &State) {
     hash_str(h, &s.summary);
     (s.state as u8).hash(h);
     s.output.len().hash(h);
+    s.images.len().hash(h);
+    (s.began, s.ended).hash(h);
+    // A result can land without the tail or the state changing.
+    if let Some(r) = &s.result {
+        (r.text.len(), r.error).hash(h);
+    }
     hash_str(h, s.input["command"].as_str().unwrap_or_default());
     if let Some(e) = &s.edit {
         (e.added, e.removed, e.hunks.len(), e.changes.len()).hash(h);
@@ -267,7 +441,7 @@ fn hash_lane(h: &mut DefaultHasher, l: &Lane, st: &State) {
     hash_str(h, &l.agent_type);
     l.text.len().hash(h);
     hash_str(h, &l.progress);
-    (l.tokens, l.tool_uses).hash(h);
+    (l.tokens, l.tool_uses, l.working).hash(h);
     for s in &l.steps {
         hash_step(h, s, st);
     }
@@ -283,14 +457,23 @@ fn hash_field(h: &mut DefaultHasher, st: &State, id: &str) {
 }
 
 /// What block `b` is built from: when this changes, it is built again.
-fn stamp(b: &Block, open: bool, st: &State) -> u64 {
+fn stamp(i: usize, b: &Block, open: bool, live: bool, copy: bool, st: &State) -> u64 {
     let mut h = DefaultHasher::new();
-    open.hash(&mut h);
+    (open, copy).hash(&mut h);
+    if matches!(b, Block::Thinking(_)) {
+        live.hash(&mut h);
+    }
+    st.verbose.hash(&mut h);
     std::mem::discriminant(b).hash(&mut h);
     match b {
         // These only grow while they stream, and a reply settled after
         // an interrupt is a different length.
         Block::Prompt(t) | Block::Reply(t) | Block::Thinking(t) | Block::Raw(t) => {
+            // Both lay out code blocks, whose fold is in their scene.
+            if matches!(b, Block::Reply(_) | Block::Thinking(_)) {
+                super::code::open_print(&st.all).hash(&mut h);
+                super::table::slide_print().hash(&mut h);
+            }
             t.len().hash(&mut h);
             let mut end = t.len().saturating_sub(64);
             while !t.is_char_boundary(end) {
@@ -309,8 +492,12 @@ fn stamp(b: &Block, open: bool, st: &State) -> u64 {
         } => {
             (*state as u8).hash(&mut h);
             st.denying.contains(request_id).hash(&mut h);
+            st.changing.contains(request_id).hash(&mut h);
             st.all.contains(request_id).hash(&mut h);
             hash_field(&mut h, st, &deny_field(request_id));
+            hash_field(&mut h, st, &change_field(request_id));
+            st.reviews.get(request_id).hash(&mut h);
+            hash_field(&mut h, st, &note_field(request_id));
         }
         Block::Question {
             request_id,
@@ -322,6 +509,7 @@ fn stamp(b: &Block, open: bool, st: &State) -> u64 {
             (*state as u8).hash(&mut h);
             answers.hash(&mut h);
             st.picks.get(request_id).hash(&mut h);
+            (st.keyed.as_ref() == Some(request_id)).hash(&mut h);
             for q in 0..questions.len() {
                 hash_field(&mut h, st, &other_field(request_id, q));
             }
@@ -342,9 +530,28 @@ fn stamp(b: &Block, open: bool, st: &State) -> u64 {
         Block::Footer {
             duration_ms,
             ending,
+            at,
             ..
-        } => (*duration_ms, *ending as u8).hash(&mut h),
+        } => (*duration_ms, *ending as u8, *at, i).hash(&mut h),
+        Block::Aside {
+            question,
+            answer,
+            failed,
+            ..
+        } => (question, answer, failed).hash(&mut h),
+        Block::Shell(r) => (r.output.len(), r.running, r.code, r.sent).hash(&mut h),
         Block::Notice(n) => format!("{n:?}").hash(&mut h),
+        Block::SignIn(card) => {
+            card.hash(&mut h);
+            hash_field(&mut h, st, &cards::code_field(i));
+        }
+        Block::Mcp(card) => format!("{card:?}").hash(&mut h),
+        Block::Elicitation(e) => {
+            format!("{:?}{:?}{}", e.state, e.said, e.complete).hash(&mut h);
+            for id in super::mcp::field_ids(e) {
+                hash_field(&mut h, st, &id);
+            }
+        }
     }
     h.finish()
 }
@@ -355,7 +562,11 @@ fn gap_after(b: &Block, next: Option<&Block>) -> f32 {
         // A prompt's images belong to it, so they sit close under its plate.
         Block::Prompt(_) if matches!(next, Some(Block::Images(_))) => 6.0,
         Block::Footer { .. } => GAP + 16.0,
-        Block::Thinking(_) | Block::Tools(_) | Block::Notice(_) | Block::Raw(_) => GAP / 2.0,
+        Block::Thinking(_)
+        | Block::Tools(_)
+        | Block::Notice(_)
+        | Block::Raw(_)
+        | Block::Shell(_) => GAP / 2.0,
         // The full gap, so the reply reads as a new voice.
         _ => GAP,
     }
@@ -370,27 +581,164 @@ fn raw_text(t: &str) -> String {
     s
 }
 
+/// Every colour in `s` at `k` of its strength, so a scene built as a reply
+/// sits back as an aside.
+fn hush(s: &mut Scene, k: f32) {
+    let quiet = |c: &mut Color| *c = c.with_alpha(c.a * k);
+    for item in s.items.iter_mut().chain(s.hover.iter_mut()) {
+        match item {
+            Item::Fill(_, _, c)
+            | Item::Stroke(_, _, c, _)
+            | Item::Text(_, _, _, c)
+            | Item::Line(_, _, _, c)
+            | Item::Rune(_, _, _, _, c, _) => quiet(c),
+            Item::Image(..) | Item::Clip(_) | Item::Unclip => {}
+        }
+    }
+}
+
+/// A thought folded to a line. Thinking carries no times of its own, so
+/// a finished one is measured in words.
+fn thought_line(t: &str, live: bool) -> String {
+    if live {
+        return "Thinking\u{2026}".to_string();
+    }
+    match t.split_whitespace().count() {
+        0 => "Thought".to_string(),
+        1 => "Thought \u{b7} 1 word".to_string(),
+        n if n < 1000 => format!("Thought \u{b7} {n} words"),
+        n => format!("Thought \u{b7} {} words", flow::tokens(n as u64)),
+    }
+}
+
+/// A glimpse of a thought beside its folded line: where it began, or while
+/// it streams, the line it is on now. Markdown's marks are left off.
+fn thought_glimpse(t: &str, live: bool) -> &str {
+    let mut lines = t
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '>')))
+        .filter(|l| !l.is_empty());
+    let line = if live {
+        lines.next_back()
+    } else {
+        lines.next()
+    };
+    line.unwrap_or("")
+}
+
+/// What a lane's head says on its right: the model when the call named
+/// one, how many tools it used, the tokens, and how long it took once done.
+fn lane_meta(model: &str, uses: u64, tokens: u64, took_ms: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    let mut m = model.trim().chars();
+    if let Some(first) = m.next() {
+        parts.push(first.to_uppercase().chain(m).collect::<String>());
+    }
+    if uses > 0 {
+        parts.push(format!(
+            "{uses} tool {}",
+            if uses == 1 { "use" } else { "uses" }
+        ));
+    }
+    if tokens > 0 {
+        parts.push(format!("{} tokens", flow::tokens(tokens)));
+    }
+    if let Some(ms) = took_ms {
+        parts.push(look::footer_line(ms, Ending::Done));
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The todo list's progress: how many are done, of how many, and what is
+/// being done now (its active form when it has one).
+fn todo_progress(todos: &[horadric_core::folio::Todo]) -> (usize, usize, Option<&str>) {
+    let done = (todos.iter())
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let now = (todos.iter())
+        .find(|t| t.status == TodoStatus::InProgress)
+        .map(|t| {
+            if t.active_form.trim().is_empty() {
+                t.content.as_str()
+            } else {
+                t.active_form.as_str()
+            }
+        });
+    (done, todos.len(), now)
+}
+
 /// Whether a step opens to more than its line.
-fn has_detail(s: &Step) -> bool {
+pub(super) fn has_detail(s: &Step) -> bool {
     s.edit.is_some()
+        || !s.images.is_empty()
         || s.lane.is_some()
         || !s.output.trim().is_empty()
         || is_shell(&s.tool) && s.input["command"].is_string()
 }
 
-fn is_shell(tool: &str) -> bool {
+pub(super) fn is_shell(tool: &str) -> bool {
     matches!(tool, "Bash" | "PowerShell" | "BashOutput")
 }
 
+/// Opens the steps of `path` in `steps`, each in the lane of the one
+/// before, leaving open what already is.
+pub(super) fn open_path(st: &mut State, steps: &[Step], path: &[String]) {
+    let mut level = steps;
+    for id in path {
+        let Some(s) = level.iter().find(|s| &s.id == id) else {
+            return;
+        };
+        if !step_open(s, st) && !st.flipped.remove(id) {
+            st.flipped.insert(id.clone());
+        }
+        let Some(lane) = &s.lane else {
+            return;
+        };
+        level = &lane.steps;
+    }
+}
+
+/// Whether a subagent still works: its step runs, or its task, which goes
+/// on after a background agent's step is done.
+pub(super) fn at_work(step: &Step, lane: &Lane) -> bool {
+    step.state == StepState::Running || lane.working
+}
+
 /// Whether a step shows its detail: a failed one does until closed.
-fn step_open(s: &Step, st: &State) -> bool {
-    (s.state == StepState::Failed) != st.flipped.contains(&s.id)
+pub(super) fn step_open(s: &Step, st: &State) -> bool {
+    let by_default = st.verbose || s.state == StepState::Failed;
+    by_default != st.flipped.contains(&s.id)
+}
+
+/// The step with tool use id `id`, in any run or lane.
+pub(super) fn find_step<'a>(blocks: &'a [Block], id: &str) -> Option<&'a Step> {
+    fn within<'a>(steps: &'a [Step], id: &str) -> Option<&'a Step> {
+        steps.iter().find_map(|s| {
+            if s.id == id {
+                return Some(s);
+            }
+            within(&s.lane.as_ref()?.steps, id)
+        })
+    }
+    blocks.iter().rev().find_map(|b| match b {
+        Block::Tools(steps) => within(steps, id),
+        _ => None,
+    })
+}
+
+/// A clock time for a Unix time in milliseconds, in local time.
+pub(super) fn clock(ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    flow::clock(ms, crate::questlog::utc_offset(now))
 }
 
 impl Ctx<'_> {
     /// A folded block's one line: its icon, its text, and a chevron saying
     /// a click opens it.
-    fn fold_row(
+    pub(super) fn fold_row(
         &self,
         s: &mut Scene,
         (icon, mark): (char, Color),
@@ -420,28 +768,64 @@ impl Ctx<'_> {
         );
     }
 
-    /// The human's turn: off to the right, where position alone tells it
-    /// from the reply, in the reply's type on a quiet neutral plate. The
-    /// plate is the glass moved a few steps toward the text, so it holds
-    /// in light themes as in dark, and the project's colour is only a
-    /// hairline: a saturated fill read as a chat app.
-    unsafe fn prompt(&self, t: &str, cw: f32) -> Scene {
+    /// The human's turn, cut into the glass rather than floating on it.
+    /// It keeps the chat convention, off to the right where position alone
+    /// tells it from the reply, but square, a shade darker than the glass,
+    /// shadowed under its top edge with a catch of light along its bottom.
+    /// Ansuz (the spoken word) is cut in at its left, and the text is the
+    /// reply's type, a little toward the accent.
+    unsafe fn prompt(&self, i: usize, t: &str, cw: f32) -> Scene {
+        const RUNE_W: f32 = 20.0;
         let mut s = Scene::default();
-        let max = cw * PLATE_SHARE - 2.0 * PLATE_X;
+        let max = cw * PLATE_SHARE - 2.0 * PLATE_X - RUNE_W;
         let Some(l) = self.layout(&self.fonts.body, t, max) else {
             return s;
         };
         let (tw, th) = render::text_size(&l);
-        let pw = tw.min(max) + 2.0 * PLATE_X;
-        let r = Rect::new(cw - pw, 0.0, pw, th + 2.0 * PLATE_Y);
-        s.fill(r, 8.0, self.pal.bg.mix(self.pal.fg, 0.07));
-        s.stroke(
-            r,
-            8.0,
-            self.pal.accent.mix(self.pal.fg, 0.4).with_alpha(0.22),
-            1.0,
-        );
-        s.unit(&l, r.x + PLATE_X, PLATE_Y, self.pal.fg.with_alpha(0.92), t);
+        let pw = tw.min(max) + 2.0 * PLATE_X + RUNE_W;
+        let r = Rect::new(cw - pw, 0.0, pw, th + 2.0 * PLATE_Y + 2.0);
+        let black = Color::rgb(0);
+        s.fill(r, 2.0, self.pal.bg.mix(black, 0.18));
+        for i in 0..5 {
+            let band = Rect::new(r.x, r.y + i as f32, r.w, 1.0);
+            s.fill(band, 0.0, black.with_alpha(0.28 * (1.0 - i as f32 / 5.0)));
+        }
+        let lip = Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0);
+        s.fill(lip, 0.0, self.pal.fg.with_alpha(0.08));
+        let ink = self.pal.accent.mix(self.pal.fg, 0.5);
+        let top = PLATE_Y + 2.0;
+        (s.items).push(Item::Rune(
+            3,
+            r.x + PLATE_X + 4.0,
+            top + 5.0,
+            15.0,
+            ink.with_alpha(0.75),
+            1.5,
+        ));
+        let text = self.pal.fg.mix(self.pal.accent, 0.18).with_alpha(0.95);
+        s.unit(&l, r.x + PLATE_X + RUNE_W, top, text, t);
+        // Off the plate's left, where the column is always free.
+        let mut x = r.x - 8.0;
+        for (icon, label, w, act) in [
+            ('\u{E7A7}', "Rewind", 78.0, Act::Rewind(i)),
+            ('\u{E70F}', "Edit", 58.0, Act::Edit(i)),
+        ] {
+            x -= w;
+            let b = Rect::new(x, 4.0, w, 22.0);
+            s.hover.push(Item::Line(
+                icon.to_string(),
+                F::Icon,
+                Rect::new(b.x + 6.0, b.y, 16.0, b.h),
+                self.pal.faint,
+            ));
+            s.hover.push(Item::Line(
+                label.into(),
+                F::Small,
+                Rect::new(b.x + 26.0, b.y, w - 28.0, b.h),
+                self.pal.faint,
+            ));
+            s.hover_hits.push((b, Hit::Tr(act)));
+        }
         s.h = r.h;
         s
     }
@@ -519,9 +903,9 @@ impl Ctx<'_> {
         let mut old = old.into_iter();
         let mut paras = Vec::new();
         let mut y = 0.0;
-        for p in flow::paras(t) {
+        for p in flow::paras_folding(t) {
             let ps = match old.next() {
-                Some((was, scene)) if was == p => scene,
+                Some((was, scene)) if was == p && !super::table::stale(&p) => scene,
                 _ => self.para(&p, cw),
             };
             y += p.gap;
@@ -529,363 +913,239 @@ impl Ctx<'_> {
             y += ps.h;
             paras.push((p, ps));
         }
-        let copy = Rect::new(-6.0, y + 4.0, 64.0, 22.0);
-        s.hover.push(rich::Item::Line(
-            "\u{E8C8}".into(),
-            F::Icon,
-            Rect::new(copy.x + 6.0, copy.y, 16.0, copy.h),
-            self.pal.faint,
-        ));
-        s.hover.push(rich::Item::Line(
-            "Copy".into(),
-            F::Small,
-            Rect::new(copy.x + 26.0, copy.y, 40.0, copy.h),
-            self.pal.faint,
-        ));
+        let copy = Rect::new(-6.0, y + 4.0, 76.0, 22.0);
+        let face = self.copy_face(copy, t, self.pal.faint);
+        // Said while it lasts even once the pointer has moved off.
+        if copied(t) {
+            s.items.extend(face);
+        } else {
+            s.hover.extend(face);
+        }
         s.hover_hits.push((copy, Hit::Tr(Act::Copy(t.to_string()))));
         s.h = y + 26.0;
         (s, paras)
     }
 
-    unsafe fn thinking(&self, i: usize, t: &str, open: bool, cw: f32) -> Scene {
+    /// A Copy button's face in `r`: its icon and word, or a check and
+    /// "Copied" for a moment after it copied `what`.
+    pub(super) fn copy_face(&self, r: Rect, what: &str, ink: Color) -> Vec<Item> {
+        let (icon, word, ink) = if copied(what) {
+            ('\u{E73E}', "Copied", theme::done().mix(self.pal.fg, 0.25))
+        } else {
+            ('\u{E8C8}', "Copy", ink)
+        };
+        vec![
+            Item::Line(
+                icon.to_string(),
+                F::Icon,
+                Rect::new(r.x + 6.0, r.y, 16.0, r.h),
+                ink,
+            ),
+            Item::Line(
+                word.into(),
+                F::Small,
+                Rect::new(r.x + 26.0, r.y, (r.w - 28.0).max(0.0), r.h),
+                ink,
+            ),
+        ]
+    }
+
+    /// Claude's thinking. Folded, one quiet line: how much it thought, or
+    /// while it streams a rune that turns over as the thought grows, with
+    /// the line it is on. Open, the thought as markdown, set back behind a
+    /// rule and hushed so it never reads as the reply.
+    unsafe fn thinking(
+        &self,
+        i: usize,
+        t: &str,
+        open: bool,
+        live: bool,
+        cw: f32,
+        old: Vec<(flow::Para, Scene)>,
+    ) -> (Scene, Vec<(flow::Para, Scene)>) {
         let mut s = Scene::default();
         let r = Rect::new(0.0, 0.0, cw, LINE_H);
-        self.fold_row(
-            &mut s,
-            ('\u{E82F}', self.pal.faint),
-            &look::thinking_line(t),
-            open,
-            r,
-            self.pal.faint,
+        if live {
+            // Each piece that streams in moves it on to another rune.
+            let rune = t.len() / 48;
+            let ink = self.pal.accent.mix(self.pal.fg, 0.35);
+            (s.items).push(Item::Rune(
+                LIVE | rune,
+                r.x + 8.0,
+                r.y + 7.0,
+                12.0,
+                ink,
+                1.4,
+            ));
+        } else {
+            s.line(
+                '\u{E82F}'.to_string(),
+                F::Icon,
+                Rect::new(r.x, r.y, 16.0, r.h),
+                self.pal.faint,
+            );
+        }
+        let label = thought_line(t, live);
+        let mut x = r.x + 22.0;
+        let room = r.w - 44.0;
+        let lw = (self.one_line(&self.gfx.line, &label))
+            .map_or(room, |l| render::text_size(&l).0)
+            .min(room);
+        s.line(
+            label,
+            F::Line,
+            Rect::new(x, r.y, lw + 2.0, r.h),
+            self.pal.dim,
+        );
+        x += lw + 12.0;
+        let glimpse = thought_glimpse(t, live);
+        if !open && !glimpse.is_empty() && x + 40.0 < r.x + 22.0 + room {
+            let w = r.x + 22.0 + room - x;
+            let ink = self.pal.faint.with_alpha(0.7);
+            s.line(glimpse, F::Small, Rect::new(x, r.y + 1.0, w, r.h), ink);
+        }
+        let chevron = if open { '\u{E70D}' } else { '\u{E76C}' };
+        s.line(
+            chevron.to_string(),
+            F::Icon,
+            Rect::new(r.right() - 16.0, r.y, 16.0, r.h),
+            self.pal.faint.with_alpha(0.4),
         );
         s.hit(r, Hit::Fold(i));
         s.h = LINE_H;
-        if open {
-            if let Some(l) = self.layout(&self.gfx.italic, t, cw - NEST) {
-                let (_, h) = render::text_size(&l);
-                s.fill(
-                    Rect::new(7.0, LINE_H + 2.0, 1.5, h + 2.0),
-                    0.0,
-                    self.pal.faint.with_alpha(0.25),
-                );
-                s.unit(&l, NEST, LINE_H + 4.0, self.pal.dim, t);
-                s.h = LINE_H + 8.0 + h;
-            }
+        let mut paras = Vec::new();
+        if !open {
+            return (s, paras);
         }
-        s
+        // Narrower than a reply, so it reads as set aside.
+        let w = (cw - NEST - 12.0).max(1.0);
+        let mut old = old.into_iter();
+        let mut y = LINE_H + 2.0;
+        for p in flow::paras_folding(t) {
+            let ps = match old.next() {
+                Some((was, scene)) if was == p && !super::table::stale(&p) => scene,
+                _ => {
+                    let mut ps = self.para(&p, w);
+                    hush(&mut ps, 0.62);
+                    ps
+                }
+            };
+            y += p.gap;
+            s.append(&ps, NEST, y);
+            y += ps.h;
+            paras.push((p, ps));
+        }
+        s.fill(
+            Rect::new(7.0, LINE_H + 2.0, 1.5, (y - LINE_H).max(0.0)),
+            0.0,
+            self.pal.faint.with_alpha(0.25),
+        );
+        s.h = y + 6.0;
+        (s, paras)
     }
 
-    unsafe fn tools(&self, i: usize, steps: &[Step], open: bool, st: &State, cw: f32) -> Scene {
+    /// A question put aside with `/btw`, and its answer, under a quiet
+    /// rule so it reads as outside the conversation.
+    unsafe fn aside(&self, b: &Block, cw: f32) -> Scene {
         let mut s = Scene::default();
-        let r = Rect::new(0.0, 0.0, cw, LINE_H);
-        let state = look::run_state(steps);
-        let mut text = look::run_summary(steps);
-        // A failure marks the run's icon. The line stays quiet, since a
-        // failed step is often Claude finding its way.
-        let mark = match state {
-            RunState::Running => {
-                text.push_str(" \u{2026}");
-                self.pal.dim
-            }
-            RunState::Stopped => {
-                text.push_str(" \u{b7} stopped");
-                self.pal.faint
-            }
-            RunState::Done(0) => self.pal.dim,
-            RunState::Done(n) => {
-                text.push_str(&format!(" \u{b7} {n} failed"));
-                theme::error().with_alpha(0.9)
-            }
+        let Block::Aside {
+            question,
+            answer,
+            failed,
+            ..
+        } = b
+        else {
+            return s;
         };
-        self.fold_row(&mut s, ('\u{E90F}', mark), &text, open, r, self.pal.dim);
-        s.hit(r, Hit::Fold(i));
-        let mut y = LINE_H;
-        if open {
-            for step in steps {
-                y = self.step(&mut s, step, 0.0, y, cw, st);
-            }
-        } else if let Some(lane) = (steps.iter())
-            .filter(|s| s.state == StepState::Running)
-            .find_map(|s| s.lane.as_ref())
-        {
-            // A subagent at work says what it is doing even folded.
-            let line = flow::lane_line(lane, true);
-            s.line(
-                line,
-                F::Small,
-                Rect::new(NEST, y, cw - NEST, 18.0),
-                self.pal.faint,
-            );
-            y += 18.0;
+        let head = format!("By the way: {question}");
+        let mut y = 0.0;
+        if let Some(l) = self.layout(&self.gfx.small, &head, cw - NEST) {
+            s.unit(&l, NEST, 2.0, self.pal.faint, &head);
+            y = 6.0 + render::text_size(&l).1;
         }
+        match answer {
+            None => {
+                s.line(
+                    "\u{2026}",
+                    F::Small,
+                    Rect::new(NEST, y, 40.0, 18.0),
+                    self.pal.faint,
+                );
+                y += 18.0;
+            }
+            Some(t) if *failed => {
+                if let Some(l) = self.layout(&self.gfx.small, t, cw - NEST) {
+                    s.unit(&l, NEST, y, theme::error(), t);
+                    y += render::text_size(&l).1;
+                }
+            }
+            Some(t) => {
+                let (r, _) = self.reply(t, cw - NEST, Vec::new());
+                s.append(&r, NEST, y);
+                y += r.h;
+            }
+        }
+        s.fill(
+            Rect::new(7.0, 2.0, 1.5, y - 2.0),
+            0.0,
+            self.pal.accent.with_alpha(0.3),
+        );
         s.h = y;
         s
     }
 
-    /// One step's line at `x`, `y`, and its detail when open. Returns
-    /// where the next goes.
-    unsafe fn step(&self, s: &mut Scene, step: &Step, x: f32, y: f32, cw: f32, st: &State) -> f32 {
-        let w = cw - x;
-        let row = Rect::new(x, y, w, STEP_H);
-        let dot = match step.state {
-            StepState::Running => self.pal.accent.mix(self.pal.fg, 0.4),
-            StepState::Stopped => self.pal.faint.with_alpha(0.3),
-            StepState::Done => theme::done().with_alpha(0.8),
-            StepState::Failed => theme::error(),
+    /// A `!` command the human ran, with what it printed, in mono on a
+    /// dark plate like a shell step's.
+    unsafe fn shell(&self, r: &ShellRun, cw: f32) -> Scene {
+        let mut s = Scene::default();
+        let (tail, _) = flow::last_lines(&r.output, OUTPUT_LINES);
+        let mut text = format!("! {}", r.command.trim_end().replace('\n', "\n  "));
+        let cmd_len = text.encode_utf16().count() as u32;
+        if !tail.is_empty() {
+            text.push('\n');
+            text.push_str(&tail);
+        }
+        let Some(l) = self.layout(&self.fonts.rows, &text, cw - 20.0) else {
+            return s;
         };
-        s.fill(
-            Rect::new(x + 6.0, y + STEP_H / 2.0 - 2.5, 5.0, 5.0),
-            2.5,
-            dot,
-        );
-        let detail = has_detail(step);
-        let open = detail && step_open(step, st);
-        let mut right = w - 4.0;
-        if detail {
-            let chevron = if open { '\u{E70D}' } else { '\u{E76C}' };
-            s.line(
-                chevron.to_string(),
-                F::Icon,
-                Rect::new(x + right - 14.0, y, 14.0, STEP_H),
-                self.pal.faint.with_alpha(0.4),
-            );
-            right -= 22.0;
-        }
-        if let Some(e) = &step.edit {
-            // Only what changed: a new file has nothing removed.
-            let counts = [
-                (e.removed, '-', theme::error().with_alpha(0.85)),
-                (e.added, '+', theme::done().with_alpha(0.9)),
-            ];
-            for (n, sign, ink) in counts {
-                if n > 0 {
-                    let r = Rect::new(x + right - 40.0, y, 40.0, STEP_H);
-                    s.line(format!("{sign}{n}"), F::Right, r, ink);
-                    right -= 44.0;
-                }
-            }
-        }
-        if step.state == StepState::Running {
-            s.line(
-                "\u{2026}",
-                F::Right,
-                Rect::new(x + right - 20.0, y, 20.0, STEP_H),
-                self.pal.faint,
-            );
-            right -= 24.0;
-        }
-        let label = if step.summary.is_empty() {
-            step.tool.clone()
-        } else {
-            format!("{}  {}", step.tool, step.summary)
-        };
-        s.line(
-            label,
-            F::Small,
-            Rect::new(x + 20.0, y, (right - 20.0).max(0.0), STEP_H),
-            self.pal.dim,
-        );
-        if detail {
-            s.hit(row, Hit::Tr(Act::Step(step.id.clone())));
-        }
-        let mut y = y + STEP_H;
-        if !open {
-            if let Some(lane) = step
-                .lane
-                .as_ref()
-                .filter(|_| step.state == StepState::Running)
-            {
-                let line = flow::lane_line(lane, true);
-                s.line(
-                    line,
-                    F::Small,
-                    Rect::new(x + NEST, y - 3.0, w - NEST, 16.0),
-                    self.pal.faint,
-                );
-                y += 14.0;
-            }
-            return y;
-        }
-        let dx = x + NEST;
-        let dw = cw - dx;
-        if let Some(lane) = &step.lane {
-            y = self.lane(s, step, lane, dx, y, cw, st);
-        } else if let Some(e) = &step.edit {
-            y = self.diff(s, &step.id, e, dx, y, dw, st);
-        } else {
-            y = self.output(s, step, dx, y, dw, st);
-        }
-        y + 6.0
-    }
-
-    /// A shell step's command and the end of its output, or any step's
-    /// output, in mono on a dark plate.
-    unsafe fn output(&self, s: &mut Scene, step: &Step, x: f32, y: f32, w: f32, st: &State) -> f32 {
-        let all = st.all.contains(&step.id);
-        let command = step.input["command"]
-            .as_str()
-            .filter(|_| is_shell(&step.tool));
-        let (tail, hidden) = if all {
-            (step.output.trim_end().to_string(), 0)
-        } else {
-            flow::last_lines(&step.output, OUTPUT_LINES)
-        };
-        let mut text = String::new();
-        let mut cmd_len = 0;
-        if let Some(c) = command {
-            text = format!("$ {}", c.trim_end().replace('\n', "\n  "));
-            cmd_len = text.encode_utf16().count() as u32;
-            if !tail.is_empty() {
-                text.push('\n');
-            }
-        }
-        text.push_str(&tail);
-        if text.is_empty() {
-            return y;
-        }
-        let Some(l) = self.layout(&self.fonts.rows, &text, w - 20.0) else {
-            return y;
-        };
-        let out_ink = if step.state == StepState::Failed {
+        let failed = r.code.is_some_and(|c| c != 0) || (!r.running && r.code.is_none());
+        let out_ink = if failed {
             theme::error().mix(self.pal.fg, 0.35)
         } else {
             self.pal.fg.with_alpha(0.62)
         };
         self.paint(&l, cmd_len..text.encode_utf16().count() as u32, out_ink);
         let (_, th) = render::text_size(&l);
-        let mut top = y + 2.0;
-        if hidden > 0 {
-            let r = Rect::new(x, top, w, 20.0);
-            s.line(
-                format!("Show all, {hidden} more lines above"),
-                F::Small,
-                Rect::new(x + 10.0, top, w - 10.0, 20.0),
-                self.link_ink(),
-            );
-            s.hit(r, Hit::Tr(Act::All(step.id.clone())));
-            top += 20.0;
-        } else if all {
-            let r = Rect::new(x, top, w, 20.0);
-            s.line(
-                "Show the end only",
-                F::Small,
-                Rect::new(x + 10.0, top, w - 10.0, 20.0),
-                self.link_ink(),
-            );
-            s.hit(r, Hit::Tr(Act::All(step.id.clone())));
-            top += 20.0;
-        }
-        let plate = Rect::new(x, top, w, th + 16.0);
+        let plate = Rect::new(0.0, 0.0, cw, th + 16.0);
         s.fill(plate, 6.0, Color::rgb(0).with_alpha(0.3));
         s.items.push(rich::Item::Clip(plate));
-        s.unit(&l, x + 10.0, top + 8.0, self.pal.fg.with_alpha(0.9), &text);
+        s.unit(&l, 10.0, 8.0, self.pal.fg.with_alpha(0.9), &text);
         s.items.push(rich::Item::Unclip);
-        plate.bottom()
-    }
-
-    /// An edit's file, as a link that opens it, and its diff inline. `id`
-    /// is what "Show all" is kept under: the step's, or the ask's.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn diff(
-        &self,
-        s: &mut Scene,
-        id: &str,
-        e: &horadric_core::folio::FileEdit,
-        x: f32,
-        y: f32,
-        w: f32,
-        st: &State,
-    ) -> f32 {
-        let head = Rect::new(x, y, w, 22.0);
-        let what = if e.created { "Created" } else { "Changed" };
-        s.line(what, F::Small, Rect::new(x, y, 60.0, 22.0), self.pal.faint);
-        let file = Rect::new(x + 60.0, y, (w - 60.0).min(500.0), 22.0);
-        let shown = flow::project_path(self.dir, &e.path).unwrap_or_else(|| e.path.clone());
-        s.line(shown, F::Small, file, self.link_ink());
-        s.hit(file, Hit::Tr(Act::Path(e.path.clone(), None)));
-        let _ = head;
-        let mut y = y + 24.0;
-        let rows = flow::diff_rows(e);
-        if rows.is_empty() {
-            return y;
-        }
-        let all = st.all.contains(id);
-        let shown = if all {
-            rows.len()
+        let said = if r.running {
+            "Running\u{2026}".to_string()
         } else {
-            rows.len().min(DIFF_ROWS)
-        };
-        let digits = (rows.iter())
-            .filter_map(|r| r.old.max(r.new))
-            .max()
-            .unwrap_or(1)
-            .to_string()
-            .len() as f32;
-        let gw = digits * 7.4 + 10.0;
-        let num = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
-        let olds: Vec<String> = rows[..shown].iter().map(|r| num(r.old)).collect();
-        let news: Vec<String> = rows[..shown].iter().map(|r| num(r.new)).collect();
-        let text: Vec<String> = (rows[..shown].iter())
-            .map(|r| match r.mark {
-                '~' => "\u{22ef}".to_string(),
-                m => format!("{m} {}", r.text),
-            })
-            .collect();
-        let text = text.join("\n");
-        let plate = Rect::new(x, y, w, shown as f32 * MONO_LINE + 12.0);
-        s.fill(plate, 6.0, Color::rgb(0).with_alpha(0.3));
-        s.items.push(rich::Item::Clip(plate));
-        for (k, r) in rows[..shown].iter().enumerate() {
-            let tint = match r.mark {
-                '+' => theme::done().with_alpha(0.14),
-                '-' => theme::error().with_alpha(0.16),
-                _ => continue,
+            let code = match r.code {
+                Some(0) => String::new(),
+                Some(c) => format!("Exit code {c}. "),
+                None => "It did not run. ".to_string(),
             };
-            s.fill(
-                Rect::new(x, y + 6.0 + k as f32 * MONO_LINE, w, MONO_LINE),
-                0.0,
-                tint,
-            );
-        }
-        for (k, nums) in [olds, news].iter().enumerate() {
-            if let Some(l) = self.layout(&self.fonts.rows, &nums.join("\n"), gw - 6.0) {
-                let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                s.text(&l, x + k as f32 * gw, y + 6.0, self.pal.faint);
-            }
-        }
-        if let Some(l) = self.layout(&self.fonts.rows, &text, 100_000.0) {
-            s.unit(
-                &l,
-                x + 2.0 * gw + 6.0,
-                y + 6.0,
-                self.pal.fg.with_alpha(0.88),
-                &text,
-            );
-        }
-        s.items.push(rich::Item::Unclip);
-        y = plate.bottom() + 2.0;
-        if rows.len() > DIFF_ROWS {
-            let say = if all {
-                "Show less".to_string()
+            let goes = if r.sent {
+                "Claude has read it."
             } else {
-                format!("Show all {} rows", rows.len())
+                "Goes to Claude with your next prompt."
             };
-            s.line(
-                say,
-                F::Small,
-                Rect::new(x + 10.0, y, w - 10.0, 20.0),
-                self.link_ink(),
-            );
-            s.hit(Rect::new(x, y, w, 20.0), Hit::Tr(Act::All(id.to_string())));
-            y += 20.0;
-        }
-        y
+            format!("{code}{goes}")
+        };
+        let row = Rect::new(4.0, plate.bottom() + 2.0, cw - 4.0, 18.0);
+        s.line(said, F::Small, row, self.pal.faint);
+        s.h = row.bottom();
+        s
     }
 
     /// A subagent's lane: its type and progress, its steps folded the
     /// same way, and what it reported.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn lane(
+    pub(super) unsafe fn lane(
         &self,
         s: &mut Scene,
         step: &Step,
@@ -895,16 +1155,85 @@ impl Ctx<'_> {
         cw: f32,
         st: &State,
     ) -> f32 {
+        const HEAD_H: f32 = 22.0;
         let top = y;
-        let running = step.state == StepState::Running;
+        let running = at_work(step, lane);
         let w = cw - x;
-        s.line(
-            flow::lane_line(lane, running),
-            F::Small,
-            Rect::new(x + 12.0, y, w - 12.0, 20.0),
-            self.pal.faint,
+        let hx = x + 12.0;
+
+        // Tied back to its step's dot, an elbow into the lane's rail, so a
+        // lane reads as the step's own and not the next thing said.
+        let tie = self.pal.fg.with_alpha(0.14);
+        let dot_x = x - NEST + 8.0;
+        let elbow = top + HEAD_H / 2.0;
+        s.fill(
+            Rect::new(
+                dot_x,
+                top - STEP_H / 2.0 + 5.0,
+                1.0,
+                elbow - top + STEP_H / 2.0 - 5.0,
+            ),
+            0.0,
+            tie,
         );
-        let mut y = y + 20.0;
+        s.fill(Rect::new(dot_x, elbow, x + 2.0 - dot_x, 1.0), 0.0, tie);
+
+        // Its head: the agent's type and what it was sent to do, and on
+        // the right what it used and how long it took.
+        let mut tx = hx;
+        if running {
+            // A rune that turns over with each tool it uses.
+            let ink = self.pal.accent.mix(self.pal.fg, 0.35);
+            let rune = lane.tool_uses.max(lane.steps.len() as u64) as usize;
+            (s.items).push(Item::Rune(LIVE | rune, tx + 5.0, top + 5.0, 11.0, ink, 1.3));
+            tx += 16.0;
+        }
+        let model = step.input["model"].as_str().unwrap_or_default();
+        let uses = lane.tool_uses.max(lane.steps.len() as u64);
+        let took = (step.began.zip(step.ended))
+            .filter(|_| !running)
+            .map(|(a, b)| b.saturating_sub(a));
+        let meta = lane_meta(model, uses, lane.tokens, took);
+        let meta_w = (self.one_line(&self.gfx.small, &meta))
+            .map_or(0.0, |l| render::text_size(&l).0 + 4.0)
+            .min(w * 0.5);
+        if meta_w > 0.0 {
+            let r = Rect::new(x + w - meta_w, top, meta_w, HEAD_H);
+            s.line(meta, F::Right, r, self.pal.faint);
+        }
+        let room = (x + w - meta_w - 12.0 - tx).max(0.0);
+        let who = if lane.agent_type.is_empty() {
+            "Agent"
+        } else {
+            &lane.agent_type
+        };
+        let who_w = (self.one_line(&self.gfx.small, who))
+            .map_or(room, |l| render::text_size(&l).0 + 2.0)
+            .min(room);
+        s.line(
+            who,
+            F::Small,
+            Rect::new(tx, top, who_w, HEAD_H),
+            self.pal.dim,
+        );
+        let about = step.input["description"]
+            .as_str()
+            .unwrap_or_default()
+            .trim();
+        if !about.is_empty() && room - who_w > 40.0 {
+            let r = Rect::new(tx + who_w + 8.0, top, room - who_w - 8.0, HEAD_H);
+            s.line(about, F::Small, r, self.pal.faint);
+        }
+        let mut y = top + HEAD_H;
+        let progress = lane.progress.trim();
+        // In italics, as what it says of itself rather than what it did.
+        if let Some(l) = (running && !progress.is_empty())
+            .then(|| self.layout(&self.gfx.italic, progress, w - 12.0))
+            .flatten()
+        {
+            s.unit(&l, hx, y - 2.0, self.pal.faint.with_alpha(0.8), progress);
+            y += render::text_size(&l).1;
+        }
         for ls in &lane.steps {
             y = self.step(s, ls, x + 12.0, y, cw, st);
         }
@@ -922,15 +1251,19 @@ impl Ctx<'_> {
             s.append(&paras, x + 12.0, y);
             y += py;
         }
+        let rail = if running { 0.4 } else { 0.22 };
         s.fill(
-            Rect::new(x + 2.0, top + 2.0, 2.0, y - top - 2.0),
-            1.0,
-            self.pal.accent.with_alpha(0.4),
+            Rect::new(x + 1.5, top + 4.0, 1.5, (y - top - 4.0).max(0.0)),
+            0.75,
+            self.pal.accent.with_alpha(rail),
         );
         y + 4.0
     }
 
     unsafe fn notice(&self, n: &horadric_core::folio::Notice, cw: f32) -> Scene {
+        if let horadric_core::folio::Notice::ApiError { text, .. } = n {
+            return self.api_error(&flow::notice(n), text, cw);
+        }
         let mut s = Scene::default();
         let text = flow::notice(n);
         let Some(l) = self.one_line(&self.gfx.small, &text) else {
@@ -940,10 +1273,7 @@ impl Ctx<'_> {
         let tw = tw.min(cw - 80.0);
         let _ = l.SetMaxWidth(tw);
         let x = (cw - tw) / 2.0;
-        let ink = match flow::urgent(n) {
-            true => theme::error().with_alpha(0.85),
-            false => self.pal.faint,
-        };
+        let ink = self.pal.faint;
         s.fill(
             Rect::new(0.0, 11.0, x - 12.0, 1.0),
             0.0,
@@ -959,12 +1289,54 @@ impl Ctx<'_> {
         s
     }
 
-    fn footer(&self, b: &Block, cw: f32) -> Scene {
+    /// A refused turn, in the error's colour where the reply would be: what
+    /// went wrong as its title, the CLI's words under it, since they say
+    /// when a limit resets or what to do.
+    unsafe fn api_error(&self, title: &str, said: &str, cw: f32) -> Scene {
+        let mut s = Scene::default();
+        let ink = theme::error().with_alpha(0.9);
+        s.line(
+            '\u{E783}'.to_string(),
+            F::Icon,
+            Rect::new(0.0, 0.0, 16.0, LINE_H),
+            ink,
+        );
+        s.line(title, F::Line, Rect::new(22.0, 0.0, cw - 22.0, LINE_H), ink);
+        let mut h = LINE_H;
+        if let Some(l) = (!said.is_empty())
+            .then(|| self.layout(&self.gfx.small, said, cw - 22.0))
+            .flatten()
+        {
+            s.unit(&l, 22.0, LINE_H, self.pal.dim, said);
+            h += render::text_size(&l).1 + 2.0;
+        }
+        s.fill(
+            Rect::new(7.0, LINE_H, 1.5, h - LINE_H),
+            0.0,
+            ink.with_alpha(0.3),
+        );
+        s.h = h;
+        s
+    }
+
+    /// A turn's end: how long it took and what it used, and, opened, the
+    /// turn's map: its steps on a timeline and the files it touched.
+    #[allow(clippy::too_many_arguments)]
+    fn footer(
+        &self,
+        i: usize,
+        b: &Block,
+        open: bool,
+        blocks: &[Block],
+        verbose: bool,
+        cw: f32,
+    ) -> Scene {
         let mut s = Scene::default();
         let Block::Footer {
             duration_ms,
             ending,
             usage,
+            at,
         } = b
         else {
             return s;
@@ -973,16 +1345,150 @@ impl Ctx<'_> {
             Ending::Failed => theme::error().with_alpha(0.8),
             Ending::Done | Ending::Stopped => self.pal.faint,
         };
-        let line = flow::footer(*duration_ms, *ending, usage);
-        s.line(line, F::Small, Rect::new(0.0, 0.0, cw, FOOTER_H), ink);
+        let mut line = flow::footer(*duration_ms, *ending, usage);
+        if let Some(at) = at.filter(|_| verbose) {
+            line = format!("{} \u{b7} {line}", clock(at));
+        }
+        let map = turn_map(blocks, i);
+        let mapped = !map.steps.is_empty();
+        let row = Rect::new(0.0, 0.0, cw, FOOTER_H);
+        s.line(
+            line,
+            F::Small,
+            Rect::new(0.0, 0.0, cw - 60.0, FOOTER_H),
+            ink,
+        );
+        if mapped {
+            let chevron = if open { '\u{E70D}' } else { '\u{E76C}' };
+            s.line(
+                "Map",
+                F::Right,
+                Rect::new(cw - 60.0, 0.0, 40.0, FOOTER_H),
+                self.pal.faint,
+            );
+            s.line(
+                chevron.to_string(),
+                F::Icon,
+                Rect::new(cw - 16.0, 0.0, 16.0, FOOTER_H),
+                self.pal.faint.with_alpha(0.5),
+            );
+            s.hit(row, Hit::Fold(i));
+        }
+        let mut y = FOOTER_H;
+        if open && mapped {
+            y = self.map(&mut s, i, &map, y + 10.0, cw);
+        }
         // A short rule under the turn, in the project's colour.
         s.fill(
-            Rect::new(0.0, FOOTER_H + 8.0, 28.0, 1.0),
+            Rect::new(0.0, y + 8.0, 28.0, 1.0),
             0.0,
             self.pal.accent.with_alpha(0.35),
         );
-        s.h = FOOTER_H;
+        s.h = y;
         s
+    }
+
+    /// The turn's map from `y`: a bar a step where and how long it ran,
+    /// steps at the same time on rows of their own, then the files it read
+    /// and changed. Returns where it ends.
+    fn map(
+        &self,
+        s: &mut Scene,
+        footer: usize,
+        map: &horadric_core::folio::TurnMap,
+        y: f32,
+        cw: f32,
+    ) -> f32 {
+        const ROW: f32 = 12.0;
+        const BAR: f32 = 8.0;
+        let bars = timeline(map);
+        let rows = bars.iter().map(|b| b.row + 1).max().unwrap_or(1) as f32;
+        let track = Rect::new(0.0, y, cw, rows * ROW + 4.0);
+        s.fill(track, 4.0, self.pal.fg.with_alpha(0.035));
+        for (step, bar) in map.steps.iter().zip(&bars) {
+            let w = ((bar.to - bar.from) * cw - 1.0).max(3.0);
+            let r = Rect::new(bar.from * cw, y + 2.0 + bar.row as f32 * ROW, w, BAR);
+            s.fill(r, 2.0, self.kind_ink(step.kind, step.state));
+            let hit = Rect::new(r.x, r.y - 2.0, r.w.max(6.0), ROW);
+            s.hit(hit, Hit::Tr(Act::MapStep(step.block, step.path.clone())));
+        }
+        let mut y = track.bottom() + 4.0;
+        let files = map.files.len();
+        let mut said = format!(
+            "{} step{}",
+            map.steps.len(),
+            if map.steps.len() == 1 { "" } else { "s" }
+        );
+        if files > 0 {
+            said.push_str(&format!(
+                " \u{b7} {files} file{}",
+                if files == 1 { "" } else { "s" }
+            ));
+        }
+        s.line(
+            said,
+            F::Small,
+            Rect::new(0.0, y, cw / 2.0, 18.0),
+            self.pal.faint,
+        );
+        if let (Some(a), Some(b)) = (map.began, map.ended) {
+            let took = crate::folio_look::footer_line(b.saturating_sub(a), Ending::Done);
+            s.line(
+                took,
+                F::Right,
+                Rect::new(cw / 2.0, y, cw / 2.0, 18.0),
+                self.pal.faint,
+            );
+        }
+        y += 22.0;
+        for f in &map.files {
+            let r = Rect::new(0.0, y, cw, 22.0);
+            let (icon, ink) = if f.edits > 0 {
+                ('\u{E70F}', theme::done().with_alpha(0.85))
+            } else {
+                ('\u{E8A5}', self.pal.faint)
+            };
+            s.line(
+                icon.to_string(),
+                F::Icon,
+                Rect::new(4.0, y, 16.0, 22.0),
+                ink,
+            );
+            let name = flow::project_path(self.dir, &f.path).unwrap_or_else(|| f.path.clone());
+            s.line(
+                name.replace('\\', "/"),
+                F::Small,
+                Rect::new(26.0, y, cw - 140.0, 22.0),
+                self.link_ink(),
+            );
+            let mut detail = Vec::new();
+            if f.reads > 0 {
+                detail.push(format!("read {}", f.reads));
+            }
+            if f.edits > 0 {
+                detail.push(format!("+{} -{}", f.added, f.removed));
+            }
+            s.line(
+                detail.join(" \u{b7} "),
+                F::Right,
+                Rect::new(cw - 110.0, y, 110.0, 22.0),
+                self.pal.faint,
+            );
+            s.hit(r, Hit::Tr(Act::Path(f.path.clone(), None)));
+            y += 22.0;
+        }
+        if files > 0 {
+            let r = Rect::new(0.0, y + 2.0, 200.0, 20.0);
+            s.line(
+                "Light them in the Arcane Sanctuary",
+                F::Small,
+                Rect::new(4.0, y + 2.0, 196.0, 20.0),
+                self.link_ink(),
+            );
+            s.hit(r, Hit::Tr(Act::Light(footer)));
+            y += 24.0;
+        }
+        y
     }
 
     /// A line the model did not know, kept: folded to what kind it is,
@@ -1017,15 +1523,16 @@ impl View {
     /// every block shown again, which on a long chat takes far longer than
     /// a frame, and a seam or window edge being dragged asks for a new one
     /// at every step. So while the width keeps changing the blocks keep
-    /// the one they were built at, and are built again once it holds.
-    unsafe fn layout_width(&self, cache: &mut Cache, cw: f32) -> f32 {
+    /// the one they were built at, and are built again once it holds: the
+    /// wait for that comes back with it, in milliseconds.
+    fn layout_width(&self, cache: &mut Cache, cw: f32) -> (f32, Option<u32>) {
         let now = Instant::now();
         if cache.asked_w.to_bits() != cw.to_bits() {
             cache.asked_w = cw;
             cache.asked_at = Some(now);
         }
         if cache.built_w.to_bits() == cw.to_bits() {
-            return cw;
+            return (cw, None);
         }
         let built = cache.blocks.iter().any(Option::is_some);
         let held = cache
@@ -1033,12 +1540,11 @@ impl View {
             .map_or(SETTLE_AFTER, |t| now.duration_since(t));
         if built && held < SETTLE_AFTER {
             let wait = (SETTLE_AFTER - held).as_millis() as u32 + 1;
-            SetTimer(Some(self.hwnd()), view::SETTLE, wait, None);
-            return cache.built_w;
+            return (cache.built_w, Some(wait));
         }
         cache.blocks.clear();
         cache.built_w = cw;
-        cw
+        (cw, None)
     }
 
     /// The conversation in `area`, above the composer: built where it
@@ -1056,27 +1562,51 @@ impl View {
         hits: &mut Vec<(Rect, Hit)>,
     ) {
         let rt = &gfx.rt;
+        let keyed = match super::select::keyed_card(chat) {
+            Some(Block::Question { request_id, .. }) if chat.tr.state.keys => {
+                Some(request_id.clone())
+            }
+            _ => None,
+        };
+        chat.tr.state.keyed = keyed;
         let Ui { state: st, cache } = &mut chat.tr;
         super::select::refind_in(st, cache);
-        let made_for = (gfx.win.as_raw() as usize, [key_of(pal.fg), key_of(pal.accent)]);
+        let made_for = (
+            gfx.win.as_raw() as usize,
+            [key_of(pal.fg), key_of(pal.accent)],
+            gfx.family.clone(),
+        );
         if cache.made_for != made_for {
-            // Brushes and bitmaps belong to a render target.
-            let fonts = cache.fonts.take();
+            // Brushes and bitmaps belong to a render target, and the
+            // formats to the family code is set in.
+            let refont = cache.made_for.2 != made_for.2;
+            let fonts = cache.fonts.take().filter(|_| !refont);
             *cache = Cache {
                 made_for,
                 fonts,
                 ..Cache::default()
             };
         }
-        let lw = self.layout_width(cache, cw);
+        let (lw, settle) = self.layout_width(cache, cw);
+        // A Copy button says Copied for a moment; the frame after it is
+        // over says Copy again. One timer serves both waits, so the sooner.
+        let now = Instant::now();
+        let fresh = (st.copied.as_ref()).and_then(|c| Some((c, copy_left(c.at, now)?)));
+        COPIED.set(fresh.map(|(c, _)| c.key));
+        let copy_block = fresh.and_then(|(c, _)| c.block);
+        let copy_wait = fresh.map(|(_, left)| left.as_millis() as u32 + 1);
+        if let Some(wait) = settle.into_iter().chain(copy_wait).min() {
+            SetTimer(Some(self.hwnd()), view::SETTLE, wait, None);
+        }
         if cache.fonts.is_none() {
-            cache.fonts = Fonts::new(&self.shared.gpu).ok();
+            cache.fonts = Fonts::new(&self.shared.gpu, &gfx.family).ok();
         }
         let Cache {
             fonts,
             brushes,
             blocks,
             thumbs,
+            step_thumbs,
             ..
         } = cache;
         let Some(fonts) = fonts.as_ref() else {
@@ -1089,23 +1619,22 @@ impl View {
             fonts,
             brushes,
             dir: &chat.dir,
+            thumbs: step_thumbs,
         };
 
-        // The todo list sits on the composer, as the CLI's does, where
-        // the eye is while Claude works; the conversation ends above it.
+        // The todo list stays at the top, the conversation scrolling under.
         let mut area = *area;
-        let todos = &chat.folio.todos;
-        let todo_h = if todos.is_empty() {
+        let todo_h = if chat.folio.todos.is_empty() {
             0.0
         } else if st.todos_open {
-            let rows = flow::todo_window(todos, TODO_ROWS).len();
-            TODO_HEAD + rows as f32 * TODO_ROW + 6.0
+            TODO_HEAD + chat.folio.todos.len() as f32 * TODO_ROW + 8.0
         } else {
             TODO_HEAD
         };
-        let todo_r = Rect::new(cx - 8.0, area.bottom() - todo_h, cw + 16.0, todo_h);
+        let todo_r = Rect::new(cx - 8.0, area.y + 10.0, cw + 16.0, todo_h);
         if todo_h > 0.0 {
-            area.h = (area.h - todo_h - 8.0).max(0.0);
+            area.y += todo_h + 14.0;
+            area.h -= todo_h + 14.0;
         }
 
         // Build what changed, of what shows.
@@ -1128,16 +1657,29 @@ impl View {
         for b in &mut blocks[..from] {
             *b = None;
         }
+        super::code::set_open(&st.all);
+        let code_open = super::code::open_print(&st.all);
         for (i, b) in folio.blocks.iter().enumerate().skip(from) {
-            let open = chat.open.contains(&i);
-            let stamp = stamp(b, open, st);
+            // Verbose opens every block but a turn's map.
+            let every = st.verbose && !matches!(b, Block::Footer { .. });
+            let open = every != chat.open.contains(&i);
+            // Thinking still coming in shows it is, as the last block of a
+            // busy turn.
+            let live = folio.busy && i + 1 == len;
+            let copy = copy_block == Some(i);
+            let stamp = stamp(i, b, open, live, copy, st);
             if blocks[i].as_ref().is_some_and(|x| x.stamp == stamp) {
                 continue;
             }
-            let old = blocks[i].take().map(|b| b.paras).unwrap_or_default();
+            // A paragraph holding the Copy button that changed is built
+            // again, so none are kept across a copy's start or end.
+            let old = (blocks[i].take())
+                .filter(|b| b.code_open == code_open && !b.copy && !copy)
+                .map(|b| b.paras)
+                .unwrap_or_default();
             let mut paras = Vec::new();
-            let scene = match b {
-                Block::Prompt(t) => ctx.prompt(t, lw),
+            let mut scene = match b {
+                Block::Prompt(t) => ctx.prompt(i, t, lw),
                 Block::Images(v) => ctx.images(i, v, thumbs, lw),
                 Block::Reply(t) if t.trim().is_empty() => Scene::default(),
                 Block::Reply(t) => {
@@ -1145,21 +1687,36 @@ impl View {
                     paras = p;
                     s
                 }
-                Block::Thinking(t) => ctx.thinking(i, t, open, lw),
+                Block::Thinking(t) => {
+                    let (s, p) = ctx.thinking(i, t, open, live, lw, old);
+                    paras = p;
+                    s
+                }
                 Block::Tools(steps) => ctx.tools(i, steps, open, st, lw),
                 Block::Ask { .. } => cards::ask(&ctx, b, st, lw),
                 Block::Question { .. } => cards::question(&ctx, b, st, lw),
                 Block::Plan { .. } => cards::plan(&ctx, b, st, lw),
-                Block::Footer { .. } => ctx.footer(b, lw),
+                Block::SignIn(_) => cards::sign_in(&ctx, i, b, st, lw),
+                Block::Mcp(card) => super::mcp::card(&ctx, i, card, lw),
+                Block::Elicitation(e) => super::mcp::elicitation(&ctx, e, st, lw),
+                Block::Footer { .. } => ctx.footer(i, b, open, &folio.blocks, st.verbose, lw),
+                Block::Aside { .. } => ctx.aside(b, lw),
+                Block::Shell(r) => ctx.shell(r, lw),
                 Block::Notice(n) => ctx.notice(n, lw),
                 Block::Raw(t) => ctx.raw(i, t, open, lw),
             };
+            let live = live_runes(&mut scene);
             blocks[i] = Some(Built {
                 stamp,
                 scene,
                 paras,
+                code_open,
+                copy,
+                live,
             });
         }
+        // Every table that slid is now drawn where it is.
+        super::table::settle();
 
         // Measure, then follow the end or keep the scroll in bounds.
         let tail = if chat.folio.busy { 28.0 } else { 0.0 }
@@ -1167,7 +1724,8 @@ impl View {
                 LINE_H + GAP
             } else {
                 0.0
-            };
+            }
+            + if chat.ended { RESUME_H } else { 0.0 };
         st.tops.clear();
         st.prompts.clear();
         let earlier = from > 0;
@@ -1190,6 +1748,17 @@ impl View {
         } else {
             look::clamp_scroll(chat.scroll, content, area.h)
         };
+        if let Some(top) = st.reveal.take().and_then(|i| st.tops.get(i)) {
+            chat.scroll = look::clamp_scroll(top - 12.0, content, area.h);
+            chat.follow = false;
+        }
+        if let Some((i, was)) = st.anchor.take() {
+            if let (Some(top), Some(Some(b))) = (st.tops.get(i), blocks.get(i)) {
+                let bottom = top + b.scene.h;
+                chat.scroll = look::clamp_scroll(area.y + bottom - was, content, area.h);
+                chat.follow = false;
+            }
+        }
         st.area = area;
 
         rt.PushAxisAlignedClip(&d2d(&area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1203,6 +1772,9 @@ impl View {
         let origin = area.y - chat.scroll;
         let mouse = st.mouse;
         st.shown.clear();
+        // The trust card covers the conversation, and a rune turning over
+        // it would show through.
+        let mut live = Vec::new();
         if earlier {
             let r = Rect::new(cx, origin + TOP, cw, EARLIER_H - 8.0);
             if r.bottom() >= area.y {
@@ -1227,6 +1799,11 @@ impl View {
             let whole = Rect::new(cx - 8.0, top, cw + 16.0, s.h + gap);
             let hovered = mouse.is_some_and(|(mx, my)| whole.contains(mx, my));
             rich::draw(gfx, fonts, s, cx, top, hovered);
+            if !waits {
+                let at = (built.live.iter())
+                    .map(|&(n, x, y, size, c, w)| (n, cx + x, top + y, size, c, w));
+                live.extend(at.filter(|r| r.2 + r.3 >= area.y && r.2 <= area.bottom()));
+            }
             let mine = s.hits.iter().chain(s.hover_hits.iter().filter(|_| hovered));
             // Drawing is clipped to the area; what is hidden must not take
             // clicks either.
@@ -1242,6 +1819,7 @@ impl View {
             }
         }
         self.marks(gfx, pal, st, cache_units(blocks), &area);
+        *self.live.borrow_mut() = (area, live);
         let mut y = origin + content - tail - 8.0;
         if chat.folio.busy {
             let at = Vector2 {
@@ -1256,11 +1834,21 @@ impl View {
         } else if chat.ended {
             let r = Rect::new(cx, y, cw, LINE_H);
             gfx.text_in(
-                "Claude ended. Close the Folio to start again.",
+                "The session ended. Resume carries on the conversation.",
                 &gfx.line,
                 &r,
                 pal.dim,
             );
+        }
+        // One that never started can be tried again just the same.
+        if chat.ended {
+            let b = Rect::new(cx, y + LINE_H + 8.0, 108.0, RESUME_H - 8.0);
+            gfx.stroke_round(&b, 8.0, pal.fg.with_alpha(0.32), 1.0);
+            let icon = Rect::new(b.x + 14.0, b.y + 2.0, 16.0, LINE_H);
+            gfx.text_in("\u{E768}", &gfx.icon, &icon, pal.accent.mix(pal.fg, 0.4));
+            let label = Rect::new(b.x + 38.0, b.y + 2.0, b.w - 42.0, LINE_H);
+            gfx.text_in("Resume", &gfx.line, &label, pal.fg);
+            hits.push((b, Hit::Tr(Act::Resume)));
         }
         rt.PopAxisAlignedClip();
 
@@ -1273,9 +1861,15 @@ impl View {
         // Whatever button the pointer is on lights up.
         if let Some((mx, my)) = mouse {
             let lit = (hits.iter().rev()).find(|(r, _)| r.contains(mx, my));
+            // A table's indicator lights its own way, by thickening.
+            let lit = lit.filter(|(_, h)| !matches!(h, Hit::Tr(Act::Table(_) | Act::TableBar(_))));
             if let Some((r, h)) = lit {
                 let text_link = matches!(h, Hit::Tr(Act::Link(_) | Act::Path(..) | Act::Field(_)));
-                if !text_link {
+                if matches!(h, Hit::Tr(Act::Pick(..))) {
+                    // An option row is a rounded card of its own: lit to its
+                    // shape, in the accent it takes once picked.
+                    gfx.fill_round(r, 8.0, pal.accent.with_alpha(0.07));
+                } else if !text_link {
                     gfx.fill_round(r, 6.0, pal.fg.with_alpha(0.06));
                 }
             }
@@ -1331,8 +1925,10 @@ impl View {
         }
     }
 
-    /// The todo list on top of the composer: one line saying how far it
-    /// is, and open, a run of items, the one in hand lit.
+    /// The todo list, pinned over the top of the conversation: how far it
+    /// has come as "3 of 7" over a slim bar, and what is being done now.
+    /// Open, a row a todo: done ones struck through and dimmed, the one in
+    /// hand lit with a rune and its active form, the rest plain.
     unsafe fn todos(
         &self,
         gfx: &Gfx,
@@ -1342,22 +1938,59 @@ impl View {
         r: &Rect,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        gfx.fill_round(r, 10.0, pal.bg.mix(pal.fg, 0.06));
-        gfx.stroke_round(r, 10.0, pal.fg.with_alpha(0.1), 1.0);
-        let head = Rect::new(r.x + 12.0, r.y, r.w - 24.0, TODO_HEAD);
+        let gpu = &self.shared.gpu;
+        let width_of = |f, s: &str| {
+            render::wrapped(gpu, f, s, 10_000.0).map_or(0.0, |l| render::text_size(&l).0)
+        };
+        gfx.fill_round(r, 10.0, pal.bg.mix(pal.fg, 0.05));
+        gfx.stroke_round(r, 10.0, pal.fg.with_alpha(0.09), 1.0);
+        let head = Rect::new(r.x + 14.0, r.y, r.w - 28.0, TODO_HEAD);
+        let (done, total, now) = todo_progress(todos);
+        let all_done = total > 0 && done == total;
+        let mark = if all_done {
+            theme::done().with_alpha(0.85)
+        } else {
+            pal.accent.mix(pal.fg, 0.4)
+        };
         gfx.text_in(
             "\u{E9D5}",
             &gfx.icon,
             &Rect::new(head.x, head.y, 16.0, head.h),
-            pal.accent.mix(pal.fg, 0.4),
+            mark,
         );
+        let count = format!("{done} of {total}");
+        let mut x = head.x + 24.0;
+        let cw = width_of(&gfx.line, &count) + 2.0;
         gfx.text_in(
-            &flow::todo_line(todos),
-            &gfx.small,
-            &Rect::new(head.x + 24.0, head.y, head.w - 48.0, head.h),
-            pal.dim,
+            &count,
+            &gfx.line,
+            &Rect::new(x, head.y, cw, head.h),
+            pal.fg.with_alpha(0.85),
         );
-        let chevron = if open { "\u{E70D}" } else { "\u{E70E}" };
+        x += cw + 10.0;
+        let bar_w = TODO_BAR_W.min((head.right() - 24.0 - x).max(0.0));
+        if bar_w > 12.0 {
+            let track = Rect::new(x, head.y + head.h / 2.0 - 1.5, bar_w, 3.0);
+            gfx.fill_round(&track, 1.5, pal.fg.with_alpha(0.08));
+            let k = if total == 0 {
+                0.0
+            } else {
+                done as f32 / total as f32
+            };
+            if k > 0.0 {
+                let fill = Rect::new(track.x, track.y, (track.w * k).max(3.0), track.h);
+                gfx.fill_round(&fill, 1.5, mark.with_alpha(0.85));
+            }
+            x += bar_w + 14.0;
+        }
+        // Folded, what is in hand rides along on the head.
+        if let Some(now) = now.filter(|_| !open) {
+            let w = head.right() - 24.0 - x;
+            if w > 40.0 {
+                gfx.text_in(now, &gfx.small, &Rect::new(x, head.y, w, head.h), pal.dim);
+            }
+        }
+        let chevron = if open { "\u{E70E}" } else { "\u{E70D}" };
         gfx.text_in(
             chevron,
             &gfx.icon,
@@ -1368,33 +2001,41 @@ impl View {
         if !open {
             return;
         }
-        let shown = flow::todo_window(todos, TODO_ROWS);
-        for (k, t) in todos[shown.clone()].iter().enumerate() {
+        for (k, t) in todos.iter().enumerate() {
             let y = r.y + TODO_HEAD + k as f32 * TODO_ROW;
-            let (icon, ink, text) = match t.status {
-                TodoStatus::Completed => ("\u{E73E}", pal.faint, &t.content),
-                TodoStatus::InProgress => (
-                    "\u{E7C3}",
-                    pal.fg,
-                    if t.active_form.is_empty() {
+            let text_r = Rect::new(head.x + 24.0, y, head.w - 24.0, TODO_ROW);
+            match t.status {
+                TodoStatus::Completed => {
+                    let ink = pal.faint.with_alpha(0.6);
+                    gfx.text_in(
+                        "\u{E73E}",
+                        &gfx.icon,
+                        &Rect::new(head.x, y, 16.0, TODO_ROW),
+                        theme::done().with_alpha(0.55),
+                    );
+                    gfx.text_in(&t.content, &gfx.small, &text_r, ink);
+                    let tw = width_of(&gfx.small, &t.content).min(text_r.w);
+                    let strike = Rect::new(text_r.x, y + TODO_ROW / 2.0, tw, 1.0);
+                    gfx.fill(&strike, ink);
+                }
+                TodoStatus::InProgress => {
+                    let row = Rect::new(head.x - 6.0, y + 1.0, head.w + 12.0, TODO_ROW - 2.0);
+                    gfx.fill_round(&row, 5.0, pal.accent.with_alpha(0.08));
+                    let ink = pal.accent.mix(pal.fg, 0.35);
+                    gfx.rune(k, head.x + 8.0, y + 5.0, 12.0, ink, 1.4);
+                    let what = if t.active_form.trim().is_empty() {
                         &t.content
                     } else {
                         &t.active_form
-                    },
-                ),
-                TodoStatus::Pending => ("\u{E739}", pal.dim, &t.content),
-            };
-            if t.status == TodoStatus::InProgress {
-                let lit = Rect::new(r.x + 4.0, y, r.w - 8.0, TODO_ROW);
-                gfx.fill_round(&lit, 6.0, pal.accent.with_alpha(0.14));
+                    };
+                    gfx.text_in(what, &gfx.small, &text_r, pal.fg);
+                }
+                TodoStatus::Pending => {
+                    let ring = Rect::new(head.x + 3.5, y + TODO_ROW / 2.0 - 4.5, 9.0, 9.0);
+                    gfx.stroke_round(&ring, 4.5, pal.faint.with_alpha(0.6), 1.2);
+                    gfx.text_in(&t.content, &gfx.small, &text_r, pal.dim);
+                }
             }
-            gfx.text_in(icon, &gfx.icon, &Rect::new(head.x, y, 16.0, TODO_ROW), ink);
-            gfx.text_in(
-                text,
-                &gfx.small,
-                &Rect::new(head.x + 24.0, y, head.w - 24.0, TODO_ROW),
-                ink,
-            );
         }
     }
 
@@ -1475,17 +2116,17 @@ impl View {
         area: &Rect,
     ) {
         let mid = area.y + area.h / 2.0;
-        let x = area.w / 2.0;
+        let x = area.x + area.w / 2.0;
         gfx.rune(3, x, mid - 70.0, 34.0, pal.accent.with_alpha(0.55), 2.0);
         let name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let title = format!("Ask Claude about {name}");
+        let title = format!("Ask about {name}");
         let r = Rect::new(area.x + 20.0, mid - 22.0, area.w - 40.0, 30.0);
         gfx.text_in(&title, &gfx.big, &r, pal.fg.with_alpha(0.85));
         let r = Rect::new(area.x + 20.0, mid + 10.0, area.w - 40.0, 20.0);
-        let note = "Experimental. A headless Claude Code session, drawn by Horadric.";
+        let note = "Drawn by Horadric.";
         let mut centred = gfx.button.clone();
         if let Ok(f) = text_format(
             &self.shared.gpu,
@@ -1516,5 +2157,81 @@ fn cache_units(
     move |b, u| {
         let unit = blocks.get(b)?.as_ref()?.scene.units.get(u as usize)?;
         Some((unit.layout.clone(), unit.text.encode_utf16().count() as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horadric_core::folio::Todo;
+
+    #[test]
+    fn thought_line_counts_words_once_done() {
+        assert_eq!(thought_line("", false), "Thought");
+        assert_eq!(thought_line("hmm", false), "Thought \u{b7} 1 word");
+        assert_eq!(thought_line("a b\nc", false), "Thought \u{b7} 3 words");
+        assert_eq!(
+            thought_line(&"w ".repeat(1500), false),
+            "Thought \u{b7} 1.5k words"
+        );
+        assert_eq!(thought_line("a b", true), "Thinking\u{2026}");
+    }
+
+    #[test]
+    fn thought_glimpse_is_the_first_line_or_the_newest() {
+        let t = "\n**Plan** \n\nread the file\n- then edit it\n";
+        assert_eq!(thought_glimpse(t, false), "Plan");
+        assert_eq!(thought_glimpse(t, true), "- then edit it");
+        assert_eq!(thought_glimpse("  \n", true), "");
+    }
+
+    #[test]
+    fn lane_meta_says_only_what_is_known() {
+        assert_eq!(lane_meta("", 0, 0, None), "");
+        assert_eq!(
+            lane_meta("sonnet", 1, 950, Some(2_000)),
+            "Sonnet \u{b7} 1 tool use \u{b7} 950 tokens \u{b7} 2.0 s"
+        );
+        assert_eq!(
+            lane_meta(" ", 3, 12_300, None),
+            "3 tool uses \u{b7} 12.3k tokens"
+        );
+    }
+
+    #[test]
+    fn todo_progress_counts_and_names_the_one_in_hand() {
+        let todo = |content: &str, active: &str, status| Todo {
+            content: content.into(),
+            active_form: active.into(),
+            status,
+        };
+        let list = [
+            todo("Read", "Reading", TodoStatus::Completed),
+            todo("Test", "Testing", TodoStatus::InProgress),
+            todo("Ship", "", TodoStatus::Pending),
+        ];
+        assert_eq!(todo_progress(&list), (1, 3, Some("Testing")));
+        let list = [todo("Test", " ", TodoStatus::InProgress)];
+        assert_eq!(todo_progress(&list), (0, 1, Some("Test")));
+        assert_eq!(todo_progress(&[]), (0, 0, None));
+    }
+
+    #[test]
+    fn a_copy_shows_for_a_moment() {
+        let at = Instant::now();
+        assert_eq!(copy_left(at, at), Some(COPIED_FOR));
+        let later = at + Duration::from_millis(1000);
+        assert_eq!(copy_left(at, later), Some(Duration::from_millis(500)));
+        assert_eq!(copy_left(at, at + COPIED_FOR), None);
+        assert_eq!(copy_left(at, at + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn copied_names_only_what_was_copied() {
+        COPIED.set(Some(copy_key("fn main() {}")));
+        assert!(copied("fn main() {}"));
+        assert!(!copied("fn main() { }"));
+        COPIED.set(None);
+        assert!(!copied("fn main() {}"));
     }
 }

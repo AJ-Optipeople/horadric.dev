@@ -33,14 +33,14 @@
 //! the same hosts, so an update costs a few seconds and no session notices.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::TcpStream;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,21 +53,21 @@ use horadric_core::checkpoint;
 use horadric_core::chronicle;
 use horadric_core::diff::{self as changes, Diff, FileDiff, Recount};
 use horadric_core::fleet::{self, Device};
-use horadric_core::journal::{self, Entry, What};
+use horadric_core::journal::{Entry, What};
 use horadric_core::overlap::Overlap;
 use horadric_core::presence;
 use horadric_core::release::{self, Manifest};
 use horadric_core::saved::{Discord, Side};
 use horadric_core::ssh;
-use horadric_core::usage::has_flag;
-use horadric_core::worktree::{self as tree, Worktree};
+use horadric_core::usage::{has_flag, Limits};
+use horadric_core::worktree::{self as tree, Worktree, SETUP_ENV};
 use horadric_core::{
     session_id, Carry, HookEvent, Phase, Registry, Route, SavedCluster, SavedPanel, SavedSession,
     SavedState, Session, Setting, Usage,
 };
+use horadric_hooks::install;
 use horadric_hooks::listener::{self, Command, KnowCall, Reload, Tagged};
 use horadric_hooks::transcript::{self, Past};
-use horadric_hooks::{install, TASKS_ENV};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -104,9 +104,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::accounts;
 use crate::agents;
 use crate::appear;
-use crate::away::{self, AwayCard};
+use crate::away::{self, Absence, AwayCard};
 use crate::caption;
-use crate::catchup::{self, Away, Catchup};
 use crate::columns::{self, Columns};
 use crate::console::{self, Console, Launch};
 use crate::contextpanel::{self, ContextPanel};
@@ -122,6 +121,7 @@ use crate::menu::{self, Item};
 use crate::pick;
 use crate::portal_key;
 use crate::questlog::{self, QuestLog};
+use crate::quests::{Runner as _, Warriv as _};
 use crate::render::Gpu;
 use crate::sanctuary;
 use crate::screens::{self, Screen};
@@ -141,9 +141,23 @@ use crate::{
 
 #[path = "runner.rs"]
 mod runner;
+use crate::quests::session_env;
+pub(crate) use crate::quests::{SessionSpec, Workplace};
 
 #[path = "drive.rs"]
 mod drive;
+
+#[path = "forge_tools.rs"]
+mod forge_tools;
+
+#[path = "takeover.rs"]
+mod takeover;
+
+#[path = "ghost/mod.rs"]
+mod ghost;
+
+#[path = "guard.rs"]
+mod guard;
 
 #[path = "chronicler.rs"]
 mod chronicler;
@@ -160,6 +174,9 @@ mod portaling;
 #[path = "far.rs"]
 mod far;
 
+#[path = "far_files.rs"]
+mod far_files;
+
 #[path = "handing.rs"]
 mod handing;
 
@@ -168,10 +185,27 @@ mod node_asks;
 
 #[path = "keeping.rs"]
 mod keeping;
+
+#[path = "folio_tile.rs"]
+mod folio_tile;
+
+#[path = "steering.rs"]
+mod steering;
+
+#[path = "reopening.rs"]
+mod reopening;
 pub(crate) use handing::{leaving_menu, leaving_pick};
 pub(crate) use keeping::{set_auto as set_auto_takeover, set_keeper, tray_state as keeping_tray};
 
-pub use runner::ssh_prompt;
+pub use crate::quests::runner::ssh_prompt;
+
+/// The settings the app hands every `claude` it starts, its status line
+/// among them, for `horadric run` to hand its own. None until the app has
+/// run once and written them.
+pub fn status_settings_file() -> Option<PathBuf> {
+    let path = store::dir()?.join("claude-settings.json");
+    path.is_file().then_some(path)
+}
 
 /// Hook events changed the registry. What they did waits in [`EVENTS`].
 const WM_HORADRIC_EVENT: u32 = WM_APP + 1;
@@ -215,8 +249,8 @@ const WM_HORADRIC_UPDATE: u32 = WM_APP + 16;
 const WM_HORADRIC_DOWNLOADED: u32 = WM_APP + 17;
 /// A worktree went but its branch stayed, into the runner's `kept`.
 const WM_HORADRIC_KEPT: u32 = WM_APP + 18;
-/// Show the list of an agent's accounts, from the usage window's Account
-/// row. The agent is the message's `wparam`, its place in `Agent::ALL`.
+/// Show the list of Claude's accounts, from the usage window's Account
+/// row.
 const WM_HORADRIC_ACCOUNT_MENU: u32 = WM_APP + 24;
 /// Ask what the app's `web_ask` says, for a browser pane.
 const WM_HORADRIC_WEB: u32 = WM_APP + 25;
@@ -257,6 +291,9 @@ const WM_HORADRIC_PORTAL_KEY: u32 = WM_APP + 41;
 const WM_HORADRIC_UNDONE: u32 = WM_APP + 47;
 /// A project's context was read on its thread, into `contextpanel::take`.
 const WM_HORADRIC_CONTEXT: u32 = WM_APP + 60;
+/// Ask about the desktop calls waiting in the app's `takeover`, outside the
+/// app's borrow since asking runs a loop of its own.
+const WM_HORADRIC_TAKEOVER: u32 = WM_APP + 61;
 
 /// What the list of a row of the Settings window offers.
 struct SettingsList {
@@ -269,10 +306,10 @@ struct SettingsList {
     apart: Option<usize>,
 }
 
-/// The lines of the list for `agent`'s default `setting`, Default first,
-/// and the place of `now` among them.
-fn default_choices(agent: Agent, setting: Setting, now: Option<&str>) -> (Vec<String>, usize) {
-    let choices = setting.choices(agent);
+/// The lines of the list for the default `setting`, Default first, and
+/// the place of `now` among them.
+fn default_choices(setting: Setting, now: Option<&str>) -> (Vec<String>, usize) {
+    let choices = setting.choices();
     let labels = std::iter::once("Default")
         .chain(choices.iter().map(|(_, name)| *name))
         .map(str::to_string)
@@ -289,11 +326,11 @@ fn default_choices(agent: Agent, setting: Setting, now: Option<&str>) -> (Vec<St
 
 /// The value line `i` of the list from [`default_choices`] stands for:
 /// None for Default, which leaves it to the agent.
-fn default_picked(agent: Agent, setting: Setting, i: usize) -> Option<Option<String>> {
+fn default_picked(setting: Setting, i: usize) -> Option<Option<String>> {
     match i {
         0 => Some(None),
         i => setting
-            .choices(agent)
+            .choices()
             .get(i - 1)
             .map(|(v, _)| Some(v.to_string())),
     }
@@ -307,6 +344,8 @@ pub enum PaneAsk {
     End,
     /// The pane's selection right clicked: copy it or hand it to an agent.
     Hand,
+    /// A Folio's `/theme`: the Settings window, at the theme.
+    Theme,
 }
 
 /// What is asked for a browser pane, outside the app's borrow.
@@ -320,6 +359,8 @@ pub enum WebAsk {
     Size,
     /// The list of downloads.
     Downloads,
+    /// Pin mode on or off in the shown tab.
+    Pin,
 }
 
 const APP_CLASS: PCWSTR = w!("HoradricApp");
@@ -329,14 +370,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_LOCK: usize = 7;
 const WTS_SESSION_UNLOCK: usize = 8;
-/// How far back the catch-up on demand looks at least, in seconds: since
-/// this morning, or the last eight hours early in the day.
+/// How far back the away card on demand looks at least, before it was
+/// ever seen, in seconds: since this morning, or the last eight hours
+/// early in the day.
 const LISTEN_BACK: u64 = 8 * 3600;
 /// The app window's timer that moves the ages on and saves.
 const TICK_TIMER: usize = 1;
 /// Fires once, a moment after a screen change, to lay the tiles out again
 /// once Windows has finished moving windows off a screen that went away.
 const SCREEN_TIMER: usize = 2;
+/// The same, later: on an undock or a wake from sleep, Windows can take
+/// seconds to move windows off a screen that went away.
+const SCREEN_LATE_TIMER: usize = 7;
 /// Runs while a window glides to its place in the columns.
 const GLIDE_TIMER: usize = 3;
 /// Runs while a session works, to breathe the tray icon's light.
@@ -359,6 +404,8 @@ const VIEW: &str = "view:";
 pub(crate) const WEB: &str = "web:";
 /// The start of an Arcane Sanctuary's id, before its project key.
 const SKY: &str = "sky:";
+/// The start of a hireling's pane's id, before its project key.
+const HIRE: &str = "hire:";
 pub(crate) const MARGIN_DIP: i32 = 12;
 pub(crate) const GAP_DIP: i32 = 12;
 /// The narrowest the stage gets when it gives way to a new column.
@@ -420,27 +467,82 @@ pub(crate) enum Input {
     /// Ctrl+Shift+B in a pane: the browser pane of the project on the
     /// stage, opened or given the keyboard.
     Browse,
+    /// A cluster's browser button: the browser pane of the project with
+    /// this key, brought to the stage.
+    Web(String),
+    /// The Forge: Ctrl+Shift+O, the Forge key in a browser pane's tab
+    /// strip, or its row on the new tab page. The Forge's home for the
+    /// project with this key (the one on the stage when None), or `file`
+    /// in it when given. `replace` is a blank tab it was asked from, closed
+    /// once the Forge's tab stands in its place.
+    Forge {
+        key: Option<String>,
+        file: Option<PathBuf>,
+        replace: Option<u64>,
+    },
     /// Ctrl+Shift+G in a pane: the Arcane Sanctuary of the project on the
     /// stage, opened or given the keyboard.
     Sanctuary,
+    /// Ctrl+Shift+R in a pane: the newest session the human closed, back
+    /// with its conversation.
+    Reopen,
     /// A sanctuary's cross: close the one of the project with this key.
     CloseSky(String),
+    /// A portrait in a pane's retinue: show the conversation of the hireling
+    /// with the second id, of the session with the first, beside it.
+    OpenHireling(String, String),
+    /// A hireling's pane's cross or Esc, by its Folio's id.
+    CloseWatch(String),
     /// The chat button under a project's tiles: a new Folio, a headless
     /// Claude drawn as a chat, in the project with this key.
     Folio(String),
     /// A Folio's cross: end the session with this id.
     CloseFolio(String),
+    /// The Claude account's limits as a Folio's CLI told them, which runs
+    /// no status line to post them.
+    Limits(Limits),
     /// A Folio's session changed what its tile should say.
     FolioState(String, crate::folio::State),
+    /// `/all` in a Folio: the prompt to every Folio of the project, by its
+    /// key, and the session it was typed in.
+    FolioAll(String, String, String),
     /// A Folio's "Terminal": end it between turns and carry the session on
     /// in a terminal.
     FolioToTerminal(String),
     /// A Folio handed over has ended: its terminal starts now.
     FolioHandedOver(String),
+    /// A Folio's Edit or Rewind on a prompt: its conversation forks just
+    /// before the `back`th prompt from the end, which says `text`, its
+    /// files go back to then, and it goes on with `resend` when given.
+    FolioFork {
+        id: String,
+        back: usize,
+        text: String,
+        resend: Option<String>,
+    },
+    /// How putting back a Folio's files for a fork went.
+    FolioFilesRewound(String, Result<(), String>),
+    /// A Folio's claude.exe ended to read a new login: it starts again on
+    /// its conversation, shown on the stage when true.
+    FolioRestart(String, bool),
+    /// Settings' Restart them for the project with this key.
+    RestartLeftBehind(String),
+    /// The project with this key was given another identity: its browser
+    /// and its sessions move over without being asked to.
+    IdentityChanged(String),
+    /// A Folio's `/add-dir`: it starts again on its conversation with this
+    /// folder added to the ones Claude may work in.
+    FolioAddDir(String, PathBuf),
+    /// A Folio's `/resume`: carry on this past conversation from the
+    /// folder, as History does.
+    Resume(PathBuf, Past),
     /// A web address Ctrl+clicked in a pane: to the browser pane of the
     /// project on the stage when it has one, otherwise to the user's own
     /// browser.
     Link(String),
+    /// A link clicked in a Folio: always to the browser pane of the project
+    /// with this key, opened for it when closed.
+    LinkIn(String, String),
     /// A browser pane's cross: close the page of the project with this key.
     CloseWeb(String),
     /// A browser pane's pop out button: its project's browser into a window
@@ -476,17 +578,16 @@ pub(crate) enum Input {
     Spotlight,
     /// A list setting in the usage window clicked: drop its list under its
     /// row, given in screen pixels.
-    SettingMenu(Agent, Setting, RECT),
+    SettingMenu(Setting, RECT),
     /// Town Portal's key on the stage's caption clicked.
     PortalKey,
-    /// The usage window's Account row clicked: the agent's accounts to
-    /// switch to.
-    AccountMenu(Agent),
+    /// The usage window's Account row clicked: the accounts to switch to.
+    AccountMenu,
     /// The usage window's Version row clicked: the release it names, or the
     /// notes of this one.
     Version,
     /// A setting's list closed, with the value picked, if one was.
-    Picked(Agent, Setting, Option<Option<String>>),
+    Picked(Setting, Option<Option<String>>),
     /// A row of the Settings window clicked, its place on screen given for
     /// a list to drop from.
     SettingsClick(Field, RECT),
@@ -495,14 +596,13 @@ pub(crate) enum Input {
     SettingsPicked(Field, Option<usize>),
     /// The Settings window's cross, Esc or Alt+F4.
     SettingsClosed,
+    /// The towns were changed from Settings.
+    TownsChanged,
     /// A key pressed in the Settings window while it listens for a
     /// shortcut's new chord.
     SettingsPress(Press),
     /// A slider in the usage window let go at a new value.
-    SetDefault(Agent, Setting, Option<String>),
-    /// The catch-up closed, with the session of the line clicked, if one
-    /// was.
-    Listened(Option<String>),
+    SetDefault(Setting, Option<String>),
     /// An answer typed on the away card, for the quest `title` in the
     /// project at `dir`: to its question, or against what was `assumed`.
     Answered {
@@ -556,6 +656,8 @@ pub(crate) enum Input {
     /// The stage came to the front, from the taskbar, alt-tab or a click:
     /// the tiles come with it, so Horadric shows as one app.
     StageActive,
+    /// The stage went down to its taskbar button: the tiles go with it.
+    StageMinimized,
 }
 
 thread_local! {
@@ -578,6 +680,51 @@ pub(crate) fn push(input: Input) {
 /// the session is over. A subagent's hooks are its own, not the session's.
 fn keep_transcript(t: &Tagged) {
     crate::memory::keep_hooked(t);
+}
+
+/// The app's window, for the memory's thread to wake when a recall fires.
+static EVENT_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// The secrets Horadric keeps, for the memory to cut from transcripts
+/// whatever they look like: the backup's passphrase, the kept logins'
+/// tokens and every value and password in the Vault. Google's and
+/// WorkOS's tokens are random enough for its patterns.
+fn kept_secrets() -> Vec<String> {
+    let mut out: Vec<String> = accounts::load()
+        .list
+        .iter()
+        .map(|a| a.oauth.to_string())
+        .collect();
+    out.extend(crate::backup::credential::read(
+        crate::backup::credential::PASSPHRASE,
+    ));
+    out.extend(crate::vault::store::values());
+    out
+}
+
+/// A new key for Claude session `id`, which `horadric secret` shows the
+/// app to prove it runs in that session. Kept sealed on disk, so a session
+/// reattached after the app restarts still holds a key the app knows.
+fn secret_key(id: &str) -> (String, String) {
+    (
+        horadric_hooks::SECRET_KEY_ENV.to_string(),
+        crate::vault::run::mint_key(id),
+    )
+}
+
+/// A recall found `ids` in `project`: the mind lights them, and every
+/// sanctuary on the stage draws again.
+fn recalled(project: &str, ids: &[String]) {
+    crate::mind::fire(project, ids);
+    crate::glows::stir();
+    post(EVENT_WINDOW.load(Ordering::Acquire), WM_HORADRIC_EVENT, 0);
+}
+
+/// Wakes the app to look at what a thread left for it, from any thread.
+/// [`push`] is for the thread that draws alone: its queue is that
+/// thread's own.
+pub(crate) fn wake() {
+    post(EVENT_WINDOW.load(Ordering::Acquire), WM_HORADRIC_INPUT, 0);
 }
 
 fn post_event(window: isize, phase: bool) {
@@ -609,6 +756,11 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
     {
         return Err(format!("Horadric is already running (port {port} answers)"));
     }
+    // Started from a session, the app holds that session's identity, and
+    // every session, job and login check it starts would be that identity.
+    if console::under_claude() {
+        crate::vault::identity::reset_inherited();
+    }
     run_app(port, reload).map_err(|e| e.to_string())
 }
 
@@ -630,7 +782,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::folio::register_class()?;
     dialog::register_class()?;
     toast::register_class()?;
-    catchup::register_class()?;
     away::register_class()?;
     questlog::register_class()?;
     contextpanel::register_class()?;
@@ -641,6 +792,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     let notify_id = notify.0 as isize;
     APP_WINDOW.with(|w| w.set(notify_id));
     web::init(notify);
+    crate::forge::init(notify_id, WM_HORADRIC_INPUT);
     // Locking the screen is going away, and unlocking it coming back.
     unsafe {
         let _ = WTSRegisterSessionNotification(notify, NOTIFY_FOR_THIS_SESSION);
@@ -650,8 +802,13 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
 
     let saved = store::load();
     let keys = chords(&saved.hotkeys);
+    // Before the keys: the companion's are registered only while it is on.
+    crate::companion::link::restore(saved.companion, saved.companion_paused);
     let keys_live = Action::ALL.map(|a| register_key(notify, a, keys[a.index()]));
+    crate::dictate::use_chord(keys[Action::Dictate.index()]);
     web::set_sizes(&saved.page_sizes);
+    ghost::set_speed_saved(saved.desktop_glide_ms);
+    crate::takeover_mode::set_mode(saved.takeover);
     theme::set_accents(&saved.accents);
     web::set_docks(&saved.page_docks);
     sanctuary::set_docks(&saved.sky_docks);
@@ -662,15 +819,42 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     }
     let registry = Arc::new(Mutex::new(registry));
     let usage = Arc::new(Mutex::new(saved.usage.clone()));
-    let agent_usage = Arc::new(Mutex::new(saved.agent_usage.clone()));
     let requests: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
 
     // Listener thread: sockets in, tagged events and commands out.
     let (tx, rx) = mpsc::channel::<Tagged>();
+    agents::replay_into(tx.clone());
     let (new_tx, new_rx) = mpsc::channel::<Command>();
     thread::spawn(move || {
         if let Err(e) = listener::serve(port, tx, Some(new_tx)) {
             eprintln!("horadric: listener stopped: {e}");
+        }
+    });
+
+    crate::screen_share::start();
+
+    // A title the model made goes on the tiles holding its conversation
+    // at once, not at their next hook. A /rename stays.
+    let titled = Arc::clone(&registry);
+    crate::titler::on_landed(move |id, title| {
+        let changed = titled.lock().is_ok_and(|mut r| {
+            let ids: Vec<String> = (r.all())
+                .filter(|s| s.claude_session_id.as_deref() == Some(id))
+                .filter(|s| !s.title.as_ref().is_some_and(|t| t.custom))
+                .map(|s| s.id.clone())
+                .collect();
+            for sid in &ids {
+                if let Some(s) = r.get_mut(sid) {
+                    s.title = Some(horadric_core::title::Title {
+                        text: title.to_string(),
+                        custom: false,
+                    });
+                }
+            }
+            !ids.is_empty()
+        });
+        if changed {
+            post_event(notify_id, true);
         }
     });
 
@@ -679,7 +863,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // an idle one's stale numbers never pull the bars back.
     let feed_registry = Arc::clone(&registry);
     let feed_usage = Arc::clone(&usage);
-    let feed_agent_usage = Arc::clone(&agent_usage);
     thread::spawn(move || {
         // Background sessions already running get their tiles now, not at
         // their next hook, which may be a while for one that is done.
@@ -697,19 +880,18 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
                 continue;
             }
             keep_transcript(&t);
-            if let Some(limits) = t.limits.filter(|l| !l.is_empty()) {
+            if let Some(limits) = t
+                .limits
+                .filter(|l| !l.is_empty())
+                .filter(|l| !town::hear_limits(&t.event.cwd, l, unix_now()))
+            {
                 let now = unix_now();
                 let heard = |held: Option<&Usage>| Usage {
                     limits: held.map_or(limits.clone(), |h| h.limits.merge(&limits, now)),
                     at: now,
                 };
-                if t.agent == Agent::Claude {
-                    if let Ok(mut u) = feed_usage.lock() {
-                        *u = Some(heard(u.as_ref()));
-                    }
-                } else if let Ok(mut u) = feed_agent_usage.lock() {
-                    let merged = heard(u.get(&t.agent));
-                    u.insert(t.agent, merged);
+                if let Ok(mut u) = feed_usage.lock() {
+                    *u = Some(heard(u.as_ref()));
                 }
             }
             let route = feed_registry
@@ -750,12 +932,24 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
                 .unwrap_or(false);
             // Woken by the post below whether or not it lit anything.
             crate::glows::hear(&feed_registry, &target, &t.event);
-            // A turn's end is when its keeper is sent the snapshot.
-            if t.agent == Agent::Claude
-                && t.event.hook_event_name == "Stop"
-                && t.event.agent_id.is_none()
+            crate::forge::heard(&feed_registry, &target, &t.event);
+            // Bypass on the Thinking plate ends with the turn it was on for.
+            if t.event.agent_id.is_none()
+                && matches!(
+                    t.event.hook_event_name.as_str(),
+                    "Stop" | "StopFailure" | "SessionEnd"
+                )
             {
+                ghost::turn_ended(&target);
+            }
+            // What a session runs in a shell while it drives a desktop
+            // program is listed on the Thinking plate, subagents' too, and
+            // its turn's end stops what never got its own.
+            ghost::shell_heard(&target, &t.event);
+            // A turn's end is when its keeper is sent the snapshot.
+            if t.event.hook_event_name == "Stop" && t.event.agent_id.is_none() {
                 keeping::turn_ended(&target, &t.event.transcript_path);
+                crate::titler::turn_ended(&t.event.transcript_path);
             }
             post_event(notify_id, changed);
         }
@@ -778,6 +972,9 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // would point it at a build about to be replaced, and a fake install
     // with its own APPDATA has a first run of its own but shares the value.
     crate::memory::set_fetch(crate::net::get);
+    crate::memory::set_secret_source(kept_secrets);
+    EVENT_WINDOW.store(notify_id, Ordering::Release);
+    crate::memory::set_fired(recalled);
     crate::memory::set_across(saved.recall_across);
     crate::memory::warm();
     let mut autostart_offered = saved.autostart_offered;
@@ -813,6 +1010,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         .collect();
 
     theme::set(Theme::from_key(saved.theme.as_deref()));
+    horadric_core::usage::learn_models(&saved.defaults.models);
     let gpu = Gpu::new()?;
     let font = Font::new(
         &gpu.dw,
@@ -830,13 +1028,8 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         active: RefCell::new(None),
         browsing: RefCell::new(HashSet::new()),
         usage,
-        agent_usage,
-        account: RefCell::new(BTreeMap::new()),
-        defaults: RefCell::new({
-            let mut d = saved.agent_defaults.clone();
-            d.insert(Agent::Claude, saved.defaults.clone());
-            d
-        }),
+        account: RefCell::new(None),
+        defaults: RefCell::new(saved.defaults.clone()),
         boards: RefCell::new(HashMap::new()),
         tomes: RefCell::new(HashMap::new()),
         warriv: RefCell::new(HashMap::new()),
@@ -844,13 +1037,25 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         warriv_line: RefCell::new(HashMap::new()),
     });
     menu::init(Rc::clone(&shared));
+    // The menus' Identity lines ask their questions before Settings was
+    // ever opened.
+    crate::vault::settings::set_shared(Rc::clone(&shared));
+    reopening::load(&saved.reopen);
     let toasts = Toasts::new(Rc::clone(&shared), notify, WM_HORADRIC_TRAY);
     // From the hosts' copy, since a session that outlives this app keeps
     // running the status line from wherever it pointed.
     let status_settings = store::write_status_settings(&console::host_program());
     let mcp_config = store::write_mcp_config(&console::host_program());
+    town::set(saved.towns());
     town::make();
+    town::start(&saved.home_usage);
     crate::backdrop::set_still(saved.still);
+    crate::dictate::use_microphone(saved.microphone.clone());
+    crate::dictate::use_tidy(saved.dictation_tidy);
+    crate::dictate::use_voice(crate::dictate::saved_voice(
+        saved.dictation_model.as_deref(),
+        saved.dictation_language.as_deref(),
+    ));
     let usage_window = match UsageWindow::create(
         Rc::clone(&shared),
         saved.usage_window.as_ref().is_some_and(|p| p.collapsed),
@@ -868,10 +1073,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         let mut app = App {
             shared,
             usage_window,
-            agents_found: [Agent::Codex, Agent::Grok]
-                .into_iter()
-                .filter(|a| console::agent_program(*a).is_some())
-                .collect(),
             start_window: None,
             status_settings,
             mcp_config,
@@ -879,8 +1080,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             dropdown: None,
             settings_window: None,
             settings_list_for: None,
-            settings_agent: Agent::Claude,
-            agents_off: saved.agents_off.clone(),
             settings_ask: None,
             backup_cfg: horadric_hooks::state_dir()
                 .map(|d| crate::backup::Config::load(&d))
@@ -888,13 +1087,17 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             backup_busy: None,
             backup_done: Arc::new(Mutex::new(Vec::new())),
             backup_checked: None,
+            catch_up_alone: None,
+            catch_up_last: None,
+            catch_up_busy: Arc::default(),
             backup_step: None,
             backup_note: backup_started(),
             settings_project: None,
             switches: HashMap::new(),
             settings_before: None,
             accounts: accounts::load(),
-            logins: Agent::ALL.map(|a| (a, Login::default())).into(),
+            login: Login::default(),
+            restart: None,
             clusters: Vec::new(),
             consoles: HashMap::new(),
             portal: None,
@@ -905,6 +1108,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             web_windows: HashMap::new(),
             web_rects: page_windows,
             skies: HashMap::new(),
+            watches: HashMap::new(),
             folios: HashMap::new(),
             to_folio: HashSet::new(),
             folio_args: HashMap::new(),
@@ -921,12 +1125,12 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             key_listening: None,
             keys_note: None,
             drives: saved.drives.clone(),
-            tasks: runner::State::after(&saved.warriv_heard),
+            tasks: crate::quests::State::after(&saved.warriv_heard),
             stopped: saved.stopped.iter().cloned().collect(),
-            away: Away::default(),
+            away: Absence::default(),
             spectating: Default::default(),
-            catchup: None,
             away_card: None,
+            away_seen: None,
             quest_log: None,
             context_panel: None,
             journaled: HashMap::new(),
@@ -957,15 +1161,15 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             far_hidden: saved.far_hidden.clone(),
             columns: Columns::from_keys(&saved.columns),
             recent: saved.recent.clone(),
-            town_listed: None,
             autostart_offered,
             explorer_offered,
             quiet: saved.quiet,
+            tiles_away: false,
             sounds: saved.sounds,
-            town_hidden: saved.town_hidden,
+            microphone: saved.microphone.clone(),
             still: saved.still,
             switch_accounts: saved.switch_accounts,
-            chat_sessions: saved.chat_sessions,
+            chat_sessions: !saved.terminal_sessions,
             out_seen: HashMap::new(),
             all_out_told: false,
             discord: saved.discord,
@@ -980,6 +1184,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             frozen: false,
             pick_from: None,
             start_failed: None,
+            takeover: takeover::Takeover::default(),
             menu_for: None,
             stone_for: None,
             stone_menu_for: None,
@@ -1010,24 +1215,34 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             experience: Arc::new(Mutex::new(None)),
             counting_xp: Arc::new(AtomicBool::new(false)),
         };
-        for agent in Agent::ALL {
-            app.read_login(agent);
-        }
+        app.read_login();
         app.reconcile(false);
         app.count_experience();
         app.attach_hosts();
         app.reattach_folios();
+        let lost = app.drop_lost_wakes();
+        let carry: Vec<String> = carry.into_iter().filter(|id| !lost.contains(id)).collect();
         app.restore_webs(&pages);
         app.carry_on(&carry, on_stage.as_deref());
         // Written before anything resumed can crash it, so that crash is
         // known for what it is.
         app.save();
+        if let Some(crash) = crate::crashlog::take_last_crash() {
+            let log = crate::crashlog::log_path()
+                .map_or_else(|| "horadric.log".to_string(), |p| p.display().to_string());
+            app.toasts.show(
+                Kind::Failed,
+                "Horadric closed unexpectedly last time",
+                &format!("{crash}\nThe log is in {log}"),
+            );
+        }
         *a.borrow_mut() = Some(app);
     });
 
     unsafe {
         SetTimer(Some(notify), TICK_TIMER, 1000, None);
     }
+    crate::desk::window::startup();
 
     let mut msg = MSG::default();
     loop {
@@ -1040,6 +1255,8 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    crate::desk::window::shutdown();
+    crate::crashlog::clean_exit();
     APP.with(|a| {
         if let Some(mut app) = a.borrow_mut().take() {
             app.freeze();
@@ -1066,6 +1283,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // exception for a factory released that late: every quit and every
     // reload ended as a crash in the event log.
     crate::web::shutdown();
+    crate::companion::link::stop();
     crate::tip::release();
     crate::menu::release();
     Ok(())
@@ -1083,8 +1301,13 @@ fn chords(saved: &BTreeMap<String, String>) -> [Chord; hotkey::COUNT] {
 }
 
 /// Registers `action`'s shortcut on `chord`. False when another program
-/// holds the chord.
+/// holds the chord. True for one Windows is not given at all, dictation
+/// in Horadric's and the companion's while it is off: false is shown in
+/// Settings as a chord another program has.
 fn register_key(hwnd: HWND, action: Action, chord: Chord) -> bool {
+    if !action.registers(crate::companion::link::is_on()) {
+        return true;
+    }
     let mods = HOT_KEY_MODIFIERS(chord.mods.flags()) | MOD_NOREPEAT;
     let ok = unsafe { RegisterHotKey(Some(hwnd), action.id(), mods, u32::from(chord.key)) };
     if let Err(e) = &ok {
@@ -1184,6 +1407,10 @@ unsafe extern "system" fn app_proc(
                 }
                 windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMESUSPEND
                 | windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC => {
+                    // Unplugged while asleep: the screens are not what the
+                    // windows were placed for.
+                    SetTimer(Some(hwnd), SCREEN_TIMER, 1000, None);
+                    SetTimer(Some(hwnd), SCREEN_LATE_TIMER, 5000, None);
                     with_app(|app| app.portal_power("awake"))
                 }
                 _ => None,
@@ -1197,6 +1424,7 @@ unsafe extern "system" fn app_proc(
         {
             with_app(App::screen_changed);
             SetTimer(Some(hwnd), SCREEN_TIMER, 1000, None);
+            SetTimer(Some(hwnd), SCREEN_LATE_TIMER, 5000, None);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         // Menus and dialogs run modal loops that dispatch messages, including
@@ -1204,10 +1432,11 @@ unsafe extern "system" fn app_proc(
         // are handled rather than bounced.
         WM_HORADRIC_TRAY => {
             let mouse = lparam.0 as u32;
-            // Left click shows what is most wanted, the sessions; with
-            // none to show, it opens the menu as right click does.
+            // Left click puts Horadric away or brings it back, as its
+            // taskbar button does; with nothing to show, it opens the menu
+            // as right click does.
             if mouse == WM_LBUTTONUP {
-                if !with_app(App::show_all).unwrap_or(false) {
+                if !with_app(App::toggle).unwrap_or(false) {
                     tray_menu(hwnd);
                 }
             } else if mouse == WM_RBUTTONUP {
@@ -1254,6 +1483,10 @@ unsafe extern "system" fn app_proc(
             }
             return LRESULT(0);
         }
+        WM_HORADRIC_TAKEOVER => {
+            takeover::ask_waiting(hwnd);
+            return LRESULT(0);
+        }
         WM_HORADRIC_TILE_MENU => {
             if let Some(id) = with_app(|app| app.menu_for.take()).flatten() {
                 tile_menu(&id);
@@ -1287,12 +1520,13 @@ unsafe extern "system" fn app_proc(
                     WebAsk::Menu => web_menu(&key),
                     WebAsk::Size => size_menu(&key),
                     WebAsk::Downloads => web::downloads(&key),
+                    WebAsk::Pin => crate::forge::page_pins::toggle(&key),
                 }
             }
             return LRESULT(0);
         }
         WM_HORADRIC_ACCOUNT_MENU => {
-            account_menu(Agent::ALL.get(wparam.0).copied().unwrap_or_default());
+            account_menu();
             return LRESULT(0);
         }
         WM_HORADRIC_VERSION => {
@@ -1329,18 +1563,14 @@ unsafe extern "system" fn app_proc(
             // Outside the app's borrow: the list takes the focus as it opens,
             // and the windows losing it are the app's.
             let want = with_app(|app| {
-                let (agent, setting, row) = app.setting_menu_for.take()?;
-                let current = app
-                    .shared
-                    .defaults_of(agent)
-                    .get(setting)
-                    .map(str::to_string);
+                let (setting, row) = app.setting_menu_for.take()?;
+                let current = app.shared.defaults().get(setting).map(str::to_string);
                 let dpi = app.usage_window.as_ref().map_or(96, |u| u.dpi());
-                Some((Rc::clone(&app.shared), agent, setting, current, row, dpi))
+                Some((Rc::clone(&app.shared), setting, current, row, dpi))
             })
             .flatten();
-            if let Some((shared, agent, setting, current, row, dpi)) = want {
-                match Dropdown::open(shared, agent, setting, current.as_deref(), row, dpi) {
+            if let Some((shared, setting, current, row, dpi)) = want {
+                match Dropdown::open(shared, setting, current.as_deref(), row, dpi) {
                     Ok(d) => {
                         with_app(|app| app.dropped(d));
                     }
@@ -1423,6 +1653,12 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// The conversations tiles hold, for a Folio's history list to mark.
+/// None are known while the app is busy.
+pub(crate) fn conversations_held() -> Vec<String> {
+    with_app(|app| app.held_conversations()).unwrap_or_default()
+}
+
 /// Whether any brother's tile is hidden here, for the tray's way back.
 pub(crate) fn tiles_hidden() -> bool {
     with_app(|app| !app.far_hidden.is_empty()).unwrap_or_default()
@@ -1442,7 +1678,7 @@ fn tray_menu(hwnd: HWND) {
             app.recent.clone(),
             sessions,
             app.key_names(),
-            !app.consoles.is_empty(),
+            !app.consoles.is_empty() || !app.folios.is_empty(),
             app.update.as_ref().map(|m| m.version.clone()),
             xp,
         )
@@ -1455,18 +1691,28 @@ fn tray_menu(hwnd: HWND) {
     let driven = with_app(|app| app.driven()).unwrap_or_default();
     let logins = with_app(App::logins).unwrap_or_default();
     let hotkeys = hotkeys.each_ref().map(Option::as_deref);
-    let menu = tray::menu(
-        &projects,
+    let menu = tray::menu(tray::Menu {
+        recent_projects: &projects,
         sessions,
         hotkeys,
-        &driven,
-        &logins,
+        driven: &driven,
+        logins: &logins,
         terminal,
-        update.as_deref(),
+        update: update.as_deref(),
         xp,
-    );
+    });
     match menu {
         Some(Choice::Settings) => open_settings(None),
+        Some(Choice::Desk(line)) => crate::desk::window::tray_pick(line),
+        Some(Choice::Takeover(line)) => crate::takeover_mode::tray_pick(line),
+        Some(Choice::Companion(line)) => {
+            crate::companion::link::tray_pick(line);
+            // On, off and paused are kept.
+            with_app(|app| {
+                app.companion_keys();
+                app.save();
+            });
+        }
         Some(Choice::New) => pick_and_start(hwnd, projects.first().map(PathBuf::from)),
         Some(Choice::Recent(path)) => start_logged(PathBuf::from(path)),
         Some(Choice::QuestLog(path)) => {
@@ -1516,17 +1762,13 @@ fn tray_menu(hwnd: HWND) {
         Some(Choice::StopWarriv) => {
             with_app(App::stop_warriv);
         }
-        Some(Choice::Account(agent, i)) => {
-            let picked = logins
-                .iter()
-                .find(|l| l.agent == agent)
-                .and_then(|l| l.accounts.get(i));
-            if let Some(to) = picked.map(|a| a.id.clone()) {
-                with_app(|app| app.switch_account(agent, to, false));
+        Some(Choice::Account(i)) => {
+            if let Some(to) = logins.get(i).map(|a| a.id.clone()) {
+                with_app(|app| app.switch_account(to, false));
             }
         }
-        Some(Choice::AddAccount(agent)) => {
-            with_app(|app| app.add_account(agent));
+        Some(Choice::AddAccount) => {
+            with_app(App::add_account);
         }
         Some(Choice::SignIn) => crate::workos::sign_in_in_background(),
         Some(Choice::SignOut) => crate::workos::sign_out(),
@@ -1555,6 +1797,21 @@ fn tray_menu(hwnd: HWND) {
             }
             Some(Err(why)) => {
                 with_app(|app| app.toasts.show(Kind::Failed, "Cannot join that node", &why));
+            }
+            None => {}
+        },
+        Some(Choice::Rename) => match far::ask_name() {
+            Some(Ok(name)) => {
+                with_app(|app| {
+                    app.toasts.show(
+                        Kind::Done,
+                        &format!("This PC is {name} now"),
+                        "Brothers hear it within a round, phones at their next link.",
+                    )
+                });
+            }
+            Some(Err(why)) => {
+                with_app(|app| app.toasts.show(Kind::Failed, "Cannot use that name", &why));
             }
             None => {}
         },
@@ -1597,6 +1854,16 @@ fn open_settings(at: Option<String>) {
         Some(_) => settings::Section::Projects,
         None => settings::Section::default(),
     };
+    open_settings_in(section, at);
+}
+
+/// Settings at the identities, for a menu's Manage identities.
+pub(crate) fn open_identities() {
+    open_settings_in(settings::Section::Identities, None);
+}
+
+/// [`open_settings`] at `section`, shown even when the window was open.
+fn open_settings_in(section: settings::Section, at: Option<String>) {
     let want = with_app(|app| {
         if at.is_some() {
             app.settings_project = at;
@@ -1604,7 +1871,7 @@ fn open_settings(at: Option<String>) {
         }
         match &app.settings_window {
             Some(w) => {
-                if section == settings::Section::Projects {
+                if section != settings::Section::default() {
                     w.show(section);
                 }
                 Err(w.hwnd)
@@ -1727,134 +1994,148 @@ fn tile_menu(id: &str) {
     const OPEN: usize = 1;
     const END: usize = 2;
     const RENAME: usize = 3;
-    const STOP_RUNEWORD: usize = 6;
     const FOUND: usize = 7;
     const TAKE_OVER: usize = 8;
     const TERMINAL: usize = 9;
     const AS_CHAT: usize = 10;
+    const HISTORY_LIST: usize = 4;
     const UNDO: usize = 50;
-    if with_app(|app| app.folios.contains_key(id)) == Some(true) {
-        let items = vec![
-            Item::action(OPEN, "Show chat"),
-            Item::action(TERMINAL, "Open in terminal"),
-            Item::action(RENAME, "Rename\u{2026}"),
-            Item::Separator,
-            Item::action(END, "End session"),
-        ];
-        match menu::popup(&items) {
-            Some(OPEN) => {
-                with_app(|app| app.reveal(id, false));
+    /// The opening group for a session of this `kind`, a plain terminal
+    /// with `shell`, and the line that ends it, if it has one.
+    fn tile_items(
+        id: &str,
+        kind: TileKind,
+        shell: bool,
+        rename: Item,
+    ) -> (Vec<Item>, Option<Item>) {
+        let end = |label: &str| Some(Item::action(END, label));
+        match (kind, shell) {
+            (TileKind::Live, false) => {
+                let mut open = vec![Item::action(OPEN, "Show terminal").default()];
+                if with_app(|app| app.is_claude_terminal(id)) == Some(true) {
+                    open.push(Item::action(AS_CHAT, "Open as chat"));
+                }
+                open.push(rename);
+                (open, end("End session"))
             }
-            Some(TERMINAL) => {
-                with_app(|app| app.folio_to_terminal(id));
-            }
-            Some(RENAME) => rename_session(id),
-            Some(END) => {
-                with_app(|app| app.end(id));
-            }
-            _ => {}
+            (TileKind::Live, true) => (
+                vec![Item::action(OPEN, "Show terminal").default(), rename],
+                end("Close terminal"),
+            ),
+            (TileKind::Paused, false) => (
+                vec![Item::action(OPEN, "Resume").default(), rename],
+                end("End session"),
+            ),
+            (TileKind::Paused, true) => (
+                vec![Item::action(OPEN, "Open again").default(), rename],
+                end("Remove terminal"),
+            ),
+            (TileKind::Elsewhere, _) => (vec![rename], end("Remove tile")),
+            (TileKind::Far, _) => (
+                with_app(|app| app.far_menu(id, OPEN, RENAME))
+                    .flatten()
+                    .unwrap_or_default(),
+                None,
+            ),
+            (TileKind::Background, _) => (
+                vec![Item::action(OPEN, "Attach").default(), rename],
+                end("End session"),
+            ),
         }
-        return;
     }
-    let Some((kind, shell)) = with_app(|app| app.tile_kind(id)).flatten() else {
-        return;
-    };
     let rename = Item::action(RENAME, "Rename\u{2026}");
-    let live = matches!(kind, TileKind::Live);
-    let items = match (kind, shell) {
-        (TileKind::Live, false) => {
-            let mut items = vec![Item::action(OPEN, "Show terminal")];
-            if with_app(|app| app.is_claude_terminal(id)) == Some(true) {
-                items.push(Item::action(AS_CHAT, "Open as chat"));
-            }
-            items.extend([
-                rename,
-                Item::Separator,
-                Item::action(END, "End session"),
-            ]);
-            items
-        }
-        (TileKind::Live, true) => vec![
-            Item::action(OPEN, "Show terminal"),
+    // A Folio has no console, so no tile kind: it is live while its claude
+    // runs, and gets the rest of a Claude terminal's menu below.
+    let (open, end, live, shell) = if with_app(|app| app.folios.contains_key(id)) == Some(true) {
+        let open = vec![
+            Item::action(OPEN, "Show chat").default(),
+            Item::action(TERMINAL, "Open in terminal"),
             rename,
-            Item::Separator,
-            Item::action(END, "Close terminal"),
-        ],
-        (TileKind::Paused, false) => vec![
-            Item::action(OPEN, "Resume"),
-            rename,
-            Item::Separator,
-            Item::action(END, "End session"),
-        ],
-        (TileKind::Paused, true) => vec![
-            Item::action(OPEN, "Open again"),
-            rename,
-            Item::Separator,
-            Item::action(END, "Remove terminal"),
-        ],
-        (TileKind::Elsewhere, _) => vec![rename, Item::action(END, "Remove tile")],
-        (TileKind::Far, _) => with_app(|app| app.far_menu(id, OPEN, RENAME))
-            .flatten()
-            .unwrap_or_default(),
-        (TileKind::Background, _) => vec![
-            Item::action(OPEN, "Attach"),
-            rename,
-            Item::Separator,
-            Item::action(END, "End session"),
-        ],
+        ];
+        let end = Some(Item::action(END, "End session"));
+        (open, end, crate::folio::running(id), false)
+    } else {
+        let Some((kind, shell)) = with_app(|app| app.tile_kind(id)).flatten() else {
+            return;
+        };
+        let live = matches!(kind, TileKind::Live);
+        let (open, end) = tile_items(id, kind, shell, rename);
+        (open, end, live, shell)
     };
-    let mut items = items;
+    // Any Claude tile but a brother's: a Folio's history list is where an
+    // earlier conversation of the project is found.
+    let mut open = open;
+    let far = matches!(
+        with_app(|app| app.tile_kind(id)).flatten(),
+        Some((TileKind::Far, _))
+    );
+    if !shell && !far {
+        open.push(Item::action(HISTORY_LIST, "History\u{2026}"));
+    }
+
+    // The same groups in the same order on every tile, an empty one left
+    // out, so a line is always where it was last time.
+    let mut calls = Vec::new();
+    let here = with_app(|app| app.keeping_offer(id)).flatten();
+    let elsewhere = with_app(|app| app.keeping_offer_elsewhere(id)).flatten();
+    if let Some(label) = here.clone().or(elsewhere.map(|(_, l)| l)) {
+        calls.push(Item::action(TAKE_OVER, label));
+    }
+    let in_town = with_app(|app| app.project_of(id).is_some_and(|k| town::is(&k)));
+    if in_town == Some(true) && live && !shell {
+        calls.push(Item::action(FOUND, "Found a project\u{2026}"));
+    }
+
+    let mut doing = Vec::new();
+    let tree = with_app(|app| app.diff_of(id)).flatten();
+    if let Some((w, diff)) = &tree {
+        doing.push(changes_menu(w, diff.as_ref()));
+    }
     // Runewords are given from the Runetome; the tile stops the one its
-    // session has, with the other things done to it, above ending it.
+    // session has, beside the subagents it runs: both are something the
+    // session is busy with that can be stopped.
     let word = with_app(|app| app.runeword_of(id)).flatten();
-    if let (Some(w), Some(at)) = (
-        word,
-        items.iter().rposition(|i| matches!(i, Item::Separator)),
-    ) {
-        let stop = format!("Stop {} ({})", w.name, w.progress());
-        items.insert(at, Item::action(STOP_RUNEWORD, stop));
-    }
-    if with_app(|app| app.can_undo(id)) == Some(true) {
-        if let Some(at) = items.iter().rposition(|i| matches!(i, Item::Separator)) {
-            items.insert(at, Item::action(UNDO, "Undo last turn"));
-        }
-    }
     let subagents = if live && !shell {
         with_app(|app| app.stoppable_subagents(id)).unwrap_or_default()
     } else {
         Vec::new()
     };
-    if let (false, Some(at)) = (
-        subagents.is_empty(),
-        items.iter().rposition(|i| matches!(i, Item::Separator)),
-    ) {
-        items.insert(at, subagents_menu(&subagents));
+    let word = word.map(|w| format!("Stop {} ({})", w.name, w.progress()));
+    if let Some(running) = running_menu(word, &subagents) {
+        doing.push(running);
     }
-    let tree = with_app(|app| app.diff_of(id)).flatten();
-    if let Some((w, diff)) = &tree {
-        items.insert(0, changes_menu(w, diff.as_ref()));
-        items.insert(1, Item::Separator);
-    }
-    let in_town = with_app(|app| app.project_of(id).is_some_and(|k| town::is(&k)));
-    if in_town == Some(true) && live && !shell {
-        items.insert(0, Item::action(FOUND, "Found a project\u{2026}"));
-        items.insert(1, Item::Separator);
-    }
-    if let (Some(hand), Some(at)) = (
-        with_app(|app| app.handoff_menu(id)).flatten(),
-        items.iter().rposition(|i| matches!(i, Item::Separator)),
-    ) {
-        items.insert(at, hand);
+    if let Some(hand) = with_app(|app| app.handoff_menu(id)).flatten() {
+        doing.push(hand);
     }
     if let Some(hand) = with_app(|app| app.handoff_far_menu(id)).flatten() {
-        items.push(Item::Separator);
-        items.push(hand);
+        doing.push(hand);
     }
-    let here = with_app(|app| app.keeping_offer(id)).flatten();
-    let elsewhere = with_app(|app| app.keeping_offer_elsewhere(id)).flatten();
-    if let Some(label) = here.clone().or(elsewhere.map(|(_, l)| l)) {
-        items.insert(0, Item::action(TAKE_OVER, label));
-        items.insert(1, Item::Separator);
+    if with_app(|app| app.can_undo(id)) == Some(true) {
+        doing.push(Item::action(UNDO, "Undo last turn"));
+    }
+
+    // What Claude Code reckons the conversation cost, said first and
+    // apart, since it is no action.
+    let cost = with_app(|app| app.cost_of(id)).flatten();
+    let mut said: Vec<Item> = cost
+        .map(|c| {
+            Item::Disabled(format!(
+                "{} at API prices",
+                horadric_core::usage::format_cost(c)
+            ))
+        })
+        .into_iter()
+        .collect();
+    if let Some(line) = with_app(|app| app.last_turn_line(id)).flatten() {
+        said.push(Item::Disabled(line));
+    }
+    let groups = [said, calls, open, doing, end.into_iter().collect()];
+    let mut items = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !items.is_empty() {
+            items.push(Item::Separator);
+        }
+        items.extend(group);
     }
     let picked = menu::popup(&items);
     if picked == Some(TAKE_OVER) {
@@ -1905,7 +2186,7 @@ fn tile_menu(id: &str) {
             with_app(|app| app.reveal(id, false));
         }
         Some(END) => {
-            with_app(|app| app.end(id));
+            with_app(|app| app.close_by_hand(id));
         }
         Some(RENAME) => rename_session(id),
         Some(FOUND) => found_project(id),
@@ -1918,6 +2199,12 @@ fn tile_menu(id: &str) {
         Some(AS_CHAT) => {
             with_app(|app| app.terminal_to_folio(id));
         }
+        Some(TERMINAL) => {
+            with_app(|app| app.folio_to_terminal(id));
+        }
+        Some(HISTORY_LIST) => {
+            with_app(|app| app.history_list(id));
+        }
         _ => {}
     }
 }
@@ -1926,15 +2213,24 @@ fn tile_menu(id: &str) {
 /// after it, past every other id the menu uses.
 const STOP_SUBAGENT: usize = 900;
 
-/// The subagents a session runs, each a pick that stops it, by
-/// [`STOP_SUBAGENT`] and its place in `agents`.
-fn subagents_menu(agents: &[(String, String)]) -> Item {
-    let items = agents
-        .iter()
-        .enumerate()
-        .map(|(i, (_, label))| Item::action(STOP_SUBAGENT + i, format!("Stop {label}")))
+/// A tile menu's id for stopping its session's runeword.
+const STOP_RUNEWORD: usize = 6;
+
+/// What a session is busy with that can be stopped: its runeword, by
+/// `word`, the line that stops it, and the subagents it runs, each by
+/// [`STOP_SUBAGENT`] and its place in `agents`. None when it runs neither.
+fn running_menu(word: Option<String>, agents: &[(String, String)]) -> Option<Item> {
+    let mut items: Vec<Item> = word
+        .map(|w| Item::action(STOP_RUNEWORD, w))
+        .into_iter()
         .collect();
-    Item::Submenu(format!("Subagents ({})", agents.len()), items)
+    items.extend(
+        agents
+            .iter()
+            .enumerate()
+            .map(|(i, (_, label))| Item::action(STOP_SUBAGENT + i, format!("Stop {label}"))),
+    );
+    (!items.is_empty()).then(|| Item::Submenu(format!("Running ({})", items.len()), items))
 }
 
 /// Asks for the new project's name, then asks the town session to found it:
@@ -1975,24 +2271,46 @@ fn found_project(id: &str) {
     }
     let text = format!(
         "Found the project \"{name}\": run `horadric found \"{name}\" --summary \"<what we \
-         settled, in a short paragraph>\"`, then tell me it is made.\r"
+         settled, in a short paragraph>\"`, then tell me it is made."
     );
-    with_app(|app| {
-        if let Some(c) = app.consoles.get(id) {
-            c.write(text.into_bytes());
-        }
-    });
+    with_app(|app| app.send_prompt(id, &text));
 }
 
-/// A session pane's cross, which ends at once as the tile menu's End does,
-/// or its selection's menu.
+/// A session pane's cross, which ends as the tile menu's End does, or its
+/// selection's menu.
 fn pane_ask(id: &str, what: PaneAsk) {
     match what {
-        PaneAsk::End => {
-            with_app(|app| app.end(id));
+        PaneAsk::End if confirm_end_busy(id) => {
+            with_app(|app| app.close_by_hand(id));
         }
+        PaneAsk::End => {}
         PaneAsk::Hand => hand_menu(id),
+        PaneAsk::Theme => open_settings_in(settings::Section::Appearance, None),
     }
+}
+
+/// Asks before the cross ends a session whose agent or hirelings are at
+/// work, as the cross is where a quick click meant for something else
+/// lands. An idle one closes at once.
+fn confirm_end_busy(id: &str) -> bool {
+    let now = std::time::SystemTime::now();
+    let busy = with_app(|app| {
+        app.shared.registry.lock().is_ok_and(|r| {
+            r.get(id)
+                .is_some_and(|s| s.phase.mid_turn() || s.band.count(now).0 > 0)
+        })
+    });
+    if busy != Some(true) {
+        return true;
+    }
+    ask(&Dialog {
+        tone: Tone::Warning,
+        title: "End this session?",
+        text: "It is still working, or its hirelings are. Ending it stops them.",
+        buttons: &["Cancel", "End"],
+        default: 0,
+        check: None,
+    }) == Some(1)
 }
 
 /// The agents on the stage, when it shows the project `key`, or whatever
@@ -2006,6 +2324,54 @@ fn stage_agents(key: Option<&str>) -> Vec<(String, String)> {
     })
     .flatten()
     .unwrap_or_default()
+}
+
+/// An agent the Forge can hand a pin to: (id, name, its Folio's key when it is one).
+pub(crate) type ForgeAgent = (String, String, Option<String>);
+
+/// The project `key`'s agents, as (id, name, its Folio's key when it is
+/// one); and whether the first is the one that last had the keyboard
+/// rather than just first. From the stage while it shows the project, so
+/// that one leads; else from every session the registry puts in the
+/// project, since a pin can come from a browser popped out or while the
+/// stage shows another project. None while the app is busy (a menu it
+/// opened is up), for the caller to try again.
+pub(crate) fn forge_agents(key: &str) -> Option<(Vec<ForgeAgent>, bool)> {
+    with_app(|app| {
+        if let Some(stage) = app.stage.as_ref().filter(|s| s.project() == key) {
+            let agents = (stage.agents().into_iter())
+                .map(|(id, name)| {
+                    let folio = stage.console_of(&id).and_then(|(c, _)| c.folio.clone());
+                    (id, name, folio)
+                })
+                .collect();
+            return (agents, stage.active().is_some());
+        }
+        let mut found: Vec<(usize, String, Option<String>)> = {
+            let Ok(r) = app.shared.registry.lock() else {
+                return (Vec::new(), false);
+            };
+            (app.consoles.iter())
+                .chain(&app.folios)
+                .filter(|(_, c)| c.is_agent() && c.exit_code().is_none())
+                .filter(|(id, _)| r.get(id).is_some_and(|s| project_key(s) == key))
+                .map(|(id, c)| (c.serial, id.clone(), c.folio.clone()))
+                .collect()
+        };
+        found.sort();
+        let agents = (found.into_iter())
+            .map(|(_, id, folio)| {
+                let name = app.name_of(&id);
+                (id, name, folio)
+            })
+            .collect();
+        (agents, false)
+    })
+}
+
+/// Shows a Forge note the human should see, false while the app is busy.
+pub(crate) fn forge_note(title: &str, body: &str) -> bool {
+    with_app(|app| app.toasts.show(Kind::Failed, title, body)).is_some()
 }
 
 /// A line per agent to hand a pick to, numbered from `base`, the one that
@@ -2039,7 +2405,7 @@ fn hand_menu(id: &str) {
     items.extend(hand_items(&agents, "Hand to", HAND));
     let picked = menu::popup(&items);
     let text = match &console.folio {
-        Some(_) => crate::folio::selection(id),
+        Some(key) => crate::folio::selection(key),
         None => console.selection_text(),
     }
     .unwrap_or_default();
@@ -2215,6 +2581,23 @@ pub(crate) fn ask(d: &Dialog) -> Option<usize> {
     dialog::show(&shared.gpu, &shared.metrics, d)
 }
 
+/// Asks about another program, aside from it, the same way.
+pub(crate) fn ask_aside(d: &Dialog, aside: &dialog::Aside) -> dialog::Answer {
+    match with_app(|app| Rc::clone(&app.shared)) {
+        Some(shared) => dialog::show_aside(&shared.gpu, &shared.metrics, d, aside),
+        None => dialog::Answer::Unanswered,
+    }
+}
+
+/// As [`ask_aside`], for a question bypass may answer: None when it was
+/// put away because bypass came on, see [`dialog::show_aside_releasable`].
+pub(crate) fn ask_aside_releasable(d: &Dialog, aside: &dialog::Aside) -> Option<dialog::Answer> {
+    match with_app(|app| Rc::clone(&app.shared)) {
+        Some(shared) => dialog::show_aside_releasable(&shared.gpu, &shared.metrics, d, aside),
+        None => Some(dialog::Answer::Unanswered),
+    }
+}
+
 /// Asks beside the cluster of project `key`, outside the app's borrow: the
 /// question runs a modal loop that dispatches the app's messages.
 fn ask_beside(key: Option<&str>, question: &ask::Ask) -> Option<ask::Answer> {
@@ -2264,19 +2647,13 @@ pub(crate) enum Run {
     Program(PathBuf),
 }
 
-/// What to say when `agent` is not installed, or was installed after
+/// What to say when Claude Code is not installed, or was installed after
 /// Horadric started and is not on the `PATH` it has.
-fn not_found(agent: Agent) -> String {
-    let get = match agent {
-        Agent::Claude => "Install it from https://claude.com/claude-code",
-        Agent::Codex => "Install it with `npm install -g @openai/codex`",
-        Agent::Grok => "Install Grok Build from https://x.ai/cli",
-    };
-    format!(
-        "Horadric cannot find {}. {get}, then try again. If it is installed, \
-         quit Horadric from the tray and start it again, so it sees the new PATH.",
-        agent.label()
-    )
+fn not_found() -> String {
+    "Horadric cannot find Claude Code. Install it from https://claude.com/claude-code, \
+     then try again. If it is installed, quit Horadric from the tray and start it \
+     again, so it sees the new PATH."
+        .to_string()
 }
 
 /// Puts the keyboard in the address bar of the project's browser pane,
@@ -2339,6 +2716,7 @@ fn size_items(key: &str, base: usize) -> Vec<Item> {
         id,
         label,
         checked: on,
+        bold: false,
     };
     let mut items = vec![check(base, "Fit to pane".into(), now.is_none())];
     for (i, (name, w, h)) in viewport::PRESETS.iter().enumerate() {
@@ -2438,8 +2816,11 @@ fn web_menu(key: &str) {
     const FIND: usize = 9;
     const DOWNLOADS: usize = 10;
     const POP: usize = 11;
+    const PIN: usize = 12;
     const SIZE: usize = 100;
     const PICK: usize = 200;
+    const IDENTITY: usize = 10_000;
+    const SPLIT: usize = 20_000;
     let agents = stage_agents(Some(key));
     let items = vec![
         Item::action(NEW_TAB, "New tab\tCtrl+T"),
@@ -2465,9 +2846,28 @@ fn web_menu(key: &str) {
         Item::Separator,
     ];
     let mut items = items;
+    let pinning = crate::forge::page_pins::pinning(key) || crate::forge::pins::pinning(key);
+    items.push(Item::action(
+        PIN,
+        if pinning {
+            "Stop pinning\tCtrl+Shift+P"
+        } else {
+            "Pin what to change\tCtrl+Shift+P"
+        },
+    ));
     items.extend(hand_items(&agents, "Pick an element for", PICK));
+    // Where the wrong account is noticed, so where it is put right.
+    let split = crate::vault::split::menu_item(key, SPLIT);
+    let identity = crate::vault::settings::menu_item(key, IDENTITY);
+    if split.is_some() || identity.is_some() {
+        items.push(Item::Separator);
+        items.extend(split);
+        items.extend(identity);
+    }
     items.extend([Item::Separator, Item::action(CLOSE, "Close")]);
     match menu::popup(&items) {
+        Some(i) if crate::vault::split::menu_picked(key, SPLIT, i) => {}
+        Some(i) if crate::vault::settings::menu_picked(key, IDENTITY, i) => {}
         Some(ADDRESS) => go_to(key),
         Some(NEW_TAB) => web::tab(key, web::TabStep::New),
         Some(CLOSE_TAB) => web::tab(key, web::TabStep::Close(None)),
@@ -2476,6 +2876,7 @@ fn web_menu(key: &str) {
         Some(RELOAD) => web::go(key, web::Step::Reload),
         Some(FIND) => ask_find(key),
         Some(DOWNLOADS) => web::downloads(key),
+        Some(PIN) => crate::forge::page_pins::toggle(key),
         Some(POP) => push(Input::PopWeb(key.to_string(), !web::is_popped(key))),
         Some(OUTSIDE) => {
             if let Some((_, url)) = web::label(key).filter(|(_, u)| u.starts_with("http")) {
@@ -2499,6 +2900,7 @@ fn web_menu(key: &str) {
 
 fn project_menu(key: &str) {
     const ADD: usize = 1;
+    const ADD_CLI: usize = 10;
     const START_BATCH: usize = 2;
     const START_OVER: usize = 3;
     const END_ALL: usize = 4;
@@ -2520,8 +2922,11 @@ fn project_menu(key: &str) {
     const SSH_CONFIG_END: usize = 300;
     const MERGE: usize = 300;
     const MERGE_END: usize = 400;
-    const ADD_AGENT: usize = 500;
     const PAST: usize = 600;
+    const TEAM_SHARE: usize = 18;
+    const REOPEN: usize = 700;
+    const REOPEN_END: usize = 710;
+    const IDENTITY: usize = 800;
     let dir = with_app(|app| app.project_dir(key)).flatten();
     // Reading transcripts and asking git are the slow part of opening the
     // menu, so they are done side by side.
@@ -2529,7 +2934,7 @@ fn project_menu(key: &str) {
     let (past, mut merges, own_trees) = match &dir {
         Some(d) => std::thread::scope(|scope| {
             let past = scope.spawn(|| past_in(d, &held, HISTORY));
-            let merges = scope.spawn(|| runner::merges(d));
+            let merges = scope.spawn(|| crate::quests::runner::merges(d));
             // Only a repository's main tree can add worktrees.
             let own_trees = worktree::main_tree(d)
                 .is_some()
@@ -2565,26 +2970,29 @@ fn project_menu(key: &str) {
     let listed: &[String] = if finding { &[] } else { &hosts };
     let config_listed: &[String] = if finding { &[] } else { &config_hosts };
     merges.truncate(MERGE_END - MERGE);
-    let mut items = vec![Item::action(ADD, "New session")];
+    // The cluster's button is the chat, so the CLI is had here.
+    let mut items = vec![
+        Item::action(ADD, "New session"),
+        Item::action(ADD_CLI, "New CLI session"),
+    ];
     // In trunk mode a worktree is had by asking for one.
     if own_trees == Some(false) {
         items.push(Item::action(ADD_TREE, "New session in its own worktree"));
     }
-    // Claude Code is what the plus starts. Another agent is offered when
-    // it is installed and not turned off in the Settings window.
-    let off = with_app(|app| app.agents_off.clone()).unwrap_or_default();
-    let others: Vec<Agent> = [Agent::Codex, Agent::Grok]
-        .into_iter()
-        .filter(|a| !off.contains(a) && console::agent_program(*a).is_some())
-        .collect();
-    for (i, a) in others.iter().enumerate() {
-        items.push(Item::action(
-            ADD_AGENT + i,
-            format!("New {} session", a.label()),
-        ));
+    items.push(Item::Submenu("History".into(), history_items(&past, PAST)));
+    // Closed by the human here, newest first: the newest is one click.
+    let reopen = reopening::listed(key, REOPEN_END - REOPEN);
+    match reopen.as_slice() {
+        [] => {}
+        [_] => items.push(Item::action(REOPEN, "Reopen closed session	Ctrl+Shift+R")),
+        _ => {
+            let sub = (reopen.iter().enumerate())
+                .map(|(i, (_, label))| Item::action(REOPEN + i, label.clone()))
+                .collect();
+            items.push(Item::Submenu("Reopen closed session".into(), sub));
+        }
     }
     items.extend([
-        Item::Submenu("History".into(), history_items(&past, PAST)),
         Item::action(QUESTS, "Quest log..."),
         Item::action(CONTEXT, "Context..."),
         Item::action(START_BATCH, format!("Start {BATCH} sessions")),
@@ -2598,7 +3006,11 @@ fn project_menu(key: &str) {
         items.push(Item::action(SSH + i, format!("SSH to {host}")));
     }
     if !config_listed.is_empty() {
-        let label = if listed.is_empty() { "SSH to" } else { "Other SSH hosts" };
+        let label = if listed.is_empty() {
+            "SSH to"
+        } else {
+            "Other SSH hosts"
+        };
         let sub = config_listed
             .iter()
             .enumerate()
@@ -2630,20 +3042,36 @@ fn project_menu(key: &str) {
             Item::Disabled("Open in VS Code".into())
         },
         Item::action(EXPLORE, "Open in Explorer"),
-        Item::action(SETTINGS, "Project settings\u{2026}"),
-        Item::Separator,
-        Item::action(END_ALL, "End all sessions"),
     ]);
+    items.extend(crate::vault::settings::menu_item(key, IDENTITY));
+    items.push(Item::action(SETTINGS, "Project settings\u{2026}"));
+    let team_share = dir
+        .as_deref()
+        .and_then(|d| crate::tray::team_share(d, TEAM_SHARE));
+    items.extend(team_share.as_ref().map(|(item, _)| item.clone()));
+    items.extend([Item::Separator, Item::action(END_ALL, "End all sessions")]);
+    if let Some(c) = with_app(|app| app.project_cost(key)).flatten() {
+        items.insert(0, Item::Separator);
+        let line = format!(
+            "Sessions cost {} at API prices",
+            horadric_core::usage::format_cost(c)
+        );
+        items.insert(0, Item::Disabled(line));
+    }
     // The town is not closed but hidden, and only once no session runs
     // there, or the hide would not show.
     if !town::is(key) {
         items.push(Item::action(CLOSE, "Close project"));
     } else if with_app(|app| app.sessions_in(key)) == Some(0) {
-        items.push(Item::action(HIDE_TOWN, "Hide Tristram"));
-    } else {
-        items.push(Item::Disabled(
-            "Hide Tristram (end its sessions first)".into(),
+        items.push(Item::action(
+            HIDE_TOWN,
+            format!("Hide {}", project_name(key)),
         ));
+    } else {
+        items.push(Item::Disabled(format!(
+            "Hide {} (end its sessions first)",
+            project_name(key)
+        )));
     }
     let picked = menu::popup(&items);
     match (picked, &dir) {
@@ -2651,6 +3079,13 @@ fn project_menu(key: &str) {
         (Some(QUESTS), _) => return push(Input::QuestLog(questlog::Ask::Open(key.into()))),
         (Some(CONTEXT), _) => return push(Input::Context(contextpanel::Ask::Open(key.into()))),
         (Some(SETTINGS), _) => return open_settings(Some(key.to_string())),
+        (Some(i), _) if crate::vault::settings::menu_picked(key, IDENTITY, i) => return,
+        (Some(TEAM_SHARE), _) => {
+            if let Some((_, lore)) = &team_share {
+                crate::tray::flip_team_share(lore);
+            }
+            return;
+        }
         _ => {}
     }
     let ending = matches!(picked, Some(START_OVER | END_ALL | CLOSE));
@@ -2665,16 +3100,15 @@ fn project_menu(key: &str) {
                 }
             }
         }
+        Some(ADD_CLI) => push(Input::Add(key.into())),
         Some(ADD_TREE) => {
             if let Some(dir) = app.project_dir(key) {
-                if let Err(e) = app.start_in(None, dir, Vec::new(), Agent::Claude, true) {
-                    eprintln!("horadric: cannot start session: {e}");
-                }
-            }
-        }
-        Some(i) if (ADD_AGENT..ADD_AGENT + others.len()).contains(&i) => {
-            if let Some(dir) = app.project_dir(key) {
-                if let Err(e) = app.start_in(None, dir, Vec::new(), others[i - ADD_AGENT], false) {
+                let spec = SessionSpec {
+                    place: Workplace::OwnTree,
+                    show: true,
+                    ..SessionSpec::new(dir, app.chat_sessions)
+                };
+                if let Err(e) = app.start_session(spec) {
                     eprintln!("horadric: cannot start session: {e}");
                 }
             }
@@ -2683,8 +3117,12 @@ fn project_menu(key: &str) {
         Some(START_OVER) => app.start_over(key, BATCH),
         Some(END_ALL) => app.end_all(Some(key)),
         Some(CLOSE) => app.close_project(key),
-        Some(HIDE_TOWN) => app.hide_town(true),
+        Some(HIDE_TOWN) => app.hide_town(key, true),
         Some(SHELL) => app.open_shell(key),
+        Some(i) if (REOPEN..REOPEN_END).contains(&i) => {
+            let conversation = reopen.get(i - REOPEN).map(|(c, _)| c.as_str());
+            app.reopen_closed(Some(key), conversation);
+        }
         Some(BROWSE) => app.open_web(key, None),
         Some(SANCTUARY) => app.open_sky(key),
         Some(i) if (SSH..SSH_END).contains(&i) => app.open_ssh(key, &listed[i - SSH], None),
@@ -2849,7 +3287,7 @@ fn settings_ask() {
 
 /// A secret asked of the human, kept out of the app's borrow while it
 /// waits.
-fn ask_secret(title: &str, prompt: &str, verb: &str) -> Option<String> {
+pub(crate) fn ask_secret(title: &str, prompt: &str, verb: &str) -> Option<String> {
     let question = ask::Ask {
         title,
         prompt,
@@ -3025,15 +3463,11 @@ fn add_host(dir: &Path, host: &str) {
     }
 }
 
-/// Every agent's past conversations in `dir` together, the newest
-/// `limit`, newest first, leaving out the ones in `held`.
+/// The past conversations in `dir`, the newest `limit`, newest first,
+/// leaving out the ones in `held`.
 fn past_in(dir: &Path, held: &[String], limit: usize) -> Vec<Past> {
-    let dir = dir.to_string_lossy();
-    let mut past = transcript::history(&dir, held, limit);
-    past.extend(horadric_hooks::codex::history(&dir, held, limit));
-    past.extend(horadric_hooks::grok::history(&dir, held, limit));
-    past.sort_by_key(|p| std::cmp::Reverse(p.modified));
-    past.truncate(limit);
+    let past = transcript::history(&dir.to_string_lossy(), held, limit);
+    crate::titler::want(&past, 0);
     past
 }
 
@@ -3058,10 +3492,16 @@ fn history_items(past: &[Past], first: usize) -> Vec<Item> {
 }
 
 /// Town Portal's key clicked. Closed, it opens the portal and shows the
-/// code a phone scans; open, it offers another code or closing it.
+/// code a phone scans; open, it is the one menu of the brotherhood and its
+/// phones: the brothers as the tray lists them, each phone with who
+/// vouched for it and "Forget everywhere", another code, whether phones
+/// may type here, and closing the portal.
 fn portal_key() {
     const PAIR: usize = 1;
     const CLOSE: usize = 2;
+    const TYPE: usize = 3;
+    const FORGET: usize = 9900;
+    const PHONES: usize = 99;
     let Some(dir) = horadric_hooks::state_dir() else {
         return;
     };
@@ -3075,14 +3515,46 @@ fn portal_key() {
         .trim_start_matches("wss://")
         .trim_start_matches("ws://")
         .to_string();
-    let items = [
+    let brothers = crate::tray::BrotherLines::now();
+    let phones = crate::portal_pair::known_phones(&dir);
+    let mut items = vec![
         Item::Disabled(format!("Town Portal, through {host}")),
         Item::Separator,
-        Item::action(PAIR, "Pair a phone..."),
-        Item::action(CLOSE, "Close the portal"),
     ];
+    items.extend(brothers.items.iter().cloned());
+    items.push(Item::Separator);
+    if phones.is_empty() {
+        items.push(Item::Disabled("No phone is paired".into()));
+    }
+    for (i, k) in phones.iter().take(PHONES).enumerate() {
+        let by = crate::portal_pair::vouched_by(&dir, k);
+        let label = match (k.public.is_empty(), by.is_empty()) {
+            (true, _) => format!("{}\tthis PC only", k.name),
+            (false, true) => k.name.clone(),
+            (false, false) => format!("{}\tpaired by {by}", k.name),
+        };
+        items.push(Item::Submenu(
+            label,
+            vec![Item::action(FORGET + i, "Forget everywhere\u{2026}")],
+        ));
+    }
+    items.push(Item::Separator);
+    items.push(Item::action(PAIR, "Pair a phone..."));
+    items.push(Item::Action {
+        id: TYPE,
+        label: "Phones can type here".into(),
+        checked: crate::portal_pair::phones_type(&dir),
+        bold: false,
+    });
+    items.push(Item::action(CLOSE, "Close the portal"));
     match menu::popup(&items) {
         Some(PAIR) => portal_pair(&dir),
+        Some(TYPE) => {
+            let on = !crate::portal_pair::phones_type(&dir);
+            if let Err(e) = crate::portal_pair::set_phones_type(&dir, on) {
+                eprintln!("horadric: {e}");
+            }
+        }
         Some(CLOSE) => {
             if let Some(mut c) = horadric_core::portal::Config::load(&dir) {
                 c.enabled = false;
@@ -3093,8 +3565,54 @@ fn portal_key() {
             }
             with_app(|app| app.portal_soon());
         }
-        _ => {}
+        Some(i) if (FORGET..FORGET + PHONES).contains(&i) => {
+            if let Some(k) = phones.get(i - FORGET) {
+                forget_phone(&dir, k);
+            }
+        }
+        Some(i) => match brothers.pick(i) {
+            Some(Choice::Control(id, on)) => set_control(&id, on),
+            Some(Choice::CastOut(id, name)) => {
+                let (line, mine) = crate::brothers::line_of(&id);
+                if confirm_cast_out(&name, &line, mine) {
+                    cast_out(&id);
+                }
+            }
+            _ => {}
+        },
+        None => {}
     }
+}
+
+/// "Forget everywhere": asked first, Cancel the default, since the phone
+/// must be paired again by a code to come back.
+fn forget_phone(dir: &std::path::Path, k: &horadric_core::phoning::Known) {
+    let text = format!(
+        "{} is cut off from every brother, and must scan a new code to come back.",
+        k.name
+    );
+    let answer = ask(&Dialog {
+        tone: Tone::Warning,
+        title: "Forget this phone everywhere?",
+        text: &text,
+        buttons: &["Forget everywhere", "Cancel"],
+        default: 1,
+        check: None,
+    });
+    if answer != Some(0) {
+        return;
+    }
+    if let Err(e) = crate::portal_pair::forget_everywhere(dir, &k.id) {
+        ask(&Dialog {
+            tone: Tone::Error,
+            title: "The phone was not forgotten",
+            text: &e,
+            buttons: &["OK"],
+            default: 0,
+            check: None,
+        });
+    }
+    with_app(|app| app.portal_soon());
 }
 
 /// Opens the portal if it is closed and shows a new code to pair with.
@@ -3112,17 +3630,17 @@ fn portal_pair(dir: &std::path::Path) {
     with_app(|app| app.portal_soon());
 }
 
-/// `agent`'s accounts: a pick switches to it, and Add account logs in to
+/// The kept accounts: a pick switches to it, and Add account logs in to
 /// another.
-fn account_menu(agent: Agent) {
+fn account_menu() {
     const ADD: usize = 1;
     const NOW: usize = 2;
     const PICK: usize = 100;
     const FORGET: usize = 200;
-    let Some((all, live, switching)) = with_app(|app| app.account_choices(agent)) else {
+    let Some((all, live, switching)) = with_app(App::account_choices) else {
         return;
     };
-    let all: Vec<Account> = all.of(agent).cloned().collect();
+    let all: Vec<Account> = all.list;
     let now = unix_now();
     let mut items: Vec<Item> = all
         .iter()
@@ -3131,13 +3649,11 @@ fn account_menu(agent: Agent) {
             id: PICK + i,
             label: a.label_at(now),
             checked: live.as_deref() == Some(a.id.as_str()),
+            bold: false,
         })
         .collect();
     if items.is_empty() {
-        items.push(Item::Disabled(format!(
-            "Not logged in to {}",
-            agent.provider()
-        )));
+        items.push(Item::Disabled("Not logged in to Claude".into()));
     }
     if let Some((to, waiting)) = &switching {
         let email = all
@@ -3164,17 +3680,17 @@ fn account_menu(agent: Agent) {
     }
     let picked = menu::popup(&items);
     with_app(|app| match picked {
-        Some(ADD) => app.add_account(agent),
+        Some(ADD) => app.add_account(),
         Some(NOW) => {
             if let Some((to, _)) = switching {
-                app.switch_account(agent, to, true);
+                app.switch_account(to, true);
             }
         }
         Some(i) if (FORGET..FORGET + all.len()).contains(&i) => {
-            app.forget_account(agent, &all[i - FORGET].id);
+            app.forget_account(&all[i - FORGET].id);
         }
         Some(i) if (PICK..PICK + all.len()).contains(&i) => {
-            app.switch_account(agent, all[i - PICK].id.clone(), false);
+            app.switch_account(all[i - PICK].id.clone(), false);
         }
         _ => {}
     });
@@ -3402,7 +3918,7 @@ fn folders_in(dir: &str) -> Vec<String> {
 }
 
 fn start_logged(dir: PathBuf) {
-    if let Some(Err(e)) = with_app(|app| app.start(None, dir, Vec::new())) {
+    if let Some(Err(e)) = with_app(|app| app.start_claude(dir)) {
         eprintln!("horadric: cannot start session: {e}");
     }
 }
@@ -3411,9 +3927,6 @@ struct App {
     shared: Rc<Shared>,
     /// The account's usage and the defaults for new sessions.
     usage_window: Option<Box<UsageWindow>>,
-    /// The agents besides Claude Code found installed when the app
-    /// started, each with a screen in the usage window.
-    agents_found: Vec<Agent>,
     /// Stands where the first project will go while none is open.
     start_window: Option<Box<StartWindow>>,
     /// The settings file that gives a session `horadric status` as its status
@@ -3423,16 +3936,11 @@ struct App {
     /// project's browser pane. None when it could not be written.
     mcp_config: Option<PathBuf>,
     /// The setting whose list is about to drop, and its row on screen.
-    setting_menu_for: Option<(Agent, Setting, RECT)>,
+    setting_menu_for: Option<(Setting, RECT)>,
     /// A setting's list, while it is dropped down.
     dropdown: Option<Box<Dropdown>>,
     /// The Settings window, while it is open.
     settings_window: Option<Box<SettingsWindow>>,
-    /// The agent whose defaults the Settings window's Sessions section
-    /// shows.
-    settings_agent: Agent,
-    /// The installed agents a project's menu does not offer.
-    agents_off: BTreeSet<Agent>,
     /// The row of the Settings window whose list is about to drop, and its
     /// place on screen.
     settings_list_for: Option<(Field, RECT)>,
@@ -3446,6 +3954,12 @@ struct App {
     backup_busy: Option<String>,
     backup_done: Arc<Mutex<Vec<crate::backup::run::Done>>>,
     backup_checked: Option<Instant>,
+    /// The shared lore's catch up from the other machines' backups: since
+    /// when no brother has been linked, when it last ran (Unix seconds),
+    /// and whether it runs now.
+    catch_up_alone: Option<u64>,
+    catch_up_last: Option<u64>,
+    catch_up_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Where a restore is, between its questions.
     backup_step: Option<RestoreStep>,
     /// What start found of a restore staged last time: whether it failed,
@@ -3462,11 +3976,11 @@ struct App {
     /// what they pick as the default for every new session, even outside
     /// Horadric, so these go back once it has.
     settings_before: Option<(Vec<Option<serde_json::Value>>, Instant)>,
-    /// Every account logged in to, each agent's, kept for switching
-    /// between.
+    /// Every account logged in to, kept for switching between.
     accounts: Accounts,
-    /// Each agent's login as the app follows it.
-    logins: BTreeMap<Agent, Login>,
+    /// Claude Code's login as the app follows it.
+    login: Login,
+    restart: Option<IdentityRestart>,
     // Boxed on purpose: the window procedures hold a raw pointer to each
     // window struct, so it must not move when the Vec grows.
     #[allow(clippy::vec_box)]
@@ -3495,7 +4009,10 @@ struct App {
     /// Arcane Sanctuaries, at most one per project, by project key. What
     /// they show is `sanctuary`'s and outlives the pane.
     skies: HashMap<String, Arc<Console>>,
-    /// Folios, the experimental headless chats, by session id: each a
+    /// A hireling's conversation, at most one per project, by project key:
+    /// a read only Folio beside the session that sent it.
+    watches: HashMap<String, Arc<Console>>,
+    /// Folios, the headless chats, by session id: each a
     /// session with a tile like a terminal one, its pane's console with no
     /// program. The session behind each is `folio`'s.
     folios: HashMap<String, Arc<Console>>,
@@ -3542,22 +4059,22 @@ struct App {
     /// The projects whose drive was stopped: their runner starts nothing
     /// until the human picks a mode or lets Warriv drive again.
     stopped: HashSet<String>,
-    /// Whether you are away, for the catch-up when you come back.
-    away: Away,
+    /// Whether you are away, for the away card when you come back.
+    away: Absence,
     /// Spectator mode: the stage following the work while you are away.
     spectating: spectating::Spectating,
-    /// The catch-up, while it is open.
-    catchup: Option<Box<Catchup>>,
     /// What happened while you were away, while it is open.
     away_card: Option<Box<AwayCard>>,
+    /// When the away card last closed, which is where the next one asked
+    /// for starts.
+    away_seen: Option<u64>,
     /// The quest log, while it is open.
     quest_log: Option<Box<QuestLog>>,
     /// The Context window, while it is open.
     context_panel: Option<Box<ContextPanel>>,
-    /// Each session's phase as last journaled, with its project and name,
-    /// by session id, so only a change is written, and a session that
-    /// vanishes can still be named.
-    journaled: HashMap<String, (Phase, String, String)>,
+    /// Each session's phase as last journaled, by session id, so only a
+    /// change is written.
+    journaled: HashMap<String, Phase>,
     next_serial: usize,
     requests: Arc<Mutex<Vec<Command>>>,
     notify: HWND,
@@ -3602,8 +4119,6 @@ struct App {
     columns: Columns,
     /// Projects sessions were started in, newest first, for the tray menu.
     recent: Vec<String>,
-    /// The projects the town's `CLAUDE.md` was last written for.
-    town_listed: Option<Vec<town::Project>>,
     autostart_offered: bool,
     explorer_offered: bool,
     last_saved: Option<SavedState>,
@@ -3615,6 +4130,9 @@ struct App {
     pick_from: Option<PathBuf>,
     /// Why the last session asked for did not start, until it is said.
     start_failed: Option<String>,
+    /// What each session may do in which desktop program, and the calls
+    /// waiting for the human to say.
+    takeover: takeover::Takeover,
     /// The tile whose menu is about to show.
     menu_for: Option<String>,
     /// The stone about to be cast, by project key and label.
@@ -3648,16 +4166,20 @@ struct App {
     alert_for: Option<String>,
     /// No notifications, from the Settings window.
     quiet: bool,
+    /// The tiles are put away: the stage was minimized, or the human
+    /// hid Horadric. They come back with the stage.
+    tiles_away: bool,
     /// Loot sounds, from the Settings window.
     sounds: bool,
-    /// Tristram's tile is hidden while no session runs in the town.
-    town_hidden: bool,
+    /// The microphone dictation listens to, None for Windows' default.
+    microphone: Option<String>,
     /// Horadric's own animations are off, from the Settings window.
     still: bool,
     /// A usage limit switches Claude Code to the account with the most
     /// left, from the Settings window.
     switch_accounts: bool,
-    /// New Claude sessions open as a Folio, from the Settings window.
+    /// New Claude sessions the human starts open as a Folio, unless the
+    /// Settings window says terminal.
     chat_sessions: bool,
     /// The sessions a usage limit stopped that were seen to, each with
     /// when it stopped, so one stop switches once.
@@ -3680,7 +4202,7 @@ struct App {
     /// primary one.
     screen: Option<String>,
     /// The task lists: what was read, and what the runner is up to.
-    tasks: runner::State,
+    tasks: crate::quests::State,
     /// Runewords cast on projects, and what casting keeps on the way.
     tome: runner::runeword::Tome,
     /// Worktrees just added for sessions about to start, by session id,
@@ -3739,8 +4261,7 @@ type Looked = Result<Option<Manifest>, String>;
 /// A session's worktree changes, and whether its work landed when asked.
 type Counted = (String, Option<Diff>, Option<bool>);
 
-/// One agent's login as the app follows it. Each agent's is its own: a
-/// switch of one stops only that agent's sessions.
+/// Claude Code's login as the app follows it.
 #[derive(Default)]
 struct Login {
     /// Who it is logged in as, by account id, as last read.
@@ -3761,11 +4282,10 @@ struct Login {
     settling: Option<(String, Instant)>,
 }
 
-/// Switching an agent's accounts. Every running agent holds its login in
-/// memory, so each stops once it is free and all resume on the new
-/// login together. None may run on while the files change: one still on
-/// the old login would write its token back when it refreshes it, and
-/// Codex takes another account on disk as a permanent error.
+/// Switching accounts. Every running `claude` holds its login in memory,
+/// so each stops once it is free and all resume on the new login
+/// together. None may run on while the files change: one still on the old
+/// login would write its token back when it refreshes it.
 struct AccountSwitch {
     to: String,
     /// Still running, to stop once free.
@@ -3776,6 +4296,14 @@ struct AccountSwitch {
     limited: Vec<String>,
     /// Stop them now, mid turn or not.
     now: bool,
+}
+
+/// Settings' Restart them, see [`App::restart_left_behind`].
+#[derive(Default)]
+struct IdentityRestart {
+    running: Vec<String>,
+    stopped: Vec<String>,
+    limited: Vec<String>,
 }
 
 /// How long an account a limit stopped is passed over when the limits
@@ -3806,9 +4334,11 @@ impl App {
                     return;
                 }
                 self.reconcile(events & EVENTS_PHASE != 0);
+                self.name_panes();
                 self.switch_free();
                 self.switch_when_out();
                 self.switch_step();
+                self.restart_step();
                 self.run_tasks();
                 self.recount();
                 self.mark_sweeps();
@@ -3838,7 +4368,18 @@ impl App {
                     match command {
                         Command::New(n) => {
                             let cwd = PathBuf::from(n.cwd);
-                            if let Err(e) = self.start_in(n.name, cwd, n.args, n.agent, false) {
+                            // A bare request is the human's, from Explorer
+                            // or a typed `horadric new`, and opens as the
+                            // Settings window says. One with a name or
+                            // arguments is a script's and gets the terminal
+                            // it asked for.
+                            let bare = n.name.is_none() && n.args.is_empty();
+                            let started = if bare {
+                                self.start_claude(cwd)
+                            } else {
+                                self.start_in(n.name, cwd, n.args, Agent::Claude, false)
+                            };
+                            if let Err(e) = started {
                                 eprintln!("horadric: cannot start session: {e}");
                             }
                         }
@@ -3867,6 +4408,18 @@ impl App {
                                 crate::memory::ask(call);
                             }
                         }
+                        Command::SecretRun(r) => match self.secret_unkeyed(&r.session, &r.key) {
+                            Some(why) => r.out.fail(why),
+                            None => crate::vault::run::serve(self.secret_place(&r.session), r),
+                        },
+                        Command::SecretSet(s) => {
+                            let place = s.session.as_deref().and_then(|id| self.secret_place(id));
+                            crate::vault::run::set(place, self.project_keys(), s)
+                        }
+                        Command::SecretNames(n) => match self.secret_unkeyed(&n.session, &n.key) {
+                            Some(why) => n.reply.send(serde_json::json!({ "error": why })),
+                            None => crate::vault::run::names(self.secret_place(&n.session), n),
+                        },
                     }
                 }
             }
@@ -3875,6 +4428,22 @@ impl App {
                 Some(Action::Listen) => self.listen_on_demand(),
                 Some(Action::Stop) => self.stop_warriv(),
                 Some(Action::Account) => post(self.notify.0 as isize, WM_HORADRIC_ACCOUNT_MENU, 0),
+                Some(Action::DictateAnywhere) => crate::dictate::anywhere::press(
+                    &self.shared,
+                    self.keys[Action::DictateAnywhere.index()].key,
+                    crate::dictate::anywhere::Purpose::Type,
+                ),
+                Some(Action::CompanionTakeOver) => crate::dictate::anywhere::press(
+                    &self.shared,
+                    self.keys[Action::CompanionTakeOver.index()].key,
+                    crate::dictate::anywhere::Purpose::HandOver,
+                ),
+                Some(Action::CompanionType) => self.companion_type(),
+                Some(Action::CompanionPause) => self.companion_pause(),
+                Some(Action::Toggle) => {
+                    self.toggle();
+                }
+                Some(Action::Dictate) => {}
                 None => {}
             },
             WM_TIMER if wparam == GLIDE_TIMER => {
@@ -3892,14 +4461,17 @@ impl App {
                 self.tray.step();
                 self.breathe_stage();
             }
-            WM_TIMER if wparam == SCREEN_TIMER => {
+            WM_TIMER if wparam == SCREEN_TIMER || wparam == SCREEN_LATE_TIMER => {
                 unsafe {
-                    let _ = KillTimer(Some(self.notify), SCREEN_TIMER);
+                    let _ = KillTimer(Some(self.notify), wparam);
                 }
                 self.screen_changed();
             }
             WM_TIMER => {
                 self.tick();
+                if let Some((title, text)) = crate::screen_share::told() {
+                    self.toasts.show(Kind::Info, title, text)
+                }
                 // Activity heard while a count was due too soon.
                 self.recount();
                 if self.swept_at.is_empty() {
@@ -3910,6 +4482,7 @@ impl App {
                 self.watch_login();
                 self.switch_when_out();
                 self.switch_step();
+                self.restart_step();
                 self.tick_tasks();
                 self.reload_when_ready();
                 self.portal_check();
@@ -3917,6 +4490,8 @@ impl App {
                 self.far_check();
                 self.handing_tick();
                 self.keeping_tick();
+                self.folio_rewinds_tick();
+                self.folio_bands_tick();
                 self.backup_tick();
                 if self
                     .last_check
@@ -3951,6 +4526,7 @@ impl App {
             .values()
             .chain(self.views.values())
             .chain(self.folios.values())
+            .chain(self.watches.values())
             .chain(self.far.consoles.values())
             .find(|c| c.serial == serial)
     }
@@ -3962,6 +4538,7 @@ impl App {
             .or_else(|| self.views.values().find(|v| v.id == id))
             .or_else(|| self.webs.values().find(|v| v.id == id))
             .or_else(|| self.skies.values().find(|v| v.id == id))
+            .or_else(|| self.watches.values().find(|v| v.id == id))
             .or_else(|| self.folios.get(id))
             .or_else(|| self.far.consoles.get(id))
     }
@@ -3971,43 +4548,30 @@ impl App {
         self.stage.as_deref().filter(|s| s.shows(serial))
     }
 
-    /// Types `bytes` at session `id` as keystrokes, a terminal's or a
-    /// Folio's (see [`crate::folio::keys`]). False when neither runs.
-    fn keys_to(&self, id: &str, bytes: Vec<u8>) -> bool {
-        if let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) {
-            c.write(bytes);
-            return true;
-        }
-        self.folios.contains_key(id) && crate::folio::keys(id, &bytes)
-    }
-
-    /// Whether session `id` runs here, in a terminal or a Folio.
-    fn is_running(&self, id: &str) -> bool {
-        self.consoles
-            .get(id)
-            .is_some_and(|c| c.exit_code().is_none())
-            || (self.folios.contains_key(id) && crate::folio::running(id))
-    }
-
     /// Running agents and running plain terminals.
     fn live_counts(&self) -> (usize, usize) {
         let live = self.consoles.values().filter(|c| c.exit_code().is_none());
         let shells = live.clone().filter(|c| c.shell).count();
-        let chats = (self.folios.keys())
-            .filter(|id| crate::folio::running(id))
-            .count();
+        let chats = self.running_folios().count();
         (live.count() - shells + chats, shells)
     }
 
-    /// Sessions in a Horadric terminal or a Folio that are in the middle
-    /// of a turn.
+    /// The Folios whose claude.exe runs, by id.
+    fn running_folios(&self) -> impl Iterator<Item = &String> + Clone {
+        self.folios.keys().filter(|id| crate::folio::running(id))
+    }
+
+    /// Sessions in a Horadric terminal or Folio that are in the middle of
+    /// a turn.
     fn mid_turn_count(&self) -> usize {
-        let ids: Vec<&String> = self.consoles.keys().chain(self.folios.keys()).collect();
         let Ok(r) = self.shared.registry.lock() else {
             return 0;
         };
-        ids.into_iter()
-            .filter(|id| self.is_running(id) && r.get(id).is_some_and(|s| s.phase.mid_turn()))
+        (self.consoles.iter())
+            .filter(|(_, c)| c.exit_code().is_none())
+            .map(|(id, _)| id)
+            .chain(self.running_folios())
+            .filter(|id| r.get(id).is_some_and(|s| s.phase.mid_turn()))
             .count()
     }
 
@@ -4064,7 +4628,6 @@ impl App {
                 serial,
                 saved.args.clone(),
                 saved.shell,
-                saved.agent,
                 PathBuf::from(&saved.cwd),
                 self.notify,
             ) {
@@ -4111,6 +4674,23 @@ impl App {
         {
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// After a restart, closes the Warriv sessions no host brought back,
+    /// which are the ones still waiting in `paused` once hosts and Folios
+    /// are attached. Says which, so nothing resumes them.
+    fn drop_lost_wakes(&mut self) -> Vec<String> {
+        let lost: Vec<String> = (self.paused.keys())
+            .filter(|id| !horadric_core::warriv::comes_back(id, false))
+            .cloned()
+            .collect();
+        for id in &lost {
+            self.forget(id);
+        }
+        if !lost.is_empty() {
+            self.reconcile(true);
+        }
+        lost
     }
 
     /// After a reload or a crash: starts again the sessions that were running
@@ -4180,6 +4760,7 @@ impl App {
             t.refresh(serial);
         }
         let said = console.take_program();
+        let heard = said.is_some();
         let mut changed = false;
         if let Ok(mut r) = self.shared.registry.lock() {
             if let Some(s) = r.get_mut(&console.id).filter(|s| s.background.is_none()) {
@@ -4189,6 +4770,9 @@ impl App {
                         eprintln!("horadric: {} says {said:?} (OSC 7501)", console.id);
                     }
                     changed = s.hear_program(said, now);
+                    if let Some(heard) = &mut s.program {
+                        heard.background = console.background();
+                    }
                 }
                 // No hook reports on a shell, so its tile tells what it runs
                 // from the terminal's title and how busy it is from its
@@ -4204,8 +4788,21 @@ impl App {
                 }
             }
         }
+        if heard {
+            self.show_progress();
+        }
         if changed {
             post_event(APP_WINDOW.with(Cell::get), true);
+        }
+    }
+
+    /// The most urgent OSC 9;4 of every running terminal on the stage's
+    /// taskbar button, whichever project it shows.
+    fn show_progress(&self) {
+        if let Some(stage) = &self.stage {
+            let all = self.consoles.values().filter_map(|c| c.progress());
+            let urgent = horadric_core::program_status::Progress::most_urgent(all);
+            terminal::show_progress(stage.hwnd, urgent);
         }
     }
 
@@ -4219,6 +4816,7 @@ impl App {
         let Some(console) = self.console_by_serial(serial).cloned() else {
             return;
         };
+        self.show_progress();
         if self.to_folio.remove(&console.id) {
             let id = console.id.clone();
             let conversation = (self.shared.registry.lock().ok())
@@ -4771,8 +5369,7 @@ impl App {
             },
             history::Pick::All => None,
         };
-        let agent = past.map_or(Agent::Claude, |p| p.agent);
-        if let Some(p) = past.filter(|p| self.chat_sessions && p.agent == Agent::Claude) {
+        if let Some(p) = past.filter(|_| self.chat_sessions) {
             match self.start_folio(None, dir.to_path_buf(), Some(p.id.clone()), &[], true) {
                 Ok(id) => {
                     if let Ok(mut r) = self.shared.registry.lock() {
@@ -4785,8 +5382,8 @@ impl App {
             }
             return;
         }
-        let args = agent.resume_args(past.map(|p| p.id.as_str()));
-        let id = match self.start_in(None, dir.to_path_buf(), args, agent, false) {
+        let args = Agent::Claude.resume_args(past.map(|p| p.id.as_str()));
+        let id = match self.start_in(None, dir.to_path_buf(), args, Agent::Claude, false) {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("horadric: cannot resume a conversation: {e}");
@@ -4813,6 +5410,9 @@ impl App {
         if let Some(line) = self.keeping_fenced(id) {
             return Err(line);
         }
+        if let Some(why) = self.handing_holds_resume(id) {
+            return Err(why.to_string());
+        }
         let Some(saved) = self.paused.remove(id) else {
             return Ok(());
         };
@@ -4821,13 +5421,21 @@ impl App {
         self.consoles.remove(id);
         let cwd = PathBuf::from(&saved.cwd);
         // A chat resumes as one; a terminal does when new sessions open as
-        // chats and it has a conversation to carry on.
-        let as_chat = saved.agent == Agent::Claude
-            && !saved.shell
+        // chats and it has a conversation to carry on. Its role, a quest's,
+        // Warriv's, an errand's, comes back with it either way: the flags
+        // are rebuilt from its id and the list as it starts.
+        let as_chat = !saved.shell
             && saved.ssh.is_none()
             && cwd.is_dir()
-            && (saved.chat || (self.chat_sessions && saved.claude_session_id.is_some()));
+            && (saved.chat
+                || (self.chat_sessions
+                    && saved.claude_session_id.is_some()
+                    && !Self::keeps_terminal(&saved)));
         if as_chat {
+            // A Folio that ended still holds its pane, which would keep the
+            // new one from opening.
+            crate::folio::close(id);
+            self.folios.remove(id);
             let conversation = (saved.claude_session_id.clone()).filter(|_| saved.prompted);
             let started =
                 self.start_folio(Some(id.to_string()), cwd, conversation, &saved.args, show);
@@ -4841,7 +5449,7 @@ impl App {
             let run = match (&saved.ssh, saved.shell) {
                 (Some(host), _) => Run::Ssh(host.clone()),
                 (None, true) => Run::Shell,
-                (None, false) => Run::Agent(saved.agent),
+                (None, false) => Run::Agent(Agent::Claude),
             };
             self.launch(id, &saved.name, cwd, args, run, show)
         } else {
@@ -4851,6 +5459,12 @@ impl App {
             self.paused.insert(id.to_string(), saved);
         }
         result
+    }
+
+    /// Whether a paused terminal must stay one: its runeword has keys, an
+    /// arrow or a Tab, that only a terminal takes.
+    fn keeps_terminal(saved: &SavedSession) -> bool {
+        (saved.runeword.as_ref()).is_some_and(|w| horadric_core::runeword::needs_terminal(&w.runes))
     }
 
     /// Opens a plain terminal in the project with this key, on the stage
@@ -4938,10 +5552,7 @@ impl App {
             _ => None,
         };
         let (program, args) = match &run {
-            Run::Agent(agent) => (
-                console::agent_program(*agent).ok_or_else(|| not_found(*agent))?,
-                args,
-            ),
+            Run::Agent(agent) => (console::agent_program(*agent).ok_or_else(not_found)?, args),
             Run::Shell => (
                 console::shell_program().ok_or("no shell found (set HORADRIC_SHELL)")?,
                 args,
@@ -4983,10 +5594,6 @@ impl App {
                     }
                     own_tree = s.worktree.clone();
                     s.shell = shell && !attach;
-                    if let Run::Agent(agent) = run {
-                        // A shell put in with `HORADRIC_AGENT` stays Claude's.
-                        s.agent = console::agent_of(&program).unwrap_or(agent);
-                    }
                     // Until the remote shell sets a title, the tile says
                     // where it is.
                     if let Some(h) = &host {
@@ -5003,28 +5610,14 @@ impl App {
         } else {
             self.extra_args(id, &program, &args, &cwd)
         };
-        let env = own_tree
-            .as_ref()
-            .map(|w| {
-                let mut env = w.ports.map(tree::env).unwrap_or_default();
-                // `horadric quest` finds the list in the main tree.
-                env.push((TASKS_ENV.into(), folder_key(&cwd.to_string_lossy())));
-                env
-            })
-            // Empty, so one this Horadric was started with, as a dev
-            // instance from a quest's worktree is, never sends `horadric
-            // quest` to another project's list. Warriv works on its own
-            // project's list from wherever its shell has wandered.
-            .unwrap_or_else(|| {
-                let main = match horadric_core::warriv::is_warriv(id) {
-                    true => folder_key(&cwd.to_string_lossy()),
-                    false => String::new(),
-                };
-                vec![(TASKS_ENV.into(), main)]
-            });
-        let mut env = env;
+        let (mut env, env_remove) = session_env(id, own_tree.as_ref(), &cwd);
+        // An attached pane runs in the daemon's session, born elsewhere.
+        if !attach {
+            crate::vault::identity::note_started(id, &cwd);
+        }
         if !attach && !shell && console::is_claude(&program) {
-            env.extend(self.shared.defaults_of(Agent::Claude).env(Agent::Claude));
+            env.extend(self.shared.defaults().env());
+            env.push(secret_key(id));
         }
         let serial = self.next_serial;
         self.next_serial += 1;
@@ -5038,6 +5631,7 @@ impl App {
                 cwd,
                 shell,
                 env,
+                env_remove,
                 setup: fresh.map(|(_, setup)| setup).unwrap_or_default(),
             },
             self.notify,
@@ -5074,44 +5668,45 @@ impl App {
     /// Code, not for a shell put in its place with `HORADRIC_AGENT`, and not
     /// over settings the session brought itself.
     fn extra_args(&mut self, id: &str, program: &Path, args: &[String], cwd: &Path) -> Vec<String> {
-        let bypass = self.bypasses_prompts(id);
-        match console::agent_of(program) {
-            Some(Agent::Claude) => {}
-            Some(other) => self.record_agent_launch(id, other.program()),
-            // A shell put in its place with `HORADRIC_AGENT`.
-            None => self.record_agent_launch(id, "other"),
-        }
-        if console::agent_of(program) == Some(Agent::Codex) {
-            let hook = store::exe_command(&console::host_program(), "hook codex");
-            let mut extra = Agent::Codex.hook_args(&hook);
-            extra.extend(Agent::Codex.login_args());
-            let exe = console::host_program();
-            extra.extend(Agent::Codex.mcp_args(&exe.to_string_lossy(), None));
-            extra.extend(self.shared.defaults_of(Agent::Codex).flags_for(
-                Agent::Codex,
-                args,
-                bypass,
-            ));
-            return extra;
-        }
-        // Grok's hook is in its home, written by `install`.
-        if console::agent_of(program) == Some(Agent::Grok) {
-            return self
-                .shared
-                .defaults_of(Agent::Grok)
-                .flags_for(Agent::Grok, args, bypass);
-        }
         if !console::is_claude(program) {
+            // A shell put in its place with `HORADRIC_AGENT`.
+            self.record_agent_launch(id, "other");
             return Vec::new();
         }
+        let start = self.claude_start(id, program, args, cwd);
+        let mut extra = start.flags;
+        if let Some(prompt) = start.prompt {
+            // Last, since the prompt is positional. `cmd.exe` ends a
+            // command line at a newline.
+            extra.push(match horadric_pty::is_batch(program) {
+                true => horadric_core::tasks::one_line(&prompt),
+                false => prompt,
+            });
+        }
+        extra
+    }
+
+    /// What Horadric gives Claude Code session `id` on every start or
+    /// resume in `cwd`, before its own `args`, terminal or Folio alike so
+    /// the two never drift: the defaults from the usage window (prompts
+    /// bypassed for a quest in its own worktree), the quest's model, the
+    /// status line and a quest's lean connectors in `--settings`, the
+    /// tools for the project's browser pane, what [`App::task_args`] tells
+    /// it, and the town's projects. The first prompt is taken out of
+    /// `tasks.prompts`, so it is sent once.
+    fn claude_start(
+        &mut self,
+        id: &str,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> ClaudeStart {
+        let bypass = self.bypasses_prompts(id);
         // The quest's model counts as the session's own choice, so the
         // default model stays out.
         let model = self.quest_model_args(id, args);
         let own: Vec<String> = args.iter().chain(&model).cloned().collect();
-        let mut extra =
-            self.shared
-                .defaults_of(Agent::Claude)
-                .flags_for(Agent::Claude, &own, bypass);
+        let mut extra = self.shared.defaults().flags_for(&own, bypass);
         extra.extend(model);
         if !has_flag(args, "--settings") {
             // A quest's session starts without the claude.ai connectors its
@@ -5129,42 +5724,32 @@ impl App {
             }
         }
         let config = self.mcp_config.as_ref().map(|p| p.to_string_lossy());
-        extra.extend(Agent::Claude.mcp_args("", config.as_deref()));
-        extra.extend(self.task_args(id, program, cwd));
+        extra.extend(Agent::Claude.mcp_args(config.as_deref()));
+        // Before the task's flags, whose system prompt ends them: a list
+        // of folders takes every word up to the next flag, a prompt too.
         if town::is(&folder_key(&cwd.to_string_lossy())) {
             extra.extend(town::add_dir_args(&self.town_projects()));
         }
+        extra.extend(self.task_args(id, program, cwd));
         self.record_launch(id, args, &extra);
-        extra
+        ClaudeStart {
+            flags: extra,
+            prompt: self.tasks.prompts.remove(id),
+        }
     }
 
-    /// The agents with a screen in the usage window: Claude Code, those
-    /// installed, and any with a session, which may have been started
-    /// from a program installed since.
-    fn agents_in_use(&self) -> Vec<Agent> {
-        let running: HashSet<Agent> = self
-            .shared
-            .registry
-            .lock()
-            .map(|r| r.all().map(|s| s.agent).collect())
-            .unwrap_or_default();
-        Agent::ALL
-            .into_iter()
-            .filter(|a| *a == Agent::Claude || self.agents_found.contains(a) || running.contains(a))
-            .collect()
-    }
-
-    /// A setting picked in the usage window for `agent`'s sessions. They
-    /// take it as they start or resume. Running Claude Code sessions switch
-    /// too where it has a command for it, typed in once each is free, unless
-    /// one chose the setting with its own arguments.
-    fn set_default(&mut self, agent: Agent, setting: Setting, value: Option<String>) {
-        let command = setting
-            .command(value.as_deref())
-            .filter(|_| agent == Agent::Claude);
-        if let Some(command) = command {
-            for (id, c) in &self.consoles {
-                if !c.claude || c.exit_code().is_some() || setting.chosen_by(&c.args) {
+    /// A setting picked in the usage window. Sessions take it as they
+    /// start or resume. Running ones switch too where Claude Code has a
+    /// command for it, typed in once each is free, unless one chose the
+    /// setting with its own arguments.
+    fn set_default(&mut self, setting: Setting, value: Option<String>) {
+        if let Some(command) = setting.command(value.as_deref()) {
+            let terminals = (self.consoles.iter())
+                .filter(|(_, c)| c.claude && c.exit_code().is_none())
+                .map(|(id, c)| (id, &c.args));
+            let chats = (self.folio_args.iter()).filter(|(id, _)| self.folios.contains_key(*id));
+            for (id, args) in terminals.chain(chats) {
+                if setting.chosen_by(args) {
                     continue;
                 }
                 let queue = self.switches.entry(id.clone()).or_default();
@@ -5172,12 +5757,7 @@ impl App {
                 queue.push((setting, command.clone()));
             }
         }
-        self.shared
-            .defaults
-            .borrow_mut()
-            .entry(agent)
-            .or_default()
-            .set(setting, value);
+        self.shared.defaults.borrow_mut().set(setting, value);
         if let Some(u) = &self.usage_window {
             u.invalidate();
         }
@@ -5206,47 +5786,64 @@ impl App {
         let Ok(registry) = self.shared.registry.lock() else {
             return;
         };
-        let consoles = &self.consoles;
-        let before = &mut self.settings_before;
+        let (consoles, folios) = (&self.consoles, &self.folios);
+        let mut due: Vec<(String, String)> = Vec::new();
         self.switches.retain(|id, queue| {
-            let (Some(c), Some(s)) = (consoles.get(id), registry.get(id)) else {
+            let Some(s) = registry.get(id) else {
                 return false;
             };
-            if c.exit_code().is_some() || queue.is_empty() {
+            // A Folio switches its model by a control request, and holds
+            // an effort back itself while Claude works: free once it is up.
+            let free = match consoles.get(id) {
+                Some(c) if c.exit_code().is_none() => s.free_for_command(c.typed_at()),
+                Some(_) => return false,
+                None if folios.contains_key(id) => crate::folio::ready(id),
+                None => return false,
+            };
+            if queue.is_empty() {
                 return false;
             }
-            if s.free_for_command(c.typed_at()) {
-                let was = match (before.take(), &settings) {
-                    (Some((was, _)), _) => Some(was),
-                    (None, Some(path)) => install::snapshot(path, &install::SWITCHED).ok(),
-                    (None, None) => None,
-                };
-                *before = was.map(|w| (w, Instant::now()));
-                let (_, command) = queue.remove(0);
-                c.write(format!("{command}\r").into_bytes());
+            if free {
+                due.push((id.clone(), queue.remove(0).1));
             }
             !queue.is_empty()
         });
+        drop(registry);
+        if due.is_empty() {
+            return;
+        }
+        let was = match (self.settings_before.take(), &settings) {
+            (Some((was, _)), _) => Some(was),
+            (None, Some(path)) => install::snapshot(path, &install::SWITCHED).ok(),
+            (None, None) => None,
+        };
+        self.settings_before = was.map(|w| (w, Instant::now()));
+        for (id, command) in due {
+            self.send_command(&id, &command);
+        }
     }
 
-    fn login(&mut self, agent: Agent) -> &mut Login {
-        self.logins.entry(agent).or_default()
-    }
-
-    /// Reads who `agent` is logged in as, keeps that login, and shows it.
-    /// At start and whenever its login files change: a refreshed token
-    /// replaces the kept one, and a login typed into any session adds an
-    /// account.
-    fn read_login(&mut self, agent: Agent) {
-        let stamp = accounts::stamp(agent);
-        let login = self.login(agent);
+    /// Reads who is logged in, keeps that login, and shows it. At start
+    /// and whenever the login files change: a refreshed token replaces the
+    /// kept one, and a login typed into any session adds an account.
+    fn read_login(&mut self) {
+        let stamp = accounts::stamp();
+        let login = &mut self.login;
         login.read = stamp.clone();
         login.seen = stamp;
         if let Some((to, at)) = login.settling.clone() {
             if at.elapsed() > SETTLES_IN {
                 login.settling = None;
-            } else if accounts::live_id(agent).as_ref() != Some(&to) {
-                eprintln!("horadric: the {agent:?} login was written over, putting it back");
+            } else if accounts::live_id().as_ref() != Some(&to) {
+                eprintln!("horadric: the login was written over, putting it back");
+                // The writer may have just refreshed its account's token,
+                // which retires the kept one. Lost, that account is logged
+                // out the next time it is picked.
+                if let Some(writer) = accounts::live() {
+                    if self.accounts.remember(writer) {
+                        self.save_accounts();
+                    }
+                }
                 if let Some(a) = self.accounts.get(&to).cloned() {
                     if let Err(e) = self.put_file(&a) {
                         eprintln!("horadric: cannot put the login back: {e}");
@@ -5254,27 +5851,27 @@ impl App {
                 }
                 // From the first put, so a writer that never stops is not
                 // fought for ever.
-                self.login(agent).settling = Some((to, at));
+                self.login.settling = Some((to, at));
                 return;
             }
         }
-        let Some(live) = accounts::live(agent) else {
+        let Some(live) = accounts::live() else {
             // Mid write, or not logged in. Who it was stays shown then.
-            if accounts::live_id(agent).is_none() {
-                self.login(agent).account = None;
-                self.show_account(agent, None);
+            if accounts::live_id().is_none() {
+                self.login.account = None;
+                self.show_account(None);
             }
             return;
         };
         let id = live.id.clone();
         let changed = self.accounts.remember(live);
         let added = self
-            .login(agent)
+            .login
             .adding
             .as_ref()
             .is_some_and(|(before, _)| before.as_ref() != Some(&id));
         if added {
-            let before = self.login(agent).adding.take().and_then(|(b, _)| b);
+            let before = self.login.adding.take().and_then(|(b, _)| b);
             let email = self.accounts.get(&id).map(|a| a.email.clone());
             self.save_accounts();
             // Back to the account the sessions run on, so adding one stops
@@ -5285,7 +5882,7 @@ impl App {
                         eprintln!("horadric: cannot put the login back: {e}");
                     }
                 }
-                None => self.adopt(agent, id),
+                None => self.adopt(id),
             }
             self.toasts.show(
                 Kind::Done,
@@ -5297,57 +5894,43 @@ impl App {
         if changed {
             self.save_accounts();
         }
-        if self.login(agent).account.as_ref() != Some(&id) {
-            self.adopt(agent, id);
+        if self.login.account.as_ref() != Some(&id) {
+            self.adopt(id);
         }
     }
 
-    /// Reads each agent's login again once its files changed and held
-    /// still.
+    /// Reads the login again once its files changed and held still.
     fn watch_login(&mut self) {
-        for agent in Agent::ALL {
-            let login = self.login(agent);
-            if login
-                .adding
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() > ADDING_FOR)
-            {
-                login.adding = None;
-            }
-            let stamp = accounts::stamp(agent);
-            if stamp != login.seen {
-                login.seen = stamp;
-                continue;
-            }
-            if stamp != login.read {
-                self.read_login(agent);
-            }
+        let login = &mut self.login;
+        if login
+            .adding
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > ADDING_FOR)
+        {
+            login.adding = None;
+        }
+        let stamp = accounts::stamp();
+        if stamp != login.seen {
+            login.seen = stamp;
+            return;
+        }
+        if stamp != login.read {
+            self.read_login();
         }
     }
 
-    /// Account `id` is the one `agent` uses now: its limits come back and
-    /// the usage window names it. The limits heard until now were the
+    /// Account `id` is the one in use now: its limits come back and the
+    /// usage window names it. The limits heard until now were the
     /// account's before it.
-    fn adopt(&mut self, agent: Agent, id: String) {
-        if let Some(before) = self.login(agent).account.clone() {
+    fn adopt(&mut self, id: String) {
+        if let Some(before) = self.login.account.clone() {
             let arriving = self.accounts.get(&id).and_then(|a| a.usage.clone());
-            let leaving = match agent {
-                Agent::Claude => self
-                    .shared
-                    .usage
-                    .lock()
-                    .ok()
-                    .map(|mut u| std::mem::replace(&mut *u, arriving)),
-                _ => self
-                    .shared
-                    .agent_usage
-                    .lock()
-                    .ok()
-                    .map(|mut all| match arriving {
-                        Some(u) => all.insert(agent, u),
-                        None => all.remove(&agent),
-                    }),
-            };
+            let leaving = self
+                .shared
+                .usage
+                .lock()
+                .ok()
+                .map(|mut u| std::mem::replace(&mut *u, arriving));
             if let Some(leaving) = leaving {
                 self.accounts.set_usage(&before, leaving);
             }
@@ -5356,19 +5939,16 @@ impl App {
         // Taken by hand or logged in to again, it is worth trying.
         self.accounts.set_out(&id, None);
         self.all_out_told = false;
-        self.login(agent).account = Some(id);
+        self.login.account = Some(id);
         self.save_accounts();
-        self.show_account(agent, email);
+        self.show_account(email);
     }
 
-    fn show_account(&mut self, agent: Agent, email: Option<String>) {
-        if self.shared.account.borrow().get(&agent) == email.as_ref() {
+    fn show_account(&mut self, email: Option<String>) {
+        if *self.shared.account.borrow() == email {
             return;
         }
-        match email {
-            Some(e) => self.shared.account.borrow_mut().insert(agent, e),
-            None => self.shared.account.borrow_mut().remove(&agent),
-        };
+        *self.shared.account.borrow_mut() = email;
         if let Some(u) = &self.usage_window {
             if u.fit() {
                 self.arrange();
@@ -5382,14 +5962,11 @@ impl App {
         }
     }
 
-    /// The accounts for `agent`'s Account menu, the one in use, and the
-    /// one a switch is on its way to with how many sessions it waits for.
-    /// The one in use carries the limits heard now, not those it left with.
-    fn account_choices(
-        &mut self,
-        agent: Agent,
-    ) -> (Accounts, Option<String>, Option<(String, usize)>) {
-        let login = self.login(agent);
+    /// The accounts for the Account menu, the one in use, and the one a
+    /// switch is on its way to with how many sessions it waits for. The
+    /// one in use carries the limits heard now, not those it left with.
+    fn account_choices(&mut self) -> (Accounts, Option<String>, Option<(String, usize)>) {
+        let login = &self.login;
         let switching = login
             .switch
             .as_ref()
@@ -5397,34 +5974,26 @@ impl App {
         let live = login.account.clone();
         let mut all = self.accounts.clone();
         if let Some(id) = &live {
-            all.set_usage(id, self.usage_of(agent));
+            all.set_usage(id, self.usage_of());
         }
         (all, live, switching)
     }
 
-    /// The limits heard for `agent`'s account in use.
-    fn usage_of(&self, agent: Agent) -> Option<Usage> {
-        match agent {
-            Agent::Claude => self.shared.usage.lock().ok()?.clone(),
-            _ => self.shared.agent_usage.lock().ok()?.get(&agent).cloned(),
-        }
+    /// The limits heard for the account in use.
+    fn usage_of(&self) -> Option<Usage> {
+        self.shared.usage.lock().ok()?.clone()
     }
 
-    /// The limits of each agent's account in use, for the brothers.
+    /// The limits of the account in use, for the brothers.
     fn told_usage(&self) -> Vec<horadric_core::usage::Told> {
-        Agent::ALL
-            .into_iter()
-            .filter_map(|agent| {
-                let usage = self.usage_of(agent)?;
-                let account = self.logins.get(&agent).and_then(|l| l.account.clone());
-                let email = self.shared.account.borrow().get(&agent).cloned();
-                Some(horadric_core::usage::Told {
-                    agent,
-                    account,
-                    email,
-                    usage,
-                })
+        self.usage_of()
+            .map(|usage| horadric_core::usage::Told {
+                agent: Agent::Claude,
+                account: self.login.account.clone(),
+                email: self.shared.account.borrow().clone(),
+                usage,
             })
+            .into_iter()
             .collect()
     }
 
@@ -5436,7 +6005,7 @@ impl App {
         let now = unix_now();
         let mut changed = false;
         for t in told {
-            let live = self.logins.get(&t.agent).and_then(|l| l.account.clone());
+            let live = self.login.account.clone();
             let here = match (&live, &t.account) {
                 (None, _) => true,
                 (Some(live), Some(theirs)) => live == theirs,
@@ -5452,65 +6021,49 @@ impl App {
             }
             let merged =
                 |held: Option<&Usage>| held.map_or(t.usage.clone(), |h| h.merge(&t.usage, now));
-            let before = self.usage_of(t.agent);
-            match t.agent {
-                Agent::Claude => {
-                    if let Ok(mut u) = self.shared.usage.lock() {
-                        *u = Some(merged(u.as_ref()));
-                    }
-                }
-                agent => {
-                    if let Ok(mut all) = self.shared.agent_usage.lock() {
-                        let m = merged(all.get(&agent));
-                        all.insert(agent, m);
-                    }
-                }
+            let before = self.usage_of();
+            if let Ok(mut u) = self.shared.usage.lock() {
+                *u = Some(merged(u.as_ref()));
             }
             if live.is_none() && t.email.is_some() {
-                self.show_account(t.agent, t.email.clone());
+                self.show_account(t.email.clone());
             }
-            changed |= self.usage_of(t.agent) != before;
+            changed |= self.usage_of() != before;
         }
         changed
     }
 
-    /// Each agent's kept accounts for the tray's Account menu, with what
-    /// each has left. Only agents logged in to some.
-    fn logins(&mut self) -> Vec<tray::Logins> {
+    /// The kept accounts for the tray's Account menu, with what each has
+    /// left.
+    fn logins(&mut self) -> Vec<tray::Pick> {
         let now = unix_now();
-        Agent::ALL
-            .into_iter()
-            .filter_map(|agent| {
-                let (all, live, _) = self.account_choices(agent);
-                let accounts: Vec<tray::Pick> = all
-                    .of(agent)
-                    .map(|a| tray::Pick {
-                        id: a.id.clone(),
-                        label: a.label_at(now),
-                        live: live.as_deref() == Some(a.id.as_str()),
-                    })
-                    .collect();
-                (!accounts.is_empty()).then_some(tray::Logins { agent, accounts })
+        let (all, live, _) = self.account_choices();
+        all.list
+            .iter()
+            .map(|a| tray::Pick {
+                id: a.id.clone(),
+                label: a.label_at(now),
+                live: live.as_deref() == Some(a.id.as_str()),
             })
             .collect()
     }
 
-    /// Opens a login for another of `agent`'s accounts. The sessions keep
-    /// running on this one: the new login is kept and this one put back.
-    fn add_account(&mut self, agent: Agent) {
-        if let Some(why) = accounts::refused(agent) {
+    /// Opens a login for another account. The sessions keep running on
+    /// this one: the new login is kept and this one put back.
+    fn add_account(&mut self) {
+        if let Some(why) = accounts::refused() {
             self.toasts
                 .show(Kind::Failed, "Cannot add an account", &why);
             return;
         }
-        self.read_login(agent);
-        match accounts::log_in(agent) {
+        self.read_login();
+        match accounts::log_in() {
             Ok(()) => {
-                let login = self.login(agent);
+                let login = &mut self.login;
                 login.adding = Some((login.account.clone(), Instant::now()));
                 self.toasts.show(
                     Kind::Info,
-                    &format!("Log in to {}", agent.provider()),
+                    "Log in to Claude",
                     "Log in with the other account in the window that opened. \
                      The sessions carry on with this one.",
                 );
@@ -5521,61 +6074,57 @@ impl App {
         }
     }
 
-    fn forget_account(&mut self, agent: Agent, id: &str) {
-        if self.login(agent).account.as_deref() == Some(id) {
+    fn forget_account(&mut self, id: &str) {
+        if self.login.account.as_deref() == Some(id) {
             return;
         }
         self.accounts.forget(id);
         self.save_accounts();
     }
 
-    /// Whether the console of session `id` runs `agent` itself, so it
-    /// holds `agent`'s login. For Claude not a shell put in its place with
-    /// `HORADRIC_AGENT`.
-    fn runs(&self, id: &str, agent: Agent) -> bool {
+    /// Whether session `id` runs `claude` itself, so it holds the login:
+    /// not a shell put in its place with `HORADRIC_AGENT`. A Folio's
+    /// claude.exe holds it too.
+    fn runs(&self, id: &str) -> bool {
+        if self.folios.contains_key(id) {
+            return crate::folio::running(id);
+        }
         let Some(c) = self.consoles.get(id) else {
             return false;
         };
         if c.exit_code().is_some() || c.shell || self.background_of(id).is_some() {
             return false;
         }
-        if agent == Agent::Claude {
-            return c.claude;
-        }
-        self.shared
-            .registry
-            .lock()
-            .is_ok_and(|r| r.get(id).is_some_and(|s| s.agent == agent))
+        c.claude
     }
 
-    /// Switches `agent` to account `to`. The sessions of `agent` Horadric
-    /// runs stop as each finishes its turn and resume on the new login
-    /// together, see [`AccountSwitch`]. With `now` they stop at once. The
-    /// other agents' sessions run on.
-    fn switch_account(&mut self, agent: Agent, to: String, now: bool) {
-        self.begin_switch(agent, to, now, true);
+    /// Switches to account `to`. The sessions Horadric runs stop as each
+    /// finishes its turn and resume on the new login together, see
+    /// [`AccountSwitch`]. With `now` they stop at once.
+    fn switch_account(&mut self, to: String, now: bool) {
+        self.begin_switch(to, now, true);
     }
 
     /// [`App::switch_account`], saying so with `say`: a switch a limit
     /// set off has said why already.
-    fn begin_switch(&mut self, agent: Agent, to: String, now: bool, say: bool) {
-        if let Some(why) = accounts::refused(agent) {
+    fn begin_switch(&mut self, to: String, now: bool, say: bool) {
+        if let Some(why) = accounts::refused() {
             self.toasts
                 .show(Kind::Failed, "Cannot switch accounts", &why);
             return;
         }
-        if let Some(s) = &mut self.login(agent).switch {
+        if let Some(s) = &mut self.login.switch {
             s.to = to;
             s.now |= now;
             self.switch_step();
             return;
         }
-        if self.login(agent).account.as_ref() == Some(&to) {
+        if self.login.account.as_ref() == Some(&to) {
             return;
         }
         let running: Vec<String> = (self.consoles.keys())
-            .filter(|id| self.runs(id, agent))
-            .chain((self.folios.keys()).filter(|id| agent == Agent::Claude && self.is_running(id)))
+            .chain(self.folios.keys())
+            .filter(|id| self.runs(id))
             .cloned()
             .collect();
         if let (true, false, Some(a)) = (say, running.is_empty(), self.accounts.get(&to)) {
@@ -5585,7 +6134,7 @@ impl App {
                 "Each session stops once its turn is done, and all resume on the new account together.",
             );
         }
-        self.login(agent).switch = Some(AccountSwitch {
+        self.login.switch = Some(AccountSwitch {
             to,
             running,
             stopped: Vec::new(),
@@ -5600,11 +6149,9 @@ impl App {
     /// ran out is noted as out until its limit resets, so the next switch
     /// does not come straight back to it. Once for each stop.
     fn switch_when_out(&mut self) {
-        let agent = Agent::Claude;
         let stops: Vec<(String, SystemTime)> = match self.shared.registry.lock() {
-            Ok(r) => self
-                .consoles
-                .keys()
+            Ok(r) => (self.consoles.keys())
+                .chain(self.folios.keys())
                 .filter_map(|id| {
                     let s = r.get(id).filter(|s| s.limited())?;
                     Some((id.clone(), s.since))
@@ -5616,26 +6163,26 @@ impl App {
             .retain(|id, since| stops.iter().any(|(i, s)| i == id && s == since));
         let fresh: Vec<(String, SystemTime)> = stops
             .into_iter()
-            .filter(|(id, _)| !self.out_seen.contains_key(id) && self.runs(id, agent))
+            .filter(|(id, _)| !self.out_seen.contains_key(id) && self.runs(id))
             .collect();
-        if !self.switch_accounts || fresh.is_empty() || self.login(agent).switch.is_some() {
+        if !self.switch_accounts || fresh.is_empty() || self.login.switch.is_some() {
             return;
         }
         self.out_seen.extend(fresh);
-        let Some(live) = self.login(agent).account.clone() else {
+        let Some(live) = self.login.account.clone() else {
             return;
         };
         let now = unix_now();
         // Not the fullest limit's reset, which can be the weekly one days
         // off when the refusal was the session's.
         let until = self
-            .usage_of(agent)
+            .usage_of()
             .and_then(|u| u.limits.out_until(now, false))
             .unwrap_or(now + OUT_FOR);
         self.accounts.set_out(&live, Some(until));
         self.save_accounts();
         let leaving = self.accounts.get(&live).map(|a| a.email.clone());
-        match self.accounts.roomiest(agent, Some(&live), now) {
+        match self.accounts.roomiest(Some(&live), now) {
             Some(to) => {
                 let (id, email) = (to.id.clone(), to.email.clone());
                 self.toasts.show(
@@ -5643,9 +6190,9 @@ impl App {
                     &format!("{} ran out", leaving.unwrap_or_default()),
                     &format!("Switching to {email}, and the stopped turns go on there."),
                 );
-                self.begin_switch(agent, id, false, false);
+                self.begin_switch(id, false, false);
             }
-            None if self.accounts.of(agent).count() > 1 && !self.all_out_told => {
+            None if self.accounts.list.len() > 1 && !self.all_out_told => {
                 self.all_out_told = true;
                 self.toasts.show(
                     Kind::Info,
@@ -5657,63 +6204,19 @@ impl App {
         }
     }
 
-    /// Moves every switch on, see [`App::switch_step_of`].
+    /// Moves the switch on: stops each session free to stop, and once
+    /// every one has, puts the new login in and resumes them all.
     fn switch_step(&mut self) {
-        for agent in Agent::ALL {
-            self.switch_step_of(agent);
-        }
-    }
-
-    /// Moves `agent`'s switch on: stops each session free to stop, and
-    /// once every one has, puts the new login in and resumes them all.
-    fn switch_step_of(&mut self, agent: Agent) {
-        let Some(mut s) = self.login(agent).switch.take() else {
+        let Some(mut s) = self.login.switch.take() else {
             return;
         };
-        let mut chats = Vec::new();
-        if let Ok(r) = self.shared.registry.lock() {
-            let consoles = &self.consoles;
-            let folios = &self.folios;
-            let stopped = &mut s.stopped;
-            let limited = &mut s.limited;
-            let now = s.now;
-            s.running.retain(|id| {
-                let typed = match consoles.get(id).filter(|c| c.exit_code().is_none()) {
-                    Some(c) => c.typed_at(),
-                    // A Folio's draft is kept for it across the restart.
-                    None if folios.contains_key(id) && crate::folio::running(id) => None,
-                    // Gone on its own, ended or crashed: nothing to carry.
-                    None => return false,
-                };
-                let session = r.get(id);
-                let free = now || session.is_some_and(|x| x.free_to_restart(typed));
-                if free {
-                    match consoles.get(id) {
-                        Some(c) => c.kill(),
-                        None => chats.push(id.clone()),
-                    }
-                    stopped.push(id.clone());
-                    if session.is_some_and(|x| x.limited()) {
-                        limited.push(id.clone());
-                    }
-                }
-                !free
-            });
-        }
-        for id in chats {
-            self.pause_folio(&id);
-        }
-        let stopping = s.stopped.iter().any(|id| {
-            self.consoles
-                .get(id)
-                .is_some_and(|c| c.exit_code().is_none())
-        });
-        if !s.running.is_empty() || stopping {
-            self.login(agent).switch = Some(s);
+        self.stop_free(&mut s.running, &mut s.stopped, &mut s.limited, s.now);
+        if !s.running.is_empty() || self.stopping(&s.stopped) {
+            self.login.switch = Some(s);
             return;
         }
         let email = self.accounts.get(&s.to).map(|a| a.email.clone());
-        match self.put_login(agent, &s.to) {
+        match self.put_login(&s.to) {
             Ok(()) => self.toasts.show(
                 Kind::Done,
                 &format!("Switched to {}", email.unwrap_or_default()),
@@ -5722,54 +6225,158 @@ impl App {
             Err(e) => self.toasts.show(Kind::Failed, "Cannot switch accounts", &e),
         }
         // Once each, whatever happened: on the old login if the switch failed.
+        self.resume_stopped(&s.stopped, &s.limited);
+    }
+
+    /// Stops each of `running` that is free to stop, `now` mid turn or
+    /// not, moving it to `stopped`, and to `limited` too when a usage
+    /// limit had stopped it. One gone on its own leaves `running`.
+    fn stop_free(
+        &self,
+        running: &mut Vec<String>,
+        stopped: &mut Vec<String>,
+        limited: &mut Vec<String>,
+        now: bool,
+    ) {
+        if let Ok(r) = self.shared.registry.lock() {
+            let (consoles, folios) = (&self.consoles, &self.folios);
+            running.retain(|id| {
+                if folios.contains_key(id) {
+                    if !crate::folio::running(id) {
+                        return false;
+                    }
+                    let session = r.get(id);
+                    let out = session.is_some_and(|x| x.limited());
+                    // Nothing is typed into a Folio but its composer, which
+                    // waits through the restart.
+                    let free = now || session.is_some_and(|x| x.free_to_restart(None));
+                    let down = free && crate::folio::wind_down(id, now || out);
+                    if down {
+                        stopped.push(id.clone());
+                        if out {
+                            limited.push(id.clone());
+                        }
+                    }
+                    return !down;
+                }
+                let Some(c) = consoles.get(id).filter(|c| c.exit_code().is_none()) else {
+                    // Gone on its own, ended or crashed: nothing to carry.
+                    return false;
+                };
+                let session = r.get(id);
+                let free = now || session.is_some_and(|x| x.free_to_restart(c.typed_at()));
+                if free {
+                    c.kill();
+                    stopped.push(id.clone());
+                    if session.is_some_and(|x| x.limited()) {
+                        limited.push(id.clone());
+                    }
+                }
+                !free
+            });
+        }
+    }
+
+    /// Whether any of `stopped` has not ended yet.
+    fn stopping(&self, stopped: &[String]) -> bool {
+        stopped.iter().any(|id| {
+            let terminal = (self.consoles.get(id)).is_some_and(|c| c.exit_code().is_none());
+            terminal || (self.folios.contains_key(id) && crate::folio::running(id))
+        })
+    }
+
+    /// Starts each of `stopped` again on its conversation, those of
+    /// `limited` told to go on, and shows again the one that was on the
+    /// stage.
+    fn resume_stopped(&mut self, stopped: &[String], limited: &[String]) {
         let on_stage = self.shared.active.borrow().clone();
-        for id in &s.stopped {
-            if self.paused.contains_key(id) {
-                // Its refused prompt is the last in the conversation, and
-                // this takes it up again on the new login.
-                let go_on = agent == Agent::Claude && s.limited.contains(id);
-                if go_on {
-                    self.tasks
-                        .prompts
-                        .insert(id.clone(), horadric_core::accounts::GO_ON.to_string());
-                }
-                if let Err(e) = self.resume(id, false) {
-                    eprintln!("horadric: cannot resume {id}: {e}");
-                    self.tasks.prompts.remove(id);
-                }
+        for id in stopped {
+            let chat = self.folios.contains_key(id);
+            if !chat && !self.paused.contains_key(id) {
+                continue;
+            }
+            // Its refused prompt is the last in the conversation, and
+            // this takes it up again on the new login.
+            if limited.contains(id) {
+                self.tasks
+                    .prompts
+                    .insert(id.clone(), horadric_core::accounts::GO_ON.to_string());
+            }
+            if chat {
+                // Same tile, same conversation, its claude.exe reading the
+                // new login; the prompt goes in as its first message.
+                self.folio_restart(id, false);
+                continue;
+            }
+            if let Err(e) = self.resume(id, false) {
+                eprintln!("horadric: cannot resume {id}: {e}");
+                self.tasks.prompts.remove(id);
             }
         }
-        if let Some(id) = on_stage.filter(|id| s.stopped.contains(id)) {
-            if self.consoles.contains_key(&id) {
+        if let Some(id) = on_stage.filter(|id| stopped.contains(id)) {
+            if self.consoles.contains_key(&id) || self.folios.contains_key(&id) {
                 self.reveal(&id, false);
             }
         }
     }
 
-    /// Ends Folio `id`'s claude.exe and keeps it as a paused chat, as a
-    /// terminal that exits is kept, so [`App::resume`] brings it back.
-    fn pause_folio(&mut self, id: &str) {
-        if self.folios.remove(id).is_none() {
+    /// Settings' Restart them: the project `key`'s sessions still on the
+    /// identity they started with stop once their turn is done and start
+    /// again on its identity now, as an account switch does but with no
+    /// login to put in. A plain terminal is left: what the human has in
+    /// it would be lost.
+    fn restart_left_behind(&mut self, key: &str) {
+        let behind: Vec<String> = match self.shared.registry.lock() {
+            Ok(r) => r
+                .all()
+                .filter(|s| project_key(s) == key)
+                .filter(|s| crate::vault::identity::left_behind(&s.id, Path::new(&s.cwd)))
+                .map(|s| s.id.clone())
+                .collect(),
+            Err(_) => return,
+        };
+        let running: Vec<String> = behind.into_iter().filter(|id| self.runs(id)).collect();
+        if running.is_empty() {
             return;
         }
-        crate::folio::close(id);
-        let args = self.folio_args.remove(id).unwrap_or_default();
-        if let Ok(mut r) = self.shared.registry.lock() {
-            if let Some(s) = r.get(id) {
-                let saved = SavedSession {
-                    chat: true,
-                    ..SavedSession::from_session(s, args, false)
-                };
-                self.paused.insert(id.to_string(), saved);
-                r.apply(id, &HookEvent::synthetic(HookEvent::PAUSE), SystemTime::now());
+        let r = self.restart.get_or_insert_with(Default::default);
+        for id in running {
+            if !r.running.contains(&id) && !r.stopped.contains(&id) {
+                r.running.push(id);
             }
         }
+        self.toasts.show(
+            Kind::Info,
+            "Restarting on the new identity",
+            "Each session stops once its turn is done and carries on with its project's logins.",
+        );
+        self.restart_step();
     }
 
-    /// Logs `agent` in as account `to`, keeping the leaving login as it is
-    /// now first, since it may have been refreshed since it was kept.
-    fn put_login(&mut self, agent: Agent, to: &str) -> Result<(), String> {
-        if let Some(live) = accounts::live(agent) {
+    fn restart_step(&mut self) {
+        let Some(mut r) = self.restart.take() else {
+            return;
+        };
+        // A switch stops and resumes them itself, on the identity now, so
+        // those it holds are left to it rather than restarted twice.
+        if let Some(sw) = &self.login.switch {
+            r.running
+                .retain(|id| !sw.running.contains(id) && !sw.stopped.contains(id));
+            self.restart = Some(r);
+            return;
+        }
+        self.stop_free(&mut r.running, &mut r.stopped, &mut r.limited, false);
+        if !r.running.is_empty() || self.stopping(&r.stopped) {
+            self.restart = Some(r);
+            return;
+        }
+        self.resume_stopped(&r.stopped, &r.limited);
+    }
+
+    /// Logs in as account `to`, keeping the leaving login as it is now
+    /// first, since it may have been refreshed since it was kept.
+    fn put_login(&mut self, to: &str) -> Result<(), String> {
+        if let Some(live) = accounts::live() {
             self.accounts.remember(live);
         }
         let target = self
@@ -5778,16 +6385,16 @@ impl App {
             .cloned()
             .ok_or("that account is no longer kept")?;
         self.put_file(&target).map_err(|e| e.to_string())?;
-        self.adopt(agent, to.to_string());
+        self.adopt(to.to_string());
         Ok(())
     }
 
-    /// Writes `account`'s login into its agent's files, and watches for a
-    /// while that it stays.
+    /// Writes `account`'s login into Claude Code's files, and watches for
+    /// a while that it stays.
     fn put_file(&mut self, account: &Account) -> std::io::Result<()> {
         accounts::put(account)?;
-        let stamp = accounts::stamp(account.agent);
-        let login = self.login(account.agent);
+        let stamp = accounts::stamp();
+        let login = &mut self.login;
         login.read = stamp.clone();
         login.seen = stamp;
         login.settling = Some((account.id.clone(), Instant::now()));
@@ -5802,9 +6409,7 @@ impl App {
         }
         let whose = self.dropdown.as_ref().map(|d| d.whose);
         let i = match whose {
-            Some(Whose::Default(agent, setting)) => {
-                agent.settings().iter().position(|s| *s == setting)
-            }
+            Some(Whose::Default(setting)) => Setting::ALL.iter().position(|s| *s == setting),
             _ => None,
         };
         if let Some(u) = &self.usage_window {
@@ -5820,6 +6425,19 @@ impl App {
     }
 
     /// The settings as they are now, for the Settings window.
+    /// The microphone dictation listens to, by name, for its Settings row.
+    fn microphone_name(&self) -> String {
+        let (mics, default) = crate::dictate::microphones();
+        let name = |id: &String| mics.iter().find(|m| m.id == *id).map(|m| m.name.clone());
+        match &self.microphone {
+            Some(id) => name(id).unwrap_or_else(|| "Unplugged, Windows default for now".into()),
+            None => match default.as_ref().and_then(name) {
+                Some(n) => format!("Windows default, {n}"),
+                None => "Windows default".into(),
+            },
+        }
+    }
+
     fn settings_values(&self) -> settings::Values {
         let screens = monitors();
         let shown = screens::pick(&screens, self.screen.as_deref()).map(|s| s.name.clone());
@@ -5839,16 +6457,23 @@ impl App {
             screen: shown.and_then(|n| screens.iter().position(|s| s.name == n)),
             notify: !self.quiet,
             sounds: self.sounds,
-            town: !self.town_hidden,
+            microphone: self.microphone_name(),
+            dictation_model: crate::dictate::model_label(crate::dictate::voice().model),
+            dictation_language: {
+                let v = crate::dictate::voice();
+                if v.model.is_multilingual() {
+                    v.language.label().to_string()
+                } else {
+                    "English, as the model hears no other".to_string()
+                }
+            },
+            tidy: crate::dictate::tidies(),
+            companion: crate::companion::link::is_on(),
+            towns: crate::town_settings::views(),
             animations: !self.still,
             switch_accounts: self.switch_accounts,
-            chat_sessions: self.chat_sessions,
-            agent: self.settings_agent,
-            defaults: self.shared.defaults_of(self.settings_agent),
-            offered: (self.settings_agent != Agent::Claude).then(|| {
-                console::agent_program(self.settings_agent)
-                    .map(|_| !self.agents_off.contains(&self.settings_agent))
-            }),
+            terminal_sessions: !self.chat_sessions,
+            defaults: self.shared.defaults(),
             autostart: (!horadric_hooks::dev()).then(autostart::is_enabled),
             explorer: (!horadric_hooks::dev()).then(explorer::is_installed),
             discord: self.discord,
@@ -5957,6 +6582,7 @@ impl App {
         let drive = self.drive_of(key);
         settings::Project {
             index,
+            key: key.to_string(),
             colour: theme::ACCENTS[theme::accent_index(key)].1.to_string(),
             branches,
             hosts: dir
@@ -5966,17 +6592,36 @@ impl App {
             log: self.shared.boards.borrow().contains_key(key),
             drive: drive.as_ref().map(|d| d.ships_public),
             held: drive.is_some_and(|d| d.held.is_some()),
+            forge: crate::forge::auto(key),
         }
     }
 
     /// The shortcuts' names for the tray, None for one not registered.
     fn key_names(&self) -> [Option<String>; hotkey::COUNT] {
-        Action::ALL.map(|a| self.keys_live[a.index()].then(|| self.keys[a.index()].name()))
+        let on = crate::companion::link::is_on();
+        Action::ALL.map(|a| {
+            (self.keys_live[a.index()] && (on || !a.is_companions()))
+                .then(|| self.keys[a.index()].name())
+        })
     }
 
     /// Registers every shortcut on its chord again.
     fn register_keys(&mut self) {
         for a in Action::ALL {
+            unregister_key(self.notify, a);
+            self.keys_live[a.index()] = register_key(self.notify, a, self.keys[a.index()]);
+        }
+    }
+
+    /// Gives Windows the companion's chords or takes them back, after the
+    /// companion was turned on or off.
+    fn companion_keys(&mut self) {
+        // While Settings listens for a chord none is registered, and all
+        // are again when it stops.
+        if self.key_listening.is_some() {
+            return;
+        }
+        for a in Action::ALL.into_iter().filter(|a| a.is_companions()) {
             unregister_key(self.notify, a);
             self.keys_live[a.index()] = register_key(self.notify, a, self.keys[a.index()]);
         }
@@ -6021,6 +6666,7 @@ impl App {
             self.keys[i] = chord;
             self.register_keys();
             if self.keys_live[i] {
+                crate::dictate::use_chord(self.keys[Action::Dictate.index()]);
                 self.save();
             } else {
                 // Keeps the chord it had rather than one that does nothing.
@@ -6273,6 +6919,7 @@ impl App {
         if let Some(state) = horadric_hooks::state_dir() {
             self.backup_cfg = crate::backup::Config::load(&state);
         }
+        self.catch_up_tick();
         let cfg = &self.backup_cfg;
         if crate::backup::run::due(
             cfg,
@@ -6282,6 +6929,46 @@ impl App {
             self.backup_now();
             self.refresh_settings();
         }
+    }
+
+    /// Catches the shared lore up from the other machines' backups when
+    /// this PC has brothers and none of them has been linked for a while:
+    /// the backup stands in for the brother that never sleeps.
+    fn catch_up_tick(&mut self) {
+        use std::sync::atomic::Ordering;
+        let now = crate::backup::run::unix_now();
+        let has_brothers = horadric_hooks::state_dir()
+            .and_then(|d| horadric_core::joining::Store::load(&d))
+            .is_some_and(|s| !s.brothers.is_empty());
+        let alone = has_brothers && crate::brothers::sees().is_empty() && !self.far_any_linked();
+        self.catch_up_alone = match (alone, self.catch_up_alone) {
+            (false, _) => None,
+            (true, since) => Some(since.unwrap_or(now)),
+        };
+        let cfg = &self.backup_cfg;
+        let due = crate::backup::run::catch_up_due(
+            cfg,
+            crate::backup::run::ready(cfg),
+            self.catch_up_alone,
+            self.catch_up_last,
+            now,
+        );
+        if !due || self.catch_up_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.catch_up_last = Some(now);
+        let (cfg, dirs, busy) = (cfg.clone(), self.tile_dirs(), self.catch_up_busy.clone());
+        std::thread::spawn(move || {
+            if let Some(state) = horadric_hooks::state_dir() {
+                let lores = horadric_memory::sharing::Lores::of(dirs);
+                match crate::backup::run::catch_up(&state, &cfg, &lores, now) {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("horadric: caught the lore up from backups: {n} entries"),
+                    Err(e) => eprintln!("horadric: cannot catch the lore up from backups: {e}"),
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Hands the Settings window the settings again, after a change.
@@ -6330,6 +7017,56 @@ impl App {
                     at(screens.iter().position(|s| Some(&s.name) == shown)),
                 )
             }
+            Field::Microphone => {
+                let (mics, default) = crate::dictate::microphones();
+                let windows = default
+                    .and_then(|d| mics.iter().find(|m| m.id == d))
+                    .map_or("Windows default".to_string(), |m| {
+                        format!("Windows default, {}", m.name)
+                    });
+                let current = self
+                    .microphone
+                    .as_ref()
+                    .and_then(|id| mics.iter().position(|m| m.id == *id))
+                    .map_or(0, |i| i + 1);
+                list(
+                    "Ctrl+Space listens to it from now on",
+                    std::iter::once(windows)
+                        .chain(mics.into_iter().map(|m| m.name))
+                        .collect(),
+                    current,
+                )
+            }
+            Field::DictationModel => {
+                let models = horadric_memory::speech::Model::ALL;
+                let now = crate::dictate::voice().model;
+                list(
+                    "Fetched the first time it listens",
+                    models
+                        .iter()
+                        .map(|m| crate::dictate::model_label(*m))
+                        .collect(),
+                    at(models.iter().position(|m| *m == now)),
+                )
+            }
+            Field::DictationLanguage => {
+                use crate::dictate::Language;
+                let now = crate::dictate::voice();
+                list(
+                    if now.model.is_multilingual() {
+                        "What you speak"
+                    } else {
+                        "Another than English picks a model for any language"
+                    },
+                    Language::ALL
+                        .iter()
+                        .map(|l| l.label().to_string())
+                        .collect(),
+                    at(Language::ALL
+                        .iter()
+                        .position(|l| now.model.is_multilingual() && *l == now.language)),
+                )
+            }
             Field::Discord => list(
                 "What your Discord profile may show",
                 Discord::ALL.iter().map(|d| d.label().to_string()).collect(),
@@ -6345,17 +7082,11 @@ impl App {
                     .iter()
                     .position(|t| *t == self.backup_cfg.to)),
             ),
-            Field::Agent => list(
-                "Whose defaults the rows show",
-                Agent::ALL.iter().map(|a| a.label().to_string()).collect(),
-                at(Agent::ALL.iter().position(|a| *a == self.settings_agent)),
-            ),
             Field::Default(setting) => {
-                let agent = self.settings_agent;
-                let now = self.shared.defaults_of(agent);
-                let (labels, current) = default_choices(agent, setting, now.get(setting));
+                let now = self.shared.defaults();
+                let (labels, current) = default_choices(setting, now.get(setting));
                 Some(SettingsList {
-                    note: dropdown::note(agent, setting),
+                    note: dropdown::note(setting),
                     apart: (setting == Setting::Permissions).then(|| labels.len() - 1),
                     labels,
                     current,
@@ -6398,8 +7129,10 @@ impl App {
             Field::Theme
             | Field::Font
             | Field::Screen
+            | Field::Microphone
+            | Field::DictationModel
+            | Field::DictationLanguage
             | Field::Discord
-            | Field::Agent
             | Field::Default(_)
             | Field::Project
             | Field::Colour
@@ -6418,6 +7151,12 @@ impl App {
                     self.set_drive(&key, on);
                 }
             }
+            Field::Forge => {
+                if let Some(key) = self.settings_key() {
+                    crate::forge::set_auto(&key, !crate::forge::auto(&key));
+                    self.refresh_settings();
+                }
+            }
             Field::BackupFolder | Field::BackupPassphrase if self.backup_busy.is_none() => {
                 self.settings_ask = Some(field);
                 post(self.notify.0 as isize, WM_HORADRIC_SETTINGS_ASK, 0);
@@ -6425,15 +7164,12 @@ impl App {
             Field::BackupAccount | Field::BackupNow | Field::BackupRestore => {
                 self.backup_click(field);
             }
-            Field::BackupFolder
-            | Field::BackupPassphrase
-            | Field::BackupLast => {}
+            Field::BackupFolder | Field::BackupPassphrase | Field::BackupLast => {}
             Field::Hosts => {}
             Field::Notify => {
                 self.quiet = !self.quiet;
                 self.save();
             }
-            Field::Town => self.hide_town(!self.town_hidden),
             Field::Animations => {
                 self.still = !self.still;
                 crate::backdrop::set_still(self.still);
@@ -6445,8 +7181,18 @@ impl App {
                 self.save();
                 self.switch_when_out();
             }
-            Field::ChatSessions => {
+            Field::TerminalSessions => {
                 self.chat_sessions = !self.chat_sessions;
+                self.save();
+            }
+            Field::DictationWords => crate::dictate::edit_words(),
+            Field::TidyDictation => {
+                crate::dictate::use_tidy(!crate::dictate::tidies());
+                self.save();
+            }
+            Field::Companion => {
+                crate::companion::link::set_on(!crate::companion::link::is_on());
+                self.companion_keys();
                 self.save();
             }
             Field::Sounds => {
@@ -6454,13 +7200,6 @@ impl App {
                 self.save();
                 // So the choice is heard the moment it is made.
                 self.sound(Loot::Drop);
-            }
-            Field::Offered => {
-                let agent = self.settings_agent;
-                if agent != Agent::Claude && !self.agents_off.remove(&agent) {
-                    self.agents_off.insert(agent);
-                }
-                self.save();
             }
             Field::Autostart => {
                 if horadric_hooks::dev() {
@@ -6488,7 +7227,9 @@ impl App {
                 post(self.notify.0 as isize, WM_HORADRIC_VERSION, 0);
             }
             Field::Updates => self.check_update(true),
-            Field::Version | Field::KeysNote | Field::Lexicon => {}
+            // The Settings window answers a Vault row itself, off the app's borrow.
+            Field::Version | Field::KeysNote | Field::Lexicon | Field::Vault(_) => {}
+            Field::Town(_) => {}
             Field::Ask => {
                 self.tome.ask = !self.tome.ask;
                 self.save();
@@ -6548,20 +7289,55 @@ impl App {
                     self.set_discord(*d);
                 }
             }
+            Field::DictationModel => {
+                if let Some(m) = horadric_memory::speech::Model::ALL.get(i) {
+                    let v = crate::dictate::voice();
+                    crate::dictate::use_voice(crate::dictate::Voice { model: *m, ..v });
+                    self.save();
+                }
+            }
+            Field::DictationLanguage => {
+                use horadric_memory::speech::Model;
+                if let Some(l) = crate::dictate::Language::ALL.get(i) {
+                    let v = crate::dictate::voice();
+                    // Danish asked of an English model means a model for
+                    // any language, the small one so it stays quick.
+                    let model = match (*l, v.model.is_multilingual()) {
+                        (crate::dictate::Language::English, _) | (_, true) => v.model,
+                        (_, false) => Model::Small,
+                    };
+                    crate::dictate::use_voice(crate::dictate::Voice {
+                        model,
+                        language: *l,
+                    });
+                    self.save();
+                }
+            }
+            Field::Microphone => {
+                // The list is read again: a microphone plugged in or out
+                // while it was open moves the rows under the pick.
+                let picked = match i {
+                    0 => Some(None),
+                    i => crate::dictate::microphones()
+                        .0
+                        .into_iter()
+                        .nth(i - 1)
+                        .map(|m| Some(m.id)),
+                };
+                if let Some(id) = picked {
+                    crate::dictate::use_microphone(id.clone());
+                    self.microphone = id;
+                    self.save();
+                }
+            }
             Field::BackupTo => {
                 if let Some(to) = crate::backup::config::To::ALL.get(i) {
                     self.backup_set_to(*to);
                 }
             }
-            Field::Agent => {
-                if let Some(a) = Agent::ALL.get(i) {
-                    self.settings_agent = *a;
-                }
-            }
             Field::Default(setting) => {
-                let agent = self.settings_agent;
-                if let Some(value) = default_picked(agent, setting, i) {
-                    self.set_default(agent, setting, value);
+                if let Some(value) = default_picked(setting, i) {
+                    self.set_default(setting, value);
                 }
             }
             Field::Project => {
@@ -6618,6 +7394,14 @@ impl App {
         self.reconcile(false);
     }
 
+    /// Ends a session the human closed, kept for "Reopen closed session".
+    /// Only the human's closing: a session ended by a runner or an errand
+    /// is meant to go.
+    fn close_by_hand(&mut self, id: &str) {
+        self.remember_closed(id);
+        self.end(id);
+    }
+
     /// Deletes the checkpoints of a session that ends for good, on a thread
     /// since it runs git.
     fn drop_turns(&self, id: &str) {
@@ -6635,13 +7419,14 @@ impl App {
     }
 
     /// Whether the tile menu offers to undo the session's last turn: a
-    /// Claude Code session, live or paused, between turns. Only its edit
-    /// tools name the files they write; Codex and Grok tools do not.
+    /// session, live or paused, between turns.
     fn can_undo(&self, id: &str) -> bool {
+        if self.folios.contains_key(id) {
+            return crate::folio::rewind_from(id).is_some();
+        }
         let between = self.shared.registry.lock().is_ok_and(|r| {
-            r.get(id).is_some_and(|s| {
-                !s.shell && s.agent == Agent::Claude && !s.phase.mid_turn() && !s.phase.asks()
-            })
+            r.get(id)
+                .is_some_and(|s| !s.shell && !s.phase.mid_turn() && !s.phase.asks())
         });
         between
             && matches!(
@@ -6651,8 +7436,11 @@ impl App {
     }
 
     /// Puts back the files the session's last turn changed, on a thread,
-    /// and toasts how it went.
+    /// and toasts how it went. A Folio's conversation goes back with them.
     fn undo_turn(&self, id: &str) {
+        if self.folios.contains_key(id) && !self.folio_rewind(id) {
+            return;
+        }
         let Some((label, cwd)) = self.shared.registry.lock().ok().and_then(|r| {
             let s = r.get(id)?;
             Some((s.label().to_string(), s.cwd.clone()))
@@ -6700,9 +7488,42 @@ impl App {
             Err(_) => return,
         };
         for id in &ids {
+            self.remember_closed(id);
             self.forget(id);
         }
         self.reconcile(false);
+    }
+
+    /// What the session's conversation has cost so far, by its last
+    /// status line. None before it has spent anything.
+    fn cost_of(&self, id: &str) -> Option<f64> {
+        let r = self.shared.registry.lock().ok()?;
+        r.get(id)?.status.as_ref()?.cost.filter(|&c| c > 0.0)
+    }
+
+    /// What the last turn spent, as OpenTelemetry told it request by
+    /// request: "Last turn $0.31, 12 requests".
+    fn last_turn_line(&self, id: &str) -> Option<String> {
+        let r = self.shared.registry.lock().ok()?;
+        let t = r.get(id)?.turns.last()?.clone();
+        let requests = if t.requests == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        let cost = horadric_core::usage::format_cost(t.cost);
+        Some(format!("Last turn {cost}, {} {requests}", t.requests))
+    }
+
+    /// What the project's sessions on the tiles have cost, summed.
+    fn project_cost(&self, key: &str) -> Option<f64> {
+        let r = self.shared.registry.lock().ok()?;
+        let sum: f64 = r
+            .all()
+            .filter(|s| project_key(s) == key)
+            .filter_map(|s| s.status.as_ref()?.cost)
+            .sum();
+        (sum > 0.0).then_some(sum)
     }
 
     /// How many sessions the registry has in the project.
@@ -6713,12 +7534,27 @@ impl App {
             .map_or(0, |r| r.all().filter(|s| project_key(s) == key).count())
     }
 
-    /// Hides Tristram's tile, or shows it again. A session running in the
+    /// Hides a town's tile, or shows it again. A session running in the
     /// town keeps it on screen until it ends.
-    fn hide_town(&mut self, hidden: bool) {
-        self.town_hidden = hidden;
+    fn hide_town(&mut self, key: &str, hidden: bool) {
+        let Some(slug) = town::of(key).map(|t| t.saved.slug) else {
+            return;
+        };
+        town::change(|all| {
+            for t in all.iter_mut().filter(|t| t.slug == slug) {
+                t.hidden = hidden;
+            }
+        });
+        self.towns_changed();
+    }
+
+    /// The towns changed in Settings or a tile menu: kept, and their
+    /// clusters made to match.
+    fn towns_changed(&mut self) {
         self.save();
         self.reconcile(false);
+        self.arrange();
+        self.refresh_settings();
     }
 
     /// Ends the project's sessions and takes its cluster down, unfinished
@@ -6791,7 +7627,9 @@ impl App {
             .consoles
             .iter()
             .filter(|(_, c)| c.exit_code().is_none())
-            .filter_map(|(id, _)| r.get(id))
+            .map(|(id, _)| id)
+            .chain(self.running_folios())
+            .filter_map(|id| r.get(id))
             .filter(|s| key.is_none_or(|k| project_key(s) == k))
             .collect();
         let working = running.iter().filter(|s| s.phase.mid_turn()).count();
@@ -6804,6 +7642,8 @@ impl App {
         // Every way a session goes for good comes through here.
         self.keeping_ended(id);
         self.drop_turns(id);
+        crate::vault::run::drop_key(id);
+        crate::vault::run::drop_key(&horadric_hooks::open_url::key_name(id));
         if let Some(c) = self.consoles.remove(id) {
             if c.exit_code().is_none() {
                 c.kill();
@@ -6828,7 +7668,7 @@ impl App {
         }
         let own_tree = match self.shared.registry.lock() {
             Ok(mut r) => r
-                .remove(id)
+                .close(id, SystemTime::now())
                 .and_then(|s| Some((project_key(&s), s.worktree?))),
             Err(_) => None,
         };
@@ -6861,8 +7701,8 @@ impl App {
 
     /// Shows a session's terminal: resumes it when paused, otherwise puts
     /// its project on the stage and gives it the keyboard. With `toggle`,
-    /// a session that already has the keyboard in front collapses the
-    /// stage instead, which is what a second click on its tile means.
+    /// a session that already has the keyboard in front lets go of it
+    /// instead, which is what a second click on its tile means.
     fn reveal(&mut self, id: &str, toggle: bool) {
         // Asked for by name, a parked session comes back onto the stage.
         if self.shared.parked.borrow_mut().remove(id) {
@@ -6874,6 +7714,7 @@ impl App {
         if self.paused.contains_key(id) {
             if let Err(e) = self.resume(id, true) {
                 eprintln!("horadric: cannot resume {id}: {e}");
+                self.toasts.show(Kind::Failed, "Not resumed", &e);
             }
             return;
         }
@@ -6893,9 +7734,18 @@ impl App {
             return;
         };
         if let Some(stage) = self.stage_showing(serial) {
-            if toggle && stage.is_foreground() && stage.active().as_deref() == Some(id) {
-                self.close_stage();
+            if toggle
+                && stage.is_foreground()
+                && !stage.released()
+                && stage.active().as_deref() == Some(id)
+            {
+                stage.release();
             } else {
+                // Called up from behind, a Folio opens as it does on a
+                // stage that just came to its project.
+                if !stage.is_foreground() && self.folios.contains_key(id) {
+                    crate::folio::summon(id);
+                }
                 stage.focus_session(id);
             }
             return;
@@ -6965,6 +7815,50 @@ impl App {
         self.shared.registry.lock().ok()?.get(id).map(project_key)
     }
 
+    /// Where live session `id` works, for the Vault: None for one that is
+    /// not running here, so a key that outlived its session buys nothing.
+    fn secret_place(&self, id: &str) -> Option<crate::vault::run::Place> {
+        let running = |c: Option<&Arc<Console>>| c.is_some_and(|c| c.exit_code().is_none());
+        if !running(self.consoles.get(id)) && !running(self.folios.get(id)) {
+            return None;
+        }
+        let cwd = self.dir_of(id).filter(|d| !d.as_os_str().is_empty())?;
+        // The project's key as `secret set` and the store spell it, its
+        // main tree's folder whichever worktree the session is in.
+        let key = crate::project::folder_key(&cwd.to_string_lossy());
+        if key.is_empty() {
+            return None;
+        }
+        Some(crate::vault::run::Place {
+            dir: PathBuf::from(&key),
+            key,
+            cwd,
+        })
+    }
+
+    /// Every local project the app knows, by key: those with a cluster
+    /// and those any session it remembers ran in.
+    fn project_keys(&self) -> std::collections::HashSet<String> {
+        let mut keys: std::collections::HashSet<String> =
+            self.clusters.iter().map(|c| c.key.clone()).collect();
+        if let Ok(r) = self.shared.registry.lock() {
+            keys.extend(r.all().filter(|s| s.brother.is_none()).map(project_key));
+        }
+        keys
+    }
+
+    /// Why a `horadric secret` call from `session` is refused before the
+    /// Vault sees it. Keys outlive an app restart, so a live session with a
+    /// wrong key either began before the Vault was built or is not the
+    /// session it claims to be; only a new start gives it a key.
+    fn secret_unkeyed(&self, session: &str, key: &str) -> Option<&'static str> {
+        let live = self.secret_place(session).is_some();
+        (live && !crate::vault::run::key_ok(session, key)).then_some(
+            "Refused: Horadric does not know this session's key. Restart the session \
+             (close it and resume it) to use secrets.",
+        )
+    }
+
     /// The sessions of a project that have a console to show, in grid
     /// order. A clean exit has nothing left worth reading; a crash keeps its
     /// pane until resumed.
@@ -7005,6 +7899,9 @@ impl App {
         if let Some(sky) = self.skies.get(key) {
             ids.push(sky.id.clone());
         }
+        if let Some(watch) = self.watches.get(key) {
+            ids.push(watch.id.clone());
+        }
         ids
     }
 
@@ -7012,6 +7909,23 @@ impl App {
     /// where it was last, or else against the tiles as a square filling top
     /// to bottom. An open stage keeps its place and size. False when the
     /// project has nothing to show.
+    /// The stage's panes named again, for a title that changed since the
+    /// stage was filled: Claude's, a /rename, or one the model made.
+    fn name_panes(&mut self) {
+        let Some(key) = self.stage.as_ref().map(|s| s.project()) else {
+            return;
+        };
+        for id in self.grid_of(&key) {
+            let Some(serial) = self.console_of(&id).map(|c| c.serial) else {
+                continue;
+            };
+            let name = self.name_of(&id);
+            if let Some(stage) = &self.stage {
+                stage.rename(serial, name);
+            }
+        }
+    }
+
     fn fill_stage(&mut self, key: &str) -> bool {
         let ids = self.grid_of(key);
         let sessions: Vec<(Arc<Console>, String)> = ids
@@ -7042,6 +7956,7 @@ impl App {
         if let Some(stage) = &self.stage {
             stage.show(key, &project_name(key), sessions);
         }
+        self.badge();
         self.portal_show();
         self.mark_staged();
         if switched {
@@ -7232,6 +8147,14 @@ impl App {
         }
     }
 
+    /// The stage's taskbar button wears a badge while any session waits,
+    /// which still tells it with the tiles put away.
+    fn badge(&self) {
+        if let Some(stage) = &self.stage {
+            terminal::show_badge(stage.hwnd, !self.waiting.is_empty());
+        }
+    }
+
     /// Says when a session starts waiting on you, unless you are looking at
     /// it: the stage in front with that session in it. The tiles light up
     /// too, but an editor may be covering them.
@@ -7246,7 +8169,9 @@ impl App {
             .into_iter()
             .filter(|s| !self.waiting.contains(&s.id))
             .filter(|s| {
-                let serial = self.consoles.get(&s.id).map(|c| c.serial);
+                let serial = (self.consoles.get(&s.id))
+                    .or_else(|| self.folios.get(&s.id))
+                    .map(|c| c.serial);
                 !seen.is_some_and(|stage| serial.is_some_and(|n| stage.shows(n)))
             })
             .collect();
@@ -7258,6 +8183,7 @@ impl App {
                         name: s.label(),
                         phase: &s.phase,
                         line: &s.last_line,
+                        ask: s.ask.as_ref(),
                     })
                     .collect();
                 inbox::alert(&waiting)
@@ -7269,6 +8195,12 @@ impl App {
         };
         drop(r);
         self.waiting = now;
+        self.badge();
+        if alert.is_some() {
+            if let Some(stage) = self.stage.as_ref().filter(|s| !s.is_foreground()) {
+                stage.flash();
+            }
+        }
         if let Some(a) = alert {
             self.alert_for = about;
             self.tasks.merge_for = None;
@@ -7315,12 +8247,28 @@ impl App {
     /// files it shares with other sessions, those named as their tiles are.
     fn know_call(&mut self, call: KnowCall) {
         let quest = self.held_quest(&call.session);
-        let shared: Vec<(String, Vec<String>)> = self
-            .shared
+        let shared = self.shared_names(&call.overlaps);
+        // A mod that gave up waiting never hears this answer, so its stops
+        // wait for the next ask rather than being lost.
+        let stop = if call.reply.wanted() {
+            self.stop_agents.remove(&call.session).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        call.reply.send(known(quest.as_deref(), &shared, &stop));
+    }
+
+    /// Each shared file with the labels of the other sessions that changed
+    /// it, those still on a tile.
+    fn shared_names(
+        &self,
+        overlaps: &[horadric_core::overlap::Overlap],
+    ) -> Vec<(String, Vec<String>)> {
+        self.shared
             .registry
             .lock()
             .map(|r| {
-                call.overlaps
+                overlaps
                     .iter()
                     .map(|o| {
                         let names = o
@@ -7332,20 +8280,30 @@ impl App {
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        // A mod that gave up waiting never hears this answer, so its stops
-        // wait for the next ask rather than being lost.
-        let stop = if call.reply.wanted() {
-            self.stop_agents.remove(&call.session).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        call.reply.send(known(quest.as_deref(), &shared, &stop));
+            .unwrap_or_default()
+    }
+
+    /// The band above each Folio's composer, what the mod shows above a
+    /// terminal's prompt. The mod's `ui.render` never runs headless, so
+    /// the app tells the Folio what it would have answered the mod.
+    fn folio_bands_tick(&mut self) {
+        for id in self.folios.keys() {
+            let overlaps = listener::shared_files(id);
+            let shared = self.shared_names(&overlaps);
+            let band = crate::folio::band::Band::new(self.held_quest(id), shared);
+            crate::folio::set_band(id, band);
+        }
     }
 
     /// Asks the session's mod to stop one of its subagents, the next time
     /// it asks what Horadric knows (every few seconds).
     fn stop_subagent(&mut self, id: &str, agent: &str) {
+        // A Folio's CLI is told at once by a control request, sooner than
+        // the mod's next ask (the mod runs headless too).
+        if self.folios.contains_key(id) {
+            crate::folio::stop_task(id, agent);
+            return;
+        }
         let wanted = self.stop_agents.entry(id.to_string()).or_default();
         if !wanted.iter().any(|a| a == agent) {
             wanted.push(agent.to_string());
@@ -7354,6 +8312,9 @@ impl App {
 
     /// The subagents a tile's menu can stop, with their labels.
     fn stoppable_subagents(&self, id: &str) -> Vec<(String, String)> {
+        if self.folios.contains_key(id) {
+            return crate::folio::agents(id);
+        }
         let now = SystemTime::now();
         self.shared
             .registry
@@ -7388,11 +8349,11 @@ impl App {
 
     fn open_alert(&mut self) {
         if let Some(m) = self.tasks.merge_for.take() {
-            runner::ask_for(self, runner::Menu::Merge(m));
+            runner::ask_for(self, crate::quests::Menu::Merge(m));
             return;
         }
         if let Some(key) = self.tasks.ship_for.take() {
-            runner::ask_for(self, runner::Menu::Ship(key));
+            runner::ask_for(self, crate::quests::Menu::Ship(key));
             return;
         }
         match self.alert_for.take() {
@@ -7472,6 +8433,7 @@ impl App {
             .lock()
             .ok()
             .and_then(|r| r.get(id).map(|s| s.label().to_string()))
+            .or_else(|| crate::folio::watch_title(id))
             .or_else(|| {
                 let path = self.console_of(id)?.path()?;
                 Some(path.file_name()?.to_string_lossy().into_owned())
@@ -7534,6 +8496,70 @@ impl App {
         if new && url.is_none() {
             self.web_ask = Some((key.to_string(), WebAsk::Address));
             post(self.notify.0 as isize, WM_HORADRIC_WEB, 0);
+        }
+    }
+
+    /// Shows `file` in the Forge, a tab of the project's browser pane. Asked
+    /// for (`asked`), the pane comes on the stage with the keyboard, as a
+    /// clicked file does. Written by a session, it opens beside the session
+    /// only where the stage already shows the project, and takes neither
+    /// the stage nor the keyboard.
+    fn open_forge(&mut self, key: &str, file: &Path, asked: bool) {
+        let root = self.project_dir(key);
+        let id = format!("{WEB}{key}");
+        let new = !self.webs.contains_key(key);
+        if new {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            let page = Console::web(id.clone(), serial, key.to_string());
+            self.webs.insert(key.to_string(), page);
+        }
+        if crate::forge::open(key, root.as_deref(), file, true).is_none() {
+            if new {
+                self.webs.remove(key);
+            }
+            return;
+        }
+        if let Some(w) = self.web_windows.get(key) {
+            if asked {
+                w.front();
+            }
+        } else if asked {
+            if self.fill_stage(key) {
+                if let Some(stage) = &self.stage {
+                    stage.focus_session(&id);
+                }
+            }
+        } else if new && self.stage.as_ref().map(|s| s.project()).as_deref() == Some(key) {
+            self.sync_stage();
+        }
+    }
+
+    /// Shows the Forge's home for the project, the page of its folder, as
+    /// a tab of its browser pane on the stage with the keyboard: the one it
+    /// has, never a second.
+    fn open_forge_home(&mut self, key: &str) {
+        let root = self.project_dir(key);
+        let id = format!("{WEB}{key}");
+        let new = !self.webs.contains_key(key);
+        if new {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            let page = Console::web(id.clone(), serial, key.to_string());
+            self.webs.insert(key.to_string(), page);
+        }
+        if crate::forge::open_home(key, root.as_deref(), true).is_none() {
+            if new {
+                self.webs.remove(key);
+            }
+            return;
+        }
+        if let Some(w) = self.web_windows.get(key) {
+            w.front();
+        } else if self.fill_stage(key) {
+            if let Some(stage) = &self.stage {
+                stage.focus_session(&id);
+            }
         }
     }
 
@@ -7668,7 +8694,12 @@ impl App {
         let Some(dir) = self.project_dir(key) else {
             return;
         };
-        if let Err(e) = self.start_folio(None, dir, None, &[], true) {
+        let spec = SessionSpec {
+            place: Workplace::Project,
+            show: true,
+            ..SessionSpec::new(dir, true)
+        };
+        if let Err(e) = self.start_session(spec) {
             eprintln!("horadric: cannot start a chat: {e}");
         }
     }
@@ -7677,27 +8708,14 @@ impl App {
     /// open as a chat, a terminal otherwise.
     fn start_claude(&mut self, dir: PathBuf) -> Result<String, String> {
         if self.chat_sessions {
-            self.start_folio(None, dir, None, &[], true)
+            self.start_session(SessionSpec {
+                place: Workplace::Project,
+                show: true,
+                ..SessionSpec::new(dir, true)
+            })
         } else {
             self.start(None, dir, Vec::new())
         }
-    }
-
-    /// Starts Claude as session `id` named `name` in `cwd` for a quest: a
-    /// Folio when Settings says new sessions open as a chat, a terminal
-    /// otherwise.
-    pub(crate) fn launch_claude(
-        &mut self,
-        id: &str,
-        name: &str,
-        cwd: PathBuf,
-        show: bool,
-    ) -> Result<(), String> {
-        if self.chat_sessions {
-            return (self.start_folio_named(Some(id.to_string()), Some(name), cwd, None, &[], show))
-                .map(|_| ());
-        }
-        self.launch(id, name, cwd, Vec::new(), Run::Agent(Agent::Claude), show)
     }
 
     /// Starts a Folio in `dir` in a host of its own, carrying on the
@@ -7714,112 +8732,222 @@ impl App {
         args: &[String],
         show: bool,
     ) -> Result<String, String> {
-        self.start_folio_named(id, None, dir, resume, args, show)
+        self.start_session(SessionSpec {
+            id,
+            resume,
+            args: args.to_vec(),
+            show,
+            ..SessionSpec::new(dir, true)
+        })
     }
 
-    /// [`App::start_folio`] with the tile's name, where it is not the
-    /// folder's: a quest's title.
-    fn start_folio_named(
-        &mut self,
-        id: Option<String>,
-        named: Option<&str>,
-        dir: PathBuf,
-        resume: Option<String>,
-        args: &[String],
-        show: bool,
-    ) -> Result<String, String> {
+    /// Starts a Claude session as `spec` says, a Folio or a terminal, with
+    /// all Horadric gives one either way (see [`App::claude_start`]), and
+    /// says its id. The one way in for whatever starts a session for a
+    /// run of its own, so moving one from a terminal to a Folio is
+    /// `spec.chat`.
+    pub(crate) fn start_session(&mut self, spec: SessionSpec) -> Result<String, String> {
+        let SessionSpec {
+            id,
+            name,
+            dir,
+            args,
+            resume,
+            prompt,
+            place,
+            branch,
+            chat,
+            show,
+            quiet,
+        } = spec;
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
         }
         let folder = folder_name(&dir);
-        let id = id.unwrap_or_else(|| self.unique_id(&folder));
+        let id = id.unwrap_or_else(|| self.unique_id(name.as_deref().unwrap_or(&folder)));
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
-        let name = (named.map(String::from)).or(known).unwrap_or(folder);
-        let own = chat_args(args);
-        let fresh = self.new_trees.remove(&id);
+        let branch = branch.or_else(|| name.clone()).unwrap_or("session".into());
+        let name = known.or(name).unwrap_or(folder);
+        let own = match chat {
+            true => chat_args(&args),
+            false => Agent::Claude.carry_on(resume.as_deref(), &args),
+        };
+        // A tile carried on keeps the folder it has, and a conversation the
+        // folder it was held in.
+        let dir = match place {
+            Workplace::Project | Workplace::OwnTree if !existed && resume.is_none() => {
+                let asked = place == Workplace::OwnTree;
+                self.own_tree(&id, &branch, dir, &own, Agent::Claude, asked)
+            }
+            _ => dir,
+        };
+        if let Some(prompt) = prompt {
+            self.tasks.prompts.insert(id.clone(), prompt);
+        }
+        let started = match chat {
+            true => self.open_chat(&id, &name, dir, resume, own, existed, quiet),
+            false => self.launch(&id, &name, dir, own, Run::Agent(Agent::Claude), false),
+        };
+        if let Err(e) = started {
+            self.tasks.prompts.remove(&id);
+            // A worktree the session never started in holds nothing.
+            if let Some((w, _)) = self.new_trees.remove(&id) {
+                worktree::remove(w);
+            }
+            if !chat && !quiet {
+                // Said outside the borrow. Otherwise nothing shows it
+                // failed: the folder picker only closes, and no tile appears.
+                self.start_failed = Some(e.clone());
+                post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
+            }
+            return Err(e);
+        }
+        if show {
+            let key = self.project_of(&id).unwrap_or_default();
+            if self.fill_stage(&key) {
+                if let Some(stage) = &self.stage {
+                    stage.focus_session(&id);
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    /// Starts session `id`, named `name`, as a Folio in `dir` on `own`,
+    /// its own arguments as a chat takes them, carrying on `resume`. A
+    /// tile that `existed` stays, paused, when it does not start. With
+    /// `quiet` a failure is only returned, not shown in a dialog.
+    #[allow(clippy::too_many_arguments)]
+    fn open_chat(
+        &mut self,
+        id: &str,
+        name: &str,
+        dir: PathBuf,
+        resume: Option<String>,
+        own: Vec<String>,
+        existed: bool,
+        quiet: bool,
+    ) -> Result<(), String> {
+        let fresh = self.new_trees.remove(id);
         if fresh.is_none() {
             recent::remember(&mut self.recent, &dir.to_string_lossy());
         }
-        self.register_folio(&id, &dir, &name, resume.as_deref());
+        // A worktree just made of a trusted project is as trusted: a quest
+        // started while no one is here would wait on the Folio's ask.
+        if let Some((w, _)) = &fresh {
+            if crate::accounts::trusted(Path::new(&w.main)) {
+                if let Err(e) = crate::accounts::trust(&dir) {
+                    eprintln!("horadric: cannot trust {}: {e}", dir.display());
+                }
+            }
+        }
+        self.register_folio(id, &dir, name, resume.as_deref());
         let own_tree = (self.shared.registry.lock().ok()).and_then(|mut r| {
-            let s = r.get_mut(&id)?;
+            let s = r.get_mut(id)?;
             if let Some((w, _)) = &fresh {
                 s.worktree = Some(w.clone());
             }
             s.worktree.clone()
         });
-        let key = self.project_of(&id).unwrap_or_default();
+        let key = self.project_of(id).unwrap_or_default();
+        let claude = horadric_pty::headless::claude_exe();
+        let program = (claude.clone()).unwrap_or_else(|| PathBuf::from("claude.exe"));
+        let start = self.claude_start(id, &program, &own, &dir);
+        let mut all = start.flags;
+        all.extend(own.iter().cloned());
+        // Those three are told what to do and with which tools, not to hand
+        // the work to helpers.
+        let special = horadric_core::warriv::is_reviewer(id)
+            || horadric_core::warriv::is_warriv(id)
+            || horadric_core::runeword::is_errand(id);
+        let subagents = (!special).then_some(horadric_core::folio::SUBAGENT_PROMPT);
+        let mut flags = horadric_core::folio::headless_args(&all, subagents);
+        // Not kept in `own`: an undo rewinds this start only.
+        let rewound = folio_tile::rewound(id);
+        flags.extend(
+            rewound
+                .iter()
+                .flat_map(|(r, fork)| folio_tile::flags(r, *fork)),
+        );
         let mut env_set = vec![
-            (horadric_hooks::SESSION_ENV.to_string(), id.clone()),
+            (horadric_hooks::SESSION_ENV.to_string(), id.to_string()),
             (
                 horadric_hooks::OWNER_ENV.to_string(),
                 horadric_hooks::port().to_string(),
             ),
         ];
-        // As a terminal's launch sets them: `horadric quest` finds the list
-        // in the main tree, and a worktree's ports reach its servers.
-        match &own_tree {
-            Some(w) => {
-                env_set.extend(w.ports.map(tree::env).unwrap_or_default());
-                env_set.push((TASKS_ENV.into(), folder_key(&dir.to_string_lossy())));
-            }
-            None => env_set.push((TASKS_ENV.to_string(), String::new())),
-        }
-        env_set.extend(self.shared.defaults_of(Agent::Claude).env(Agent::Claude));
-        // A quest's first prompt goes in on stdin once Claude is up: a
-        // headless one takes no prompt on its command line.
-        let first = self.tasks.prompts.remove(&id);
-        let program = console::claude_program().unwrap_or_else(|| PathBuf::from("claude.exe"));
-        let mut flags = self.extra_args(&id, &program, &own, &dir);
-        flags.extend(own.iter().cloned());
-        let options = horadric_pty::headless::Options {
+        let (own_set, own_remove) = session_env(id, own_tree.as_ref(), &dir);
+        crate::vault::identity::note_started(id, &dir);
+        env_set.extend(own_set);
+        env_set.push(secret_key(id));
+        env_set.extend(console::pane_env(id));
+        // The CLI keeps what each prompt's edits overwrote only when told
+        // to off a terminal, and a rewind to an earlier prompt puts the
+        // files back from that.
+        env_set.push((
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+            "1".into(),
+        ));
+        env_set.extend(self.shared.defaults().env());
+        let mut options = horadric_pty::headless::Options {
             args: flags,
             env_set,
             env_remove: console::inherited_env(console::under_claude())
                 .into_iter()
                 .map(String::from)
+                .chain(own_remove)
                 .collect(),
             ..Default::default()
         };
+        let setup = fresh.map(|(_, setup)| setup).unwrap_or_default();
+        if let (false, Some(claude)) = (setup.is_empty(), claude) {
+            // `horadric setup` runs it and then claude.exe on the same
+            // pipes, as a terminal's setup runs in its pane first.
+            let commands = serde_json::to_string(&setup).unwrap_or_default();
+            options.env_set.push((SETUP_ENV.into(), commands));
+            options.before = vec![
+                "setup".into(),
+                "--headless".into(),
+                claude.to_string_lossy().into_owned(),
+            ];
+            options.program = Some(console::host_program());
+        }
         let tag = crate::folio::Tag {
-            key: key.clone(),
-            name,
+            key,
+            name: name.to_string(),
             resume,
             history: 0,
+            at: rewound.and_then(|(r, _)| r.keep),
         };
-        let setup = fresh.map(|(_, setup)| setup).unwrap_or_default();
-        if let Err(e) = crate::folio::open(&id, &dir, tag, &options, first, setup) {
+        if let Err(e) = crate::folio::open_with(id, &dir, tag, &options, start.prompt) {
             // A tile that was there before, a terminal going on as a chat or
             // a paused one resuming, stays, paused, for a click to try again.
             if let Ok(mut r) = self.shared.registry.lock() {
                 if existed {
                     r.apply(
-                        &id,
+                        id,
                         &HookEvent::synthetic(HookEvent::PAUSE),
                         SystemTime::now(),
                     );
-                } else if let Some(w) = r.remove(&id).and_then(|s| s.worktree) {
+                } else if let Some(w) = r.remove(id).and_then(|s| s.worktree) {
                     worktree::remove(w);
                 }
             }
-            self.start_failed = Some(e.clone());
-            post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
+            if !quiet {
+                self.start_failed = Some(e.clone());
+                post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
+            }
             return Err(e);
         }
         let serial = self.next_serial;
         self.next_serial += 1;
-        self.folios
-            .insert(id.clone(), Console::folio(id.clone(), serial, id.clone()));
-        self.folio_args.insert(id.clone(), own);
+        let folio = Console::folio(id.to_string(), serial, id.to_string());
+        self.folios.insert(id.to_string(), folio);
+        self.folio_args.insert(id.to_string(), own);
         self.reconcile(true);
-        if show && self.fill_stage(&key) {
-            if let Some(stage) = &self.stage {
-                stage.focus_session(&id);
-            }
-        }
-        Ok(id)
+        Ok(())
     }
 
     /// Gives a Folio its tile, as `launch` does a terminal session's.
@@ -7833,7 +8961,6 @@ impl App {
             r.apply(id, &register, SystemTime::now());
             if let Some(s) = r.get_mut(id) {
                 s.shell = false;
-                s.agent = Agent::Claude;
                 if let Some(conversation) = resume {
                     s.claude_session_id = Some(conversation.to_string());
                     s.prompted = true;
@@ -7865,22 +8992,42 @@ impl App {
     /// A Folio's tile follows what its stream says, where its hooks say
     /// nothing: an ask, which headless never posts as a hook, and where a
     /// turn stands after a reattach, since hooks went nowhere meanwhile.
+    /// Takes in limits heard outside the listener, as its feeder thread
+    /// takes in a status line's.
+    fn hear_limits(&mut self, limits: &Limits) {
+        let now = unix_now();
+        if let Ok(mut u) = self.shared.usage.lock() {
+            *u = Some(Usage {
+                limits: u
+                    .as_ref()
+                    .map_or(limits.clone(), |h| h.limits.merge(limits, now)),
+                at: now,
+            });
+        }
+        if let Some(u) = &self.usage_window {
+            u.invalidate();
+            if u.fit() {
+                self.arrange();
+            }
+        }
+    }
+
     fn folio_state(&mut self, id: &str, state: crate::folio::State) {
         // A reattached tile knows its conversation only from its replay,
-        // and History must not offer it while this one runs.
+        // and History must not offer it while this one runs. After a
+        // `/clear` it is the stream that says the conversation changed,
+        // so the new one's hooks and hirelings come to this tile.
         let conversation = crate::folio::conversation(id);
+        crate::folio::set_quest(id, self.holds_quest(id));
         let Ok(mut r) = self.shared.registry.lock() else {
             return;
         };
-        if let (Some(c), Some(s)) = (conversation, r.get_mut(id)) {
-            if s.claude_session_id.is_none() {
-                s.claude_session_id = Some(c);
-                s.prompted = true;
-            }
-        }
         let Some(session) = r.get_mut(id) else {
             return;
         };
+        if let Some(c) = conversation {
+            session.follow(&c, SystemTime::now());
+        }
         // The CLI lists its background tasks, where hooks only hear them
         // start: once none run, the turn's end is not a wait on them. A
         // headless wake for a finished task posts no prompt to say so.
@@ -7888,42 +9035,52 @@ impl App {
             session.loot.outstanding.clear();
         }
         session.stream_agents = state.agents.clone();
-        if let Some(pct) = state.context {
-            let status = session.status.get_or_insert_with(Default::default);
-            status.context = Some(pct as f32);
+        // A terminal's title comes from the transcript as hooks fire; a
+        // Folio's from its stream as soon as the CLI made one up.
+        if let (Some(t), None) = (&state.title, &session.title) {
+            session.title = Some(horadric_core::title::Title {
+                text: t.clone(),
+                custom: false,
+            });
         }
-        let phase = session.phase.clone();
-        let now = SystemTime::now();
-        // A reattached tile starts Idle; once its replay is in, a turn that
-        // ended while no app watched is Done, as it would have become.
+        if let Some(status) = state.status() {
+            session.status = Some(status);
+        }
         let resync = state.live && self.resync.remove(id);
-        let event = if state.ended {
-            None
-        } else if resync && !state.busy && !state.asking && state.finished {
-            (phase == Phase::Idle).then_some("Stop")
-        } else if state.asking {
-            (!matches!(phase, Phase::Waiting(_))).then_some("PermissionRequest")
-        } else if state.busy {
-            (!phase.mid_turn() || matches!(phase, Phase::Waiting(_))).then_some("PreToolUse")
-        } else {
-            matches!(phase, Phase::Working | Phase::Waiting(_)).then_some("Stop")
-        };
-        if let Some(name) = event {
-            let (tool_name, tool_input) = match (name, &state.ask) {
-                ("PermissionRequest", Some((tool, input))) => {
-                    (Some(tool.clone()), Some(input.clone()).filter(|i| !i.is_null()))
-                }
-                _ => (None, None),
-            };
-            let event = HookEvent {
-                tool_name,
-                tool_input,
-                ..HookEvent::synthetic(name)
-            };
-            r.apply(id, &event, now);
+        let event = state.event(&session.phase, session.waits_on.as_deref(), resync);
+        if let Some(event) = event {
+            r.apply(id, &event, SystemTime::now());
         }
         drop(r);
+        if state.gone {
+            self.folio_gone(id);
+        }
         self.reconcile(false);
+    }
+
+    /// A Folio whose claude.exe ended on its own pauses, as a terminal that
+    /// crashed does, so its tile resumes the conversation. The pane stays
+    /// for what it last said to be read.
+    fn folio_gone(&mut self, id: &str) {
+        if self.paused.contains_key(id) {
+            return;
+        }
+        let args = self.folio_args.get(id).cloned().unwrap_or_default();
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get(id) {
+                let saved = SavedSession {
+                    chat: true,
+                    ..SavedSession::from_session(s, args, false)
+                };
+                self.paused.insert(id.to_string(), saved);
+                r.apply(
+                    id,
+                    &HookEvent::synthetic(HookEvent::PAUSE),
+                    SystemTime::now(),
+                );
+            }
+        }
+        self.reconcile(true);
     }
 
     /// The Folio's "Terminal": it ends between turns, and once it has the
@@ -7935,26 +9092,62 @@ impl App {
     }
 
     /// A Folio handed over has ended: the same tile resumes its
-    /// conversation in a terminal.
+    /// conversation in a terminal, or starts one afresh when it never had
+    /// one.
     fn folio_handed_over(&mut self, id: &str) {
-        let conversation = crate::folio::conversation(id);
+        if self.folio_rewind_ended(id) {
+            return;
+        }
+        // A stream the Folio could not read never named its conversation,
+        // but the hooks still did.
+        let conversation = crate::folio::conversation(id).or_else(|| {
+            let r = self.shared.registry.lock().ok()?;
+            r.get(id)?.claude_session_id.clone()
+        });
+        let unreadable = crate::folio::unreadable(id);
         crate::folio::close(id);
         self.folios.remove(id);
         let own = self.folio_args.remove(id).unwrap_or_default();
-        let (Some(conversation), Some(dir)) = (conversation, self.dir_of(id)) else {
+        let Some(dir) = self.dir_of(id) else {
             return;
         };
         let name = self.name_of(id);
-        let args = Agent::Claude.carry_on(Some(&conversation), &own);
+        let args = Agent::Claude.carry_on(conversation.as_deref(), &own);
         if let Err(e) = self.launch(id, &name, dir, args, Run::Agent(Agent::Claude), true) {
             eprintln!("horadric: cannot open {id} in a terminal: {e}");
             return;
         }
-        if let Ok(mut r) = self.shared.registry.lock() {
+        if unreadable {
+            self.toasts.show(
+                Kind::Info,
+                "Opened in a terminal",
+                "Horadric could not read this Claude's chat stream. Should every chat fail \
+                 so, the setting \"New Claude sessions open in a terminal\" turns them off.",
+            );
+        }
+        if let (Some(conversation), Ok(mut r)) = (conversation, self.shared.registry.lock()) {
             if let Some(s) = r.get_mut(id) {
                 s.claude_session_id = Some(conversation);
                 s.prompted = true;
             }
+        }
+    }
+
+    /// A Folio whose claude.exe ended for a new login starts again in the
+    /// same tile, on the same conversation, with the same flags.
+    fn folio_restart(&mut self, id: &str, show: bool) {
+        let conversation = crate::folio::conversation(id).or_else(|| {
+            let r = self.shared.registry.lock().ok()?;
+            r.get(id)?.claude_session_id.clone()
+        });
+        let Some(dir) = self.dir_of(id) else {
+            return;
+        };
+        crate::folio::close(id);
+        self.folios.remove(id);
+        let own = self.folio_args.remove(id).unwrap_or_default();
+        if let Err(e) = self.start_folio(Some(id.to_string()), dir, conversation, &own, show) {
+            eprintln!("horadric: cannot start {id} again: {e}");
         }
     }
 
@@ -7963,8 +9156,7 @@ impl App {
     fn terminal_to_folio(&mut self, id: &str) {
         let between = self.shared.registry.lock().is_ok_and(|r| {
             r.get(id).is_some_and(|s| {
-                s.agent == Agent::Claude
-                    && !s.shell
+                !s.shell
                     && s.claude_session_id.is_some()
                     && matches!(s.phase, Phase::Idle | Phase::Done)
             })
@@ -7995,10 +9187,11 @@ impl App {
     /// as a chat.
     fn is_claude_terminal(&self, id: &str) -> bool {
         self.consoles.get(id).is_some_and(|c| c.claude)
-            && self.shared.registry.lock().is_ok_and(|r| {
-                r.get(id)
-                    .is_some_and(|s| s.agent == Agent::Claude && !s.shell && s.ssh.is_none())
-            })
+            && self
+                .shared
+                .registry
+                .lock()
+                .is_ok_and(|r| r.get(id).is_some_and(|s| !s.shell && s.ssh.is_none()))
     }
 
     /// Where a session works, from its tile.
@@ -8009,8 +9202,48 @@ impl App {
 
     /// A Folio's cross: the session ends, tile and pane.
     fn close_folio(&mut self, id: &str) {
+        self.remember_closed(id);
         self.forget(id);
         self.reconcile(false);
+        self.sync_stage();
+    }
+
+    /// Shows hireling `agent` of session `session` beside it on the stage,
+    /// its conversation read from its transcript as it writes it. It
+    /// takes the place of the hireling shown in the project before.
+    fn open_hireling(&mut self, session: &str, agent: &str) {
+        let found = self.shared.registry.lock().ok().and_then(|r| {
+            let s = r.get(session)?;
+            let h = s.band.hirelings.iter().find(|h| h.id == agent)?;
+            let path = s.band.transcript_of(h)?;
+            let title = match h.task.as_str() {
+                "" => format!("{} \u{203a} {}", s.label(), h.kind),
+                task => format!("{} \u{203a} {}: {task}", s.label(), h.kind),
+            };
+            Some((project_key(s), PathBuf::from(&s.cwd), path, title))
+        });
+        // The stage names the pane from the watch when it fills.
+        let Some((key, dir, path, title)) = found else {
+            return;
+        };
+        let id = format!("{HIRE}{key}");
+        crate::folio::watch(&id, &key, &dir, Path::new(&path), &title);
+        if !self.watches.contains_key(&key) {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            self.watches
+                .insert(key.clone(), Console::folio(id.clone(), serial, id.clone()));
+        }
+        if self.fill_stage(&key) {
+            if let Some(stage) = &self.stage {
+                stage.focus_session(&id);
+            }
+        }
+    }
+
+    fn close_watch(&mut self, id: &str) {
+        self.watches.retain(|_, w| w.id != id);
+        crate::folio::close(id);
         self.sync_stage();
     }
 
@@ -8090,7 +9323,9 @@ impl App {
             .map(|r| {
                 r.waiting()
                     .iter()
-                    .filter(|s| self.consoles.contains_key(&s.id) || self.folios.contains_key(&s.id))
+                    .filter(|s| {
+                        self.consoles.contains_key(&s.id) || self.folios.contains_key(&s.id)
+                    })
                     .map(|s| s.id.clone())
                     .collect()
             })
@@ -8171,9 +9406,67 @@ impl App {
         if self.consoles.is_empty() && self.clusters.is_empty() {
             return false;
         }
+        self.show_tiles();
         self.raise();
         self.show_stage();
         true
+    }
+
+    /// The tray's left click and the hotkey: puts Horadric away when any
+    /// of it can be seen, and brings it all to the front when not. False
+    /// when there is nothing to show.
+    fn toggle(&mut self) -> bool {
+        if self.in_sight() {
+            self.put_away();
+            true
+        } else {
+            self.show_all()
+        }
+    }
+
+    /// Whether the stage or a tile can be seen, not minimized, hidden or
+    /// covered whole.
+    fn in_sight(&self) -> bool {
+        if self.stage.as_ref().is_some_and(|s| s.in_sight()) {
+            return true;
+        }
+        !self.tiles_away && self.clusters.iter().any(|c| c.in_sight())
+    }
+
+    /// The stage to its taskbar button, the tiles hidden.
+    fn put_away(&mut self) {
+        self.hide_tiles();
+        if let Some(stage) = &self.stage {
+            stage.minimize();
+        }
+    }
+
+    fn hide_tiles(&mut self) {
+        if self.tiles_away {
+            return;
+        }
+        self.tiles_away = true;
+        self.set_tiles_shown(false);
+    }
+
+    fn show_tiles(&mut self) {
+        if !self.tiles_away {
+            return;
+        }
+        self.tiles_away = false;
+        self.set_tiles_shown(true);
+    }
+
+    fn set_tiles_shown(&self, shown: bool) {
+        if let Some(u) = &self.usage_window {
+            u.set_shown(shown);
+        }
+        if let Some(s) = &self.start_window {
+            s.set_shown(shown);
+        }
+        for c in &self.clusters {
+            c.set_shown(shown);
+        }
     }
 
     fn fit_stage(&mut self) {
@@ -8197,7 +9490,7 @@ impl App {
             .iter()
             .filter(|(_, c)| c.exit_code().is_none())
             .map(|(id, _)| id)
-            .chain(self.folios.keys().filter(|id| crate::folio::running(id)))
+            .chain(self.running_folios())
             .collect();
         let pruned = self
             .shared
@@ -8271,13 +9564,6 @@ impl App {
             let _ = std::fs::remove_file(l);
         }
         self.spectate(left.is_some());
-        // And has every driven project's round come due, rather than wait
-        // an hour for the clock.
-        let round = store::dir().map(|d| d.join("round-now"));
-        if let Some(r) = round.filter(|r| horadric_hooks::dev() && r.exists()) {
-            let _ = std::fs::remove_file(r);
-            self.round_for(None, horadric_core::warriv::Why::Hour);
-        }
         // A run of work ends after a quiet spell no event marks.
         self.sync_discord();
         self.refresh_quest_log(false);
@@ -8328,9 +9614,7 @@ impl App {
         let mut columns = self.columns.clone();
         let recent: HashSet<String> = self.recent.iter().map(|p| folder_key(p)).collect();
         columns.forget(|k| {
-            k == columns::USAGE
-                || recent.contains(k)
-                || self.clusters.iter().any(|c| c.key == k)
+            k == columns::USAGE || recent.contains(k) || self.clusters.iter().any(|c| c.key == k)
         });
         SavedState {
             clusters,
@@ -8342,6 +9626,7 @@ impl App {
                 closed
             },
             far_hidden: self.far_hidden.clone(),
+            reopen: reopening::saved(),
             autostart_offered: self.autostart_offered,
             explorer_offered: self.explorer_offered,
             stage: self
@@ -8370,23 +9655,11 @@ impl App {
                 .filter(|(_, order)| !order.is_empty())
                 .collect(),
             sessions,
-            defaults: self.shared.defaults_of(Agent::Claude),
-            agents_off: self.agents_off.clone(),
-            agent_defaults: self
-                .shared
-                .defaults
-                .borrow()
-                .iter()
-                .filter(|(a, d)| **a != Agent::Claude && **d != horadric_core::Defaults::default())
-                .map(|(a, d)| (*a, d.clone()))
-                .collect(),
+            defaults: horadric_core::Defaults {
+                models: horadric_core::usage::known_models(),
+                ..self.shared.defaults()
+            },
             usage: self.shared.usage.lock().ok().and_then(|u| u.clone()),
-            agent_usage: self
-                .shared
-                .agent_usage
-                .lock()
-                .map(|u| u.clone())
-                .unwrap_or_default(),
             usage_window: self.usage_window.as_ref().map(|u| SavedPanel {
                 collapsed: u.collapsed.get(),
                 locked: u.locked.get(),
@@ -8394,10 +9667,21 @@ impl App {
             font_size: Some(self.shared.font.size()).filter(|&s| s != keys::FONT_DEFAULT),
             quiet: self.quiet,
             sounds: self.sounds,
-            town_hidden: self.town_hidden,
+            microphone: self.microphone.clone(),
+            dictation_tidy: crate::dictate::tidies(),
+            companion: crate::companion::link::is_on(),
+            companion_paused: crate::companion::link::paused(),
+            dictation_model: Some(crate::dictate::voice().model)
+                .filter(|m| *m != horadric_memory::speech::Model::SmallEn)
+                .map(|m| m.folder().to_string()),
+            dictation_language: Some(crate::dictate::voice().language)
+                .filter(|l| *l != crate::dictate::Language::English)
+                .map(|l| l.code().to_string()),
+            town_list: town::saved(),
+            home_usage: town::usage_saved(),
             still: self.still,
             switch_accounts: self.switch_accounts,
-            chat_sessions: self.chat_sessions,
+            terminal_sessions: !self.chat_sessions,
             discord: self.discord,
             recall_across: self.recall_across,
             run: self.run.saved(),
@@ -8421,6 +9705,8 @@ impl App {
             runewords: self.tome.projects.clone(),
             stones_cast: self.tome.cast.clone(),
             cast_without_asking: !self.tome.ask,
+            desktop_glide_ms: ghost::speed_saved(),
+            takeover: crate::takeover_mode::mode(),
             stones_hidden: self.tome.hidden.clone(),
             stones_order: self.tome.order.clone(),
             errands: self.tome.errands.clone(),
@@ -8463,8 +9749,12 @@ impl App {
 
     /// Saves one last time and stops saving.
     fn freeze(&mut self) {
+        // A wake whose host may run on is kept, so the next app follows
+        // it, or, once its host is gone, hands what it left to the human.
+        if self.quit && self.stop_on_exit {
+            self.cut_wakes_short();
+        }
         self.save();
-        self.cut_wakes_short();
         // A Folio's host runs on, as a terminal's does, and the next start
         // attaches to it. Unless the sessions end with the app.
         if self.quit && self.stop_on_exit {
@@ -8532,21 +9822,10 @@ impl App {
             .collect()
     }
 
-    /// Rewrites the town's `CLAUDE.md` when the set of projects changed.
-    /// Only the folders count: how long ago a session ran would rewrite it
-    /// on every pass.
+    /// Rewrites each town's `CLAUDE.md` when the projects or the towns
+    /// changed, see [`town::write_all`].
     fn refresh_town(&mut self) {
-        let Some(dir) = town::dir().filter(|d| d.is_dir()) else {
-            return;
-        };
-        let projects = self.town_projects();
-        let same = self.town_listed.as_ref().is_some_and(|old| {
-            old.len() == projects.len() && old.iter().zip(&projects).all(|(a, b)| a.dir == b.dir)
-        });
-        if !same {
-            town::write(&dir, &projects);
-            self.town_listed = Some(projects);
-        }
+        town::write_all(&self.town_projects());
     }
 
     /// Makes the windows match the projects in the registry.
@@ -8567,15 +9846,16 @@ impl App {
         self.open
             .retain(|k| horadric_core::afar::split_key(k).is_none() || projects.contains(k));
         // A hidden town shows only while a session runs there.
-        if self.town_hidden {
-            self.open.retain(|k| !town::is(k));
-        }
+        self.open.retain(|k| !town::hidden(k));
         projects.extend(self.open.iter().cloned());
         projects.extend(self.listed());
-        // The town stays when it has no sessions, unless it is hidden.
-        if !self.town_hidden {
-            projects.extend(town::key().map(String::from));
-        }
+        // A town stays when it has no sessions, unless it is hidden.
+        projects.extend(
+            town::all()
+                .into_iter()
+                .filter(|t| !t.saved.hidden)
+                .map(|t| t.key),
+        );
 
         // Remove clusters whose project is gone.
         let mut i = 0;
@@ -8613,6 +9893,9 @@ impl App {
                         c.set_tasks_collapsed(place.tasks_collapsed);
                         c.set_tome_collapsed(place.tome_collapsed);
                     }
+                    if self.tiles_away {
+                        c.set_shown(false);
+                    }
                     self.clusters.push(c);
                     created = true;
                 }
@@ -8631,10 +9914,8 @@ impl App {
             c.update();
         }
         self.sync_start();
-        // A status line can bring the first limits, which adds rows, and a
-        // session of another agent its screen.
+        // A status line can bring the first limits, which adds rows.
         if let Some(u) = &self.usage_window {
-            u.set_screens(self.agents_in_use());
             u.fit();
         }
         self.arrange();
@@ -8669,7 +9950,7 @@ impl App {
             .unwrap_or((0, 0, false));
         match self.tray.breathe(working) {
             Some(true) => unsafe {
-                SetTimer(Some(self.notify), BREATH_TIMER, tray::BREATH_STEP_MS, None);
+                SetTimer(Some(self.notify), BREATH_TIMER, tray::FLAME_STEP_MS, None);
             },
             Some(false) => unsafe {
                 let _ = KillTimer(Some(self.notify), BREATH_TIMER);
@@ -8688,6 +9969,10 @@ impl App {
             (t, 0) => format!("{app}: {t} session{}", if t == 1 { "" } else { "s" }),
             (t, w) => format!("{app}: {t} sessions, {w} waiting"),
         };
+        let tip = match crate::companion::link::tip() {
+            Some(companion) => format!("{tip}, {companion}"),
+            None => tip,
+        };
         self.tray.set_tip(&tip);
         self.sync_discord();
         self.identify();
@@ -8702,8 +9987,8 @@ impl App {
         }
     }
 
-    /// Writes a line for each session whose phase became one worth telling:
-    /// waiting, done, or ended, which a session that vanishes did too.
+    /// Writes a line for each session whose turn finished, and the
+    /// chronicle's record of a quest's turn when one finished or ended.
     fn journal_phases(&mut self) {
         let now = unix_now();
         let mut lines = Vec::new();
@@ -8720,67 +10005,35 @@ impl App {
                     continue;
                 }
                 seen.insert(s.id.clone());
-                let (project, name) = (project_key(s), s.label().to_string());
-                let before = self.journaled.insert(
-                    s.id.clone(),
-                    (s.phase.clone(), project.clone(), name.clone()),
-                );
+                let before = self.journaled.insert(s.id.clone(), s.phase.clone());
                 // A session first seen here, at a start or a reload, has
                 // told nothing new yet.
-                let Some((before, _, _)) = before else {
-                    continue;
-                };
-                if before == s.phase {
+                if before.is_none_or(|b| b == s.phase) {
                     continue;
                 }
-                let what = match &s.phase {
-                    Phase::Waiting(_) => What::Waiting {
-                        line: s.last_line.clone(),
-                    },
-                    Phase::Done => {
-                        dropped = true;
-                        What::Done {
+                if !matches!(s.phase, Phase::Done | Phase::Ended) {
+                    continue;
+                }
+                let project = project_key(s);
+                turns.extend(self.quest_turn(s, &project, now));
+                if s.phase == Phase::Done {
+                    dropped = true;
+                    lines.push(Entry {
+                        at: now,
+                        session: s.id.clone(),
+                        name: s.label().to_string(),
+                        project,
+                        what: What::Done {
                             line: s.last_line.clone(),
-                        }
-                    }
-                    Phase::Ended => What::Ended,
-                    _ => continue,
-                };
-                if matches!(s.phase, Phase::Done | Phase::Ended) {
-                    turns.extend(self.quest_turn(s, &project, now));
+                        },
+                    });
                 }
-                lines.push(Entry {
-                    at: now,
-                    session: s.id.clone(),
-                    name,
-                    project,
-                    what,
-                });
             }
         }
         if let Ok(r) = self.shared.registry.lock() {
             self.far.phases.retain(|id, _| r.get(id).is_some());
         }
-        let gone: Vec<String> = self
-            .journaled
-            .keys()
-            .filter(|id| !seen.contains(*id))
-            .cloned()
-            .collect();
-        for id in gone {
-            let Some((phase, project, name)) = self.journaled.remove(&id) else {
-                continue;
-            };
-            if phase != Phase::Ended && !self.frozen {
-                lines.push(Entry {
-                    at: now,
-                    session: id,
-                    name,
-                    project,
-                    what: What::Ended,
-                });
-            }
-        }
+        self.journaled.retain(|id, _| seen.contains(id));
         for e in &lines {
             store::journal(e);
         }
@@ -8872,21 +10125,33 @@ impl App {
     /// You came back after being away since `since`: say what happened, if
     /// anything did.
     fn welcome_back(&mut self, since: u64) {
-        if unix_now().saturating_sub(since) >= away::AWAY_FOR && self.tell_away(since) {
-            return;
-        }
-        self.listen(since, Some(since), false);
+        self.tell_away(since, true, false);
     }
 
-    /// Opens the away card if anything happened in a quest log since
-    /// `since`, in place of the catch-up. True when it opened.
-    fn tell_away(&mut self, since: u64) -> bool {
+    /// The away card from the tray or its hotkey: what happened since it
+    /// was last seen, else since this morning.
+    fn listen_on_demand(&mut self) {
+        let now = unix_now();
+        let since = self.away_seen.unwrap_or_else(|| {
+            now.saturating_sub(local_secs())
+                .min(now.saturating_sub(LISTEN_BACK))
+        });
+        self.tell_away(since, false, true);
+    }
+
+    /// Opens the away card with what happened in the quest logs since
+    /// `since`, `away` when that is when you left. On coming back it opens
+    /// only if something happened; asked for, it opens anyway, to say
+    /// nothing did.
+    fn tell_away(&mut self, since: u64, away: bool, asked: bool) {
+        // Coming back to a full screen game or a presentation is not the
+        // moment; the tray and the hotkey still open it.
         let state = unsafe { SHQueryUserNotificationState() }.map_or(5, |s| s.0);
-        if toast::hold_back(state) {
-            return false;
+        if !asked && toast::hold_back(state) {
+            return;
         }
         let records = store::chronicle_all();
-        let news: Vec<(String, String, chronicle::Away)> = {
+        let news: Vec<away::News> = {
             let boards = self.shared.boards.borrow();
             let warriv = self.shared.warriv.borrow();
             let mut keys: Vec<&String> = boards.keys().collect();
@@ -8897,97 +10162,32 @@ impl App {
                     let has = warriv.get(key).cloned().unwrap_or_default();
                     let a = chronicle::away(&records, key, &b.tasks, &has, since);
                     let dir = self.project_dir(key)?;
-                    a.happened()
-                        .then(|| (project_name(key), dir.to_string_lossy().into_owned(), a))
+                    // A question from before is asked again, but is no news.
+                    (a.happened() || !a.questions.is_empty()).then(|| away::News {
+                        name: project_name(key),
+                        dir: dir.to_string_lossy().into_owned(),
+                        away: a,
+                    })
                 })
                 .collect()
         };
-        if news.is_empty() {
-            return false;
+        if !asked && !news.iter().any(|n| n.away.happened()) {
+            return;
         }
         if let Some(c) = self.away_card.take() {
             c.destroy();
         }
         let now = unix_now();
-        let (rows, answers) = away::rows(&news, now);
-        let sub = away::gone(now.saturating_sub(since));
+        let lead = away::lead(
+            away.then(|| now.saturating_sub(since)),
+            &away::clock(local_secs(), now, since),
+        );
+        let all: Vec<&chronicle::Away> = news.iter().map(|n| &n.away).collect();
+        let title = chronicle::away_summary(&lead, &all);
         let stage = self.stage.as_ref().map(|s| s.hwnd);
-        match AwayCard::open(Rc::clone(&self.shared), stage, sub, rows, answers) {
-            Ok(c) => {
-                self.away_card = Some(c);
-                true
-            }
-            Err(e) => {
-                eprintln!("horadric: cannot open the away card: {e}");
-                false
-            }
-        }
-    }
-
-    /// The catch-up from the tray or its hotkey: since this morning.
-    fn listen_on_demand(&mut self) {
-        let now = unix_now();
-        let since = now
-            .saturating_sub(local_secs())
-            .min(now.saturating_sub(LISTEN_BACK));
-        self.listen(since, None, true);
-    }
-
-    /// Opens the catch-up with what happened since `since`, `away` being
-    /// when you left if that is why. Asked for, it opens even with nothing
-    /// to tell, to say so; on coming back it stays shut.
-    fn listen(&mut self, since: u64, away: Option<u64>, asked: bool) {
-        if let Some(c) = self.catchup.take() {
-            c.destroy();
-        }
-        let now = unix_now();
-        let entries = store::journal_since(since);
-        let groups = {
-            let Ok(r) = self.shared.registry.lock() else {
-                return;
-            };
-            let boards = self.shared.boards.borrow();
-            let item_is = |e: &Entry, mark: horadric_core::tasks::Mark, title: &str| {
-                boards
-                    .get(&e.project)
-                    .is_some_and(|b| b.tasks.iter().any(|t| t.mark == mark && t.title == title))
-            };
-            journal::summary(&entries, since, now, |e| match &e.what {
-                What::Waiting { .. } => r.get(&e.session).is_some_and(|s| s.phase.is_waiting()),
-                What::Done { .. } => r.get(&e.session).is_some_and(Session::unread),
-                What::Review { title } => item_is(e, horadric_core::tasks::Mark::Review, title),
-                What::Blocked { title, .. } => {
-                    item_is(e, horadric_core::tasks::Mark::Blocked, title)
-                }
-                _ => false,
-            })
-        };
-        if groups.is_empty() && !asked {
-            return;
-        }
-        // Coming back to a full screen game or a presentation is not the
-        // moment; the tray and the hotkey still open it.
-        let state = unsafe { SHQueryUserNotificationState() }.map_or(5, |s| s.0);
-        if !asked && toast::hold_back(state) {
-            return;
-        }
-        let mut rows = catchup::rows(&groups, now, project_name);
-        if rows.is_empty() {
-            rows.push(catchup::Row {
-                kind: layout::CatchupKind::Line { detail: false },
-                text: "Nothing happened".to_string(),
-                detail: String::new(),
-                age: String::new(),
-                section: None,
-                session: String::new(),
-                background: false,
-            });
-        }
-        let clock = catchup::clock(local_secs(), now, since);
-        let sub = catchup::covers(away, since, now, &clock);
-        match Catchup::open(Rc::clone(&self.shared), sub, rows) {
-            Ok(c) => self.catchup = Some(c),
-            Err(e) => eprintln!("horadric: cannot open the catch-up: {e}"),
+        match AwayCard::open(Rc::clone(&self.shared), stage, title, news, now) {
+            Ok(c) => self.away_card = Some(c),
+            Err(e) => eprintln!("horadric: cannot open the away card: {e}"),
         }
     }
 
@@ -9020,6 +10220,15 @@ impl App {
 
     /// Clicks and drags collected by the window procedures.
     fn apply_input(&mut self) {
+        // The Forge's threads wake the app with this message too.
+        crate::forge::drain();
+        for (key, file) in crate::forge::take_written() {
+            if crate::forge::auto(&key) {
+                self.open_forge(&key, &file, false);
+            }
+        }
+        // So does the thread that builds a take over's prompt.
+        self.companion_start();
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         let mut relayout = false;
         for input in inputs {
@@ -9051,7 +10260,11 @@ impl App {
                 }
                 Input::Expand(id) => self.reveal(&id, true),
                 Input::Park(id) => self.park(&id),
-                Input::StageActive => self.raise(),
+                Input::StageActive => {
+                    self.show_tiles();
+                    self.raise();
+                }
+                Input::StageMinimized => self.hide_tiles(),
                 Input::TileMenu(id) => {
                     self.menu_for = Some(id);
                     post(self.notify.0 as isize, WM_HORADRIC_TILE_MENU, 0);
@@ -9069,9 +10282,12 @@ impl App {
                     post(self.notify.0 as isize, WM_HORADRIC_PICK, 0);
                 }
                 Input::Add(key) => {
+                    // The chat has a button of its own, so this one, and
+                    // the menu's "New CLI session", is always the
+                    // terminal, whatever Settings says.
                     if self.far_start(&key) {
                     } else if let Some(dir) = self.project_dir(&key) {
-                        if let Err(e) = self.start_claude(dir) {
+                        if let Err(e) = self.start(None, dir, Vec::new()) {
                             eprintln!("horadric: cannot start session: {e}");
                         }
                     }
@@ -9082,18 +10298,26 @@ impl App {
                         self.open_shell(&key);
                     }
                 }
+                // Closing the stage puts Horadric away rather than ending
+                // the stage: its taskbar button stays, the one way back.
                 Input::Close(hwnd) => {
-                    if self
-                        .stage
-                        .as_ref()
-                        .is_some_and(|s| s.hwnd.0 as isize == hwnd)
-                    {
-                        self.close_stage();
+                    if let Some(stage) = &self.stage {
+                        if stage.hwnd.0 as isize == hwnd {
+                            stage.minimize();
+                        }
                     }
                 }
                 Input::Swap(a, b) => self.swap(&a, &b),
                 Input::Reorder(key, shown) => self.reorder(&key, &shown),
                 Input::Browser(id) => self.show_browsers(&id),
+                Input::View(key, _, rel, _) if horadric_core::afar::split_key(&key).is_some() => {
+                    self.far_read(&key, &rel);
+                }
+                Input::View(key, dir, rel, _)
+                    if crate::forge::kind(&dir.join(rel.replace('/', "\\"))).is_some() =>
+                {
+                    self.open_forge(&key, &dir.join(rel.replace('/', "\\")), true);
+                }
                 Input::View(key, dir, rel, line) => {
                     self.open_view(&key, &dir, &rel);
                     if let (Some(line), Some(view)) = (line, self.views.get(&key)) {
@@ -9102,8 +10326,15 @@ impl App {
                 }
                 Input::CloseView(serial) => self.close_view(serial),
                 Input::Hand(id, text) => {
-                    if let Some(stage) = &self.stage {
-                        stage.hand(&id, &text);
+                    let handed = self.stage.as_ref().is_some_and(|s| s.hand(&id, &text));
+                    // A Forge pin can be for a session the stage does not
+                    // show: the stage comes to it, so the human sees where
+                    // the pin went.
+                    if !handed {
+                        self.reveal(&id, false);
+                        if let Some(stage) = &self.stage {
+                            stage.hand(&id, &text);
+                        }
                     }
                 }
                 Input::PaneAsk(id, what) => {
@@ -9115,6 +10346,21 @@ impl App {
                         self.open_web(&key, None);
                     }
                 }
+                Input::Web(key) => self.open_web(&key, None),
+                Input::Forge { key, file, replace } => {
+                    let key = key.or_else(|| self.stage.as_ref().map(|s| s.project()));
+                    if let Some(key) = key {
+                        match file {
+                            Some(file) => self.open_forge(&key, &file, true),
+                            None => self.open_forge_home(&key),
+                        }
+                        if let Some(blank) = replace {
+                            if web::shown_tab(&key) != Some(blank) {
+                                web::close_tab(&key, blank);
+                            }
+                        }
+                    }
+                }
                 // A link may come from a reply a hostile page wrote, and
                 // Windows runs whatever it opens, so only an address goes.
                 Input::Link(url) if !horadric_core::markdown::is_web_link(&url) => {}
@@ -9122,6 +10368,11 @@ impl App {
                     Some(key) if self.webs.contains_key(&key) => self.open_web_tab(&key, &url),
                     _ => watch::open_link(&crate::links::Target::Web(url), None),
                 },
+                Input::LinkIn(_, url) if !horadric_core::markdown::is_web_link(&url) => {}
+                Input::LinkIn(key, url) if self.webs.contains_key(&key) => {
+                    self.open_web_tab(&key, &url)
+                }
+                Input::LinkIn(key, url) => self.open_web(&key, Some(&url)),
                 Input::CloseWeb(key) => self.close_web(&key),
                 Input::PopWeb(key, out) => self.pop_web(&key, out),
                 Input::Pages(key) => {
@@ -9138,12 +10389,41 @@ impl App {
                         self.open_sky(&key);
                     }
                 }
+                Input::Reopen => self.reopen_closed(None, None),
                 Input::CloseSky(key) => self.close_sky(&key),
+                Input::OpenHireling(session, agent) => self.open_hireling(&session, &agent),
+                Input::CloseWatch(id) => self.close_watch(&id),
                 Input::Folio(key) => self.open_folio(&key),
                 Input::CloseFolio(id) => self.close_folio(&id),
+                Input::Limits(limits) => self.hear_limits(&limits),
                 Input::FolioState(id, state) => self.folio_state(&id, state),
+                Input::FolioAll(key, from, text) => {
+                    let n = crate::folio::broadcast(&key, &text);
+                    crate::folio::say(&from, &format!("Sent to {}.", plural(n, "chat")));
+                }
                 Input::FolioToTerminal(id) => self.folio_to_terminal(&id),
                 Input::FolioHandedOver(id) => self.folio_handed_over(&id),
+                Input::FolioFork {
+                    id,
+                    back,
+                    text,
+                    resend,
+                } => self.folio_fork(&id, back, &text, resend),
+                Input::FolioFilesRewound(id, how) => self.folio_files_rewound(&id, how),
+                Input::FolioRestart(id, show) => self.folio_restart(&id, show),
+                Input::RestartLeftBehind(key) => self.restart_left_behind(&key),
+                Input::IdentityChanged(key) => {
+                    web::reprofile(&key);
+                    self.restart_left_behind(&key);
+                }
+                Input::FolioAddDir(id, dir) => {
+                    let own = self.folio_args.entry(id.clone()).or_default();
+                    own.extend(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                    self.folio_restart(&id, true);
+                }
+                Input::Resume(dir, past) => {
+                    self.carry_on_conversation(dir, past.id, None, Some(past.title), true);
+                }
                 Input::WebTab(key, step) => web::tab(&key, step),
                 Input::WebAsk(key, what) => {
                     self.web_ask = Some((key, what));
@@ -9159,16 +10439,13 @@ impl App {
                     }
                 }
                 Input::PortalKey => post(self.notify.0 as isize, WM_HORADRIC_PORTAL_KEY, 0),
-                Input::AccountMenu(a) => {
-                    let i = Agent::ALL.iter().position(|x| *x == a).unwrap_or(0);
-                    post(self.notify.0 as isize, WM_HORADRIC_ACCOUNT_MENU, i);
-                }
+                Input::AccountMenu => post(self.notify.0 as isize, WM_HORADRIC_ACCOUNT_MENU, 0),
                 Input::Version => post(self.notify.0 as isize, WM_HORADRIC_VERSION, 0),
-                Input::SettingMenu(a, s, row) => {
-                    self.setting_menu_for = Some((a, s, row));
+                Input::SettingMenu(s, row) => {
+                    self.setting_menu_for = Some((s, row));
                     post(self.notify.0 as isize, WM_HORADRIC_SETTING_MENU, 0);
                 }
-                Input::Picked(agent, setting, pick) => {
+                Input::Picked(setting, pick) => {
                     if let Some(d) = self.dropdown.take() {
                         d.destroy();
                     }
@@ -9177,13 +10454,14 @@ impl App {
                         u.invalidate();
                     }
                     if let Some(value) = pick {
-                        self.set_default(agent, setting, value);
+                        self.set_default(setting, value);
                     }
                 }
-                Input::SetDefault(agent, setting, value) => self.set_default(agent, setting, value),
+                Input::SetDefault(setting, value) => self.set_default(setting, value),
                 Input::SettingsClick(field, row) => self.settings_click(field, row),
                 Input::SettingsPicked(field, pick) => self.settings_picked(field, pick),
                 Input::SettingsClosed => self.close_settings(),
+                Input::TownsChanged => self.towns_changed(),
                 Input::SettingsPress(press) => self.settings_press(press),
                 Input::Answered {
                     dir,
@@ -9207,21 +10485,7 @@ impl App {
                     if let Some(c) = self.away_card.take() {
                         c.destroy();
                     }
-                }
-                Input::Listened(session) => {
-                    if let Some(c) = self.catchup.take() {
-                        c.destroy();
-                    }
-                    if let Some(id) = session {
-                        let known = self
-                            .shared
-                            .registry
-                            .lock()
-                            .is_ok_and(|r| r.get(&id).is_some());
-                        if known {
-                            self.reveal(&id, false);
-                        }
-                    }
+                    self.away_seen = Some(unix_now());
                 }
                 Input::Pick => {
                     // A new project most likely sits beside the last one.
@@ -9247,10 +10511,10 @@ impl App {
                     self.set_task(&key, line, &title, horadric_core::tasks::Mark::Done)
                 }
                 Input::TaskMenu(key, line, title) => {
-                    runner::ask_for(self, runner::Menu::Item(key, line, title))
+                    runner::ask_for(self, crate::quests::Menu::Item(key, line, title))
                 }
-                Input::TasksMode(key) => runner::ask_for(self, runner::Menu::Mode(key)),
-                Input::TaskAdd(key) => runner::ask_for(self, runner::Menu::Add(key)),
+                Input::TasksMode(key) => runner::ask_for(self, crate::quests::Menu::Mode(key)),
+                Input::TaskAdd(key) => runner::ask_for(self, crate::quests::Menu::Add(key)),
                 Input::GiveQuests(key) => self.give_quests(&key),
                 Input::QuestLog(ask) => self.quest_log_asks(ask),
                 Input::Context(ask) => self.context_asks(ask),
@@ -9287,7 +10551,12 @@ impl App {
             }
             None => {
                 match StartWindow::create(Rc::clone(&self.shared), &self.recent, -10_000, -10_000) {
-                    Ok(s) => self.start_window = Some(s),
+                    Ok(s) => {
+                        if self.tiles_away {
+                            s.set_shown(false);
+                        }
+                        self.start_window = Some(s);
+                    }
                     Err(e) => eprintln!("horadric: cannot create the start window: {e}"),
                 }
             }
@@ -9301,8 +10570,8 @@ impl App {
     /// session, as the recent list spells it, for a project up for its
     /// task list alone.
     fn project_dir(&self, key: &str) -> Option<PathBuf> {
-        if town::is(key) {
-            return town::dir();
+        if let Some(dir) = town::dir_of(key) {
+            return Some(dir);
         }
         let from_session = self.shared.registry.lock().ok().and_then(|r| {
             let mut dirs = r
@@ -9331,7 +10600,7 @@ impl App {
             })
             // A project kept open after it left the recent list: the key is
             // its folder, spelled in lower case.
-            .or_else(|| Some(PathBuf::from(key)).filter(|d| !key.is_empty() && d.is_dir()))
+            .or_else(|| on_disk(key))
     }
 
     /// Brings every tile window above the other windows.
@@ -9441,8 +10710,11 @@ impl App {
         if self.usage_window.is_some() && !self.columns.contains(columns::USAGE) {
             self.columns.add_first(columns::USAGE);
         }
-        if let Some(k) = town::key().filter(|k| is_present(k) && !self.columns.contains(k)) {
-            self.columns.add_first(k);
+        // Last added is on top, so Tristram stands above the other towns.
+        for k in town::keys().iter().rev() {
+            if is_present(k) && !self.columns.contains(k) {
+                self.columns.add_first(k);
+            }
         }
         let mut fresh: Vec<(String, String, i32)> = self
             .clusters
@@ -9696,26 +10968,46 @@ impl App {
     }
 
     /// A screen came or went, or the taskbar moved: the columns fit the new
-    /// work area, and a stage left off every screen or over the tiles docks
-    /// beside them again.
+    /// work area, a stage left off every screen or over the tiles docks
+    /// beside them again, and one sized for a bigger screen shrinks to the
+    /// one it is on now, open or closed.
     fn screen_changed(&mut self) {
         self.arrange_with(false);
-        self.stage_rect = self.stage_rect.filter(|r| on_screen(r[0], r[1]));
+        self.stage_rect = self
+            .stage_rect
+            .filter(|r| on_screen(r[0], r[1]))
+            .map(|r| work_of(r).map_or(r, |w| layout::fit(r, w, self.px(8))));
         let Some(stage) = &self.stage else {
             return;
         };
+        if stage.rect().is_none() {
+            return;
+        }
         let Ok(r) = snapping::visible_rect(stage.hwnd) else {
             return;
         };
         let rect = [r.left, r.top, r.right, r.bottom];
-        let covers =
-            |t: &[i32; 4]| rect[0] < t[2] && t[0] < rect[2] && rect[1] < t[3] && t[1] < rect[3];
-        if on_one_screen(rect) && !self.tile_rects().iter().any(covers) {
+        let fitted = match work_of(rect) {
+            Some(w) if on_screen(rect[0], rect[1]) => layout::fit(rect, w, 1),
+            _ => {
+                let (area, tiles_left) = self.stage_area();
+                layout::square(area, tiles_left)
+            }
+        };
+        let covers = |t: &[i32; 4]| {
+            fitted[0] < t[2] && t[0] < fitted[2] && fitted[1] < t[3] && t[1] < fitted[3]
+        };
+        let to = if self.tile_rects().iter().any(covers) {
+            let (area, tiles_left) = self.stage_area();
+            layout::square(area, tiles_left)
+        } else {
+            fitted
+        };
+        if to == rect {
             return;
         }
-        let (area, tiles_left) = self.stage_area();
         if let Some(stage) = &self.stage {
-            stage.set_visible_rect(layout::square(area, tiles_left));
+            stage.set_visible_rect(to);
         }
     }
 }
@@ -9898,9 +11190,8 @@ fn on_screen(x: i32, y: i32) -> bool {
     !unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
-/// Whether a rect lies inside the work area of one screen, a pixel either
-/// way allowed.
-fn on_one_screen(r: [i32; 4]) -> bool {
+/// The work area of the screen a rect lies most on.
+fn work_of(r: [i32; 4]) -> Option<[i32; 4]> {
     let rect = RECT {
         left: r[0],
         top: r[1],
@@ -9914,11 +11205,18 @@ fn on_one_screen(r: [i32; 4]) -> bool {
     let found =
         unsafe { GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut info) };
     let w = info.rcWork;
-    found.as_bool()
-        && r[0] >= w.left - 1
-        && r[1] >= w.top - 1
-        && r[2] <= w.right + 1
-        && r[3] <= w.bottom + 1
+    found
+        .as_bool()
+        .then_some([w.left, w.top, w.right, w.bottom])
+}
+
+/// What [`App::claude_start`] gives a Claude session.
+struct ClaudeStart {
+    /// Before the session's own arguments.
+    flags: Vec<String>,
+    /// Its first prompt, sent once: last on a terminal's command line, as
+    /// the first message in a Folio.
+    prompt: Option<String>,
 }
 
 /// A Claude session's own arguments as a chat takes them: without the
@@ -9937,7 +11235,7 @@ fn folder_name(cwd: &Path) -> String {
 }
 
 /// Every screen plugged in, in the order `screens::in_order` gives.
-fn monitors() -> Vec<Screen> {
+pub(crate) fn monitors() -> Vec<Screen> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
         let out = unsafe { &mut *(out.0 as *mut Vec<Screen>) };
         let mut info = MONITORINFOEXW::default();
@@ -10020,9 +11318,74 @@ fn known(
     out.into()
 }
 
+/// How long a folder's spelling on disk is trusted before it is looked at
+/// again: a folder can be deleted or come back.
+const ON_DISK_FOR: Duration = Duration::from_secs(30);
+
+/// The folder of the project keyed `key`, spelled as on disk, None when
+/// there is none. The key is lower cased, and Google Drive caches a look
+/// only for a path's own case: every look at a lower cased path there took
+/// a quarter second, and the quest runner looks every second from the
+/// thread that draws. So the spelling is asked once and kept, and later
+/// looks go to the path in its own case, which Drive answers at once.
+fn on_disk(key: &str) -> Option<PathBuf> {
+    if key.is_empty() {
+        return None;
+    }
+    type Spellings = HashMap<String, (Option<PathBuf>, Instant)>;
+    static KNOWN: std::sync::OnceLock<Mutex<Spellings>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    let now = Instant::now();
+    let kept = known.lock().ok().and_then(|k| k.get(key).cloned());
+    let found = match kept {
+        Some((dir, at)) if now.saturating_duration_since(at) < ON_DISK_FOR => return dir,
+        // Looked at in its own case, so cheap, unlike asking the spelling.
+        Some((Some(dir), _)) if dir.is_dir() => Some(dir),
+        _ => std::fs::canonicalize(key)
+            .ok()
+            .map(|p| spelled_as(key, &p.to_string_lossy()).unwrap_or_else(|| PathBuf::from(key))),
+    };
+    if let Ok(mut k) = known.lock() {
+        k.insert(key.to_string(), (found.clone(), now));
+    }
+    found
+}
+
+/// The folder `canonical` names, a path as `canonicalize` gives it, when it
+/// is the folder `key` names. A junction or a substituted drive resolves
+/// to another folder, whose path would not give this key.
+fn spelled_as(key: &str, canonical: &str) -> Option<PathBuf> {
+    let plain = match canonical.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => canonical
+            .strip_prefix(r"\\?\")
+            .unwrap_or(canonical)
+            .to_string(),
+    };
+    (crate::project::normalise(&plain) == key).then(|| PathBuf::from(plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_on_disk_keeps_its_case_and_only_for_its_own_key() {
+        assert_eq!(
+            spelled_as("g:/my drive/acme", r"\\?\G:\My Drive\Acme"),
+            Some(PathBuf::from(r"G:\My Drive\Acme"))
+        );
+        assert_eq!(
+            spelled_as("//server/share/acme", r"\\?\UNC\Server\Share\Acme"),
+            Some(PathBuf::from(r"\\Server\Share\Acme"))
+        );
+        assert_eq!(
+            spelled_as("c:/work/acme", r"C:\Work\Acme"),
+            Some(PathBuf::from(r"C:\Work\Acme"))
+        );
+        // A junction to another folder, which `on_disk` leaves to the key.
+        assert_eq!(spelled_as("c:/link/acme", r"\\?\D:\Real\Acme"), None);
+    }
 
     #[test]
     fn a_cast_out_names_the_line_that_goes_with_it() {
@@ -10068,15 +11431,17 @@ mod tests {
     }
 
     #[test]
-    fn the_subagents_menu_stops_each_by_its_place() {
+    fn the_running_menu_stops_each_by_its_place() {
         let agents = [
             ("a1".to_string(), "Explore: map (5s)".to_string()),
             ("a2".to_string(), "Plan".to_string()),
         ];
-        let Item::Submenu(title, items) = subagents_menu(&agents) else {
+        assert!(running_menu(None, &[]).is_none());
+        let Some(Item::Submenu(title, items)) = running_menu(Some("Stop Zod".into()), &agents)
+        else {
             panic!("not a submenu");
         };
-        assert_eq!(title, "Subagents (2)");
+        assert_eq!(title, "Running (3)");
         let picks: Vec<(usize, String)> = items
             .into_iter()
             .filter_map(|i| match i {
@@ -10087,6 +11452,7 @@ mod tests {
         assert_eq!(
             picks,
             vec![
+                (STOP_RUNEWORD, "Stop Zod".to_string()),
                 (STOP_SUBAGENT, "Stop Explore: map (5s)".to_string()),
                 (STOP_SUBAGENT + 1, "Stop Plan".to_string()),
             ]
@@ -10095,20 +11461,17 @@ mod tests {
 
     #[test]
     fn a_default_list_puts_default_first_and_picks_back_its_value() {
-        let (labels, at) = default_choices(Agent::Claude, Setting::Effort, Some("xhigh"));
+        let (labels, at) = default_choices(Setting::Effort, Some("xhigh"));
         assert_eq!(labels[0], "Default");
         assert_eq!(labels[at], "Extra high");
         assert_eq!(
-            default_picked(Agent::Claude, Setting::Effort, at),
+            default_picked(Setting::Effort, at),
             Some(Some("xhigh".to_string()))
         );
-        assert_eq!(default_choices(Agent::Claude, Setting::Model, None).1, 0);
-        assert_eq!(
-            default_choices(Agent::Claude, Setting::Model, Some("opus")).1,
-            0
-        );
-        assert_eq!(default_picked(Agent::Codex, Setting::Model, 0), Some(None));
-        assert_eq!(default_picked(Agent::Grok, Setting::Model, 9), None);
+        assert_eq!(default_choices(Setting::Model, None).1, 0);
+        assert_eq!(default_choices(Setting::Model, Some("opus")).1, 0);
+        assert_eq!(default_picked(Setting::Model, 0), Some(None));
+        assert_eq!(default_picked(Setting::Model, 99), None);
     }
 
     #[test]

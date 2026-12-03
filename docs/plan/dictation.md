@@ -4,67 +4,48 @@ Asked for on 2026-10-30: the human dictates prompts with Wispr Flow all
 day, and Horadric could do it itself, into its own inputs, with a model
 that runs on the machine.
 
-## What is built
+Built: Ctrl+Space dictates with distil-small.en through candle into a
+stage pane, a terminal session or the Folio, live as it is said, with a
+microphone picked in Settings. Since 2026-11-01 also: a cached, eight bit
+decoder (twice as fast on long phrases), drafts that settle
+(LocalAgreement), a tick at start and stop, a personal word list, an
+opt in Haiku tidy, both chords in Settings, Keys, and Ctrl+Alt+D typing
+into any program. How it works, what was measured and why are in the
+lore (ask about `dictate.rs`, `anywhere.rs` and `speech.rs`). What
+follows is what is left.
 
-**Ctrl+Space** in a stage pane, a terminal session or the Folio, starts
-listening. Tapped, it listens until the next Ctrl+Space. Held, it
-listens until it is let go. Esc drops what was heard. The words are
-typed where the caret is, never sent: the human reads them and presses
-Enter. A terminal's header says "Listening" where its title would be,
-the Folio says it in the composer's notice. The Folio's composer also
-has a microphone key left of send, which does what a tap does.
+Since 2026-11-08: four models to pick from in Settings, Dictation, with
+the language (English or Danish) told to a multilingual one, and a plate
+by the caret when Ctrl+Alt+D dictates into another program.
 
-The first press on a machine without the model does not listen: it
-fetches the model, says why in the notice (or the header) with the MB
-counting up and, in the Folio, a thin bar under it, then loads it and
-says "Dictation is ready" for eight seconds. Speech recorded before
-that would wait minutes for a 332 MB download, or be lost if it failed.
+## Measured 2026-11-08
 
-- `horadric-memory/src/speech.rs`: Whisper through candle-transformers,
-  which the memory already depends on, so no new crate. The model is
-  `distil-whisper/distil-small.en`, 332 MB, pinned by commit and hash
-  and fetched on first use into `models\distil-small.en` the same way
-  as the memory's model. The mel filter bank is computed, not shipped,
-  and matches Whisper's own to 1e-9. Greedy decoding, no timestamps.
-  Silence below an RMS of 0.004 returns nothing, since Whisper given
-  silence writes "Thank you.".
-- `horadric-ui/src/dictate.rs`: the microphone through WASAPI in shared
-  mode, asked for 16 kHz mono floats so Windows does the resampling.
-  One thread per recording, one that keeps the model loaded between
-  dictations. Recordings stop by themselves after three minutes.
-- `pane.rs`: the chord, the release, Esc and `WM_DICTATE`.
-- `examples/dictate.rs`: transcribes a WAV without the app.
-- The workspace builds candle and gemm optimised in dev builds, or a
-  dev instance takes minutes per sentence.
+Release build, i7-11700K, the example (`examples/dictate.rs`) on Windows
+TTS recordings, the second run timed. A 15 second sentence:
 
-Measured on this machine (2026-10-30), Windows text to speech, 7.7 s:
-2.3 s to write it down, the words right but for "pains" and
-"horridrick". The window handed to the encoder is the speech plus two
-seconds, not Whisper's full 30: same words, half the time.
+| Model | Fetch | Time | Heard |
+|---|---|---|---|
+| distil-small.en (default) | 332 MB | 1.9 s | "pain", "Maine", "Warwick" for pane, main, Warriv |
+| distil-large-v3 | 1.5 GB | 6.5 s | "main", "folio's quest log"; still "pain" |
+| whisper-small | 970 MB | 2.6 s | "main", "warriv", "anywhere.rs": best on names |
+| whisper-large-v3-turbo | 1.6 GB | 7.0 s | about as distil-large-v3 |
 
-Why Ctrl+Space: it types nothing in a terminal that a session needs
-(it is NUL, which no agent CLI binds), it is one hand, and Ctrl+Alt+Space
-is already the global "next waiting session". It is fixed for now.
+On 25 s of Danish read aloud, whisper-small took 5.1 s with a slip in
+most lines, turbo 12.6 s and nearly every word right.
+
+distil-large-v3 is not the default: three and a half times the wait for
+no clear gain on these. The encoder in eight bits was tried and is far
+slower on candle's CPU path (nine times, and f16 a fifth slower), so the
+encoder stays in full floats; the large ones hold about 3 GB while
+loaded.
 
 ## Next
 
-- **Faster.** 2.3 s for a sentence is usable, not Wispr. Options in
-  order of cost: write down while the human speaks, a window at a time,
-  so only the last few seconds wait; a key value cache in the decoder
-  (candle's Whisper reruns every token each step); a quantized model
-  (candle has `quantized_model`, needs a GGUF of the weights).
-- **Feedback.** An animated rune on the pane while it listens, not only
-  words in the header, and a soft tick at start and stop. Runes, not
-  glows.
-- **Clean up.** Wispr's edge is an LLM pass: filler words, "scratch
-  that", lists. A small local model or Haiku, behind a switch.
-- **Words it should know.** Whisper takes a prompt of earlier text: the
-  project's name, Horadric's own words (Folio, Warriv, Tristram) and the
-  session's last lines would fix "horridrick".
-- **Settings.** The chord in the Settings window beside the global
-  shortcuts, a microphone picker, Danish (a multilingual model, about
-  twice the size).
-- **Outside Horadric.** A global chord that types into whatever app has
-  focus, as Wispr does. Needs a low level keyboard hook for hold to
-  talk and SendInput or the clipboard to type. Bigger, later.
-- **macOS.** AVAudioEngine for the microphone; the model side is shared.
+- **Hear it from a real microphone.** Every number above is from TTS.
+  Try whisper-small for English as well: it was the best on project
+  names, at 1.4 times the wait.
+- **Quicker large models.** The encoder is the time. Ways left: a
+  shorter window still (it is the speech plus two seconds), or the GPU.
+- **macOS.** The microphone is written (`mac/microphone.rs`, not yet
+  built on a Mac); the stage still needs the key, the draft and the
+  ticks, and the tidy needs `claude` found the Mac's way.

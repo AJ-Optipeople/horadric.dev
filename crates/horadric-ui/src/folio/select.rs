@@ -6,15 +6,19 @@
 
 use std::collections::BTreeSet;
 
-use horadric_core::folio::{Block, Reply};
+use horadric_core::folio::{AskState, Block, Reply};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DELETE, VK_DOWN,
-    VK_END, VK_F3, VK_HOME, VK_LEFT, VK_RIGHT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_DELETE, VK_DOWN, VK_END, VK_F3, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 
-use super::cards::picks_of;
+use super::cards::{keyed_question, picks_of};
+use super::comments;
 use super::flow::{self, Pos};
-use super::transcript::{deny_field, keep_field, other_field, Act, Find, State, FIND_FIELD, SHOWN};
+use super::transcript::{
+    change_field, deny_field, keep_field, note_field, other_field, Act, Copied, Find, State,
+    FIND_FIELD, SHOWN,
+};
 use super::view::View;
 use super::{answer_with, redraw, with, Chat};
 use crate::app::{self, Input};
@@ -22,11 +26,28 @@ use crate::clipboard;
 use crate::field::Field;
 use crate::keys::Mods;
 
+/// The most characters an edit's text may have to be changed on its card.
+const CHANGE_MAX: usize = 4 << 20;
+
 /// A click on one of the transcript's own buttons.
 pub(super) fn act(key: &str, a: Act) {
     match a {
-        Act::Copy(t) => clipboard::set_text(&t),
-        Act::Link(url) => app::push(Input::Link(url)),
+        Act::Copy(t) => {
+            clipboard::set_text(&t);
+            // Its button says Copied for a moment. The click was on it, so
+            // the pointer names the block it is in.
+            with(key, |c| {
+                let block = block_at(c, c.tr.state.mouse);
+                c.tr.state.copied = Some(Copied::new(&t, block, std::time::Instant::now()));
+            });
+        }
+        Act::Resume => app::push(Input::Expand(key.to_string())),
+        Act::Edit(block) => super::composer::edit_prompt(key, block),
+        Act::Rewind(block) => super::composer::rewind_to(key, block),
+        Act::Link(url) => match with(key, |c| c.key.clone()) {
+            Some(project) => app::push(Input::LinkIn(project, url)),
+            None => app::push(Input::Link(url)),
+        },
         Act::Path(path, line) => {
             // What a reply names is the model's word: only a file inside
             // the project opens.
@@ -43,10 +64,91 @@ pub(super) fn act(key: &str, a: Act) {
             })
             .flatten();
             if let Some(img) = image {
-                super::rich::open_image(None, &img.media_type, &img.base64);
+                super::lightbox::open(key, &img.base64);
             }
         }
         Act::Always(id) => answer_with(key, |f| f.reply(&id, Reply::Always)),
+        Act::Change(id) => {
+            let field = change_field(&id);
+            let text = with(key, |c| {
+                let st = &mut c.tr.state;
+                if !st.changing.contains(&id) {
+                    let wrote = c.folio.blocks.iter().find_map(|b| match b {
+                        Block::Ask {
+                            request_id,
+                            tool,
+                            input,
+                            ..
+                        } if *request_id == id => horadric_core::folio::edit_text(tool, input),
+                        _ => None,
+                    });
+                    let wrote = wrote?;
+                    // Room for a whole file, which a Write holds. Verbatim,
+                    // so tabs and line breaks land as Claude wrote them.
+                    let Some(f) = Field::verbatim(&wrote, CHANGE_MAX) else {
+                        let say = "Too long to change here. Deny it and say what to change.";
+                        super::composer::notice(c, say);
+                        return None;
+                    };
+                    let st = &mut c.tr.state;
+                    st.denying.remove(&id);
+                    st.changing.insert(id.clone());
+                    st.fields.insert(field.clone(), f);
+                    st.focus = Some(field.clone());
+                    None
+                } else {
+                    st.changing.remove(&id);
+                    st.focus = None;
+                    st.fields.remove(&field).map(|f| f.value())
+                }
+            })
+            .flatten();
+            if let Some(text) = text {
+                answer_with(key, |f| f.reply(&id, Reply::Change(&text)));
+            }
+        }
+        Act::Line(id, row) => {
+            let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            with(key, |c| {
+                let st = &mut c.tr.state;
+                st.reviews.entry(id.clone()).or_default().pick(row, extend);
+                let field = note_field(&id);
+                (st.fields.entry(field.clone())).or_insert_with(|| Field::new("", true, 8000));
+                st.focus = Some(field);
+            });
+        }
+        Act::Note(id) => {
+            with(key, |c| {
+                let st = &mut c.tr.state;
+                let field = note_field(&id);
+                let text = st.text(&field).to_string();
+                if st.reviews.entry(id.clone()).or_default().add(&text) {
+                    st.fields.remove(&field);
+                    st.focus = None;
+                }
+            });
+        }
+        Act::Unnote(id, which) => {
+            with(key, |c| {
+                let st = &mut c.tr.state;
+                let review = st.reviews.entry(id.clone()).or_default();
+                match which {
+                    Some(k) => review.remove(k),
+                    None => {
+                        review.draft = None;
+                        st.fields.remove(&note_field(&id));
+                        st.focus = None;
+                    }
+                }
+            });
+        }
+        Act::SendNotes(id) => {
+            let reason = with(key, |c| notes_reason(c, &id, "")).flatten();
+            if let Some(reason) = reason {
+                with(key, |c| c.tr.state.reviews.remove(&id));
+                answer_with(key, |f| f.reply(&id, Reply::Deny(&reason)));
+            }
+        }
         Act::Deny(id) => {
             let field = deny_field(&id);
             let reason = with(key, |c| {
@@ -57,7 +159,11 @@ pub(super) fn act(key: &str, a: Act) {
                 } else {
                     st.denying.remove(&id);
                     st.focus = None;
-                    Some(st.fields.remove(&field).map(|f| f.text).unwrap_or_default())
+                    let typed = st.fields.remove(&field).map(|f| f.text).unwrap_or_default();
+                    // Comments left on its lines go with the reason.
+                    let reason = notes_reason(c, &id, &typed).unwrap_or(typed);
+                    c.tr.state.reviews.remove(&id);
+                    Some(reason)
                 }
             })
             .flatten();
@@ -88,6 +194,8 @@ pub(super) fn act(key: &str, a: Act) {
                 let st = &mut c.tr.state;
                 st.denying.remove(&id);
                 st.keeping.remove(&id);
+                st.changing.remove(&id);
+                st.fields.remove(&change_field(&id));
                 st.focus = None;
             });
         }
@@ -110,6 +218,57 @@ pub(super) fn act(key: &str, a: Act) {
         Act::Step(id) => {
             with(key, |c| toggle(&mut c.tr.state.flipped, id));
         }
+        Act::MapStep(i, path) => {
+            with(key, |c| {
+                c.open.insert(i);
+                if let Some(Block::Tools(steps)) = c.folio.blocks.get(i) {
+                    super::transcript::open_path(&mut c.tr.state, steps, &path);
+                }
+                c.tr.state.reveal = Some(i);
+                c.follow = false;
+            });
+        }
+        Act::Light(footer) => {
+            let lit = with(key, |c| {
+                let map = horadric_core::folio::turn_map(&c.folio.blocks, footer);
+                let root = c.dir.to_string_lossy().into_owned();
+                let roots = [root.as_str(), c.key.as_str()];
+                let nodes: Vec<(String, horadric_core::glow::Touch)> = (map.files.iter())
+                    .filter_map(|f| {
+                        let full = horadric_core::glow::full(&f.path, &root);
+                        let how = if f.edits > 0 {
+                            horadric_core::glow::Touch::Edit
+                        } else {
+                            horadric_core::glow::Touch::Read
+                        };
+                        Some((horadric_core::glow::node(&full, &roots)?, how))
+                    })
+                    .collect();
+                crate::glows::light(&c.key, key, &nodes)
+            });
+            if lit == Some(true) {
+                app::push(Input::Sanctuary);
+            }
+        }
+        Act::StepImage(id, k) => {
+            let image = with(key, |c| {
+                let step = super::transcript::find_step(&c.folio.blocks, &id)?;
+                step.images.get(k).cloned()
+            })
+            .flatten();
+            if let Some(img) = image {
+                super::lightbox::open(key, &img.base64);
+            }
+        }
+        Act::Agent(i, id) => {
+            with(key, |c| {
+                c.open.insert(i);
+                if let Some(Block::Tools(steps)) = c.folio.blocks.get(i) {
+                    super::transcript::open_path(&mut c.tr.state, steps, &[id]);
+                }
+                c.follow = false;
+            });
+        }
         Act::All(id) => {
             with(key, |c| toggle(&mut c.tr.state.all, id));
         }
@@ -127,6 +286,15 @@ pub(super) fn act(key: &str, a: Act) {
         Act::Todos => {
             with(key, |c| c.tr.state.todos_open = !c.tr.state.todos_open);
         }
+        Act::SignIn(block) => super::sign_in::log_in_at(key, block),
+        Act::SignInPage(block) => super::sign_in::open_page(key, block),
+        Act::SignInCode(block) => super::sign_in::send_code(key, block),
+        Act::SignInCancel(block) => super::sign_in::cancel(key, block),
+        Act::Mcp(d) => super::mcp::act(key, d),
+        // The wheel slides it; a click is the selection's.
+        Act::Table(_) => {}
+        // Pressed in the view, which takes the pointer for the drag.
+        Act::TableBar(_) => {}
         Act::FindPrev => jump(key, false),
         Act::FindNext => jump(key, true),
         Act::FindClose => {
@@ -146,17 +314,23 @@ fn toggle(set: &mut std::collections::HashSet<String>, id: String) {
 }
 
 /// Picks or unpicks an option. True when that answers the card: a single
-/// question with one answer and nothing typed of one's own.
+/// question with one answer and nothing typed of one's own. When its
+/// options have previews the first click only picks, so the preview it
+/// shows can be read; a second click on the same one answers.
 fn pick(c: &mut Chat, id: &str, q: usize, o: usize) -> bool {
-    let Some((count, multi)) = c.folio.blocks.iter().find_map(|b| match b {
+    let Some((count, multi, previews)) = c.folio.blocks.iter().find_map(|b| match b {
         Block::Question {
             request_id,
             questions,
             ..
-        } if request_id == id => Some((
-            questions.len(),
-            questions.get(q).is_some_and(|q| q.multi_select),
-        )),
+        } if request_id == id => {
+            let question = questions.get(q);
+            Some((
+                questions.len(),
+                question.is_some_and(|q| q.multi_select),
+                question.is_some_and(|q| q.options.iter().any(|o| !o.preview.is_empty())),
+            ))
+        }
         _ => None,
     }) else {
         return false;
@@ -175,10 +349,83 @@ fn pick(c: &mut Chat, id: &str, q: usize, o: usize) -> bool {
         }
         return false;
     }
+    let again = set.contains(&o);
     set.clear();
     set.insert(o);
     st.fields.remove(&other_field(id, q));
-    count == 1
+    answers_on_pick(count, previews, again)
+}
+
+/// Whether picking in a single-select question answers its card: only a
+/// card of one question, and when its options have previews only the
+/// second pick of the same option, the first having shown its preview.
+fn answers_on_pick(questions: usize, previews: bool, again: bool) -> bool {
+    questions == 1 && (!previews || again)
+}
+
+/// The waiting question card number keys and Enter go to, as its block:
+/// the newest, and only while nothing else would take the key, no card
+/// field holding the keyboard and nothing in the composer. The card
+/// shows its key caps by this too, so they only show where a key lands.
+pub(super) fn keyed_card(chat: &Chat) -> Option<&Block> {
+    if chat.watch.is_some() || chat.tr.state.focus.is_some() || !chat.input.bare() {
+        return None;
+    }
+    (chat.folio.blocks.iter().rev())
+        .find(|b| matches!(b, Block::Question { state, .. } if *state == AskState::Waiting))
+}
+
+/// A number key while the composer is empty and a question card waits:
+/// picks that option of the question the card is on. True when it did.
+/// It never answers, so a reply begun with a digit costs a pick to undo,
+/// not an answer sent; Enter or Submit answers.
+fn number_key(key: &str, c: char) -> bool {
+    let Some(n) = c.to_digit(10).filter(|&n| n >= 1) else {
+        return false;
+    };
+    let picked = with(key, |chat| {
+        let b = keyed_card(chat)?;
+        let Block::Question {
+            request_id,
+            questions,
+            ..
+        } = b
+        else {
+            return None;
+        };
+        let q = keyed_question(b, &chat.tr.state)?;
+        let o = n as usize - 1;
+        let id = request_id.clone();
+        (o < questions.get(q)?.options.len()).then(|| pick(chat, &id, q, o))
+    })
+    .flatten();
+    if picked.is_none() {
+        return false;
+    }
+    redraw(key);
+    true
+}
+
+/// Enter with the composer empty: answers the card number keys go to,
+/// once every question on it has an answer. True when it did.
+fn enter_key(key: &str) -> bool {
+    let id = with(key, |chat| {
+        let b = keyed_card(chat)?;
+        let Block::Question { request_id, .. } = b else {
+            return None;
+        };
+        let picks = picks_of(b, &chat.tr.state);
+        picks
+            .iter()
+            .all(|p| !p.is_empty())
+            .then(|| request_id.clone())
+    })
+    .flatten();
+    let Some(id) = id else {
+        return false;
+    };
+    act(key, Act::Submit(id));
+    true
 }
 
 fn submit_question(key: &str, id: &str) {
@@ -372,27 +619,34 @@ fn selected(c: &Chat) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Opens the find bar of session `key`'s conversation with the keyboard
+/// in it, or selects what it holds to type over: Ctrl+F, and the stage's
+/// Ctrl+Shift+F.
+pub fn find(key: &str) {
+    with(key, |chat| {
+        let st = &mut chat.tr.state;
+        if st.find.is_none() {
+            st.find = Some(Find {
+                field: Field::new("", false, 500),
+                hits: Vec::new(),
+                at: 0,
+                for_: (String::new(), usize::MAX),
+            });
+        }
+        st.focus = Some(FIND_FIELD.to_string());
+        if let Some(f) = &mut st.find {
+            f.field.select_all();
+        }
+    });
+    redraw(key);
+}
+
 /// A typed character, before the composer gets it. True when the
 /// transcript took it: Ctrl+F, Ctrl+C on a selection, or typing into the
 /// find bar or a card's field.
 pub(super) fn char(key: &str, c: char, mods: Mods) -> bool {
     if c == '\u{6}' {
-        with(key, |chat| {
-            let st = &mut chat.tr.state;
-            if st.find.is_none() {
-                st.find = Some(Find {
-                    field: Field::new("", false, 500),
-                    hits: Vec::new(),
-                    at: 0,
-                    for_: (String::new(), usize::MAX),
-                });
-            }
-            st.focus = Some(FIND_FIELD.to_string());
-            if let Some(f) = &mut st.find {
-                f.field.select_all();
-            }
-        });
-        redraw(key);
+        find(key);
         return true;
     }
     let focus = with(key, |chat| chat.tr.state.focus.clone()).flatten();
@@ -409,6 +663,12 @@ pub(super) fn char(key: &str, c: char, mods: Mods) -> bool {
             });
             return copied.unwrap_or(false);
         }
+        if !mods.ctrl && !mods.alt && number_key(key, c) {
+            return true;
+        }
+        if c == '\r' && !mods.ctrl && !mods.alt && !mods.shift && enter_key(key) {
+            return true;
+        }
         if c == '\u{1b}' {
             // Esc closes the find bar or clears the selection before it
             // stops Claude: a second Esc stops it.
@@ -424,7 +684,26 @@ pub(super) fn char(key: &str, c: char, mods: Mods) -> bool {
         }
         return false;
     };
+    // A changed edit is a file being written, so Enter and Tab type into
+    // it like an editor's and only Ctrl+Enter or the button allows it.
+    let change = focus.starts_with("change:");
     match c {
+        '\r' if change || (mods.shift && focus.starts_with("note:")) => {
+            with(key, |chat| {
+                if let Some(f) = field_mut(chat, &focus) {
+                    f.insert("\n");
+                }
+            });
+        }
+        '\t' if change && !mods.shift => {
+            with(key, |chat| {
+                if let Some(f) = field_mut(chat, &focus) {
+                    f.insert("\t");
+                }
+            });
+        }
+        // Ctrl+Enter.
+        '\n' => submit(key, &focus, false),
         '\r' => {
             let shift = mods.shift;
             submit(key, &focus, shift);
@@ -438,6 +717,13 @@ pub(super) fn char(key: &str, c: char, mods: Mods) -> bool {
                     st.denying.remove(id);
                 } else if let Some(id) = focus.strip_prefix("keep:") {
                     st.keeping.remove(id);
+                } else if let Some(id) = focus.strip_prefix("change:") {
+                    st.changing.remove(id);
+                } else if let Some(id) = focus.strip_prefix("note:") {
+                    if let Some(r) = st.reviews.get_mut(id) {
+                        r.draft = None;
+                    }
+                    st.fields.remove(&focus);
                 }
                 st.focus = None;
             });
@@ -451,6 +737,15 @@ pub(super) fn char(key: &str, c: char, mods: Mods) -> bool {
                     '\u{8}' => f.backspace(false),
                     '\u{7f}' => f.backspace(true),
                     '\u{1}' => f.select_all(),
+                    '\u{1a}' if mods.shift => {
+                        f.redo();
+                    }
+                    '\u{1a}' => {
+                        f.undo();
+                    }
+                    '\u{19}' => {
+                        f.redo();
+                    }
                     '\u{3}' => {
                         if !f.selected().is_empty() {
                             clipboard::set_text(f.selected());
@@ -491,6 +786,25 @@ pub(super) fn release_lapsed(chat: &mut Chat) {
     if focus == FIND_FIELD {
         return;
     }
+    // A sign-in card's code field keeps the keyboard while its login runs.
+    if let Some(block) = focus.strip_prefix("signin:") {
+        let live = block
+            .parse()
+            .ok()
+            .and_then(|b: usize| chat.folio.blocks.get(b));
+        if matches!(live, Some(Block::SignIn(card)) if card.active()) {
+            return;
+        }
+        st.focus = None;
+        return;
+    }
+    if let Some(rest) = focus.strip_prefix(super::mcp::FIELD) {
+        let id = rest.split_once(':').map_or(rest, |(id, _)| id);
+        if !chat.folio.pending_elicitations().contains(&id) {
+            st.focus = None;
+        }
+        return;
+    }
     let id = focus.split_once(':').map_or("", |(_, id)| id);
     if chat.folio.pending_asks().contains(&id) {
         return;
@@ -498,7 +812,18 @@ pub(super) fn release_lapsed(chat: &mut Chat) {
     let id = id.to_string();
     st.denying.remove(&id);
     st.keeping.remove(&id);
+    st.changing.remove(&id);
     st.focus = None;
+}
+
+/// The denial for an edit ask's line comments, with `extra` typed as the
+/// reason, or None when it has none. Reads the file once, to say where in
+/// it each comment is.
+fn notes_reason(c: &Chat, id: &str, extra: &str) -> Option<String> {
+    let review = c.tr.state.reviews.get(id)?;
+    comments::edit_reason(&c.folio.blocks, id, review, extra, |p| {
+        flow::project_path(&c.dir, p)
+    })
 }
 
 fn field_mut<'a>(chat: &'a mut Chat, id: &str) -> Option<&'a mut Field> {
@@ -518,6 +843,17 @@ fn submit(key: &str, focus: &str, shift: bool) {
         act(key, Act::Deny(id.to_string()));
     } else if let Some(id) = focus.strip_prefix("keep:") {
         act(key, Act::Keep(id.to_string()));
+    } else if let Some(id) = focus.strip_prefix("change:") {
+        act(key, Act::Change(id.to_string()));
+    } else if let Some(id) = focus.strip_prefix("note:") {
+        act(key, Act::Note(id.to_string()));
+    } else if let Some(block) = focus.strip_prefix("signin:") {
+        if let Ok(block) = block.parse() {
+            act(key, Act::SignInCode(block));
+        }
+    } else if let Some(rest) = focus.strip_prefix(super::mcp::FIELD) {
+        let id = rest.split_once(':').map_or(rest, |(id, _)| id);
+        act(key, Act::Mcp(super::mcp::Do::Accept(id.to_string())));
     } else if let Some((_, id)) = focus.split_once(':') {
         act(key, Act::Submit(id.to_string()));
     }
@@ -556,6 +892,11 @@ pub(super) fn key(key: &str, vk: u16, mods: Mods) -> bool {
             v if v == VK_HOME.0 => f.home(word, extend),
             v if v == VK_END.0 => f.end(word, extend),
             v if v == VK_DELETE.0 => f.delete(word),
+            // Up and Down stay in a card's field: past it they would move
+            // the composer's caret or bring back its history out of sight.
+            v if (v == VK_UP.0 || v == VK_DOWN.0) && f.multiline => f.line(v == VK_DOWN.0, extend),
+            v if v == VK_UP.0 => f.home(true, extend),
+            v if v == VK_DOWN.0 => f.end(true, extend),
             _ => return false,
         }
         true
@@ -650,4 +991,17 @@ fn to_prompt(key: &str, up: bool) {
         }
     });
     redraw(key);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::answers_on_pick;
+
+    #[test]
+    fn a_pick_answers_only_a_lone_question_and_waits_for_a_preview_to_be_seen() {
+        assert!(answers_on_pick(1, false, false));
+        assert!(!answers_on_pick(2, false, false));
+        assert!(!answers_on_pick(1, true, false));
+        assert!(answers_on_pick(1, true, true));
+    }
 }

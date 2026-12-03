@@ -7,9 +7,9 @@
 //!
 //! A cluster is a faceplate on a piece of hardware: matte metal lit from
 //! above, sessions as keys standing up off it, each with a lamp, and a
-//! screen sunk into it for the files. Direct2D's hwnd targets have no blur,
-//! so every soft shadow is a stack of shapes each a little bigger and
-//! fainter (`Painter::cast`, `Painter::hollow`). A session's lamp says what
+//! screen sunk into it for the files. Shadows and shade are the GPU's
+//! shadow effect, baked once per shape (`shade.rs`); light is drawn sharp
+//! and bloomed (`shine.rs`, `crate::light`). A session's lamp says what
 //! it does: a working one has light running up and down it, a waiting one
 //! breathes and backlights its whole key, an ended one is dark and its key
 //! latched down.
@@ -26,22 +26,24 @@ use horadric_core::{format_age, Limit, Phase, Session, Usage};
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1Geometry,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1Geometry,
     ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_CAP_STYLE_ROUND, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_OPACITY_MASK_CONTENT_GRAPHICS, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteRenderingParams,
@@ -62,15 +64,19 @@ use crate::board::{Ink, RowState};
 use crate::files::{Row, Tree};
 use crate::layout::{
     self, AskLayout, Button, CaptionHit, CaptionLayout, CatchupLayout, CatchupRow, ClusterLayout,
-    DialogHit, DialogLayout, DropdownLayout, FilesLayout, Hit, MenuLayout,
-    Metrics, Rect, SettingRow, SettingsHit, SettingsLayout, StartHit, StartLayout,
-    SuggestLayout, TasksLayout, ToastLayout, TomeLayout, UsageHit, UsageLayout, KNOB_R,
+    DialogHit, DialogLayout, DropdownLayout, FilesLayout, Hit, MenuLayout, Metrics, Rect,
+    SettingRow, SettingsHit, SettingsLayout, StartHit, StartLayout, SuggestLayout, TasksLayout,
+    ToastLayout, TomeLayout, UsageHit, UsageLayout, KNOB_R,
 };
-use crate::motion::{self, ORBIT};
+use crate::motion;
 use crate::portal_key::Look as PortalLook;
 use crate::settings::Control;
 use crate::theme::{self, Color};
 
+mod keycube;
+mod shade;
+pub(crate) use shade::Shading;
+mod shine;
 mod stone;
 pub(crate) use stone::{StoneLook, StoneState};
 
@@ -88,8 +94,7 @@ const ICON_FONTS: [PCWSTR; 2] = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets
 /// DirectWrite's enhanced contrast. The usual system value is 0.5 to 1.
 const TEXT_CONTRAST: f32 = 2.0;
 
-/// Where the name and the lines under it start in a tile, after the icon.
-const TILE_TEXT_X: f32 = 56.0;
+use crate::layout::TILE_TEXT_X;
 /// A window's name from the left of its header, in line with the text in
 /// the boxes below it.
 const NAME_INSET: f32 = INNER_PAD;
@@ -119,20 +124,25 @@ const WARRIV_BREATH: Duration = Duration::from_millis(3200);
 const SHIMMER: Duration = Duration::from_millis(2600);
 /// More subagents than this still draw this many sparks.
 const MAX_SPARKS: usize = 5;
-/// How bright the sparks circle a lamp whose turn is over while its
-/// background agents work on: calmer than a turn at work, and slower.
-const AGENTS_ALONE: f32 = 0.45;
-/// How far out from the lamp's middle the sparks circle, in DIPs.
-const SPARK_REACH: f32 = 7.0;
-/// A spark going once round the lamp.
-const SPARK_ORBIT: Duration = Duration::from_millis(2400);
+/// A hireling's rune going once round the lamp: slower than a spark, so
+/// its strokes can be read.
+const HIRELING_ORBIT: Duration = Duration::from_millis(4800);
+/// A working hireling cutting its rune and holding it, over and over.
+const RUNE_CARVE: Duration = Duration::from_millis(1800);
+/// How long a finished hireling's rune takes to settle into the lamp, in
+/// seconds.
+const RUNE_SETTLE: f32 = 2.0;
+const RUNE_STROKE: f32 = 1.1;
 
-/// The Folio's button, a chat bubble. Its tooltip says it is an
-/// experiment.
+/// The Folio's button, a chat bubble.
 const FOLIO_ICON: char = '\u{E8F2}';
-
-/// How many shapes make one soft edge. Fewer shows as bands.
-const BLUR_STEPS: usize = 8;
+/// The button that starts a Claude session as a terminal, code brackets,
+/// so it does not read as the shell's prompt beside it.
+const CLI_ICON: char = '\u{E943}';
+/// The globe on the bottom row's browser button.
+const WEB_ICON: char = '\u{E774}';
+/// A page on the bottom row's Forge button, for the files made there.
+const FORGE_ICON: char = '\u{E8A5}';
 
 /// Process wide Direct2D and DirectWrite objects.
 pub struct Gpu {
@@ -142,6 +152,8 @@ pub struct Gpu {
     pub body: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
     pub small_right: IDWriteTextFormat,
+    /// A menu's default line, the one a left click would do.
+    pub small_bold: IDWriteTextFormat,
     /// A button's label, centred on it.
     pub small_centre: IDWriteTextFormat,
     /// The project's name at the top of its cluster.
@@ -170,6 +182,7 @@ impl Gpu {
             let body = format(&dw, FONT, 14.0, normal, false)?;
             let small = format(&dw, FONT, 12.5, normal, false)?;
             let small_right = format(&dw, FONT, 12.5, normal, true)?;
+            let small_bold = format(&dw, FONT, 12.5, DWRITE_FONT_WEIGHT_BOLD, false)?;
             let small_centre = format(&dw, FONT, 12.5, semi, false)?;
             small_centre.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let display = format(&dw, FONT_DISPLAY, 15.5, semi, false)?;
@@ -201,6 +214,7 @@ impl Gpu {
                 body,
                 small,
                 small_right,
+                small_bold,
                 small_centre,
                 display,
                 name,
@@ -306,6 +320,8 @@ pub struct Scene<'a> {
     /// the buttons to light up.
     pub hot: Hit,
     pub pressed: Option<Hit>,
+    /// How lit each button is, fading with the cursor.
+    pub glow: &'a crate::anim::Glow,
     /// Windows' animation setting. Off, the light holds still.
     pub ambient: bool,
     /// Something other than the light changed since the last frame, so the
@@ -322,6 +338,44 @@ impl Scene<'_> {
 
     fn button(&self, which: Hit) -> Button {
         layout::button(which, self.hot, self.pressed)
+    }
+
+    /// How a bay button draws this frame. Windows' animation setting off,
+    /// it is lit or not, as the cursor says, and holds still.
+    fn bay(&self, which: Hit) -> Bay {
+        let (rise, dust) = match self.button(which) {
+            Button::Pressed => (0.0, None),
+            Button::Hover if !self.ambient => (1.0, None),
+            _ if !self.ambient => (0.0, None),
+            _ => (
+                crate::anim::heft(self.glow.of(which), self.glow.rising(which)),
+                self.glow.dust(which),
+            ),
+        };
+        Bay { rise, dust }
+    }
+}
+
+/// A bay button's moment: how high its key stands (1 at rest under the
+/// cursor, a touch more as it carries past), and how far the dust it shook
+/// loose has fallen.
+#[derive(Clone, Copy)]
+struct Bay {
+    rise: f32,
+    dust: Option<f32>,
+}
+
+/// How far a bay's key lifts off the plate when fully up, in DIPs.
+const BAY_LIFT: f32 = 1.5;
+
+impl Bay {
+    fn ink(&self) -> Color {
+        theme::text_dim().mix(theme::text(), self.rise.clamp(0.0, 1.0))
+    }
+
+    /// Where what is on the key is drawn, lifted with it.
+    fn face(&self, r: &Rect) -> Rect {
+        Rect::new(r.x, r.y - BAY_LIFT * self.rise.max(0.0), r.w, r.h)
     }
 }
 
@@ -354,6 +408,8 @@ pub struct TasksScene {
     pub mode: String,
     /// What the line under the header says of Warriv, and its ink.
     pub warriv: Option<(String, Ink)>,
+    /// Warriv drives the project, and the mode key reads in its gold.
+    pub drives: bool,
     pub collapsed: bool,
     /// Warriv, a reviewer or an errand is at work in the project, and the
     /// tile's edge breathes in Warriv's gold.
@@ -432,8 +488,6 @@ pub struct UsageScene<'a> {
     pub collapsed: bool,
     /// Locked against folding and dragging.
     pub locked: bool,
-    /// Whose limits and settings these are, when there is a header to say.
-    pub provider: &'a str,
     /// What the screen says while no limit is known.
     pub empty: &'a str,
     pub usage: Option<&'a Usage>,
@@ -534,6 +588,8 @@ pub struct MenuLook<'a> {
     pub detail_w: f32,
     pub separator: bool,
     pub checked: bool,
+    /// Drawn bold: what a left click would have done.
+    pub bold: bool,
     pub enabled: bool,
     /// Opens more lines beside it.
     pub sub: bool,
@@ -576,6 +632,23 @@ pub struct ToastScene<'a> {
     /// The mouse is on the toast, and on its cross.
     pub hover: bool,
     pub close_hot: bool,
+}
+
+/// Everything one frame of the plate dictation shows by another
+/// program's caret needs ([`crate::dictate::plate`]).
+pub struct DictationScene<'a> {
+    /// In DIPs.
+    pub size: (f32, f32),
+    /// The end of the words heard so far, or what to do when none are.
+    pub text: &'a IDWriteTextLayout,
+    /// Whether `text` is words heard, drawn brighter than a hint.
+    pub heard: bool,
+    /// How loud the microphone is, 0 to 1.
+    pub level: f32,
+    /// The microphone is shut and the last words are being written.
+    pub writing: bool,
+    /// Seconds since the plate showed, for the runes' clock.
+    pub t: f32,
 }
 
 /// Everything one frame of the catch-up needs.
@@ -737,6 +810,15 @@ pub struct Target {
     /// The theme the layer was drawn in, so a new one draws it again.
     theme: Cell<theme::Theme>,
     gradients: Gradients,
+    shades: shade::Shades,
+    /// The light that moves, bloomed fresh each frame.
+    light: crate::light::Light,
+    /// The light that holds still, bloomed into the kept layer.
+    still_light: crate::light::Light,
+    /// The still light as last bloomed, kept while it stays the same.
+    kept_light: RefCell<Option<shine::Kept>>,
+    /// The retinue's stones, made as its portraits first need them.
+    stones: RefCell<Stones>,
 }
 
 /// Gradient brushes by their stops. A gradient is a texture on the GPU, and
@@ -746,7 +828,6 @@ pub struct Target {
 #[derive(Default)]
 struct Gradients {
     linear: RefCell<HashMap<Vec<u32>, ID2D1LinearGradientBrush>>,
-    radial: RefCell<HashMap<Vec<u32>, ID2D1RadialGradientBrush>>,
 }
 
 /// Enough for every colour a cluster uses, with room for the passing ones
@@ -829,6 +910,11 @@ impl Target {
             layer: RefCell::new(None),
             theme: Cell::new(theme::current()),
             gradients: Gradients::default(),
+            shades: shade::Shades::default(),
+            light: crate::light::Light::default(),
+            still_light: crate::light::Light::default(),
+            kept_light: RefCell::new(None),
+            stones: RefCell::default(),
         })
     }
 
@@ -864,11 +950,18 @@ impl Target {
                 };
                 bitmap.SetTextRenderingParams(&gpu.text_params);
                 bitmap.BeginDraw();
-                self.painter(&bitmap).still(gpu, m, scene);
+                let emitters = RefCell::new(Vec::new());
+                Painter {
+                    emit: Some(&emitters),
+                    ..self.painter(&bitmap)
+                }
+                .still(gpu, m, scene);
+                // Still light is light for all that, so a failed bloom
+                // leaves the layer without its glow, never without the layer.
+                let _ = self.still_bloom(&bitmap, &emitters.into_inner(), size);
                 bitmap.EndDraw(None, None)?;
                 *layer = Some((bitmap, size));
             }
-
             self.rt.BeginDraw();
             if let Some((bitmap, _)) = layer.as_ref() {
                 let still = bitmap.GetBitmap()?;
@@ -880,9 +973,14 @@ impl Target {
                     None,
                 );
             }
+            self.painter(&self.rt).key_stones(scene, &self.stones);
             if scene.ambient {
-                self.painter(&self.rt).light(m, scene);
+                self.painter(&self.rt).light(scene);
             }
+            // Light adds over what is drawn, the breathing lamp's glass
+            // included. A failed bloom leaves the frame without its glow,
+            // never without its frame.
+            let _ = self.bloom(gpu, m, scene);
             self.fade_cut();
             self.rt.EndDraw(None, None)
         }
@@ -892,7 +990,7 @@ impl Target {
     pub fn draw_usage(&self, gpu: &Gpu, m: &Metrics, scene: &UsageScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).usage(gpu, m, scene);
+            self.lit(|p| p.usage(gpu, m, scene));
             self.fade_cut();
             self.rt.EndDraw(None, None)
         }
@@ -902,7 +1000,7 @@ impl Target {
     pub fn draw_settings(&self, gpu: &Gpu, m: &Metrics, scene: &SettingsScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).settings(gpu, m, scene);
+            self.lit(|p| p.settings(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -911,7 +1009,7 @@ impl Target {
     pub fn draw_dropdown(&self, gpu: &Gpu, m: &Metrics, scene: &DropdownScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).dropdown(gpu, m, scene);
+            self.lit(|p| p.dropdown(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -921,7 +1019,7 @@ impl Target {
     pub fn draw_suggest(&self, gpu: &Gpu, m: &Metrics, scene: &SuggestScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).suggest(gpu, m, scene);
+            self.lit(|p| p.suggest(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -930,7 +1028,7 @@ impl Target {
     pub fn draw_menu(&self, gpu: &Gpu, m: &Metrics, scene: &MenuScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).menu(gpu, m, scene);
+            self.lit(|p| p.menu(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -939,7 +1037,7 @@ impl Target {
     pub fn draw_caption(&self, gpu: &Gpu, scene: &CaptionScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).caption(gpu, scene);
+            self.lit(|p| p.caption(gpu, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -948,7 +1046,18 @@ impl Target {
     pub fn draw_toast(&self, gpu: &Gpu, m: &Metrics, scene: &ToastScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).toast(gpu, m, scene);
+            self.lit(|p| p.toast(gpu, m, scene));
+            self.rt.EndDraw(None, None)
+        }
+    }
+
+    /// Draws the dictation plate. `Err` means the target must be recreated.
+    pub fn draw_dictation(&self, m: &Metrics, scene: &DictationScene) -> Result<()> {
+        unsafe {
+            self.rt.BeginDraw();
+            let p = self.painter(&self.rt);
+            p.plate(m, scene.size);
+            p.dictation(scene);
             self.rt.EndDraw(None, None)
         }
     }
@@ -957,7 +1066,7 @@ impl Target {
     pub fn draw_catchup(&self, gpu: &Gpu, m: &Metrics, scene: &CatchupScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).catchup(gpu, m, scene);
+            self.lit(|p| p.catchup(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -966,7 +1075,7 @@ impl Target {
     pub fn draw_dialog(&self, gpu: &Gpu, m: &Metrics, scene: &DialogScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).dialog(gpu, m, scene);
+            self.lit(|p| p.dialog(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -975,7 +1084,7 @@ impl Target {
     pub fn draw_ask(&self, gpu: &Gpu, m: &Metrics, scene: &AskScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).ask(gpu, m, scene);
+            self.lit(|p| p.ask(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -984,7 +1093,7 @@ impl Target {
     pub fn draw_start(&self, gpu: &Gpu, m: &Metrics, scene: &StartScene) -> Result<()> {
         unsafe {
             self.rt.BeginDraw();
-            self.painter(&self.rt).start(gpu, m, scene);
+            self.lit(|p| p.start(gpu, m, scene));
             self.fade_cut();
             self.rt.EndDraw(None, None)
         }
@@ -1004,6 +1113,34 @@ impl Target {
             let p = self.painter(&self.rt);
             p.plate(m, size);
             p.draw_layout(text, theme::text(), Rect::new(pad.0, pad.1, size.0, size.1));
+            self.rt.EndDraw(None, None)
+        }
+    }
+
+    /// Draws a pane's war table. `Err` means the target must be recreated.
+    pub fn draw_table(&self, gpu: &Gpu, scene: &TableScene) -> Result<()> {
+        unsafe {
+            self.rt.BeginDraw();
+            self.painter(&self.rt).table(gpu, scene);
+            self.rt.EndDraw(None, None)
+        }
+    }
+
+    /// Draws a pane's retinue, a portrait per hireling. `Err` means the
+    /// target must be recreated.
+    pub fn draw_retinue(&self, gpu: &Gpu, scene: &RetinueScene) -> Result<()> {
+        unsafe {
+            let mut stones = self.stones.borrow_mut();
+            for row in scene.rows {
+                let f = crate::turning::frame_at(row.turn());
+                if let std::collections::hash_map::Entry::Vacant(e) = stones.entry(f) {
+                    let (stone, light) = crate::turning::frame(f);
+                    let size = crate::turning::SIZE as u32;
+                    e.insert((self.bitmap(size, &stone)?, self.bitmap(size, &light)?));
+                }
+            }
+            self.rt.BeginDraw();
+            self.painter(&self.rt).retinue(gpu, scene, &stones);
             self.rt.EndDraw(None, None)
         }
     }
@@ -1031,11 +1168,56 @@ impl Target {
         }
     }
 
+    /// A `size` square bitmap of premultiplied BGRA pixels, on this target.
+    fn bitmap(&self, size: u32, bgra: &[u8]) -> Result<ID2D1Bitmap> {
+        bitmap_on(&self.rt, size, bgra)
+    }
+}
+
+/// A `size` square bitmap of premultiplied BGRA pixels, on `rt`.
+fn bitmap_on(rt: &ID2D1RenderTarget, size: u32, bgra: &[u8]) -> Result<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: size,
+                height: size,
+            },
+            Some(bgra.as_ptr() as *const _),
+            size * 4,
+            &props,
+        )
+    }
+}
+
+impl Target {
+    /// Draws with `draw` on the window, which is drawing, and blooms what
+    /// it lit over it. A failed bloom leaves the window without its glow,
+    /// never without the window.
+    unsafe fn lit<T>(&self, draw: impl FnOnce(&Painter) -> T) -> T {
+        let emitters = RefCell::new(Vec::new());
+        let out = draw(&Painter {
+            emit: Some(&emitters),
+            ..self.painter(&self.rt)
+        });
+        let _ = self.bloom_over(&emitters.into_inner());
+        out
+    }
+
     fn painter<'a>(&'a self, rt: &'a ID2D1RenderTarget) -> Painter<'a> {
         Painter {
             rt,
             brush: &self.brush,
             gradients: &self.gradients,
+            shades: &self.shades,
+            emit: None,
         }
     }
 }
@@ -1046,13 +1228,154 @@ fn brother_ink(name: &str) -> Color {
 }
 
 /// Draws on the window or on its kept layer, which share their brushes.
+/// One hireling's portrait in a pane's retinue, made ready to draw.
+pub struct RetinueRow {
+    pub lot: horadric_core::hireling::Lot,
+    /// How long it has run, for how far its stone has turned.
+    pub age: Duration,
+    /// How long since it was last heard, for the beat of one waiting.
+    pub waited: Duration,
+    /// The colour of the craft of the tool it is in, while it works.
+    pub tool: Option<Color>,
+    /// Its latest tool calls, oldest first, in their craft's colour.
+    pub ticks: Vec<Color>,
+    /// How many hirelings of its own it has out, which get no portrait.
+    pub nested: usize,
+}
+
+impl RetinueRow {
+    /// How far its stone has turned from the icon's angle, in degrees: one
+    /// at work turns, the rest stand still.
+    pub fn turn(&self) -> f32 {
+        match self.lot {
+            horadric_core::hireling::Lot::Working => self.age.as_secs_f32() * STONE_TURN_DEG_S,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The turning stone's frames a target has made, by frame: the stone, and
+/// its runes' light as a mask to fill with the state's colour.
+pub type Stones = HashMap<usize, (ID2D1Bitmap, ID2D1Bitmap)>;
+
+/// Baked stone frame `f` from `stones`, made on `rt` the first time it is
+/// drawn: there are hundreds, and a window draws few of them.
+fn stone_frame(
+    rt: &ID2D1RenderTarget,
+    stones: &RefCell<Stones>,
+    f: usize,
+) -> Option<(ID2D1Bitmap, ID2D1Bitmap)> {
+    let mut stones = stones.borrow_mut();
+    if let std::collections::hash_map::Entry::Vacant(e) = stones.entry(f) {
+        let (stone, light) = crate::turning::frame(f);
+        let size = crate::turning::SIZE as u32;
+        e.insert((
+            bitmap_on(rt, size, &stone).ok()?,
+            bitmap_on(rt, size, &light).ok()?,
+        ));
+    }
+    stones.get(&f).cloned()
+}
+
+/// A pane's retinue: a portrait per hireling, the one under the cursor,
+/// and its size in DIPs.
+pub struct RetinueScene<'a> {
+    pub rows: &'a [RetinueRow],
+    pub hot: Option<usize>,
+    pub size: (f32, f32),
+    pub accent: Color,
+}
+
+/// The retinue's column at the glass's left, in DIPs: its width, the war
+/// table's glyph atop it, and the room each portrait takes.
+pub const RETINUE_W: f32 = 44.0;
+pub const RETINUE_HEAD: f32 = 22.0;
+pub const RETINUE_CELL: f32 = 48.0;
+/// A portrait's frame, square.
+const PORTRAIT: f32 = 34.0;
+/// How fast the stone of one at work turns.
+const STONE_TURN_DEG_S: f32 = 30.0;
+
+/// How many of `n` portraits a column `h` DIPs tall shows. When they do
+/// not all fit the last place goes to a "+N" for the rest.
+pub fn retinue_fit(n: usize, h: f32) -> usize {
+    let room = ((h - RETINUE_HEAD) / RETINUE_CELL).floor().max(0.0) as usize;
+    if n <= room {
+        n
+    } else {
+        room.saturating_sub(1)
+    }
+}
+
+/// One track of the war table: the main loop's or a hireling's.
+pub struct TableTrack {
+    /// None for the main loop, which has no rune.
+    pub rune: Option<usize>,
+    pub label: String,
+    /// Seconds from the table's left edge.
+    pub start: f32,
+    pub end: f32,
+    pub lot: horadric_core::hireling::Lot,
+    /// Each tool call: from, to, its colour, and whether it failed.
+    pub marks: Vec<(f32, f32, Color, bool)>,
+}
+
+/// The war table: the turn over time, a track per hireling under the
+/// main loop's, on one axis of `span` seconds.
+pub struct TableScene<'a> {
+    pub tracks: &'a [TableTrack],
+    pub span: f32,
+    pub title: &'a str,
+    pub hot: Option<usize>,
+    /// The tick under the cursor: its track, and its place in the marks.
+    pub hot_tick: Option<(usize, usize)>,
+    pub size: (f32, f32),
+    pub accent: Color,
+    /// For the runes' carving.
+    pub age: Duration,
+}
+
+/// Where `t` seconds falls across a war table `w` DIPs wide that spans
+/// `span` seconds. The hover reads ticks back with the same sum.
+pub fn table_x(t: f32, span: f32, w: f32) -> f32 {
+    let (x0, x1) = (TABLE_LABEL_W, (w - 16.0).max(TABLE_LABEL_W + 10.0));
+    x0 + (x1 - x0) * (t / span.max(1.0)).clamp(0.0, 1.0)
+}
+
+/// Where a tool call from `from` to `to` seconds is drawn across the
+/// war table, never thinner than a sliver so a quick one still shows.
+pub fn tick_span(from: f32, to: f32, span: f32, w: f32) -> (f32, f32) {
+    let a = table_x(from, span, w);
+    (a, table_x(to, span, w).max(a + 2.0))
+}
+
+/// The war table's heading, its axis under it, and a track, in DIPs.
+pub const TABLE_HEAD: f32 = 26.0;
+pub const TABLE_AXIS: f32 = 18.0;
+pub const TABLE_ROW_H: f32 = 24.0;
+/// The column of names left of the tracks.
+pub const TABLE_LABEL_W: f32 = 170.0;
+
+#[derive(Clone, Copy)]
 struct Painter<'a> {
     rt: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     gradients: &'a Gradients,
+    shades: &'a shade::Shades,
+    /// Where light that holds still goes, while the kept layer is drawn:
+    /// it is bloomed into the layer once the rest is.
+    emit: Option<&'a RefCell<Vec<shine::Emitter>>>,
 }
 
 impl Painter<'_> {
+    /// Light that holds still, for the bloom, when this painter draws the
+    /// kept layer. Elsewhere it has no light to go to and is left out.
+    fn emit(&self, e: shine::Emitter) {
+        if let Some(emitters) = self.emit {
+            emitters.borrow_mut().push(e);
+        }
+    }
+
     /// Everything that holds still between frames.
     unsafe fn still(&self, gpu: &Gpu, m: &Metrics, scene: &Scene) {
         self.plate(m, scene.layout.size);
@@ -1072,7 +1395,13 @@ impl Painter<'_> {
                 ..Look::still(r.y + LEAVE_SINK * k)
             };
             let at = Rect::new(r.x, look.y, r.w, r.h);
-            self.tile(gpu, m, scene, usize::MAX, &at, s, &look);
+            // Its lamp's light would shine through the tiles sliding over
+            // it; it is going out anyway.
+            let dark = Painter {
+                emit: None,
+                ..*self
+            };
+            dark.tile(gpu, m, scene, usize::MAX, &at, s, &look);
         }
         for (i, (r, s, look)) in tiles(scene).enumerate() {
             if scene.held != Some(i) {
@@ -1081,6 +1410,11 @@ impl Painter<'_> {
         }
         if let Some(i) = scene.held {
             if let Some((r, s, look)) = tiles(scene).nth(i) {
+                // The key in hand hides the light of what it is over.
+                self.emit(shine::Emitter::Cover {
+                    r,
+                    radius: m.tile_radius,
+                });
                 self.tile(gpu, m, scene, i, &r, s, &look);
                 // Blue, as a pane is while it is dragged.
                 self.stroke_rounded(&r, m.tile_radius, theme::working().with_alpha(0.7), 1.5);
@@ -1089,20 +1423,21 @@ impl Painter<'_> {
         for (i, (r, p)) in scene.layout.pages.iter().zip(scene.pages).enumerate() {
             self.page(gpu, m, scene, i, r, p);
         }
-        self.beams(scene);
-        self.flights(scene);
         if let Some(add) = &scene.layout.add {
-            if scene.town && scene.sessions.is_empty() {
-                self.add_labelled(gpu, m, add, scene.button(Hit::Add), "New session");
-            } else {
-                self.add(gpu, m, add, scene.button(Hit::Add), '\u{E710}');
-            }
+            self.add(gpu, m, add, scene.bay(Hit::Add), CLI_ICON);
         }
         if let Some(shell) = &scene.layout.shell {
-            self.add(gpu, m, shell, scene.button(Hit::Shell), theme::SHELL_ICON);
+            self.add(gpu, m, shell, scene.bay(Hit::Shell), theme::SHELL_ICON);
         }
         if let Some(folio) = &scene.layout.folio {
-            self.add(gpu, m, folio, scene.button(Hit::Folio), FOLIO_ICON);
+            let b = scene.bay(Hit::Folio);
+            self.add_labelled(gpu, m, folio, b, FOLIO_ICON, "New chat");
+        }
+        if let Some(web) = &scene.layout.web {
+            self.add(gpu, m, web, scene.bay(Hit::Web), WEB_ICON);
+        }
+        if let Some(forge) = &scene.layout.forge {
+            self.add(gpu, m, forge, scene.bay(Hit::Forge), FORGE_ICON);
         }
         if let (Some(l), Some(t)) = (&scene.layout.tasks, &scene.tasks) {
             self.tasks(gpu, m, scene, l, t);
@@ -1219,29 +1554,15 @@ impl Painter<'_> {
     }
 
     /// The usage window, dressed like a cluster: the same plate, the
-    /// limits on a screen and the settings in a grooved section. With one
-    /// agent in use no name on top: the limits say what it is. With more,
-    /// the provider's name, and a chevron that says a click goes on.
+    /// limits on a screen and the settings in a grooved section, no name
+    /// on top: the limits say what it is.
     unsafe fn usage(&self, gpu: &Gpu, m: &Metrics, scene: &UsageScene) {
         let l = scene.layout;
         self.plate(m, l.size);
-        if let Some(h) = l.header {
-            let ink = match scene.button(UsageHit::Header) {
-                Button::Idle => theme::text_dim(),
-                _ => theme::text(),
-            };
-            let label = Rect::new(h.x + 4.0, h.y, h.w - 8.0, h.h);
-            self.text(&gpu.small, ink, scene.provider, label);
-            self.icon(
-                &gpu.icon_small,
-                ink,
-                '\u{E76C}',
-                Rect::new(h.right() - 18.0, h.y, 14.0, h.h),
-            );
-        }
 
         self.screen(gpu, &l.limits_box, m.tile_radius);
-        let limits = scene.usage.map(|u| u.limits.named()).unwrap_or_default();
+        // A town with a login of its own adds its rows after the machine's.
+        let limits = crate::town::limit_rows(scene.usage);
         let first = l.limits.first().copied();
         match (limits.first(), first) {
             (None, Some(r)) => {
@@ -1268,7 +1589,7 @@ impl Painter<'_> {
         // does: a chevron beside the first word, always there when folded.
         let folding = !scene.locked && scene.button(UsageHit::Limits) != Button::Idle;
         if let (Some(r), true) = (first, scene.collapsed || folding) {
-            let name = limits.first().map_or("", |(n, _)| *n);
+            let name = limits.first().map_or("", |(n, _)| n.as_str());
             let x = r.x + INNER_PAD + self.measure(gpu, &gpu.body, name);
             let chevron = if scene.collapsed {
                 '\u{E76C}'
@@ -1308,7 +1629,13 @@ impl Painter<'_> {
         if rx <= 0.5 {
             return;
         }
-        self.glow_dot(cx, cy, ry * 1.6, c, 0.8 * bright);
+        // The portal's own light, faint, under the specks turning in it.
+        self.emit(shine::Emitter::Dot {
+            x: cx,
+            y: cy,
+            radius: rx * 0.8,
+            c: c.fade(0.25 * bright),
+        });
         let oval = |k: f32, c: Color| {
             self.brush.SetColor(&color(c));
             self.rt.FillEllipse(
@@ -1332,7 +1659,20 @@ impl Painter<'_> {
             for i in 0..6 {
                 let a = i as f32 * std::f32::consts::TAU / 6.0 + turn + ring as f32;
                 let (x, y) = (cx + rx * k * a.cos(), cy + ry * k * a.sin());
-                self.glow_dot(x, y, speck, c.mix(Color::rgb(0xFFFFFF), 0.4), bright);
+                let hot = c.mix(Color::rgb(0xFFFFFF), 0.4);
+                let e = D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: speck * 0.5,
+                    radiusY: speck * 0.5,
+                };
+                self.brush.SetColor(&color(hot.fade(bright)));
+                self.rt.FillEllipse(&e, self.brush);
+                self.emit(shine::Emitter::Dot {
+                    x,
+                    y,
+                    radius: speck * 0.5,
+                    c: hot.fade(0.8 * bright),
+                });
             }
         }
     }
@@ -1733,8 +2073,13 @@ impl Painter<'_> {
             } else {
                 text.w - line.detail_w - 16.0
             };
+            let face = if line.bold {
+                &gpu.small_bold
+            } else {
+                &gpu.small
+            };
             self.text(
-                &gpu.small,
+                face,
                 ink,
                 line.label,
                 Rect::new(text.x, text.y, room, text.h),
@@ -1910,6 +2255,42 @@ impl Painter<'_> {
 
     /// A notification: a lamp in its tone by the title, the text under it,
     /// and a cross that shows while the mouse is on it.
+    /// Three runes and the words. Listening, the runes light with the
+    /// voice, the one under the loudest lit last, and a slow wave runs
+    /// through them so a quiet room still shows it is listening. Writing,
+    /// they are cut again one after another, round and round.
+    unsafe fn dictation(&self, scene: &DictationScene) {
+        const RUNES: [usize; 3] = [2, 7, 10];
+        let (_, h) = scene.size;
+        let mid = h / 2.0;
+        for (i, &rune) in RUNES.iter().enumerate() {
+            let at = (18.0 + i as f32 * 15.0, mid);
+            let k = i as f32 / RUNES.len() as f32;
+            if scene.writing {
+                let drawn = (scene.t * 0.9 - k).rem_euclid(1.0) * 1.4;
+                self.rune(rune, at, 13.0, theme::working(), drawn.min(1.0));
+            } else {
+                let wave = 0.5 + 0.5 * (scene.t * 2.4 - k * 2.0).sin();
+                let voice = ((scene.level * 1.25 - k * 0.6) / 0.4).clamp(0.0, 1.0);
+                let lit = (0.15 + 0.2 * wave).max(voice);
+                let ink = theme::text_dim().mix(theme::working(), lit);
+                self.rune(rune, at, 13.0, ink.fade(0.45 + 0.55 * lit), 1.0);
+            }
+        }
+        let x = 18.0 + RUNES.len() as f32 * 15.0 + 4.0;
+        let (_, th) = text_size(scene.text);
+        let ink = if scene.heard {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        self.draw_layout(
+            scene.text,
+            ink,
+            Rect::new(x, mid - th / 2.0, scene.size.0 - x - 12.0, th),
+        );
+    }
+
     unsafe fn toast(&self, gpu: &Gpu, m: &Metrics, scene: &ToastScene) {
         let l = scene.layout;
         self.plate(m, l.size);
@@ -2179,7 +2560,7 @@ impl Painter<'_> {
         let r = l.open;
         let b = scene.button(StartHit::Open);
         let (_, ink) = theme::button_look(b);
-        self.slot(gpu, m, &r, b);
+        self.slot(gpu, m, &r, if b == Button::Hover { 1.0 } else { 0.0 });
         let (ix, iy) = icon_centre(&r);
         self.icon(
             &gpu.icon,
@@ -2257,101 +2638,25 @@ impl Painter<'_> {
 
     /// The light that never stops while a session works or waits, drawn
     /// fresh over the kept layer every frame.
-    unsafe fn light(&self, m: &Metrics, scene: &Scene) {
-        let radius = m.tile_radius;
+    unsafe fn light(&self, scene: &Scene) {
         self.busy_wash(scene);
-        self.astir_breath(m, scene);
         for (i, (r, s, look)) in tiles(scene).enumerate() {
             let phase = &s.phase;
             let c = theme::phase_color(phase);
+            if keycube::has_stone(s) || under_held(scene, i, &r) {
+                continue;
+            }
             if scene.beckons(i, s) {
                 let on = motion::beacon(look.phase_age) * look.enter;
-                self.halo(&r, radius, c, 0.7 * on);
                 self.lamp(&lamp_rect(&r), c, on);
                 continue;
             }
-            match phase {
-                Phase::Working => {
-                    let t = motion::cycle(look.phase_age, ORBIT);
-                    self.scan(&lamp_rect(&r), c, t, look.enter);
-                    let context = s.status.as_ref().and_then(|st| st.context);
-                    if let Some(c) = context.filter(|&c| c >= 75.0) {
-                        let (ix, iy) = icon_centre(&r);
-                        let track = Rect::new(ix - 10.0, iy + 14.0, 20.0, 3.0);
-                        let t = motion::cycle(look.phase_age, SHIMMER);
-                        self.shimmer(&track, look.context, t, theme::fullness_color(c));
-                    }
-                    let n = s.subagents(scene.now).min(MAX_SPARKS);
-                    self.sparks(&lamp_rect(&r), c, n, look.phase_age, look.enter);
-                }
-                Phase::Waiting(_) => {
-                    let breath = motion::waiting_breath(look.phase_age);
-                    self.halo(&r, radius, c, (0.3 + 0.4 * breath) * look.enter);
-                    let level = (0.55 + 0.45 * breath) * look.enter;
-                    self.lamp(&lamp_rect(&r), c, level);
-                }
-                _ => {
-                    let n = s.agents_alone(scene.now).min(MAX_SPARKS);
-                    let (c, age) = (theme::phase_color(&Phase::Working), look.phase_age / 2);
-                    self.sparks(&lamp_rect(&r), c, n, age, AGENTS_ALONE);
-                }
-            }
-        }
-    }
-
-    /// A finished turn is loot dropping: a beam of its lamp's green shoots
-    /// up off the key and fades, over the tiles above it, the moment the
-    /// turn ends. Drawn after every key so none covers it.
-    unsafe fn beams(&self, scene: &Scene) {
-        if !scene.ambient {
-            return;
-        }
-        for (r, s, look) in tiles(scene) {
-            if s.phase != Phase::Done || look.phase_age >= motion::BEAM {
-                continue;
-            }
-            let (grown, bright) = motion::beam(look.phase_age);
-            let strength = bright * look.enter;
-            if strength <= 0.0 {
-                continue;
-            }
-            let c = theme::phase_color(&Phase::Done);
-            let (x, base) = icon_centre(&r);
-            let tall = 12.0 + BEAM_H * grown;
-            let stops = [(0.0, c.with_alpha(0.0)), (1.0, c)];
-            for (w, a) in [(14.0, 0.18), (6.0, 0.45), (2.0, 0.9)] {
-                let shaft = Rect::new(x - w / 2.0, base - tall, w, tall);
-                self.fill_rounded_gradient(&shaft, w / 2.0, &stops, a * strength);
-            }
-            let white = Color::rgb(0xFFFFFF);
-            self.glow_dot(x, base, 16.0, c.mix(white, 0.3), 0.6 * strength);
-        }
-    }
-
-    /// A light leaving a task's row for the lamp of the session that took
-    /// it, a short tail behind it, flaring as it lands.
-    unsafe fn flights(&self, scene: &Scene) {
-        let c = theme::working();
-        let white = Color::rgb(0xFFFFFF);
-        for f in scene.flights {
-            let ((fx, fy), (tx, ty), p) = (f.from, f.to, f.done);
-            let at = |p: f32| {
-                let k = motion::ease_in_out(p.clamp(0.0, 1.0));
-                // A little arc out to the right, so it reads as thrown.
-                let bow = (std::f32::consts::PI * k).sin() * 24.0;
-                (fx + (tx - fx) * k + bow, fy + (ty - fy) * k)
-            };
-            for tail in (1..6).rev() {
-                let (x, y) = at(p - tail as f32 * 0.035);
-                let fade = 1.0 - tail as f32 / 6.0;
-                self.glow_dot(x, y, 5.0, c, 0.5 * fade);
-            }
-            let (x, y) = at(p);
-            self.glow_dot(x, y, 9.0, c.mix(white, 0.3), 0.9);
-            self.glow_dot(x, y, 2.0, white, 1.0);
-            if p > 0.8 {
-                let flare = 1.0 - (p - 0.8) / 0.2;
-                self.glow_dot(tx, ty, 22.0, c, 0.6 * flare);
+            // A working lamp's surge, its context glint and every
+            // hireling's rune are light, drawn by the bloom.
+            if phase.is_waiting() {
+                let breath = motion::waiting_breath(look.phase_age);
+                let level = (0.55 + 0.45 * breath) * look.enter;
+                self.lamp(&lamp_rect(&r), c, level);
             }
         }
     }
@@ -2372,25 +2677,6 @@ impl Painter<'_> {
             radius - 0.75,
             gold.with_alpha(0.3 + 0.5 * breath),
             1.5,
-        );
-    }
-
-    /// The quests tile breathing while Warriv works.
-    unsafe fn astir_breath(&self, m: &Metrics, scene: &Scene) {
-        let (Some(l), Some(t)) = (&scene.layout.tasks, &scene.tasks) else {
-            return;
-        };
-        if !t.astir {
-            return;
-        }
-        let clock = scene
-            .now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        self.astir(
-            &l.rect,
-            m.tile_radius,
-            motion::breathe(clock, WARRIV_BREATH),
         );
     }
 
@@ -2572,7 +2858,7 @@ impl Painter<'_> {
         let d = depth.clamp(0.0, 2.5);
         let side = 1.0 + 2.5 * d;
         let shadow = theme::cast().fade(opacity * (0.35 + 0.35 * d.min(1.0)));
-        self.cast(r, radius, (0.0, side + 1.5 * d), 3.0 + 6.0 * d, shadow);
+        self.cast(gpu, r, radius, (0.0, side + 1.5 * d), 3.0 + 6.0 * d, shadow);
         let below = Rect::new(r.x, r.y + side, r.w, r.h);
         let black = Color::rgb(0);
         self.fill_rounded(&below, radius, face.mix(black, 0.6).fade(opacity));
@@ -2633,10 +2919,9 @@ impl Painter<'_> {
     unsafe fn notch(&self, gpu: &Gpu, h: f32, bite: &Rect, screen: &Rect, radius: f32) {
         let corner = radius - 4.0;
         self.masked(gpu, screen, radius, || {
-            for (s, a) in [(3.0, 0.2), (2.0, 0.35), (1.0, 0.5)] {
-                let shade = Rect::new(bite.x - 0.5, bite.y + 1.5, bite.w, bite.h).inset(-s);
-                self.fill_rounded(&shade, corner + s, theme::hollow_shade().fade(a));
-            }
+            let shade = theme::hollow_shade().fade(0.6);
+            let grown = bite.inset(-1.5);
+            self.cast(gpu, &grown, corner + 1.5, (-0.5, 1.5), 4.0, shade);
         });
         self.masked(gpu, bite, corner, || {
             let stops = [(0.0, theme::plate_top()), (1.0, theme::plate_bottom())];
@@ -2675,7 +2960,8 @@ impl Painter<'_> {
 
     /// A session's lamp in its slot at `r`, burning `level` of full in `c`.
     /// Off, it is dark glass with a glint on it, so an unlit lamp still
-    /// reads as a lamp.
+    /// reads as a lamp. Lit, this is the glass's colour; its light is the
+    /// bloom's, baked with the kept layer or drawn each frame by the shine.
     unsafe fn lamp(&self, r: &Rect, c: Color, level: f32) {
         let round = r.w / 2.0;
         let housing = r.inset(-1.5);
@@ -2688,74 +2974,317 @@ impl Painter<'_> {
             return;
         }
         let level = level.min(1.0);
-        // The light spilling onto the key round it.
-        let rings = 4;
-        for i in 0..rings {
-            let s = 1.5 + i as f32 * 2.0;
-            let k = 1.0 - i as f32 / rings as f32;
-            let spill = c.with_alpha(level * 0.16 * k * k);
-            self.stroke_rounded(&r.inset(-s), round + s, spill, 2.0);
-        }
-        self.fill_rounded(r, round, theme::lamp_off().mix(c, level));
-        let hot = c.mix(Color::rgb(0xFFFFFF), 0.45).fade(level);
-        self.fill_rounded(&r.inset(1.0), (round - 1.0).max(0.5), hot);
+        self.fill_rounded(r, round, theme::lamp_off().mix(c, 0.7 * level));
+        self.emit(shine::Emitter::Glass { r: *r, c, level });
     }
 
-    /// A spark for each subagent at work, circling the lamp, spaced evenly
-    /// round the loop so two read as two.
-    unsafe fn sparks(&self, r: &Rect, c: Color, n: usize, age: Duration, strength: f32) {
-        if n == 0 {
-            return;
-        }
-        let white = Color::rgb(0xFFFFFF);
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        let (rx, ry) = (SPARK_REACH, r.h / 2.0 + 3.0);
-        let turn = motion::cycle(age, SPARK_ORBIT);
-        for k in 0..n {
-            let a = std::f32::consts::TAU * (turn + k as f32 / n as f32);
-            let (x, y) = (cx + rx * a.cos(), cy + ry * a.sin());
-            self.glow_dot(x, y, 5.0, c.mix(white, 0.4), 0.8 * strength);
-            self.glow_dot(x, y, 1.6, white, strength);
-        }
+    /// One of the twelve runes, `h` tall, centred on `at`, `drawn` of its
+    /// strokes cut so far, in the order a hand would cut them. Leaves the
+    /// brush in `ink`.
+    unsafe fn rune(&self, rune: usize, at: (f32, f32), h: f32, ink: Color, drawn: f32) {
+        self.rune_cut(rune, at, h, ink, drawn, RUNE_STROKE);
     }
 
-    /// A lamp switched off like an old picture tube, `t` of the way
-    /// through: its light squeezes to a bright line across its middle, the
-    /// line to a dot, and the dot goes out.
-    unsafe fn power_down(&self, r: &Rect, t: f32) {
-        let white = Color::rgb(0xFFFFFF);
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        if t < 0.5 {
-            let q = motion::ease_in_out(t / 0.5);
-            let h = (r.h * (1.0 - q)).max(1.5);
-            let line = Rect::new(r.x, cy - h / 2.0, r.w, h);
-            self.fill_rounded(&line, r.w / 2.0, white.with_alpha(0.55 + 0.4 * q));
-            self.glow_dot(cx, cy, 6.0 + 4.0 * q, white, 0.3 + 0.5 * q);
+    /// [`Self::rune`] cut `stroke` wide, for one drawn larger. Where the
+    /// cut has got to, while it is not done.
+    unsafe fn rune_cut(
+        &self,
+        rune: usize,
+        at: (f32, f32),
+        h: f32,
+        ink: Color,
+        drawn: f32,
+        stroke: f32,
+    ) -> Option<(f32, f32)> {
+        let strokes = crate::sparks::RUNES[rune % crate::sparks::RUNES.len()];
+        let place = |(u, v): (f32, f32)| Vector2 {
+            X: at.0 + u * h,
+            Y: at.1 + (v - 0.5) * h,
+        };
+        let len = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+        let total: f32 = strokes
+            .iter()
+            .flat_map(|s| s.windows(2))
+            .map(|w| len(w[0], w[1]))
+            .sum();
+        let mut left = total * drawn.clamp(0.0, 1.0);
+        self.brush.SetColor(&color(ink));
+        for seg in strokes.iter().flat_map(|s| s.windows(2)) {
+            if left <= 0.0 {
+                break;
+            }
+            let l = len(seg[0], seg[1]);
+            let f = (left / l).min(1.0);
+            let end = (
+                seg[0].0 + (seg[1].0 - seg[0].0) * f,
+                seg[0].1 + (seg[1].1 - seg[0].1) * f,
+            );
+            self.rt
+                .DrawLine(place(seg[0]), place(end), self.brush, stroke, None);
+            if f < 1.0 {
+                let p = place(end);
+                return Some((p.X, p.Y));
+            }
+            left -= l;
+        }
+        None
+    }
+
+    /// The retinue: a column of portraits, the war table's glyph atop
+    /// it. A portrait is the icon's rune stone, a track of its hireling's
+    /// latest tool calls under it, and in its corners the craft of the
+    /// tool it is in and how many hirelings of its own it sent. The stone
+    /// turns while it works and its runes breathe while it waits on a
+    /// permission; a finished one's runes turn gold with a check, a failed
+    /// one's red, and it cracks.
+    unsafe fn retinue(&self, gpu: &Gpu, scene: &RetinueScene, stones: &Stones) {
+        use horadric_core::hireling::Lot;
+        let (w, h) = scene.size;
+        let p = theme::palette();
+        let fg = p.term_fg;
+        self.rt.Clear(Some(&color(p.term_bg)));
+        let parting = Rect::new(w - 1.0, 4.0, 1.0, (h - 8.0).max(0.0));
+        self.fill_rounded(&parting, 0.0, fg.with_alpha(0.1));
+        let line = |a: (f32, f32), b: (f32, f32), c: Color, width: f32| {
+            self.brush.SetColor(&color(c));
+            self.rt.DrawLine(
+                Vector2 { X: a.0, Y: a.1 },
+                Vector2 { X: b.0, Y: b.1 },
+                self.brush,
+                width,
+                None,
+            );
+        };
+        // The war table's glyph: a waterfall of three tracks.
+        let head_ink = if scene.hot == Some(usize::MAX) {
+            fg.with_alpha(0.9)
         } else {
-            let q = (t - 0.5) / 0.5;
-            self.glow_dot(cx, cy, 10.0 * (1.0 - q) + 2.0, white, 0.8 * (1.0 - q));
+            fg.with_alpha(0.4)
+        };
+        let mid = (w - 1.0) / 2.0;
+        for (x, y, len) in [(-7.0, 7.0, 8.0), (-3.0, 11.0, 10.0), (1.0, 15.0, 6.0)] {
+            self.fill_rounded(&Rect::new(mid + x, y, len, 2.0), 1.0, head_ink);
+        }
+        let fit = retinue_fit(scene.rows.len(), h);
+        let fx = mid - PORTRAIT / 2.0;
+        let gold = p.unique;
+        for (i, row) in scene.rows.iter().take(fit).enumerate() {
+            let y = RETINUE_HEAD + i as f32 * RETINUE_CELL;
+            if scene.hot == Some(i) {
+                let r = Rect::new(2.0, y - 1.0, w - 5.0, RETINUE_CELL - 3.0);
+                self.fill_rounded(&r, 4.0, fg.with_alpha(0.07));
+            }
+            let frame = Rect::new(fx, y + 2.0, PORTRAIT, PORTRAIT);
+            // The rune light in the state's colour; one waiting on you
+            // breathes it, as the tray does.
+            let ink = match row.lot {
+                Lot::Working => scene.accent,
+                Lot::Waiting => {
+                    theme::waiting().fade(0.4 + 0.6 * motion::waiting_breath(row.waited))
+                }
+                Lot::Done => gold,
+                Lot::Failed => theme::error(),
+            };
+            if let Some((stone, light)) = stones.get(&crate::turning::frame_at(row.turn())) {
+                let dest = rect(&frame);
+                self.rt.DrawBitmap(
+                    stone,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                // An opacity mask draws only without antialiasing.
+                self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                self.brush.SetColor(&color(ink));
+                self.rt.FillOpacityMask(
+                    light,
+                    self.brush,
+                    D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                    Some(&dest),
+                    None,
+                );
+                self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let (l, t, r, b) = (frame.x, frame.y, frame.x + PORTRAIT, frame.y + PORTRAIT);
+            match row.lot {
+                Lot::Done => {
+                    line((r - 11.0, b - 7.0), (r - 8.0, b - 4.0), gold, 1.4);
+                    line((r - 8.0, b - 4.0), (r - 3.5, b - 10.0), gold, 1.4);
+                }
+                Lot::Failed => {
+                    // The frame broken where the crack starts, then the
+                    // crack down through the rune.
+                    let crack = [
+                        (l + 21.0, t + 3.0),
+                        (l + 17.0, t + 10.0),
+                        (l + 22.0, t + 16.0),
+                        (l + 16.0, t + 25.0),
+                    ];
+                    for seg in crack.windows(2) {
+                        line(seg[0], seg[1], theme::error(), 1.2);
+                    }
+                }
+                _ => {}
+            }
+            if let (true, Some(c)) = (row.lot.at_work(), row.tool) {
+                self.fill_rounded(&Rect::new(r - 8.0, t + 3.0, 5.0, 5.0), 1.0, c);
+            }
+            if row.nested > 0 {
+                let badge = Rect::new(l + 3.0, t + 1.0, 18.0, 12.0);
+                let n = format!("+{}", row.nested);
+                self.text(&gpu.small, fg.with_alpha(0.75), &n, badge);
+            }
+            // The track of its tool calls, newest at the right.
+            let track = Rect::new(fx, b + 4.0, PORTRAIT, 3.0);
+            self.fill_rounded(&track, 1.0, fg.with_alpha(0.08));
+            let room = ((PORTRAIT + 1.0) / 3.0).floor() as usize;
+            let shown = &row.ticks[row.ticks.len().saturating_sub(room)..];
+            for (k, &c) in shown.iter().rev().enumerate() {
+                let x = r - 2.0 - k as f32 * 3.0;
+                self.fill_rounded(&Rect::new(x, track.y, 2.0, track.h), 0.5, c);
+            }
+        }
+        if fit < scene.rows.len() {
+            let y = RETINUE_HEAD + fit as f32 * RETINUE_CELL;
+            let r = Rect::new(0.0, y + 4.0, w - 1.0, 16.0);
+            let more = format!("+{}", scene.rows.len() - fit);
+            self.text(&gpu.small_centre, fg.with_alpha(0.55), &more, r);
         }
     }
 
-    /// A hot spot running up and down a working session's lamp, `t` of
-    /// the way through a sweep.
-    unsafe fn scan(&self, r: &Rect, c: Color, t: f32, strength: f32) {
-        let travel = (1.0 - (t * std::f32::consts::TAU).cos()) / 2.0;
-        let y = r.y + 2.0 + (r.h - 4.0) * travel;
-        let hot = c.mix(Color::rgb(0xFFFFFF), 0.5);
-        self.glow_dot(r.x + r.w / 2.0, y, 7.0, hot, strength);
+    /// The war table: a heading, an axis of time, and a track per worker
+    /// on it, the main loop first. A track is a faint bar from its start
+    /// to its end, its tool calls as ticks in their craft's colour over
+    /// it, and while it works a rune carving itself at its front edge.
+    unsafe fn table(&self, gpu: &Gpu, scene: &TableScene) {
+        use horadric_core::hireling::Lot;
+        let (w, h) = scene.size;
+        let p = theme::palette();
+        self.rt.Clear(Some(&color(p.term_bg)));
+        let fg = p.term_fg;
+        let head = Rect::new(14.0, 4.0, w - 28.0, TABLE_HEAD - 6.0);
+        self.text(&gpu.name, scene.accent, scene.title, head);
+        let close = if scene.hot == Some(usize::MAX) {
+            0.9
+        } else {
+            0.45
+        };
+        self.text(&gpu.small_right, fg.with_alpha(close), "Close  Esc", head);
+        let x0 = TABLE_LABEL_W;
+        let x1 = (w - 16.0).max(x0 + 10.0);
+        let span = scene.span.max(1.0);
+        let at = |t: f32| table_x(t, span, w);
+        // The axis: a mark at every step that fits, its time under it.
+        let axis_y = TABLE_HEAD + TABLE_AXIS - 4.0;
+        let step = [
+            5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0,
+        ]
+        .into_iter()
+        .find(|s| (x1 - x0) * s / span >= 64.0)
+        .unwrap_or(3600.0);
+        let mut t = 0.0;
+        while t <= span {
+            let x = at(t);
+            self.fill_rounded(&Rect::new(x, axis_y, 1.0, 4.0), 0.0, fg.with_alpha(0.3));
+            let rows_h = scene.tracks.len() as f32 * TABLE_ROW_H;
+            let guide = Rect::new(x, axis_y + 6.0, 1.0, rows_h.min(h - axis_y - 6.0).max(0.0));
+            self.fill_rounded(&guide, 0.0, fg.with_alpha(0.04));
+            let secs = t as u64;
+            let label = format!("{}:{:02}", secs / 60, secs % 60);
+            let r = Rect::new(x - 30.0, TABLE_HEAD, 60.0, TABLE_AXIS - 4.0);
+            self.text(&gpu.small_centre, fg.with_alpha(0.4), &label, r);
+            t += step;
+        }
+        let top = TABLE_HEAD + TABLE_AXIS + 6.0;
+        for (i, tr) in scene.tracks.iter().enumerate() {
+            let y = top + i as f32 * TABLE_ROW_H;
+            if y + TABLE_ROW_H > h {
+                break;
+            }
+            let row = Rect::new(4.0, y, w - 8.0, TABLE_ROW_H);
+            if scene.hot == Some(i) {
+                self.fill_rounded(&row, 4.0, fg.with_alpha(0.06));
+            }
+            let mid = y + TABLE_ROW_H / 2.0;
+            let ink = match tr.lot {
+                Lot::Working => scene.accent,
+                Lot::Waiting => theme::waiting(),
+                Lot::Done => fg.with_alpha(0.7),
+                Lot::Failed => theme::error(),
+            };
+            if let Some(rune) = tr.rune {
+                self.rune(rune, (18.0, mid), 11.0, ink, 1.0);
+            }
+            let label_r = Rect::new(30.0, y + 3.0, x0 - 40.0, TABLE_ROW_H - 6.0);
+            self.text(&gpu.small, ink, &tr.label, label_r);
+            // The track itself, then its ticks.
+            let (sx, ex) = (at(tr.start), at(tr.end).max(at(tr.start) + 2.0));
+            let lane = Rect::new(sx, mid - 3.0, ex - sx, 6.0);
+            self.fill_rounded(&lane, 3.0, ink.with_alpha(0.16));
+            for (k, &(from, to, c, failed)) in tr.marks.iter().enumerate() {
+                let (a, b) = tick_span(from, to, span, w);
+                let tick = Rect::new(a, mid - 5.0, b - a, 10.0);
+                self.fill_rounded(&tick, 1.5, if failed { theme::error() } else { c });
+                if scene.hot_tick == Some((i, k)) {
+                    let ring = Rect::new(a - 2.0, mid - 7.0, b - a + 4.0, 14.0);
+                    self.stroke_rounded(&ring, 2.5, fg.with_alpha(0.9), 1.0);
+                }
+            }
+            match tr.lot {
+                Lot::Working | Lot::Waiting => {
+                    let carve = motion::cycle(
+                        scene.age + Duration::from_millis(i as u64 * 300),
+                        RUNE_CARVE,
+                    );
+                    let drawn = if tr.lot == Lot::Working {
+                        (carve * 1.6).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    self.rune(tr.rune.unwrap_or(0), (ex + 7.0, mid), 11.0, ink, drawn);
+                }
+                Lot::Failed => {
+                    self.rune(tr.rune.unwrap_or(0), (ex + 7.0, mid), 11.0, ink, 1.0);
+                }
+                Lot::Done => {}
+            }
+        }
+        // The legend, along the foot.
+        let crafts = [
+            ("read", theme::git_modified()),
+            ("edit", theme::git_added()),
+            ("shell", theme::waiting()),
+            ("web", theme::git_untracked()),
+            ("agent", scene.accent),
+            ("other", fg.with_alpha(0.5)),
+        ];
+        let mut x = x0;
+        let y = h - 18.0;
+        for (name, c) in crafts {
+            self.fill_rounded(&Rect::new(x, y + 4.0, 8.0, 8.0), 1.5, c);
+            let r = Rect::new(x + 12.0, y, 60.0, 16.0);
+            self.text(&gpu.small, fg.with_alpha(0.5), name, r);
+            x += 12.0 + self.measure(gpu, &gpu.small, name) + 18.0;
+        }
     }
 
-    /// A small round indicator, lit in `c`.
+    /// A small round indicator, lit in `c`. Its glow is the bloom's.
     unsafe fn led(&self, x: f32, y: f32, c: Color) {
-        self.glow_dot(x, y, 6.0, c, 0.45);
+        let hot = c.mix(Color::rgb(0xFFFFFF), 0.3);
+        // The dot again as light: lit, it reads brighter than its glass.
+        self.emit(shine::Emitter::Dot {
+            x,
+            y,
+            radius: 2.5,
+            c: hot.fade(0.6),
+        });
         let dot = D2D1_ELLIPSE {
             point: Vector2 { X: x, Y: y },
             radiusX: 2.5,
             radiusY: 2.5,
         };
-        self.brush
-            .SetColor(&color(c.mix(Color::rgb(0xFFFFFF), 0.3)));
+        self.brush.SetColor(&color(hot));
         self.rt.FillEllipse(&dot, self.brush);
     }
 
@@ -2793,99 +3322,15 @@ impl Painter<'_> {
         }
     }
 
-    /// A glint running along the lit part of a context meter that is
-    /// nearly full, `t` of the way through its run.
-    unsafe fn shimmer(&self, r: &Rect, fraction: f32, t: f32, c: Color) {
-        let lit = r.w * fraction.clamp(0.0, 1.0);
-        if lit <= 0.0 {
-            return;
-        }
-        let white = Color::rgb(0xFFFFFF);
-        let x = r.x + lit * motion::ease_in_out(t);
-        let fade = (std::f32::consts::PI * t).sin();
-        self.glow_dot(x, r.y + r.h / 2.0, 5.0, c.mix(white, 0.5), 0.7 * fade);
-    }
-
-    /// `r`'s shadow, moved by `(dx, dy)` and blurred `blur` wide: the same
-    /// shape again and again, each a little bigger and fainter, which adds
-    /// up to a soft edge.
-    unsafe fn cast(&self, r: &Rect, radius: f32, (dx, dy): (f32, f32), blur: f32, c: Color) {
-        for s in blur_steps(blur) {
-            let e = Rect::new(r.x + dx, r.y + dy, r.w, r.h).inset(-s);
-            if e.w > 0.0 && e.h > 0.0 {
-                self.fill_rounded(&e, radius + s, c.fade(1.0 / BLUR_STEPS as f32));
-            }
-        }
-    }
-
-    /// Light and shade inside `r`, along its edges: `near` on the top left
-    /// rim, `far` on the bottom right, each `offset` deep and `blur` soft.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn inner(
-        &self,
-        gpu: &Gpu,
-        r: &Rect,
-        radius: f32,
-        (offset, blur): (f32, f32),
-        near: Color,
-        far: Color,
-        opacity: f32,
-    ) {
-        let Ok(mask) = gpu.d2d.CreateRoundedRectangleGeometry(&rounded(r, radius)) else {
-            return;
-        };
-        let Ok(layer) = self.rt.CreateLayer(None) else {
-            return;
-        };
-        let params = D2D1_LAYER_PARAMETERS {
-            contentBounds: rect(r),
-            geometricMask: ManuallyDrop::new(mask.cast::<ID2D1Geometry>().ok()),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity,
-            opacityBrush: ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-        };
-        self.rt.PushLayer(&params, &layer);
-        self.hollow(r, radius, (offset, offset), blur, near);
-        self.hollow(r, radius, (-offset, -offset), blur, far);
-        self.rt.PopLayer();
-        drop(ManuallyDrop::into_inner(params.geometricMask));
-    }
-
-    /// Everything outside `r` moved by `(dx, dy)`, blurred: inside a clip
-    /// to `r` itself, that is the rim the moved copy leaves uncovered. The
-    /// outside of a rounded rectangle is a stroke on a bigger one, as wide
-    /// as it has to reach.
-    unsafe fn hollow(&self, r: &Rect, radius: f32, (dx, dy): (f32, f32), blur: f32, c: Color) {
-        let reach = 2.0 * (dx.abs().max(dy.abs()) + blur + 2.0);
-        for s in blur_steps(blur) {
-            let e = Rect::new(r.x + dx, r.y + dy, r.w, r.h).inset(-s - reach / 2.0);
-            let corner = (radius + s).max(0.0) + reach / 2.0;
-            self.stroke_rounded(&e, corner, c.fade(1.0 / BLUR_STEPS as f32), reach);
-        }
-    }
-
-    /// A waiting tile's light: its colour spilling out from under it and a
-    /// line round its edge. All of it outside the tile or on its rim, so it
-    /// can be laid over the kept layer every frame.
+    /// A waiting tile's rim, lit, for when nothing may move: light, so it
+    /// is baked with the rest of the still light.
     unsafe fn halo(&self, r: &Rect, radius: f32, c: Color, strength: f32) {
-        if strength <= 0.0 {
-            return;
-        }
-        let rings = 5;
-        for i in 0..rings {
-            let s = 1.0 + i as f32 * 2.0;
-            let k = 1.0 - i as f32 / rings as f32;
-            let a = strength * 0.2 * k * k;
-            self.stroke_rounded(&r.inset(-s), radius + s, c.with_alpha(a), 2.0);
-        }
-        self.stroke_rounded(
-            &r.inset(0.75),
-            radius - 0.75,
-            c.with_alpha(strength * 0.75),
-            1.5,
-        );
+        self.emit(shine::Emitter::Rim {
+            r: *r,
+            radius,
+            c,
+            strength,
+        });
     }
 
     unsafe fn fill_rounded(&self, r: &Rect, radius: f32, c: Color) {
@@ -2967,65 +3412,6 @@ impl Painter<'_> {
         brush.SetEndPoint(Vector2 { X: x1, Y: y1 });
         brush.SetOpacity(1.0);
         Some(brush)
-    }
-
-    unsafe fn radial(
-        &self,
-        x: f32,
-        y: f32,
-        radius: f32,
-        stops: &[(f32, Color)],
-    ) -> Option<ID2D1RadialGradientBrush> {
-        let key = stops_key(stops);
-        let mut kept = self.gradients.radial.borrow_mut();
-        if kept.len() > GRADIENTS_KEPT {
-            kept.clear();
-        }
-        let brush = match kept.get(&key) {
-            Some(b) => b.clone(),
-            None => {
-                let collection = self.gradient_stops(stops)?;
-                let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES::default();
-                let b = self
-                    .rt
-                    .CreateRadialGradientBrush(&props, None, &collection)
-                    .ok()?;
-                kept.insert(key, b.clone());
-                b
-            }
-        };
-        brush.SetCenter(Vector2 { X: x, Y: y });
-        brush.SetRadiusX(radius);
-        brush.SetRadiusY(radius);
-        brush.SetOpacity(1.0);
-        Some(brush)
-    }
-
-    /// A soft round glow, strongest at its centre.
-    unsafe fn glow_dot(&self, x: f32, y: f32, radius: f32, c: Color, strength: f32) {
-        if strength <= 0.0 {
-            return;
-        }
-        let c = c.with_alpha(1.0);
-        let Some(brush) = self.radial(
-            x,
-            y,
-            radius,
-            &[
-                (0.0, c),
-                (0.45, c.with_alpha(0.4)),
-                (1.0, c.with_alpha(0.0)),
-            ],
-        ) else {
-            return;
-        };
-        brush.SetOpacity(strength.min(1.0));
-        let e = D2D1_ELLIPSE {
-            point: Vector2 { X: x, Y: y },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        self.rt.FillEllipse(&e, &brush);
     }
 
     /// The stage shows a whole project, so the project is what gets marked,
@@ -3112,7 +3498,11 @@ impl Painter<'_> {
         s: &Session,
         look: &Look,
     ) {
-        let b = scene.button(Hit::Tile(i));
+        // Its hirelings' line is a part of it, and lights it as the rest.
+        let b = match scene.button(Hit::Band(i)) {
+            Button::Idle => scene.button(Hit::Tile(i)),
+            lit => lit,
+        };
         // A finished turn jumps off the plate and settles, so the moment
         // it lands is seen from across the screen.
         let landing = if scene.ambient && s.phase == Phase::Done {
@@ -3212,17 +3602,6 @@ impl Painter<'_> {
                 if !ambient {
                     self.halo(r, radius, c, 0.6);
                 }
-                if arrival > 0.0 {
-                    // A ring leaving the tile the moment it starts waiting.
-                    let spread = (1.0 - arrival) * 5.0;
-                    let ring = Rect::new(
-                        r.x - spread,
-                        r.y - spread,
-                        r.w + 2.0 * spread,
-                        r.h + 2.0 * spread,
-                    );
-                    self.stroke_rounded(&ring, radius + spread, c.with_alpha(arrival * 0.45), 1.2);
-                }
             }
             Phase::Done if arrival > 0.0 => {
                 self.fill_rounded(r, radius, c.with_alpha(0.14 * arrival * look.enter));
@@ -3237,21 +3616,31 @@ impl Painter<'_> {
         } else {
             (stance.lamp + 0.3 * arrival) * look.enter * reach
         };
+        // An agent's rune stone says all the lamp would, so it has none;
+        // the stone is the switch instead.
+        let stone = keycube::has_stone(s) && i != usize::MAX;
         // The lamp is a switch too, so it lights under the cursor, and a
         // parked session's sits in a ring: its pane is off the stage.
         if let (Some(fill), _) = theme::button_look(scene.button(Hit::Lamp(i))) {
             let slot = layout::lamp_slot(r);
-            let well = Rect::new(slot.x + 6.0, r.y + 8.0, slot.w - 8.0, r.h - 16.0);
-            self.fill_rounded(&well, 4.0, fill);
+            let well = Rect::new(slot.x + 6.0, r.y + 6.0, slot.w - 8.0, r.h - 12.0);
+            self.fill_rounded(&well, 6.0, fill);
         }
-        self.lamp(&lamp_rect(r), c, level);
-        if ambient && *phase == Phase::Ended && look.settle > 0.0 {
-            self.power_down(&lamp_rect(r), 1.0 - look.settle);
-        }
-        if scene.parked.get(i).copied().unwrap_or(false) {
-            let l = lamp_rect(r);
-            let ring = Rect::new(l.x - 3.0, l.y - 3.0, l.w + 6.0, l.h + 6.0);
-            self.stroke_rounded(&ring, 4.0, theme::text_dim().fade(presence), 1.2);
+        let parked = scene.parked.get(i).copied().unwrap_or(false);
+        if stone {
+            if parked {
+                let slot = layout::lamp_slot(r);
+                let ring = Rect::new(slot.x + 6.0, r.y + 6.0, slot.w - 8.0, r.h - 12.0);
+                self.stroke_rounded(&ring, 6.0, theme::text_dim().fade(presence), 1.2);
+            }
+        } else {
+            // A lamp going out is light, drawn by the bloom.
+            self.lamp(&lamp_rect(r), c, level);
+            if parked {
+                let l = lamp_rect(r);
+                let ring = Rect::new(l.x - 3.0, l.y - 3.0, l.w + 6.0, l.h + 6.0);
+                self.stroke_rounded(&ring, 4.0, theme::text_dim().fade(presence), 1.2);
+            }
         }
 
         // The icon: what the agent is doing, in the phase's light.
@@ -3269,7 +3658,7 @@ impl Painter<'_> {
             .as_ref()
             .and_then(|st| st.context)
             .filter(|_| !matches!(phase, Phase::Paused | Phase::Ended));
-        if let Some(c) = context {
+        if let Some(c) = context.filter(|_| !stone) {
             let ink = if c >= 75.0 {
                 theme::fullness_color(c)
             } else {
@@ -3279,11 +3668,15 @@ impl Painter<'_> {
             let level = if ambient { look.context } else { c / 100.0 };
             self.tank(&track, level, ink.fade(presence), 5);
         }
-        // A new tool turns the icon over like a card: the old one folds
-        // away edge on, and the new one opens out.
+        // An agent's place here is its rune stone, which moves every frame
+        // and so is drawn over this layer by `key_stones`. A plain
+        // terminal has no agent, so it keeps the flat glyph, turned over
+        // like a card; so does a tile on its way out, which has no stone.
         let icon_r = Rect::new(ix - 14.0, iy - 14.0, 28.0, 28.0);
         let icon_ink = icon_c.fade(presence);
-        if ambient && look.flip > 0.0 {
+        if stone {
+            // Left clear for the stone.
+        } else if ambient && look.flip > 0.0 {
             let t = 1.0 - look.flip;
             let (glyph, squash) = if t < 0.5 {
                 (look.was_icon, (std::f32::consts::PI * t).cos())
@@ -3322,17 +3715,7 @@ impl Painter<'_> {
             _ => age,
         };
         let age_w = self.measure(gpu, &gpu.small, &age).min(top.w * 0.55);
-        let mut name_rect = Rect::new(top.x, top.y, top.w - age_w - 8.0, top.h);
-        // Which agent runs it, quietly, where it is not Claude.
-        if let Some(tag) = s.agent.mark() {
-            let tag_w = self.measure(gpu, &gpu.small, tag);
-            if tag_w < name_rect.w * 0.4 {
-                let at = Rect::new(name_rect.x, top.y, name_rect.w, top.h);
-                let ink = theme::text_dim().with_alpha(0.75).fade(presence);
-                self.text(&gpu.small_right, ink, tag, at);
-                name_rect.w -= tag_w + 8.0;
-            }
-        }
+        let name_rect = Rect::new(top.x, top.y, top.w - age_w - 8.0, top.h);
         // Its name says how it ended, in item colours, apart from the lamp.
         // Warriv's own sessions and its errands' are in its gold instead.
         let ink = if horadric_core::warriv::is_warriv(&s.id)
@@ -3351,8 +3734,25 @@ impl Painter<'_> {
         self.text_tabular(gpu, &gpu.small_right, age_c.fade(presence), &age, top);
 
         // Last line, and what the agent did lately beside it.
-        let at_work = if phase == &Phase::Working || s.agents_alone(scene.now) > 0 {
+        // Queued for heavy first: a session that waits its turn there
+        // looks stuck otherwise.
+        let at_work = if let Some(queued) = s.queued_line(scene.now) {
+            queued
+        } else if phase == &Phase::Working && s.is_compacting() {
+            // No other hook speaks for the minute this can take.
+            "compacting".to_string()
+        } else if !s.band.hirelings.is_empty() {
+            s.band.line(scene.now).unwrap_or_default()
+        } else if phase == &Phase::Working || s.agents_alone(scene.now) > 0 {
             horadric_core::session::subagent_line(&s.subagent_types(scene.now))
+        } else if matches!(phase, Phase::Done | Phase::Idle) {
+            // At rest with a dev server or a monitor still running is
+            // not the same as at rest. Only at rest: a wait's own line
+            // says what the human must do.
+            s.program
+                .as_ref()
+                .and_then(|h| h.background.clone())
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -3454,7 +3854,13 @@ impl Painter<'_> {
                 bottom.w -= word_w + gap;
             }
         }
-        self.text(&gpu.small, theme::text_dim().fade(presence), last, bottom);
+        // Lit under the cursor with the rest of the tile it belongs to.
+        let last_c = if scene.button(Hit::Band(i)) == Button::Idle {
+            theme::text_dim()
+        } else {
+            theme::text()
+        };
+        self.text(&gpu.small, last_c.fade(presence), last, bottom);
         if let Some(mark) = mark {
             self.browser_mark(&mark, scene.button(Hit::Browser(i)));
         }
@@ -3548,47 +3954,99 @@ impl Painter<'_> {
     /// Another session in this project, or a plain terminal: an empty bay
     /// where the next key would go, sunk in so it never reads as a
     /// session.
-    unsafe fn add(&self, gpu: &Gpu, m: &Metrics, r: &Rect, b: Button, glyph: char) {
-        let (_, ink) = theme::button_look(b);
-        self.slot(gpu, m, r, b);
-        self.icon(&gpu.icon_small, ink, glyph, *r);
+    unsafe fn add(&self, gpu: &Gpu, m: &Metrics, r: &Rect, b: Bay, glyph: char) {
+        self.bay_slot(gpu, m, r, b);
+        self.icon(&gpu.icon_small, b.ink(), glyph, b.face(r));
     }
 
-    /// The plus with words beside it, the pair centred in the bay. An
-    /// empty town has nothing else in it, and a bare plus there does not
-    /// say what it makes.
-    unsafe fn add_labelled(&self, gpu: &Gpu, m: &Metrics, r: &Rect, b: Button, label: &str) {
-        let (_, ink) = theme::button_look(b);
-        self.slot(gpu, m, r, b);
-        let plus_w = 12.0;
+    /// A glyph with words beside it, the pair centred in the bay, for the
+    /// button that should say what it makes.
+    unsafe fn add_labelled(
+        &self,
+        gpu: &Gpu,
+        m: &Metrics,
+        r: &Rect,
+        b: Bay,
+        glyph: char,
+        label: &str,
+    ) {
+        let ink = b.ink();
+        self.bay_slot(gpu, m, r, b);
+        let r = &b.face(r);
+        let glyph_w = 12.0;
         let gap = 6.0;
         let label_w = self.measure(gpu, &gpu.small, label);
-        let x = r.x + ((r.w - plus_w - gap - label_w) / 2.0).max(0.0);
-        self.icon(
-            &gpu.icon_small,
-            ink,
-            '\u{E710}',
-            Rect::new(x, r.y, plus_w, r.h),
-        );
-        let text_x = x + plus_w + gap;
+        let x = r.x + ((r.w - glyph_w - gap - label_w) / 2.0).max(0.0);
+        self.icon(&gpu.icon_small, ink, glyph, Rect::new(x, r.y, glyph_w, r.h));
+        let text_x = x + glyph_w + gap;
         let text = Rect::new(text_x, r.y, (r.x + r.w - text_x).max(0.0), r.h);
         self.text(&gpu.small, ink, label, text);
     }
 
     /// A bay sunk into the plate, where something is yet to go, its edge
     /// dashed. The cursor raises a key into it, as if offering one.
-    unsafe fn slot(&self, gpu: &Gpu, m: &Metrics, r: &Rect, b: Button) {
-        match b {
-            Button::Hover => self.key(gpu, r, m.tile_radius, theme::surface(), 0.6, 1.0),
-            Button::Idle | Button::Pressed => {
-                self.sunk(gpu, r, m.tile_radius, theme::well());
-                self.dashed(gpu, m, r);
-            }
+    unsafe fn slot(&self, gpu: &Gpu, m: &Metrics, r: &Rect, rise: f32) {
+        if rise < 1.0 {
+            self.sunk(gpu, r, m.tile_radius, theme::well());
+            self.dashed(gpu, m, r, 1.0 - rise);
+        }
+        if rise > 0.0 {
+            self.key(gpu, r, m.tile_radius, theme::surface(), 0.6 * rise, rise);
+        }
+    }
+
+    /// A bay under the cursor: its key lifted like a stone, and as it
+    /// lands at the top a little dust shaken from its underside, falling
+    /// past its foot and gone.
+    unsafe fn bay_slot(&self, gpu: &Gpu, m: &Metrics, r: &Rect, b: Bay) {
+        let rise = b.rise.clamp(0.0, 1.0);
+        if rise < 1.0 {
+            self.sunk(gpu, r, m.tile_radius, theme::well());
+            self.dashed(gpu, m, r, 1.0 - rise);
+        }
+        if b.rise > 0.0 {
+            let face = b.face(r);
+            self.key(
+                gpu,
+                &face,
+                m.tile_radius,
+                theme::surface(),
+                0.6 * b.rise,
+                rise,
+            );
+        }
+        let Some(u) = b.dust else {
+            return;
+        };
+        // Across the foot of the key, some way in from the corners, each
+        // mote with its own drift and fall so they do not move as one.
+        const MOTES: [(f32, f32, f32); 6] = [
+            (0.12, -1.6, 1.0),
+            (0.27, -0.6, 0.8),
+            (0.41, 0.4, 1.15),
+            (0.6, -0.3, 0.9),
+            (0.76, 0.9, 1.05),
+            (0.9, 1.7, 0.85),
+        ];
+        let foot = r.y + r.h + 1.5;
+        let fade = (1.0 - u) * (1.0 - u);
+        for (along, drift, weight) in MOTES {
+            let x = r.x + r.w * along + drift * u * 2.0;
+            let y = foot + 7.0 * weight * u * u;
+            let e = D2D1_ELLIPSE {
+                point: Vector2 { X: x, Y: y },
+                radiusX: 0.75,
+                radiusY: 0.75,
+            };
+            self.brush.SetColor(&color(
+                theme::legend().with_alpha(0.55 * fade * weight.min(1.0)),
+            ));
+            self.rt.FillEllipse(&e, self.brush);
         }
     }
 
     /// The dashed outline of a bay.
-    unsafe fn dashed(&self, gpu: &Gpu, m: &Metrics, r: &Rect) {
+    unsafe fn dashed(&self, gpu: &Gpu, m: &Metrics, r: &Rect, opacity: f32) {
         let edge = r.inset(2.5);
         let radius = m.tile_radius - 2.5;
         let length = motion::perimeter(edge.w, edge.h, radius);
@@ -3609,7 +4067,7 @@ impl Painter<'_> {
             Some(&[unit * 0.35, unit * 0.65]),
         );
         self.brush
-            .SetColor(&color(theme::legend().with_alpha(0.35)));
+            .SetColor(&color(theme::legend().with_alpha(0.35 * opacity)));
         self.rt.DrawRoundedRectangle(
             &rounded(&edge, radius),
             self.brush,
@@ -3666,6 +4124,12 @@ impl Painter<'_> {
             5.0,
             fill.unwrap_or(theme::surface().with_alpha(0.6)),
         );
+        let ink = if t.drives {
+            self.stroke_rounded(&l.mode, 5.0, theme::warriv().with_alpha(0.55), 1.0);
+            theme::warriv()
+        } else {
+            ink
+        };
         let word_w = self.measure(gpu, &gpu.chip, &t.mode);
         let (caret_gap, caret_w) = (3.0, 10.0);
         let x = l.mode.x + (l.mode.w - word_w - caret_gap - caret_w) / 2.0;
@@ -3881,7 +4345,13 @@ impl Painter<'_> {
             let badge = Rect::new(r.right() - pad - badge_w, r.y, badge_w, r.h);
             if node.dir {
                 let (dx, dy) = (badge.right() - 4.0, badge.y + badge.h / 2.0);
-                self.glow_dot(dx, dy, 6.0, theme::change_color(change), 0.35);
+                let hot = theme::change_color(change).mix(Color::rgb(0xFFFFFF), 0.3);
+                self.emit(shine::Emitter::Dot {
+                    x: dx,
+                    y: dy,
+                    radius: 2.5,
+                    c: hot.fade(0.4),
+                });
                 let dot = D2D1_ELLIPSE {
                     point: Vector2 { X: dx, Y: dy },
                     radiusX: 2.5,
@@ -4028,19 +4498,25 @@ fn tiles<'a>(scene: &'a Scene) -> impl Iterator<Item = (Rect, &'a Session, Look)
 }
 
 fn icon_centre(r: &Rect) -> (f32, f32) {
-    (r.x + 33.0, r.y + r.h / 2.0)
+    // Far enough from the lamp that the rune stone stands clear of it.
+    (r.x + 35.0, r.y + r.h / 2.0)
+}
+
+/// Whether tile `i`, at `r`, lies under the key being dragged, which is
+/// drawn over it: light drawn each frame over the kept layer would show
+/// through that key, so such a tile gives none while it is covered.
+fn under_held(scene: &Scene, i: usize, r: &Rect) -> bool {
+    let Some(h) = scene.held.filter(|&h| h != i) else {
+        return false;
+    };
+    tiles(scene).nth(h).is_some_and(|(k, _, _)| {
+        k.x < r.right() && r.x < k.right() && k.y < r.bottom() && r.y < k.bottom()
+    })
 }
 
 /// Where a tile's lamp sits: a slot down its left edge.
 fn lamp_rect(r: &Rect) -> Rect {
     Rect::new(r.x + 12.0, r.y + 14.0, 4.0, r.h - 28.0)
-}
-
-/// How far each of the shapes that make a `blur` wide soft edge grows past
-/// the sharp one, evenly from `-blur / 2` to `blur / 2`, so the edge's
-/// middle stays where the sharp edge was.
-fn blur_steps(blur: f32) -> impl Iterator<Item = f32> {
-    (0..BLUR_STEPS).map(move |i| blur * ((i as f32 + 0.5) / BLUR_STEPS as f32 - 0.5))
 }
 
 /// One line of body text, what a field's placeholder takes up.
@@ -4186,15 +4662,5 @@ mod tests {
             vec![(290.0, 300.0), (300.0, 290.0)]
         );
         assert_eq!(fade_bands((50.0, 50.0), 300.0, 28.0), vec![]);
-    }
-
-    #[test]
-    fn a_soft_edge_spreads_evenly_about_the_sharp_one() {
-        let steps: Vec<f32> = blur_steps(8.0).collect();
-        assert_eq!(steps.len(), BLUR_STEPS);
-        assert!((steps.iter().sum::<f32>()).abs() < 1e-4);
-        assert!(steps.windows(2).all(|w| w[1] > w[0]));
-        assert!(steps[0] > -4.0 && steps[BLUR_STEPS - 1] < 4.0);
-        assert!(blur_steps(0.0).all(|s| s == 0.0));
     }
 }

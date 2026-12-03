@@ -12,16 +12,17 @@
 
 pub mod checkpoint;
 pub mod client;
-pub mod codex;
 pub mod given;
-pub mod grok;
 pub mod install;
 pub mod listener;
 pub mod lock;
 pub mod lore;
+pub mod open_url;
+pub mod otel;
 pub mod pace;
 pub mod tasks;
 pub mod tend;
+pub mod towns;
 pub mod transcript;
 
 /// Environment variable Horadric sets on every `claude` it spawns.
@@ -40,11 +41,6 @@ pub const OWNER_ENV: &str = "HORADRIC_OWNER_PORT";
 /// own: the project folder in the main working tree, where its task list
 /// is. The worktree has none, or an old copy.
 pub const TASKS_ENV: &str = "HORADRIC_TASKS";
-
-/// Header `horadric hook` names the agent that sent the event in, as
-/// [`horadric_core::Agent::from_name`] reads it. Without it the event is
-/// Claude Code's.
-pub const AGENT_HEADER: &str = "x-horadric-agent";
 
 /// Header the hook carries [`OWNER_ENV`] in.
 pub const OWNER_HEADER: &str = "x-horadric-port";
@@ -93,10 +89,31 @@ pub const KNOW_PATH: &str = "/horadric/know";
 /// files it showed the session, for the Arcane Sanctuary to light.
 pub const GLOW_PATH: &str = "/horadric/glow";
 
+/// Path `horadric heavy` posts to while it waits for a slot, and once
+/// it stops waiting, so the session's tile says it is queued.
+pub const HEAVY_PATH: &str = "/horadric/heavy";
+
 /// Path `horadric mcp` posts `lore_recall` to: the app holds the model
 /// that finds notes by meaning, one for every session. The reply carries
 /// the answer, or an error that sends the server back to words.
 pub const RECALL_PATH: &str = "/horadric/recall";
+
+/// Path `horadric secret run` posts to. The app starts the program with
+/// the secrets in its environment and streams its masked output back on
+/// the same connection, see [`listener::SecretStream`].
+pub const SECRET_RUN_PATH: &str = "/horadric/secret/run";
+
+/// Path `horadric secret set` posts to: a value to keep, read from the
+/// human's console. The reply waits on the human confirming it.
+pub const SECRET_SET_PATH: &str = "/horadric/secret/set";
+
+/// Path `horadric secret list` posts to: the names a session may use.
+pub const SECRET_NAMES_PATH: &str = "/horadric/secret/names";
+
+/// Environment variable each session gets its secret key in. The app runs
+/// a program with secrets only for a live session's id and its key, since
+/// a web page may post to localhost too.
+pub const SECRET_KEY_ENV: &str = "HORADRIC_SECRET_KEY";
 
 /// Header a command request must carry. A browser can not send a custom
 /// header to another origin without a preflight we never answer, so this is

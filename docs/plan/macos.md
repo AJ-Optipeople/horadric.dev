@@ -4,12 +4,32 @@ The Mac's core loop shipped in 0.17.0 (tiles, stage, hosts, resume,
 menu bar, install, updater). What is still not built on the Mac, each
 its own step:
 
-- **The browser pane**, as a `WKWebView` (WebView2's counterpart).
-- **The quest log runner and Warriv.**
-- **The files tile and the file viewer.**
-- **The usage window and accounts.**
-- **Discord.**
-- **The Settings window.**
+- **The browser pane's rest.** It is on the Mac as a `WKWebView` per
+  tab (`mac/web.rs`, lore has how): tabs per project, an address bar,
+  and the `browser_*` tools, whose DevTools calls WebKit stands in for
+  with script in the page (`webkit_devtools.rs`). Still Windows only:
+  pages kept over a restart, docking and popping out, zoom, find,
+  favicons, history suggestions, downloads, the keys for tabs, and
+  `browser_devtools` beyond the calls the tools make. A page's events
+  are its own there, not the user's (`isTrusted` is false).
+- **The quest log's rest.** The runner and Warriv run on the Mac: their
+  logic is `quests/` (`Runner`, `Warriv`), shared, and each app gives a
+  `quests::Host` (lore has how). Quests start in terminals, in worktrees
+  of their own, and land as on Windows. The Mac drives a log from a
+  project's menu, Quest log. Still Windows only: the quests tile (the
+  menu stands in), the quest log window, notifications you can click
+  (the Mac's go to stderr, the Dock and the menu's last five lines),
+  editing a quest's notes, runewords and errands, a quest in a Folio,
+  and a project kept up by its list alone with no session in it.
+- **Switching accounts.** The usage window is on the Mac (limits and
+  whose account it is); switching is not. Claude Code keeps a Mac's login
+  in the Keychain, not in `.credentials.json`, so the Mac needs its own
+  way to read and put it, and to keep the logins aside.
+- **The rest of Settings.** The Mac's Settings window has the theme,
+  Discord, Open at Login and the session defaults. Not yet: tiles on
+  which screen, code font, notifications, sounds, dictation, memory,
+  backup, keys, and the per project settings, each as its feature lands
+  on the Mac.
 
 The Mac release notes and the site say these are missing, rather than
 showing features that do nothing. Keep saying so until each lands.

@@ -142,13 +142,13 @@ const WHITE: Color = Color::rgb(0xFFFFFF);
 /// A hardware control panel in the dark: matte metal faceplates lit from
 /// above, keys that stand up off the plate, screens sunk into it.
 const SKEUOMORPH: Palette = Palette {
-    window_bg: Color::rgb(0x141518),
-    plate_top: Color::rgb(0x191A1E),
-    plate_bottom: Color::rgb(0x111214),
-    surface: Color::rgb(0x202227),
-    well: Color::rgb(0x0C0D0F),
-    screen: Color::rgb(0x08090B),
-    lamp_off: Color::rgb(0x2A2C32),
+    window_bg: Color::rgb(0x101114),
+    plate_top: Color::rgb(0x151619),
+    plate_bottom: Color::rgb(0x0E0F11),
+    surface: Color::rgb(0x1B1D21),
+    well: Color::rgb(0x090A0C),
+    screen: Color::rgb(0x060709),
+    lamp_off: Color::rgb(0x25272C),
     text: Color::rgb(0xE8E9ED),
     text_dim: Color::rgb(0x8F939E),
     legend: Color::rgb(0x6E727C),
@@ -283,11 +283,7 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [
-        Theme::Skeuomorph,
-        Theme::Winamp,
-        Theme::Matrix,
-    ];
+    pub const ALL: [Theme; 3] = [Theme::Skeuomorph, Theme::Winamp, Theme::Matrix];
 
     pub fn palette(self) -> &'static Palette {
         match self {
@@ -671,7 +667,9 @@ pub fn phase_verb(phase: &Phase) -> &'static str {
         Phase::Waiting(WaitReason::Permission) => "needs permission",
         Phase::Waiting(WaitReason::Input) => "asked you",
         Phase::Waiting(WaitReason::Dialog) => "dialog open",
-        Phase::Waiting(WaitReason::Error(_)) => "failed",
+        Phase::Waiting(WaitReason::Error(kind)) => {
+            horadric_core::session::failure_words(kind).unwrap_or("failed")
+        }
         Phase::Done => "done",
         Phase::Ended => "ended",
         Phase::Paused => "paused",
@@ -849,7 +847,7 @@ mod tests {
     #[test]
     fn a_project_keeps_its_accent_and_projects_spread_over_them() {
         assert_eq!(accent("c:/code/horadric"), accent("c:/code/horadric"));
-        let keys = ["a", "b", "c", "horadric", "purrch", "opticore", "x/y", "zz"];
+        let keys = ["a", "b", "c", "horadric", "purrch", "ledger", "x/y", "zz"];
         let distinct: std::collections::HashSet<usize> = keys.iter().map(|k| hashed(k)).collect();
         assert!(
             distinct.len() >= 4,

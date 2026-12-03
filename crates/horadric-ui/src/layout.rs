@@ -154,15 +154,22 @@ pub struct ClusterLayout {
     /// One rect per browser tab shown as a tile, below the sessions' tiles.
     /// Only Tristram has them. Empty when collapsed.
     pub pages: Vec<Rect>,
-    /// The wide button below the last tile that starts another session in
-    /// this project at once. None when collapsed.
+    /// The small button that starts another Claude session in this project
+    /// as a terminal. On macOS, which has no Folio yet, it is the wide one.
+    /// None when collapsed.
     pub add: Option<Rect>,
-    /// The small button at its right that opens a plain terminal in the
+    /// The small button at the right that opens a plain terminal in the
     /// project. None when collapsed.
     pub shell: Option<Rect>,
-    /// The small button between the two that opens the project's Folio,
-    /// the experimental headless chat. None when collapsed.
+    /// The wide button below the last tile that opens a new Folio, a chat,
+    /// the way most sessions start. None when collapsed.
     pub folio: Option<Rect>,
+    /// The small button right of the Folio's that opens the project's
+    /// browser pane. None when collapsed and on macOS.
+    pub web: Option<Rect>,
+    /// The small button at the row's right end that opens the project's
+    /// Forge home. None where `web` is.
+    pub forge: Option<Rect>,
     /// The tasks tile, between the plus and the files. None when the
     /// cluster is collapsed or its project has no folder.
     pub tasks: Option<TasksLayout>,
@@ -274,6 +281,8 @@ pub fn cluster(
     let mut add = None;
     let mut shell = None;
     let mut folio = None;
+    let mut web = None;
+    let mut forge = None;
     let mut tasks_layout = None;
     let mut tome_layout = None;
     let mut files_layout = None;
@@ -287,10 +296,20 @@ pub fn cluster(
             page_rects.push(Rect::new(m.pad, y, full, m.tile_h));
             y += m.tile_h + m.gap;
         }
-        let wide = full - 2.0 * (m.shell_w + m.gap);
-        add = Some(Rect::new(m.pad, y, wide, m.add_h));
-        folio = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
-        shell = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
+        if cfg!(target_os = "macos") {
+            let wide = full - 2.0 * (m.shell_w + m.gap);
+            add = Some(Rect::new(m.pad, y, wide, m.add_h));
+            folio = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
+            shell = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
+        } else {
+            // The chat is the way in, so it is the wide button. The CLI
+            // and a terminal are in the project menu; the browser and the
+            // Forge are a click away beside it, as they are per project too.
+            let wide = full - 2.0 * (m.shell_w + m.gap);
+            folio = Some(Rect::new(m.pad, y, wide, m.add_h));
+            web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
+            forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
+        }
         y += m.add_h + m.gap;
         if let Some((approve, warriv)) = tasks {
             let l = tasks_tile(m, y, approve, warriv);
@@ -344,6 +363,8 @@ pub fn cluster(
         add,
         shell,
         folio,
+        web,
+        forge,
         tasks: tasks_layout,
         tome: tome_layout,
         files: files_layout,
@@ -526,6 +547,14 @@ pub enum Hit {
     Shell,
     /// The Folio button between them.
     Folio,
+    /// The browser button right of the Folio's.
+    Web,
+    /// The Forge button at the row's right end.
+    Forge,
+    /// A tile's second line while it counts the session's hirelings,
+    /// which opens the war table. [`hit`] says `Tile`; the window, which
+    /// knows what the line says, tells this one from it.
+    Band(usize),
     FilesHeader,
     /// A row of the files tile, counted from the top one showing.
     File(usize),
@@ -562,6 +591,9 @@ impl Hit {
                 | Hit::Add
                 | Hit::Shell
                 | Hit::Folio
+                | Hit::Web
+                | Hit::Forge
+                | Hit::Band(_)
                 | Hit::TasksMode
                 | Hit::TasksAdd
                 | Hit::TasksGive
@@ -593,10 +625,29 @@ pub fn button<T: PartialEq>(which: T, hot: T, pressed: Option<T>) -> Button {
     }
 }
 
+/// Where a tile's name and the line under it start, after its icon.
+pub const TILE_TEXT_X: f32 = 56.0;
+
+/// The `i`th tile's second line, from its text's start up to the buttons
+/// at its end: where it counts the session's hirelings, see [`Hit::Band`].
+pub fn band_slot(layout: &ClusterLayout, i: usize) -> Option<Rect> {
+    let t = layout.tiles.get(i)?;
+    let left = t.x + TILE_TEXT_X;
+    let end = [layout.marks.get(i), layout.codes.get(i)]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|b| b.x - 2.0)
+        .fold(t.right() - 14.0, f32::min);
+    let row_h = t.h / 2.0;
+    Some(Rect::new(left, t.y + row_h - 1.0, end - left, row_h - 5.0))
+}
+
 /// The strip down a tile's left edge that takes a click on its lamp: the
 /// whole height, so it is easy to hit, and up to where the icon starts.
 pub fn lamp_slot(tile: &Rect) -> Rect {
-    Rect::new(tile.x, tile.y, 20.0, tile.h)
+    // As wide as the rune stone, which is the switch on an agent's tile.
+    Rect::new(tile.x, tile.y, 52.0, tile.h)
 }
 
 pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
@@ -637,6 +688,12 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
     }
     if layout.folio.is_some_and(|a| a.contains(x, y)) {
         return Hit::Folio;
+    }
+    if layout.web.is_some_and(|a| a.contains(x, y)) {
+        return Hit::Web;
+    }
+    if layout.forge.is_some_and(|a| a.contains(x, y)) {
+        return Hit::Forge;
     }
     if let Some(t) = &layout.tasks {
         if t.mode.contains(x, y) {
@@ -683,15 +740,11 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
 /// The geometry of the usage window: the account's limits on a screen,
 /// the settings for sessions in a section below. Folded, only the first
 /// limit is left, the session's budget, which is the one that runs out
-/// first. With one agent in use it has no header: it belongs to no
-/// project, so there is no name to show, and the screen itself is what
-/// folds it. With more, a line on top names whose limits and settings
-/// these are, and a click on it goes on to the next agent's.
+/// first. It has no header: it belongs to no project, so there is no name
+/// to show, and the screen itself is what folds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageLayout {
     pub size: (f32, f32),
-    /// The line naming the provider, when there is more than one.
-    pub header: Option<Rect>,
     /// The screen the limits are on.
     pub limits_box: Rect,
     /// One row per limit, or one for the line that says none is known yet.
@@ -720,30 +773,18 @@ pub struct SettingRow {
 pub const KNOB_R: f32 = 7.0;
 
 /// Lays out the usage window with `limits` limits known and a setting per
-/// entry of `scales`, each true for a slider, under a header line when
-/// `header`. With no limit known it keeps one row, for saying so.
-pub fn usage(
-    m: &Metrics,
-    header: bool,
-    limits: usize,
-    scales: &[bool],
-    collapsed: bool,
-) -> UsageLayout {
+/// entry of `scales`, each true for a slider. With no limit known it
+/// keeps one row, for saying so.
+pub fn usage(m: &Metrics, limits: usize, scales: &[bool], collapsed: bool) -> UsageLayout {
     let full = m.width - 2.0 * m.pad;
     // Inside a tile, rows keep off its rounded corners.
     let inner = 4.0;
     let mut y = m.pad;
-    let header = header.then(|| {
-        let r = Rect::new(m.pad, y, full, USAGE_HEADER_H);
-        y = r.bottom() + 6.0;
-        r
-    });
     let top = y;
     y += inner;
     let rows = if collapsed { 1 } else { limits.max(1) };
     let mut l = UsageLayout {
         size: (m.width, 0.0),
-        header,
         limits_box: Rect::default(),
         limits: Vec::new(),
         lock: Rect::default(),
@@ -756,10 +797,9 @@ pub fn usage(
     }
     y += inner;
     l.limits_box = Rect::new(m.pad, top, full, y - top);
-    // Deep enough into the screen to swallow its rounded corner, and up to
-    // the header without covering it.
+    // Deep enough into the screen to swallow its rounded corner.
     let (bite, reach) = (m.tile_radius + 4.0, 12.0);
-    let lock_top = header.map_or(top - reach, |h| h.bottom().max(top - reach));
+    let lock_top = top - reach;
     let x = l.limits_box.right() - bite;
     l.lock = Rect::new(x, lock_top, bite + reach, top + bite - lock_top);
     if !collapsed {
@@ -807,13 +847,9 @@ pub fn slider_stop(track: &Rect, n: usize, x: f32) -> usize {
     (t * (n - 1) as f32).round() as usize
 }
 
-const USAGE_HEADER_H: f32 = 22.0;
-
 /// Which part of the usage window a point is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageHit {
-    /// The line naming the provider, which goes on to the next one's.
-    Header,
     /// The limits' screen, which folds and unfolds the window.
     Limits,
     /// The padlock, which pins and unpins the window.
@@ -823,9 +859,6 @@ pub enum UsageHit {
 }
 
 pub fn usage_hit(l: &UsageLayout, x: f32, y: f32) -> UsageHit {
-    if l.header.is_some_and(|h| h.contains(x, y)) {
-        return UsageHit::Header;
-    }
     if l.lock.contains(x, y) {
         return UsageHit::Lock;
     }
@@ -1359,14 +1392,39 @@ const DIALOG_BUTTON_GAP: f32 = 10.0;
 
 /// How wide a dialog's text wraps.
 pub fn dialog_text_w() -> f32 {
-    DIALOG_W - 2.0 * DIALOG_PAD
+    dialog_text_w_of(DIALOG_W)
+}
+
+/// How wide the text of a dialog `width` wide wraps.
+pub fn dialog_text_w_of(width: f32) -> f32 {
+    width - 2.0 * DIALOG_PAD
+}
+
+/// How wide a dialog is whose text wraps at `text_w`.
+pub fn dialog_w_of(text_w: f32) -> f32 {
+    text_w + 2.0 * DIALOG_PAD
+}
+
+/// The widest a dialog grows for a text that would be too tall at
+/// [`DIALOG_W`].
+pub const DIALOG_W_MOST: f32 = 1000.0;
+
+/// How tall a dialog is around its text, title and buttons: its height
+/// with no text at all.
+pub fn dialog_chrome_h() -> f32 {
+    dialog(0.0, &[], None).size.1
 }
 
 /// Lays out a dialog whose text wraps to `text_h` DIPs at
 /// [`dialog_text_w`], with a button for each of `labels`, their widths,
 /// and a check whose label is `check` wide when it has one.
 pub fn dialog(text_h: f32, labels: &[f32], check: Option<f32>) -> DialogLayout {
-    let w = dialog_text_w();
+    dialog_wide(DIALOG_W, text_h, labels, check)
+}
+
+/// As [`dialog`], `width` wide, for a text too long for the usual width.
+pub fn dialog_wide(width: f32, text_h: f32, labels: &[f32], check: Option<f32>) -> DialogLayout {
+    let w = dialog_text_w_of(width);
     let lamp = (DIALOG_PAD + 4.0, 20.0 + 12.0);
     let title = Rect::new(DIALOG_PAD + 16.0, 20.0, w - 16.0, 24.0);
     let text = Rect::new(DIALOG_PAD, title.bottom() + 8.0, w, text_h);
@@ -1375,7 +1433,7 @@ pub fn dialog(text_h: f32, labels: &[f32], check: Option<f32>) -> DialogLayout {
         .iter()
         .map(|l| (l.ceil() + 2.0 * DIALOG_BUTTON_PAD).max(DIALOG_BUTTON_MIN))
         .collect();
-    let mut x = DIALOG_W - DIALOG_PAD;
+    let mut x = width - DIALOG_PAD;
     let mut buttons: Vec<Rect> = widths
         .iter()
         .rev()
@@ -1396,11 +1454,11 @@ pub fn dialog(text_h: f32, labels: &[f32], check: Option<f32>) -> DialogLayout {
         );
         let x = boxed.right() + DIALOG_CHECK_GAP;
         // It gives way to the buttons rather than running under them.
-        let room = buttons.first().map_or(DIALOG_W, |b| b.x) - DIALOG_BUTTON_GAP - x;
+        let room = buttons.first().map_or(width, |b| b.x) - DIALOG_BUTTON_GAP - x;
         (boxed, Rect::new(x, y, w.ceil().min(room), DIALOG_BUTTON_H))
     });
     DialogLayout {
-        size: (DIALOG_W, y + DIALOG_BUTTON_H + DIALOG_PAD - 4.0),
+        size: (width, y + DIALOG_BUTTON_H + DIALOG_PAD - 4.0),
         lamp,
         title,
         text,
@@ -1428,10 +1486,32 @@ pub fn dialog_place(size: (i32, i32), work: [i32; 4]) -> (i32, i32) {
     (x.max(wl), y.max(wt))
 }
 
+/// Where a question about another program goes: in a corner of the work
+/// area, the one covering least of `avoid` (that program's windows), and
+/// the bottom right, by the tray, when corners tie.
+pub fn dialog_aside(size: (i32, i32), work: [i32; 4], avoid: Option<[i32; 4]>) -> (i32, i32) {
+    const GAP: i32 = 16;
+    let [wl, wt, wr, wb] = work;
+    let (right, bottom) = (wr - size.0 - GAP, wb - size.1 - GAP);
+    let (left, top) = (wl + GAP, wt + GAP);
+    let covered = |(x, y): (i32, i32)| {
+        avoid.map_or(0, |[l, t, r, b]| {
+            let w = (x + size.0).min(r) - x.max(l);
+            let h = (y + size.1).min(b) - y.max(t);
+            i64::from(w.max(0)) * i64::from(h.max(0))
+        })
+    };
+    [(right, bottom), (left, bottom), (right, top), (left, top)]
+        .into_iter()
+        .map(|(x, y)| (x.max(wl), y.max(wt)))
+        .min_by_key(|&at| covered(at))
+        .unwrap_or((wl, wt))
+}
+
 /// How tall the stage's caption is, in DIPs.
-pub const CAPTION_H: f32 = 38.0;
+pub const CAPTION_H: f32 = 30.0;
 const CAPTION_KEY_W: f32 = 42.0;
-const CAPTION_KEY_H: f32 = 28.0;
+const CAPTION_KEY_H: f32 = 24.0;
 /// Town Portal's key is wider than the window's: art and a word.
 const PORTAL_KEY_W: f32 = 112.0;
 
@@ -1958,16 +2038,24 @@ impl Lines {
     }
 }
 
+/// The least width a grid column keeps before the grid stacks its panes
+/// instead, in DIPs: about sixty columns of terminal text, below which an
+/// agent's screen wraps into something unreadable.
+pub const COLUMN_MIN_DIP: f32 = 480.0;
+
 /// Tiles `n` windows over `area` (left, top, right, bottom) with `gap`
 /// between them: as many columns as the square root rounded up, filled row
 /// by row, the last row stretched across when it has fewer windows. Four
-/// windows are two by two, three are two above one wide.
-pub fn grid(n: usize, area: (i32, i32, i32, i32), gap: i32) -> Vec<[i32; 4]> {
+/// windows are two by two, three are two above one wide. Fewer columns
+/// where that many would each be narrower than `min_w`, down to one, so a
+/// narrow area stacks its windows rather than squeezing them.
+pub fn grid(n: usize, area: (i32, i32, i32, i32), gap: i32, min_w: i32) -> Vec<[i32; 4]> {
     if n == 0 {
         return Vec::new();
     }
     let (left, top, right, bottom) = area;
-    let cols = (1..=n).find(|c| c * c >= n).unwrap_or(1);
+    let fit = ((right - left + gap) / (min_w + gap).max(1)).max(1) as usize;
+    let cols = (1..=n).find(|c| c * c >= n).unwrap_or(1).min(fit);
     let rows = n.div_ceil(cols);
     let span = |from: i32, to: i32, count: usize, i: usize| {
         let count = count as i32;
@@ -2014,13 +2102,15 @@ pub struct Cut {
 /// across the whole of its side of what the ones before it left, and the
 /// rest in a grid in what is left over. A dock's size is kept to leave
 /// each side at least `min`. A dock the area is too small for, or that
-/// would leave the grid empty, takes its place in the grid instead.
+/// would leave the grid empty, takes its place in the grid instead. The
+/// grid keeps its columns at least `col_min` wide, as [`grid`] does.
 pub fn docked_grid(
     n: usize,
     area: (i32, i32, i32, i32),
     gap: i32,
     docks: &[Docked],
     min: i32,
+    col_min: i32,
 ) -> (Vec<[i32; 4]>, Vec<Cut>) {
     let mut cells = vec![[0; 4]; n];
     let mut cuts: Vec<Cut> = Vec::new();
@@ -2064,7 +2154,7 @@ pub fn docked_grid(
     let in_grid: Vec<usize> = (0..n)
         .filter(|i| !cuts.iter().any(|c| c.index == *i))
         .collect();
-    for (&i, cell) in in_grid.iter().zip(grid(in_grid.len(), rest, gap)) {
+    for (&i, cell) in in_grid.iter().zip(grid(in_grid.len(), rest, gap, col_min)) {
         cells[i] = cell;
     }
     (cells, cuts)
@@ -2200,6 +2290,24 @@ pub fn dock(size: (i32, i32), area: [i32; 4], tiles_left: bool) -> [i32; 4] {
 pub fn square(area: [i32; 4], tiles_left: bool) -> [i32; 4] {
     let side = area[3] - area[1];
     dock((side, side), area, tiles_left)
+}
+
+/// A window brought inside a work area: shrunk to it where it is bigger,
+/// then moved in. A window that already fits stays as it is. `slack` lets
+/// it hang over each edge by that much, for the invisible borders of a
+/// window rect. All as (left, top, right, bottom).
+pub fn fit(rect: [i32; 4], work: [i32; 4], slack: i32) -> [i32; 4] {
+    let work = [
+        work[0] - slack,
+        work[1] - slack,
+        work[2] + slack,
+        work[3] + slack,
+    ];
+    let w = (rect[2] - rect[0]).min(work[2] - work[0]);
+    let h = (rect[3] - rect[1]).min(work[3] - work[1]);
+    let l = rect[0].min(work[2] - w).max(work[0]);
+    let t = rect[1].min(work[3] - h).max(work[1]);
+    [l, t, l + w, t + h]
 }
 
 /// Where the stage goes when the columns of tiles change width: its left
@@ -2453,6 +2561,26 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_a_program_keeps_clear_of_it() {
+        let work = [0, 0, 1920, 1040];
+        // Nothing to avoid, or a maximised program: by the tray.
+        assert_eq!(dialog_aside((400, 200), work, None), (1504, 824));
+        assert_eq!(dialog_aside((400, 200), work, Some(work)), (1504, 824));
+        // A program on the right half: the bottom left.
+        assert_eq!(
+            dialog_aside((400, 200), work, Some([960, 0, 1920, 1040])),
+            (16, 824)
+        );
+        // A program low on the left: the top right.
+        let low_left = Some([0, 500, 1600, 1040]);
+        assert_eq!(dialog_aside((400, 200), work, low_left), (1504, 16));
+        // A modal dialog in the middle is never covered.
+        let dialog = [660, 370, 1260, 670];
+        let (x, y) = dialog_aside((400, 200), work, Some(dialog));
+        assert!(x + 400 <= dialog[0] || x >= dialog[2] || y + 200 <= dialog[1] || y >= dialog[3]);
+    }
+
+    #[test]
     fn the_caption_keeps_its_keys_on_the_right_and_its_title_clear_of_them() {
         let l = caption(800.0);
         assert!(l.close.right() < 800.0);
@@ -2501,7 +2629,7 @@ mod tests {
     #[test]
     fn usage_window_holds_limits_then_settings() {
         let m = Metrics::default();
-        let l = usage(&m, false, 2, &SCALES, false);
+        let l = usage(&m, 2, &SCALES, false);
         assert_eq!(l.limits.len(), 2);
         assert_eq!(l.settings.len(), 3);
         let limits = l.limits_box;
@@ -2530,15 +2658,14 @@ mod tests {
     #[test]
     fn the_padlock_sits_in_the_top_right_corner_clear_of_the_rest() {
         let m = Metrics::default();
-        for (header, collapsed) in [(false, false), (true, false), (false, true)] {
-            let l = usage(&m, header, 2, &SCALES, collapsed);
+        for collapsed in [false, true] {
+            let l = usage(&m, 2, &SCALES, collapsed);
             let (k, b) = (l.lock, l.limits_box);
             // Inside the plate's seam, over the screen's corner.
             assert!(k.y >= 6.0 && k.right() <= l.size.0 - 6.0);
             assert!(k.x < b.right() && k.right() > b.right());
             assert!(k.y < b.y && k.bottom() > b.y + m.tile_radius);
             assert!(b.right() - k.x > m.tile_radius);
-            assert!(l.header.is_none_or(|h| k.y >= h.bottom()));
             let (x, y) = (k.x + k.w / 2.0, k.y + k.h / 2.0);
             assert_eq!(usage_hit(&l, x, y), UsageHit::Lock);
         }
@@ -2547,7 +2674,7 @@ mod tests {
     #[test]
     fn only_a_scale_gets_a_slider_under_its_name() {
         let m = Metrics::default();
-        let l = usage(&m, false, 2, &SCALES, false);
+        let l = usage(&m, 2, &SCALES, false);
         assert!(l.settings[0].track.is_none() && l.settings[2].track.is_none());
         let row = l.settings[1];
         let t = row.track.unwrap();
@@ -2557,29 +2684,14 @@ mod tests {
     }
 
     #[test]
-    fn a_header_names_the_provider_above_the_limits() {
-        let m = Metrics::default();
-        let plain = usage(&m, false, 2, &SCALES, false);
-        assert!(plain.header.is_none());
-        let l = usage(&m, true, 2, &SCALES, false);
-        let h = l.header.unwrap();
-        assert_eq!(h.y, m.pad);
-        assert!(l.limits_box.y > h.bottom());
-        assert_eq!(l.size.1 - plain.size.1, l.limits_box.y - plain.limits_box.y);
-        assert_eq!(usage_hit(&l, h.x + 5.0, h.y + 5.0), UsageHit::Header);
-        // Folded, it still says whose.
-        assert!(usage(&m, true, 2, &SCALES, true).header.is_some());
-    }
-
-    #[test]
     fn folded_it_keeps_the_first_limit_alone() {
         let m = Metrics::default();
-        assert_eq!(usage(&m, false, 0, &SCALES, false).limits.len(), 1);
-        let folded = usage(&m, false, 3, &SCALES, true);
+        assert_eq!(usage(&m, 0, &SCALES, false).limits.len(), 1);
+        let folded = usage(&m, 3, &SCALES, true);
         assert_eq!(folded.limits.len(), 1);
         assert!(folded.settings.is_empty() && folded.settings_box.is_none());
         assert_eq!(folded.size.1, folded.limits_box.bottom() + m.pad);
-        assert!(folded.size.1 < usage(&m, false, 3, &SCALES, false).size.1);
+        assert!(folded.size.1 < usage(&m, 3, &SCALES, false).size.1);
     }
 
     #[test]
@@ -2749,7 +2861,7 @@ mod tests {
             None,
             Some(14.0 * m.file_row_h + m.file_foot),
         );
-        let add = l.add.unwrap();
+        let add = l.folio.unwrap();
         let f = l.files.as_ref().unwrap();
         assert_eq!(f.rect.y - add.bottom(), m.gap);
         assert_eq!(f.rows.len(), 14);
@@ -2813,7 +2925,7 @@ mod tests {
             None,
             Some(5.0 * m.file_row_h + m.file_foot),
         );
-        let add = l.add.unwrap();
+        let add = l.folio.unwrap();
         let t = l.tasks.as_ref().unwrap();
         let f = l.files.as_ref().unwrap();
         assert_eq!(t.rect.y - add.bottom(), m.gap);
@@ -2912,21 +3024,36 @@ mod tests {
         let l = cluster(&m, 3, 0, false, None, None, None);
         assert_eq!(l.tiles.len(), 3);
         assert_eq!(l.tiles[1].y - l.tiles[0].bottom(), m.gap);
-        let add = l.add.unwrap();
-        let shell = l.shell.unwrap();
         let folio = l.folio.unwrap();
-        assert_eq!(add.y - l.tiles[2].bottom(), m.gap);
-        // Side by side, together as wide as a tile, the Folio between.
-        assert_eq!(shell.y, add.y);
-        assert_eq!(folio.y, add.y);
-        assert_eq!(folio.x - add.right(), m.gap);
-        assert_eq!(shell.x - folio.right(), m.gap);
-        assert_eq!(shell.right(), l.tiles[2].right());
-        assert_eq!(add.x, l.tiles[2].x);
-        assert_eq!(l.size.1, add.bottom() + m.pad);
-        assert_eq!(hit(&l, 40.0, l.tiles[2].y + 1.0), Hit::Tile(2));
-        assert_eq!(hit(&l, 20.0, add.y + 1.0), Hit::Add);
-        assert_eq!(hit(&l, shell.x + 2.0, shell.y + 1.0), Hit::Shell);
+        if cfg!(target_os = "macos") {
+            let (add, shell) = (l.add.unwrap(), l.shell.unwrap());
+            assert_eq!(add.y - l.tiles[2].bottom(), m.gap);
+            // Side by side, together as wide as a tile, the chat between.
+            assert_eq!(shell.y, add.y);
+            assert_eq!(folio.y, add.y);
+            assert_eq!(folio.x - add.right(), m.gap);
+            assert_eq!(shell.x - folio.right(), m.gap);
+            assert_eq!(shell.right(), l.tiles[2].right());
+            assert_eq!(add.x, l.tiles[2].x);
+            assert_eq!(hit(&l, add.x + 2.0, add.y + 1.0), Hit::Add);
+            assert_eq!(hit(&l, shell.x + 2.0, shell.y + 1.0), Hit::Shell);
+        } else {
+            // The wide chat, then the browser and the Forge, together as
+            // wide as a tile.
+            assert!(l.add.is_none() && l.shell.is_none());
+            let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
+            assert_eq!(folio.x, l.tiles[2].x);
+            assert_eq!(web.x - folio.right(), m.gap);
+            assert_eq!(forge.x - web.right(), m.gap);
+            assert_eq!(forge.right(), l.tiles[2].right());
+            assert_eq!((web.y, forge.y), (folio.y, folio.y));
+            assert_eq!(hit(&l, folio.right() - 2.0, folio.y + 1.0), Hit::Folio);
+            assert_eq!(hit(&l, web.x + 2.0, web.y + 1.0), Hit::Web);
+            assert_eq!(hit(&l, forge.right() - 2.0, forge.y + 1.0), Hit::Forge);
+        }
+        assert_eq!(folio.y - l.tiles[2].bottom(), m.gap);
+        assert_eq!(l.size.1, folio.bottom() + m.pad);
+        assert_eq!(hit(&l, 70.0, l.tiles[2].y + 1.0), Hit::Tile(2));
         assert_eq!(hit(&l, folio.x + 2.0, folio.y + 1.0), Hit::Folio);
         assert_eq!(hit(&l, 20.0, m.pad + 1.0), Hit::Header);
         assert_eq!(hit(&l, m.width - m.pad - 2.0, m.pad + 1.0), Hit::New);
@@ -2940,9 +3067,9 @@ mod tests {
         assert_eq!(l.pages.len(), 2);
         assert_eq!(l.pages[0].y - l.tiles[1].bottom(), m.gap);
         assert_eq!(l.pages[1].y - l.pages[0].bottom(), m.gap);
-        assert_eq!(l.add.unwrap().y - l.pages[1].bottom(), m.gap);
+        assert_eq!(l.folio.unwrap().y - l.pages[1].bottom(), m.gap);
         assert_eq!(hit(&l, 20.0, l.pages[1].y + 1.0), Hit::Page(1));
-        assert_eq!(hit(&l, 40.0, l.tiles[1].y + 1.0), Hit::Tile(1));
+        assert_eq!(hit(&l, 70.0, l.tiles[1].y + 1.0), Hit::Tile(1));
         // Folded, no tab shows, as no session does.
         let folded = cluster(&m, 2, 2, true, None, None, None);
         assert!(folded.pages.is_empty());
@@ -2988,10 +3115,24 @@ mod tests {
         assert!(b.y > t.y + t.h / 2.0 - 4.0 && b.bottom() < t.bottom());
         // The button wins over its tile, the rest of the tile is the tile.
         assert_eq!(hit(&l, b.x + 1.0, b.y + 1.0), Hit::Browser(1));
-        assert_eq!(hit(&l, t.x + 30.0, b.y + 1.0), Hit::Tile(1));
+        assert_eq!(hit(&l, t.x + 60.0, b.y + 1.0), Hit::Tile(1));
         let unmarked = l.tiles[0];
         assert_eq!(hit(&l, b.x + 1.0, unmarked.y + 40.0), Hit::Tile(0));
         assert!(Hit::Browser(1).lights());
+    }
+
+    #[test]
+    fn the_hirelings_line_stops_short_of_the_buttons_and_the_top_line() {
+        let m = Metrics::default();
+        let mut l = cluster(&m, 2, 0, false, None, None, None);
+        mark(&mut l, &m, &[true, false], &[true, false]);
+        let (t, code) = (l.tiles[0], l.codes[0].unwrap());
+        let line = band_slot(&l, 0).unwrap();
+        assert!(line.right() < code.x && line.x > t.x + 20.0);
+        assert!(line.y > t.y + t.h / 3.0 && line.bottom() <= t.bottom());
+        let bare = band_slot(&l, 1).unwrap();
+        assert!(bare.right() > line.right());
+        assert!(band_slot(&l, 2).is_none());
     }
 
     #[test]
@@ -3000,8 +3141,8 @@ mod tests {
         let l = cluster(&m, 2, 0, false, None, None, None);
         let t = l.tiles[1];
         assert_eq!(hit(&l, t.x + 1.0, t.y + 1.0), Hit::Lamp(1));
-        assert_eq!(hit(&l, t.x + 14.0, t.bottom() - 1.0), Hit::Lamp(1));
-        assert_eq!(hit(&l, t.x + 21.0, t.y + t.h / 2.0), Hit::Tile(1));
+        assert_eq!(hit(&l, t.x + 50.0, t.bottom() - 1.0), Hit::Lamp(1));
+        assert_eq!(hit(&l, t.x + 53.0, t.y + t.h / 2.0), Hit::Tile(1));
         assert!(Hit::Lamp(1).lights());
     }
 
@@ -3109,7 +3250,7 @@ mod tests {
     fn empty_cluster_still_offers_another_session() {
         let m = Metrics::default();
         let l = cluster(&m, 0, 0, false, None, None, None);
-        let add = l.add.unwrap();
+        let add = l.folio.unwrap();
         assert_eq!(add.y, l.header.bottom() + m.gap);
         assert_eq!(l.size.1, add.bottom() + m.pad);
     }
@@ -3165,6 +3306,22 @@ mod tests {
         let area = [304, 12, 1908, 1068];
         assert_eq!(square(area, true), [304, 12, 1360, 1068]);
         assert_eq!(square(area, false), [852, 12, 1908, 1068]);
+    }
+
+    #[test]
+    fn fit_shrinks_a_window_from_a_bigger_screen() {
+        // A stage sized on a 4k screen, left on a laptop's 1920 by 1200.
+        let laptop = [0, 0, 1920, 1152];
+        assert_eq!(fit([300, 100, 3500, 2000], laptop, 0), laptop);
+        assert_eq!(fit([-200, 50, 800, 900], laptop, 0), [0, 50, 1000, 900]);
+        assert_eq!(fit([1500, 50, 2300, 900], laptop, 0), [1120, 50, 1920, 900]);
+    }
+
+    #[test]
+    fn fit_leaves_a_window_that_fits() {
+        let work = [0, 0, 1920, 1152];
+        assert_eq!(fit([300, 100, 1500, 900], work, 0), [300, 100, 1500, 900]);
+        assert_eq!(fit([-7, 0, 1927, 1159], work, 8), [-7, 0, 1927, 1159]);
     }
 
     #[test]
@@ -3359,31 +3516,53 @@ mod tests {
 
     #[test]
     fn grid_of_one_fills_the_area() {
-        assert_eq!(grid(1, (0, 0, 1000, 800), 10), vec![[0, 0, 1000, 800]]);
-        assert!(grid(0, (0, 0, 1000, 800), 10).is_empty());
+        assert_eq!(grid(1, (0, 0, 1000, 800), 10, 0), vec![[0, 0, 1000, 800]]);
+        assert!(grid(0, (0, 0, 1000, 800), 10, 0).is_empty());
     }
 
     #[test]
     fn grid_puts_two_side_by_side_and_four_two_by_two() {
         assert_eq!(
-            grid(2, (0, 0, 1010, 800), 10),
+            grid(2, (0, 0, 1010, 800), 10, 0),
             vec![[0, 0, 500, 800], [510, 0, 1010, 800]]
         );
-        let four = grid(4, (0, 0, 1010, 810), 10);
+        let four = grid(4, (0, 0, 1010, 810), 10, 0);
         assert_eq!(four[0], [0, 0, 500, 400]);
         assert_eq!(four[3], [510, 410, 1010, 810]);
     }
 
     #[test]
     fn grid_stretches_a_short_last_row() {
-        let three = grid(3, (0, 0, 1010, 810), 10);
+        let three = grid(3, (0, 0, 1010, 810), 10, 0);
         assert_eq!(three[0], [0, 0, 500, 400]);
         assert_eq!(three[1], [510, 0, 1010, 400]);
         assert_eq!(three[2], [0, 410, 1010, 810]);
         // Five: three columns, then two wider ones below.
-        let five = grid(5, (0, 0, 920, 410), 10);
+        let five = grid(5, (0, 0, 920, 410), 10, 0);
         assert_eq!(five[2], [620, 0, 920, 200]);
         assert_eq!(five[4], [465, 210, 920, 410]);
+    }
+
+    #[test]
+    fn a_narrow_grid_stacks_rather_than_squeezes() {
+        // Two that would each be under 480 wide go one above the other.
+        assert_eq!(
+            grid(2, (0, 0, 900, 810), 10, 480),
+            vec![[0, 0, 900, 400], [0, 410, 900, 810]]
+        );
+        // Four in room for two columns stay two by two.
+        let four = grid(4, (0, 0, 1010, 810), 10, 480);
+        assert_eq!(four[3], [510, 410, 1010, 810]);
+        // Four in room for one column stack in a single column.
+        let stacked = grid(4, (0, 0, 700, 830), 10, 480);
+        assert!(stacked.iter().all(|r| r[0] == 0 && r[2] == 700));
+        assert_eq!(stacked[3], [0, 630, 700, 830]);
+        // Nine in room for two go two wide, the last row stretched.
+        let nine = grid(9, (0, 0, 1010, 900), 10, 480);
+        assert_eq!(nine[1][2], 1010);
+        assert_eq!(nine[8], [0, 728, 1010, 900]);
+        // Narrower than one column, one column all the same.
+        assert_eq!(grid(2, (0, 0, 300, 410), 10, 480).len(), 2);
     }
 
     #[test]
@@ -3412,7 +3591,7 @@ mod tests {
     ) -> Option<Vec<[i32; 4]>> {
         let index = n - 1;
         let dock = Docked { index, side, size };
-        let (cells, cuts) = super::docked_grid(n, area, gap, &[dock], min);
+        let (cells, cuts) = super::docked_grid(n, area, gap, &[dock], min, 0);
         (!cuts.is_empty()).then_some(cells)
     }
 
@@ -3429,7 +3608,7 @@ mod tests {
             side: Side::Right,
             size: Some(250),
         };
-        let (cells, cuts) = super::docked_grid(3, area, 8, &[browser, sky], 200);
+        let (cells, cuts) = super::docked_grid(3, area, 8, &[browser, sky], 200, 0);
         assert_eq!(cells[1], [710, 40, 1010, 840], "the browser outermost");
         assert_eq!(cells[2], [452, 40, 702, 840], "the sanctuary inside it");
         assert_eq!(cells[0], [10, 40, 444, 840]);
@@ -3442,16 +3621,16 @@ mod tests {
             side: Side::Left,
             ..sky
         };
-        let (cells, _) = super::docked_grid(3, area, 8, &[browser, left], 200);
+        let (cells, _) = super::docked_grid(3, area, 8, &[browser, left], 200, 0);
         assert_eq!(cells[2], [10, 40, 260, 840]);
         assert_eq!(cells[0], [268, 40, 702, 840]);
         // Docked between sessions, it still leaves the grid in order.
         let middle = Docked { index: 1, ..left };
-        let (cells, _) = super::docked_grid(3, area, 8, &[middle], 200);
+        let (cells, _) = super::docked_grid(3, area, 8, &[middle], 200, 0);
         assert_eq!(cells[1], [10, 40, 260, 840]);
         assert_eq!(
             [cells[0], cells[2]][..],
-            grid(2, (268, 40, 1010, 840), 8)[..]
+            grid(2, (268, 40, 1010, 840), 8, 0)[..]
         );
         // With nothing else to show the last one fills what is left.
         let (cells, cuts) = super::docked_grid(
@@ -3466,6 +3645,7 @@ mod tests {
                 Docked { index: 1, ..sky },
             ],
             200,
+            0,
         );
         assert_eq!(cuts.len(), 1);
         assert_eq!(cells[1], [10, 40, 702, 840]);
@@ -3474,9 +3654,12 @@ mod tests {
             size: Some(600),
             ..browser
         };
-        let (cells, cuts) = super::docked_grid(3, area, 8, &[wide, sky], 200);
+        let (cells, cuts) = super::docked_grid(3, area, 8, &[wide, sky], 200, 0);
         assert_eq!(cuts.len(), 1);
-        assert_eq!([cells[0], cells[2]][..], grid(2, (10, 40, 402, 840), 8)[..]);
+        assert_eq!(
+            [cells[0], cells[2]][..],
+            grid(2, (10, 40, 402, 840), 8, 0)[..]
+        );
     }
 
     #[test]
@@ -3484,13 +3667,13 @@ mod tests {
         let area = (10, 40, 1010, 840);
         let right = docked_grid(3, area, 8, Side::Right, Some(400), 200).unwrap();
         assert_eq!(right[2], [610, 40, 1010, 840]);
-        assert_eq!(right[..2], grid(2, (10, 40, 602, 840), 8)[..]);
+        assert_eq!(right[..2], grid(2, (10, 40, 602, 840), 8, 0)[..]);
         let left = docked_grid(3, area, 8, Side::Left, Some(400), 200).unwrap();
         assert_eq!(left[2], [10, 40, 410, 840]);
-        assert_eq!(left[..2], grid(2, (418, 40, 1010, 840), 8)[..]);
+        assert_eq!(left[..2], grid(2, (418, 40, 1010, 840), 8, 0)[..]);
         let top = docked_grid(3, area, 8, Side::Top, Some(300), 200).unwrap();
         assert_eq!(top[2], [10, 40, 1010, 340]);
-        assert_eq!(top[..2], grid(2, (10, 348, 1010, 840), 8)[..]);
+        assert_eq!(top[..2], grid(2, (10, 348, 1010, 840), 8, 0)[..]);
         // Kept to leave the sessions their minimum, and itself its own.
         let wide = docked_grid(2, area, 8, Side::Right, Some(5000), 200).unwrap();
         assert_eq!(wide[1][0], 218);
@@ -3589,7 +3772,7 @@ mod tests {
 
     #[test]
     fn slot_at_finds_the_rect_under_the_point() {
-        let rects = grid(2, (0, 0, 1010, 800), 10);
+        let rects = grid(2, (0, 0, 1010, 800), 10, 0);
         assert_eq!(slot_at(&rects, 10, 10), Some(0));
         assert_eq!(slot_at(&rects, 700, 799), Some(1));
         // In the gap between them, or outside.
@@ -3600,7 +3783,7 @@ mod tests {
     #[test]
     fn neighbour_follows_the_grid() {
         // Two above one wide.
-        let rects = grid(3, (0, 0, 1010, 810), 10);
+        let rects = grid(3, (0, 0, 1010, 810), 10, 0);
         assert_eq!(neighbour(&rects, 0, Dir::Right), Some(1));
         assert_eq!(neighbour(&rects, 1, Dir::Left), Some(0));
         assert_eq!(neighbour(&rects, 0, Dir::Down), Some(2));
@@ -3610,7 +3793,7 @@ mod tests {
         assert_eq!(neighbour(&rects, 0, Dir::Left), None);
         assert_eq!(neighbour(&rects, 2, Dir::Down), None);
         // Two by two: straight across, not diagonal.
-        let rects = grid(4, (0, 0, 1010, 810), 10);
+        let rects = grid(4, (0, 0, 1010, 810), 10, 0);
         assert_eq!(neighbour(&rects, 3, Dir::Up), Some(1));
         assert_eq!(neighbour(&rects, 3, Dir::Left), Some(2));
         assert_eq!(neighbour(&[], 0, Dir::Up), None);

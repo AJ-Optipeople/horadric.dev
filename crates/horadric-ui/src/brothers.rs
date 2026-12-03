@@ -304,6 +304,14 @@ pub fn listed() -> Option<Vec<Listed>> {
     held.as_ref().and_then(|(_, b)| b.listed())
 }
 
+/// Makes this PC's key pair if it has none, through the brothers of the
+/// link that runs now, which keep `brothers.json`. False when there is
+/// no such link or no key pair could be made.
+pub fn identity() -> bool {
+    let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    held.as_mut().is_some_and(|(_, b)| b.identity().is_some())
+}
+
 /// Asks the brother with this id to let this PC in. What follows is on
 /// the relay's time; the human sees the code, then the answer.
 pub fn ask(brother: &str) {

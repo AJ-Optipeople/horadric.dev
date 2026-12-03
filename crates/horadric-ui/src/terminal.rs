@@ -23,18 +23,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use horadric_core::program_status::Progress;
+
 use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, ExcludeClipRect, FillRect, FrameRect,
-    GradientFill, InvalidateRect, ScreenToClient, GRADIENT_FILL_RECT_V, GRADIENT_RECT, PAINTSTRUCT,
-    TRIVERTEX,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, ExcludeClipRect, FillRect, GradientFill,
+    InvalidateRect, ScreenToClient, GRADIENT_FILL_RECT_V, GRADIENT_RECT, PAINTSTRUCT, TRIVERTEX,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    GetFocus, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -76,7 +77,7 @@ use crate::{layout, motion, sanctuary, snapping, theme, web};
 pub(crate) const CLASS: PCWSTR = w!("HoradricTerminal");
 /// Between panes, and around them, in DIPs. Each pane has a bezel of its
 /// own inside this, so the glass of two panes is this plus two bezels apart.
-const PANE_GAP_DIP: f32 = 8.0;
+const PANE_GAP_DIP: f32 = 4.0;
 /// The seam cut round the stage's faceplate, in from its edge, in DIPs.
 const SEAM_DIP: f32 = 4.0;
 /// Runs while a pane glides to its new place in the grid.
@@ -126,6 +127,8 @@ impl Growth {
 struct Drag {
     /// The pane whose header was pressed.
     serial: usize,
+    /// It had the keyboard before the press.
+    had: bool,
     start: POINT,
     /// Where in the pane it was taken, so it stays under the cursor there.
     grab: (i32, i32),
@@ -142,6 +145,9 @@ struct Drag {
 pub struct TerminalWindow {
     pub hwnd: HWND,
     shared: Rc<Shared>,
+    /// The icon last put on the taskbar button, so a step of the tray that
+    /// did not move the fire sends nothing.
+    icon: Cell<isize>,
     /// The project key of the sessions shown, and its name.
     project: RefCell<String>,
     project_name: RefCell<String>,
@@ -156,6 +162,9 @@ pub struct TerminalWindow {
     zoomed: Cell<bool>,
     /// The session that has, or last had, the keyboard.
     active: RefCell<Option<String>>,
+    /// The human let go of the active pane: none has the keyboard, none is
+    /// lit over the others, until a pane is picked again.
+    released: Cell<bool>,
     /// The agent's session that last had the keyboard: where a pick goes
     /// first, since the human picks in another pane.
     last_agent: RefCell<Option<String>>,
@@ -221,12 +230,14 @@ impl TerminalWindow {
         let mut win = Box::new(TerminalWindow {
             hwnd: HWND::default(),
             shared,
+            icon: Cell::new(0),
             project: RefCell::new(String::new()),
             project_name: RefCell::new(String::new()),
             panes: RefCell::new(Vec::new()),
             grid: RefCell::new(Vec::new()),
             zoomed: Cell::new(false),
             active: RefCell::new(None),
+            released: Cell::new(false),
             last_agent: RefCell::new(None),
             title: RefCell::new(String::new()),
             drag: Cell::new(None),
@@ -290,6 +301,14 @@ impl TerminalWindow {
             let _ = SetForegroundWindow(hwnd);
         }
         Ok(win)
+    }
+
+    /// Gives the pane showing console `serial` the name `name`, when it
+    /// shows it: a session's title changes while its pane stays.
+    pub fn rename(&self, serial: usize, name: String) {
+        if let Some(p) = self.panes.borrow().iter().find(|p| p.serial() == serial) {
+            p.set_name(name);
+        }
     }
 
     /// Shows these sessions of a project, in this order, each with its
@@ -378,9 +397,13 @@ impl TerminalWindow {
     /// Lights the pane with the keyboard and steps the others back, and
     /// tells the tiles, so its key latches down.
     fn spotlight(&self) {
-        let active = self.active.borrow().clone();
+        let active = if self.released.get() {
+            None
+        } else {
+            self.active.borrow().clone()
+        };
         let panes = self.panes.borrow();
-        let many = panes.len() > 1;
+        let many = panes.len() > 1 && active.is_some();
         for p in panes.iter() {
             p.set_dimmed(many && Some(p.session()) != active.as_deref());
         }
@@ -430,7 +453,14 @@ impl TerminalWindow {
                 })
             })
             .collect();
-        let (grid, cuts) = layout::docked_grid(panes.len(), area, gap, &docks, px(DOCK_MIN_DIP));
+        let (grid, cuts) = layout::docked_grid(
+            panes.len(),
+            area,
+            gap,
+            &docks,
+            px(DOCK_MIN_DIP),
+            px(layout::COLUMN_MIN_DIP),
+        );
         *self.seams.borrow_mut() = cuts;
         let many = panes.len() > 1;
         let zoomed = many && self.zoomed.get();
@@ -721,6 +751,7 @@ impl TerminalWindow {
 
     /// Another session has the keyboard now. Zoomed, the stage shows it.
     fn set_active(&self, id: String) {
+        self.released.set(false);
         let changed = self.active.borrow().as_deref() != Some(id.as_str());
         let agent = self
             .panes
@@ -764,6 +795,9 @@ impl TerminalWindow {
 
     /// Gives the keyboard to the active session's pane.
     fn focus_active(&self) {
+        if self.released.get() {
+            return;
+        }
         let active = self.active.borrow().clone();
         let panes = self.panes.borrow();
         let pane = panes
@@ -780,6 +814,23 @@ impl TerminalWindow {
         self.set_active(id.to_string());
         self.bring_to_front();
         self.focus_active();
+    }
+
+    /// Lets go of the active pane: the stage keeps the keyboard itself, so
+    /// typing goes nowhere, and no pane or tile shows as picked.
+    pub fn release(&self) {
+        self.released.set(true);
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        self.spotlight();
+        for p in self.panes.borrow().iter() {
+            p.invalidate();
+        }
+    }
+
+    pub fn released(&self) -> bool {
+        self.released.get()
     }
 
     /// Shows this session's pane as the active one without taking the
@@ -1007,6 +1058,9 @@ impl TerminalWindow {
     /// Puts `icon` on the taskbar button, which is how the stage breathes
     /// with the tray while a session works.
     pub fn set_icon(&self, icon: HICON) {
+        if self.icon.replace(icon.0 as isize) == icon.0 as isize {
+            return;
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -1037,8 +1091,39 @@ impl TerminalWindow {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
 
+    /// Down to its taskbar button, which takes the tiles with it.
+    pub fn minimize(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    /// Whether any of it can be seen, neither minimized nor covered whole.
+    pub fn in_sight(&self) -> bool {
+        !crate::window::out_of_sight(self.hwnd)
+    }
+
+    /// Flashes the taskbar button until the stage is next in front. With
+    /// the tiles put away, the button is what is left to tell a session
+    /// is waiting.
+    pub fn flash(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: self.hwnd,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 0,
+                dwTimeout: 0,
+            });
+        }
+    }
+
     /// The faceplate behind the panes, the same as a cluster's: lighter at
-    /// the top where the light falls, a seam cut round it. The panes paint
+    /// the top where the light falls, and no seam, so the stage reads as
+    /// near frameless. The panes paint
     /// their own bezels with the same light, placed by where they sit.
     fn paint_plate(&self) {
         let channel = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
@@ -1101,28 +1186,6 @@ impl TerminalWindow {
                 1,
                 GRADIENT_FILL_RECT_V,
             );
-            // GDI has no alpha, so the groove's colours are the plate's own
-            // mixed toward black and white, as the clusters' blend comes out.
-            let inset = (SEAM_DIP * self.dpi() as f32 / 96.0).round() as i32;
-            let seam = RECT {
-                left: inset,
-                top: inset,
-                right: r.right - inset,
-                bottom: r.bottom - inset,
-            };
-            let lit = RECT {
-                top: seam.top + 1,
-                bottom: seam.bottom + 1,
-                ..seam
-            };
-            let black = theme::Color::rgb(0);
-            let white = theme::Color::rgb(0xFFFFFF);
-            let light = CreateSolidBrush(colorref(theme::window_bg().mix(white, 0.05)));
-            let dark = CreateSolidBrush(colorref(theme::window_bg().mix(black, 0.5)));
-            FrameRect(hdc, &lit, light);
-            FrameRect(hdc, &seam, dark);
-            let _ = DeleteObject(light.into());
-            let _ = DeleteObject(dark.into());
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
@@ -1270,7 +1333,7 @@ impl TerminalWindow {
     }
 
     /// A header was pressed. The stage takes the mouse until it is let go.
-    fn start_drag(&self, serial: usize) {
+    fn start_drag(&self, serial: usize, had: bool) {
         let mut start = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut start);
@@ -1284,6 +1347,7 @@ impl TerminalWindow {
         let c = self.cursor();
         self.drag.set(Some(Drag {
             serial,
+            had,
             start,
             grab: (c.x - at.0, c.y - at.1),
             moved: false,
@@ -1365,11 +1429,7 @@ impl TerminalWindow {
         // not send a pane home and back. Out of the stage, everything goes
         // home.
         let hit = layout::slot_at(&self.grid.borrow(), c.x, c.y);
-        let over = if inside {
-            hit.or(d.over)
-        } else {
-            None
-        };
+        let over = if inside { hit.or(d.over) } else { None };
         if over != d.over {
             d.over = over;
             self.drag.set(Some(d));
@@ -1421,6 +1481,8 @@ impl TerminalWindow {
         if d.moved {
             self.recentre(d.serial);
             self.layout_with(true);
+        } else if d.had {
+            self.release();
         }
     }
 
@@ -1671,7 +1733,10 @@ impl TerminalWindow {
             }
             // Minimized, the client area is empty and there is nothing to
             // lay out; the restore brings its own WM_SIZE.
-            WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => None,
+            WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => {
+                app::push(Input::StageMinimized);
+                None
+            }
             WM_SIZE => {
                 // A new session wobbles the stage's size as it shows, which
                 // would stop its panes mid glide. An edge dragged by hand
@@ -1757,7 +1822,7 @@ impl TerminalWindow {
                 Some(LRESULT(0))
             }
             WM_PANE_GRAB => {
-                self.start_drag(wparam.0);
+                self.start_drag(wparam.0, lparam.0 != 0);
                 Some(LRESULT(0))
             }
             WM_STAGE_LAYOUT => {
@@ -1862,4 +1927,98 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         Some(r) => r,
         None => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+thread_local! {
+    /// The taskbar, and what the stage's button last showed, so output that
+    /// changes nothing does not call into the shell.
+    static TASKBAR: RefCell<Option<(windows::Win32::UI::Shell::ITaskbarList3, isize, Option<Progress>)>> =
+        const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// What the stage's button last wore as a badge, so a waiting count that
+    /// changes nothing does not call into the shell.
+    static BADGE: Cell<(isize, bool)> = const { Cell::new((0, false)) };
+}
+
+/// Puts the waiting badge on the stage's taskbar button, or takes it off.
+pub fn show_badge(hwnd: HWND, waiting: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    if BADGE.with(Cell::get) == (hwnd.0 as isize, waiting) {
+        return;
+    }
+    TASKBAR.with(|t| {
+        if t.borrow().is_none() {
+            let Some(list) = taskbar() else {
+                return;
+            };
+            *t.borrow_mut() = Some((list, 0, None));
+        }
+        let t = t.borrow();
+        let Some((list, _, _)) = t.as_ref() else {
+            return;
+        };
+        let icon = waiting.then(crate::tray::badge_icon).unwrap_or_default();
+        let set = unsafe { list.SetOverlayIcon(hwnd, icon, w!("A session is waiting")) };
+        if !icon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+        // Before the button exists it fails, and the next change tries again.
+        if set.is_ok() {
+            BADGE.with(|b| b.set((hwnd.0 as isize, waiting)));
+        }
+    });
+}
+
+fn taskbar() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    unsafe {
+        let list: ITaskbarList3 =
+            CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+        list.HrInit().ok()?;
+        Some(list)
+    }
+}
+
+/// Shows `progress` on the stage's taskbar button, as Windows Terminal
+/// shows a tab's OSC 9;4: the stage is many terminals with one button.
+pub fn show_progress(hwnd: HWND, progress: Option<Progress>) {
+    use windows::Win32::UI::Shell::{
+        TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
+    };
+    TASKBAR.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.as_ref()
+            .is_some_and(|(_, h, p)| *h == hwnd.0 as isize && *p == progress)
+        {
+            return;
+        }
+        let list = match t.take() {
+            Some((list, _, _)) => list,
+            None => match taskbar() {
+                Some(list) => list,
+                None => return,
+            },
+        };
+        let (state, value) = match progress {
+            None => (TBPF_NOPROGRESS, None),
+            Some(Progress::Indeterminate) => (TBPF_INDETERMINATE, None),
+            Some(Progress::Normal(v)) => (TBPF_NORMAL, Some(v)),
+            Some(Progress::Paused(v)) => (TBPF_PAUSED, Some(v)),
+            // A red button with no bar to colour shows nothing, so a full one.
+            Some(Progress::Error(v)) => (TBPF_ERROR, Some(if v == 0 { 100 } else { v })),
+        };
+        // Before the button exists both fail; the next change tries again.
+        let shown = unsafe {
+            let set = value.map_or(Ok(()), |v| list.SetProgressValue(hwnd, u64::from(v), 100));
+            set.and_then(|()| list.SetProgressState(hwnd, state))
+                .is_ok()
+        };
+        let last = if shown { progress } else { None };
+        *t = Some((list, if shown { hwnd.0 as isize } else { 0 }, last));
+    });
 }

@@ -22,11 +22,11 @@ use horadric_core::tasks::one_line;
 use horadric_core::Session;
 use windows::Win32::Foundation::POINT;
 
-use super::Merge;
-use crate::app::{self, unix_now, App, Input, Run};
+use crate::app::{self, unix_now, App, Input, Run, SessionSpec};
 use crate::console;
 use crate::dialog::{Dialog, Tone};
 use crate::menu::{self, Item};
+use crate::quests::{Merge, Runner as _};
 use crate::render::{ErrandRing, TomeStone};
 use crate::store;
 use crate::toast::Kind;
@@ -47,7 +47,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 pub(in crate::app) struct Tome {
     /// Runewords cast on a project rather than on a session.
     pub(in crate::app) projects: Vec<OnProject>,
-    /// The steps each project stone had when last cast, by project key
+    /// The steps each project or global stone had when last cast, by project key
     /// and label, as `runeword::fingerprint`.
     pub(in crate::app) cast: BTreeMap<String, u64>,
     /// Whether a click asks before it casts. A stone whose steps changed
@@ -428,7 +428,9 @@ impl App {
             if bytes.is_empty() {
                 continue;
             }
-            self.keys_to(&id, bytes);
+            if let Some(c) = self.consoles.get(&id).filter(|c| c.exit_code().is_none()) {
+                c.write(bytes);
+            }
         }
         // The hidden commands that ended, so their children are not kept.
         self.tome
@@ -472,11 +474,16 @@ impl App {
                 }
             }
             Rune::Keys(spec) => match runeword::keys(&spec) {
+                // Lost on a Folio, so said rather than skipped.
+                Ok(p) if self.folios.contains_key(&s.id) && !runeword::folio_takes(&p) => {
+                    let why = format!("a chat cannot take the keys \"{spec}\", only a terminal");
+                    stop(self, &why)
+                }
                 Ok(pieces) => {
                     if self.type_keys(&s.id, pieces) {
                         self.change_on(on, &w.name, |w| w.step = Step::Typing)
                     } else {
-                        stop(self, "its session is not running")
+                        stop(self, "its terminal is not running")
                     }
                 }
                 Err(e) => stop(self, &e),
@@ -503,15 +510,21 @@ impl App {
 
     /// Writes the first piece of a `keys` step now and the rest a moment
     /// apart, and a last moment after them, so a step after it lands once
-    /// the agent has taken them. False when the session is not running.
+    /// the agent has taken them. False without a terminal to write to.
     fn type_keys(&mut self, id: &str, pieces: Vec<Vec<u8>>) -> bool {
-        if !self.is_running(id) {
-            return false;
-        }
         let now = Instant::now();
+        // A Folio takes them at once; the last moment still lets it start
+        // on them before the next step.
+        if self.keys_to_folio(id, &pieces) {
+            (self.tome.typing).push((id.to_string(), Vec::new(), now + KEYS_APART));
+            return true;
+        }
+        let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) else {
+            return false;
+        };
         let mut pieces = pieces.into_iter();
         if let Some(first) = pieces.next() {
-            self.keys_to(id, first);
+            c.write(first);
         }
         let mut at = now;
         for piece in pieces.chain([Vec::new()]) {
@@ -613,9 +626,10 @@ impl App {
         Some((reviewer, file))
     }
 
-    /// Says one line to a live session. False when it is not running.
+    /// Says one line to a live session, as though typed and Enter pressed.
+    /// False when nothing here takes it.
     fn tell(&mut self, id: &str, text: &str) -> bool {
-        self.say_to(id, &one_line(text))
+        self.send_prompt(id, &one_line(text))
     }
 
     /// What a toast calls what a runeword was cast on.
@@ -746,6 +760,23 @@ impl App {
             return false;
         };
         self.tome.cast.get(&cast_key(key, &stone.label)) != Some(&runeword::fingerprint(runes))
+    }
+
+    /// Why a shell may not cast this stone: it is written in a file and
+    /// the human has neither cast nor armed it with the steps it has now.
+    /// A click asks first for a changed project stone; a shell has nobody
+    /// to ask, and a session that edited the project's config or the
+    /// shared runewords.json could otherwise run what it wrote.
+    fn unproven(&self, key: &str, label: &str) -> Option<String> {
+        let stone = self.stone(key, label)?;
+        let last = self.tome.cast.get(&cast_key(key, label));
+        let unproven = match (stone.source, stone.runes()) {
+            (Source::BuiltIn, _) | (_, None) => false,
+            (_, Some(runes)) => last != Some(&runeword::fingerprint(runes)),
+        };
+        (unproven && self.armed(key, &stone).is_none()).then(|| {
+            "its steps are not the ones last cast from the tile; cast it there once first".into()
+        })
     }
 
     /// The stone of this label the project with this key has, when it
@@ -913,11 +944,7 @@ impl App {
             r.get(id)
                 .is_some_and(|s| !s.shell && s.background.is_none())
         });
-        fit && !self.paused.contains_key(id)
-            && self
-                .consoles
-                .get(id)
-                .is_some_and(|c| c.exit_code().is_none())
+        fit && !self.paused.contains_key(id) && self.runs_here(id)
     }
 
     /// The project's sessions a stone can be cast on, with their labels,
@@ -994,7 +1021,9 @@ impl App {
                 what: Happened::Shipped,
             });
         }
-        if stone.source == Source::Project {
+        // Global stones too, though a click never asks for them: the
+        // fingerprint is what lets a shell cast them after, see `unproven`.
+        if stone.source != Source::BuiltIn {
             self.tome
                 .cast
                 .insert(cast_key(key, label), runeword::fingerprint(&runes));
@@ -1016,7 +1045,8 @@ impl App {
             .or_else(|| {
                 (!self.has_stone(&key, label)).then(|| "the project has no such stone".into())
             })
-            .or_else(|| self.ship_refused(&key, label, None));
+            .or_else(|| self.ship_refused(&key, label, None))
+            .or_else(|| self.unproven(&key, label));
         if let Some(why) = refused {
             eprintln!("horadric: not casting \"{label}\": {why}");
             self.toasts
@@ -1130,7 +1160,10 @@ impl App {
         let global = horadric_hooks::tasks::runewords_file()
             .map(|f| slashed(&f))
             .unwrap_or_else(|| "runewords.json beside Horadric's state".into());
-        let (horadric, config) = (super::horadric_command(), horadric_core::tasks::CONFIG_FILE);
+        let (horadric, config) = (
+            crate::quests::runner::horadric_command(),
+            horadric_core::tasks::CONFIG_FILE,
+        );
         let file = change.and_then(|label| {
             let stone = self.any_stone(key, label)?;
             Some((label, slashed(&self.stone_file(key, &stone)?)))
@@ -1141,26 +1174,18 @@ impl App {
             }
             None => runeword::smith_prompt(&horadric, config, &global),
         };
-        let id = self.unique_id("runesmith");
-        self.tasks.prompts.insert(id.clone(), prompt);
-        if let Err(e) = self.launch(
-            &id,
-            "Runesmith",
-            dir,
-            Vec::new(),
-            Run::Agent(horadric_core::Agent::Claude),
-            false,
-        ) {
-            self.tasks.prompts.remove(&id);
+        let spec = SessionSpec {
+            id: Some(self.unique_id("runesmith")),
+            name: Some("Runesmith".into()),
+            prompt: Some(prompt),
+            show: true,
+            quiet: true,
+            ..SessionSpec::new(dir, self.chat_sessions)
+        };
+        if let Err(e) = self.start_session(spec) {
             eprintln!("horadric: cannot start the Runesmith: {e}");
             self.toasts
                 .show(Kind::Failed, "Cannot start the Runesmith", &e);
-            return;
-        }
-        if self.fill_stage(key) {
-            if let Some(stage) = &self.stage {
-                stage.focus_session(&id);
-            }
         }
     }
 }
@@ -1442,16 +1467,14 @@ impl App {
     /// None when it could not start, which a notification says.
     fn start_reviewer(&mut self, name: &str, main: PathBuf, prompt: String) -> Option<String> {
         let id = self.unique_id("review");
-        self.tasks.prompts.insert(id.clone(), prompt);
-        if let Err(e) = self.launch(
-            &id,
-            name,
-            main,
-            Vec::new(),
-            Run::Agent(horadric_core::Agent::Claude),
-            false,
-        ) {
-            self.tasks.prompts.remove(&id);
+        let spec = SessionSpec {
+            id: Some(id.clone()),
+            name: Some(name.to_string()),
+            prompt: Some(prompt),
+            quiet: true,
+            ..SessionSpec::new(main, self.chat_sessions)
+        };
+        if let Err(e) = self.start_session(spec) {
             eprintln!("horadric: cannot start the reviewer: {e}");
             self.toasts
                 .show(Kind::Failed, "Cannot start the reviewer", &e);

@@ -54,6 +54,9 @@ pub struct HookEvent {
     /// ran past its timeout carries a `backgroundTaskId` here.
     #[serde(default)]
     pub tool_response: Option<Value>,
+    /// `PostToolUseFailure` only: the human interrupted the tool.
+    #[serde(default)]
+    pub is_interrupt: Option<Value>,
     /// `PermissionRequest` only: the rules Claude Code offers to add so it
     /// stops asking. Present means the prompt has an "always" choice.
     #[serde(default)]
@@ -64,11 +67,42 @@ pub struct HookEvent {
     /// `UserPromptSubmit` only.
     #[serde(default)]
     pub user_prompt: Option<String>,
-    /// `StopFailure` only.
+    /// `StopFailure` as Horadric makes one up itself (a Folio's stream):
+    /// the kind and the words. Claude Code's own says `error` and
+    /// `error_details`, see [`HookEvent::failure`].
     #[serde(default)]
     pub error_type: Option<String>,
     #[serde(default)]
     pub error_message: Option<String>,
+    /// `StopFailure`: the kind, such as `rate_limit` or
+    /// `authentication_failed`. `PostToolUseFailure` has one too, the
+    /// tool's own words. Kept whole, so a shape not seen yet cannot cost
+    /// the event.
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// `StopFailure` only: what the API said, "429 Too Many Requests".
+    #[serde(default)]
+    pub error_details: Option<String>,
+    /// The prompt the event belongs to. Absent before the first one.
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    /// Events inside a turn: `{"level": "high"}`, the effort it runs at.
+    /// Read with [`HookEvent::effort_level`].
+    #[serde(default)]
+    pub effort: Option<Value>,
+    /// `PreCompact` and `PostCompact`: `manual` or `auto`.
+    #[serde(default)]
+    pub trigger: Option<String>,
+    /// `TaskCreated` and `TaskCompleted`: the task in the session's list.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_subject: Option<String>,
+    /// `PostModelSwitch` only: the model's id before and after.
+    #[serde(default)]
+    pub from_model: Option<String>,
+    #[serde(default)]
+    pub to_model: Option<String>,
     /// Horadric's own `Register` event only: the name the user gave the
     /// session. Not part of any Claude Code payload.
     #[serde(default)]
@@ -77,6 +111,20 @@ pub struct HookEvent {
     /// as `Explore`.
     #[serde(default)]
     pub agent_type: Option<String>,
+    /// [`HookEvent::SPAWN`] only: what the subagent was asked to do.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// [`HookEvent::SPAWN`] only: the model it runs on, when not the
+    /// session's.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// [`HookEvent::SPAWN`] only: the subagent that sent it, none when the
+    /// main loop did.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// `SubagentStop` only: the subagent's own transcript.
+    #[serde(default)]
+    pub agent_transcript_path: Option<String>,
     /// [`HookEvent::AGENTS`] only: every subagent and teammate the session
     /// has, as the mod last saw them.
     #[serde(default)]
@@ -88,6 +136,10 @@ pub struct HookEvent {
     /// Horadric's own `Status` event only: what the status line was told.
     #[serde(skip)]
     pub status: Option<Status>,
+    /// Horadric's own `Spent` event only: the API requests OpenTelemetry
+    /// told of.
+    #[serde(skip)]
+    pub spent: Vec<crate::usage::Spent>,
 }
 
 /// One subagent or teammate as Horadric's Claude mod reports it, from
@@ -140,6 +192,15 @@ impl HookEvent {
     /// nodes and the touch (see `glow::told`).
     pub const GLOW: &'static str = "HoradricGlow";
 
+    /// Horadric's own event for a session whose `horadric heavy` waits for
+    /// a slot, or has stopped waiting: `tool_input` holds a
+    /// [`crate::heavy::Queued`]. It never changes a phase.
+    pub const HEAVY: &'static str = "HoradricHeavy";
+
+    /// What Claude Code's OpenTelemetry export said a session's API
+    /// requests cost, read by the listener's OTLP receiver.
+    pub const SPENT: &'static str = "HoradricSpent";
+
     /// An event Horadric makes up itself, with every optional field empty.
     pub fn synthetic(hook_event_name: &str) -> Self {
         HookEvent {
@@ -153,9 +214,45 @@ impl HookEvent {
         serde_json::from_slice(body)
     }
 
+    /// Why a `StopFailure` stopped the turn, and what was said about it.
+    /// Claude Code's own fields win over the ones Horadric makes up.
+    pub fn failure(&self) -> (String, Option<&str>) {
+        let kind = self
+            .error
+            .as_ref()
+            .and_then(Value::as_str)
+            .or(self.error_type.as_deref())
+            .filter(|k| !k.is_empty())
+            .unwrap_or("unknown");
+        let said = self
+            .error_details
+            .as_deref()
+            .or(self.error_message.as_deref())
+            .filter(|m| !m.trim().is_empty());
+        (kind.to_string(), said)
+    }
+
+    /// The effort the turn runs at: `low` up to `max`.
+    pub fn effort_level(&self) -> Option<&str> {
+        self.effort.as_ref()?.get("level")?.as_str()
+    }
+
     /// True when the event came from a subagent rather than the main loop.
     pub fn is_subagent(&self) -> bool {
         self.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+    }
+
+    /// `PostToolUseFailure`'s error as text, none when it has none.
+    pub fn error_text(&self) -> Option<&str> {
+        self.error.as_ref().and_then(Value::as_str)
+    }
+
+    /// Whether `PostToolUseFailure` says the human interrupted the tool.
+    pub fn interrupted(&self) -> bool {
+        self.is_interrupt
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// Whether the conversation's title may have changed since the last
@@ -203,6 +300,76 @@ mod tests {
         let e = HookEvent::from_json(spawn).unwrap();
         assert_eq!(e.agent_type.as_deref(), Some("Explore"));
         assert!(e.is_subagent());
+    }
+
+    #[test]
+    fn a_failed_tool_says_why_and_whether_it_was_interrupted() {
+        let failed = br#"{"session_id":"c","hook_event_name":"PostToolUseFailure",
+            "tool_name":"Bash","tool_use_id":"t1","error":"Exit code 2\nnope",
+            "is_interrupt":false}"#;
+        let e = HookEvent::from_json(failed).unwrap();
+        assert_eq!(e.error_text(), Some("Exit code 2\nnope"));
+        assert!(!e.interrupted());
+
+        let stopped = br#"{"session_id":"c","hook_event_name":"PostToolUseFailure",
+            "error":{"odd":1},"is_interrupt":true}"#;
+        let e = HookEvent::from_json(stopped).unwrap();
+        assert_eq!(e.error_text(), None);
+        assert!(e.interrupted());
+
+        let plain = HookEvent::synthetic("PostToolUse");
+        assert_eq!(plain.error_text(), None);
+        assert!(!plain.interrupted());
+    }
+
+    #[test]
+    fn claude_codes_newer_fields_parse() {
+        let fail = br#"{"session_id":"c","hook_event_name":"StopFailure",
+            "prompt_id":"550e8400","error":"rate_limit",
+            "error_details":"429 Too Many Requests"}"#;
+        let e = HookEvent::from_json(fail).unwrap();
+        assert_eq!(
+            e.failure(),
+            ("rate_limit".into(), Some("429 Too Many Requests"))
+        );
+        assert_eq!(e.prompt_id.as_deref(), Some("550e8400"));
+
+        let tool = br#"{"session_id":"c","hook_event_name":"PreToolUse",
+            "effort":{"level":"xhigh"},"tool_name":"Bash"}"#;
+        assert_eq!(
+            HookEvent::from_json(tool).unwrap().effort_level(),
+            Some("xhigh")
+        );
+        // A shape the docs do not give must not lose the event.
+        let odd = br#"{"session_id":"c","hook_event_name":"Stop","effort":"high","error":{"a":1}}"#;
+        let e = HookEvent::from_json(odd).unwrap();
+        assert_eq!(e.effort_level(), None);
+        assert_eq!(e.failure().0, "unknown");
+
+        let own = HookEvent {
+            error_type: Some("billing_error".into()),
+            error_message: Some("Credit balance is too low".into()),
+            ..HookEvent::synthetic("StopFailure")
+        };
+        assert_eq!(
+            own.failure(),
+            ("billing_error".into(), Some("Credit balance is too low"))
+        );
+
+        let switch = br#"{"session_id":"c","hook_event_name":"PostModelSwitch",
+            "from_model":"claude-sonnet-5","to_model":"claude-opus-5","source":"command",
+            "requested_model":null,"context_tokens":182340}"#;
+        assert_eq!(
+            HookEvent::from_json(switch).unwrap().to_model.as_deref(),
+            Some("claude-opus-5")
+        );
+
+        let task = br#"{"session_id":"c","hook_event_name":"TaskCreated",
+            "task_id":"task-001","task_subject":"Implement user authentication"}"#;
+        assert_eq!(
+            HookEvent::from_json(task).unwrap().task_id.as_deref(),
+            Some("task-001")
+        );
     }
 
     #[test]

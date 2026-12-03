@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::afar::{self, Client, Fit, Heard, Streams};
+use horadric_core::afar_tiles::{went, Placed};
 use horadric_core::brotherhood::{self, Said as State};
-use horadric_core::Registry;
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -131,6 +131,8 @@ pub(super) struct Far {
     /// machine as, while that brother is reached over the relay: the relay
     /// link is preferred, and this takes over when it drops.
     standby: HashMap<String, Via>,
+    /// What is asked of brothers about their files and changes.
+    pub(super) files: super::far_files::FarFiles,
 }
 
 fn debug_far(what: &str) {
@@ -186,6 +188,7 @@ impl Far {
             lore_dirs: Vec::new(),
             relay_dirs: Vec::new(),
             standby: HashMap::new(),
+            files: Default::default(),
         }
     }
 }
@@ -219,6 +222,11 @@ impl App {
         }
         self.far_lore(None);
         self.far_lore_relayed();
+        // An ask held back by the gap goes now, though nothing stirred since.
+        let keys: Vec<String> = self.far.peers.keys().cloned().collect();
+        for key in keys {
+            self.far_glance(&key);
+        }
         if self.far_lines() {
             self.reconcile(true);
         }
@@ -459,7 +467,19 @@ impl App {
         };
         let held = crate::joining::Store::load(&dir).is_some_and(|s| s.get(key).is_some());
         let controls = horadric_core::standing::Standing::load(&dir).controls(key);
-        afar::takes_entries(matches!(via, Via::Node(_)), held, controls)
+        // A teammate's lore is theirs, as this PC's is the human's.
+        let own = horadric_core::team::Team::load(&dir).kin(key).shares_lore();
+        own && afar::takes_entries(matches!(via, Via::Node(_)), held, controls)
+    }
+
+    /// Whether brother `key`, reached through the relay, is a teammate's
+    /// machine, with which only the notes of projects switched on for
+    /// teammates cross, whatever it may control.
+    fn far_teammate(&self, via: Via, key: &str) -> bool {
+        !matches!(via, Via::Node(_))
+            && horadric_hooks::state_dir().is_some_and(|d| {
+                horadric_core::team::Team::load(&d).kin(key) == horadric_core::team::Kin::Team
+            })
     }
 
     /// Tells brother `key`, reached through the relay, what this PC holds
@@ -471,10 +491,14 @@ impl App {
         let Some(via) = self.far.peers.get(key).and_then(|p| p.via) else {
             return;
         };
-        if !self.far_takes_lore(via, key) {
+        let told = if self.far_teammate(via, key) {
+            self.portal_lore_team()
+        } else if self.far_takes_lore(via, key) {
+            self.portal_lore()
+        } else {
             return;
-        }
-        for (project, have) in self.portal_lore() {
+        };
+        for (project, have) in told {
             self.far_send(key, json!({"t": "lore", "project": project, "have": have}));
         }
     }
@@ -521,7 +545,7 @@ impl App {
 
     /// Sends `msg` to the brother keyed `key`, stamped as every message
     /// after hello is.
-    fn far_send(&mut self, key: &str, msg: Value) {
+    pub(super) fn far_send(&mut self, key: &str, msg: Value) {
         let Some(p) = self.far.peers.get_mut(key) else {
             return;
         };
@@ -794,6 +818,9 @@ impl App {
         if self.keeping_heard(&name, msg) {
             return false;
         }
+        if let Some(changed) = self.far_files_heard(&name, msg) {
+            return changed;
+        }
         match afar::hear(msg) {
             Heard::Hello { control, v, .. } => {
                 if v < afar::VERSION {
@@ -845,7 +872,9 @@ impl App {
                 if let Some(p) = self.far.peers.get_mut(&name) {
                     p.list = list.clone();
                 }
-                self.far_sessions(&name, &list)
+                let changed = self.far_sessions(&name, &list);
+                self.far_glance(&name);
+                changed
             }
             Heard::Projects(list) => {
                 if let Some(p) = self.far.peers.get_mut(&name) {
@@ -901,6 +930,10 @@ impl App {
                 false
             }
             Heard::Entries { project, b64 } => {
+                if self.far_teammate(via, &name) {
+                    self.portal_lore_take(&project, &b64, true);
+                    return false;
+                }
                 if !self.far_takes_lore(via, &name) {
                     eprintln!(
                         "horadric: lore from {} is not taken: it may not control this PC",
@@ -911,7 +944,7 @@ impl App {
                 if matches!(via, Via::Node(_)) {
                     self.far.lore.import(&project, &b64, unix_now());
                 } else {
-                    self.portal_lore_take(&project, &b64);
+                    self.portal_lore_take(&project, &b64, false);
                 }
                 false
             }
@@ -1170,8 +1203,40 @@ impl App {
         keys.into_iter().map(|(_, key)| key.clone()).collect()
     }
 
+    /// Whether brother `id` said it went to sleep, as last heard: a phone
+    /// shows its tab amber rather than out of reach.
+    pub(super) fn far_asleep(&self, id: &str) -> bool {
+        self.far
+            .peers
+            .get(id)
+            .is_some_and(|p| p.heard.said == horadric_core::brotherhood::Said::Sleeping)
+    }
+
     /// The key of the brother `who` names: its key, or the name only one
     /// brother has. A name two share names neither.
+    /// Brother `key` says in its own roster entry, signed by it, that it
+    /// is called `name`: its human renamed it there. Its tiles and menus
+    /// go by the new name from the next paint.
+    pub(super) fn far_renamed(&mut self, key: &str, name: &str) {
+        let name = name.trim();
+        let Some(p) = self.far.peers.get_mut(key) else {
+            return;
+        };
+        if name.is_empty() || p.name == name {
+            return;
+        }
+        p.name = name.to_string();
+        crate::project::name_brother(key, name);
+    }
+
+    /// Whether any brother is linked now, by the relay or over `ssh`.
+    pub(super) fn far_any_linked(&self) -> bool {
+        self.far
+            .peers
+            .values()
+            .any(|p| p.via.is_some() && p.heard.linked)
+    }
+
     pub(super) fn far_key(&self, who: &str) -> Option<String> {
         if self.far.peers.contains_key(who) {
             return Some(who.to_string());
@@ -1239,6 +1304,35 @@ impl App {
             .iter()
             .map(|(key, p)| (key.clone(), p.via.is_some() && p.client.ready()))
             .collect()
+    }
+
+    /// The sessions the brother keyed `key` lists, while it answers.
+    pub(super) fn far_entries(&self, key: &str) -> Option<Vec<afar::Entry>> {
+        let p = self.far.peers.get(key)?;
+        (p.via.is_some() && p.client.ready()).then(|| p.list.clone())
+    }
+
+    /// The path there of the brother's project called `name`, as its
+    /// `projects` said.
+    pub(super) fn far_project_path(&self, key: &str, name: &str) -> Option<String> {
+        let p = self.far.peers.get(key)?;
+        p.projects
+            .iter()
+            .find(|(_, n)| n == name)
+            .map(|(path, _)| path.clone())
+    }
+
+    /// The name of the brother's project at `path` there.
+    pub(super) fn far_project_name(&self, key: &str, path: &str) -> Option<String> {
+        let p = self.far.peers.get(key)?;
+        p.projects
+            .iter()
+            .find(|(pa, _)| pa == path)
+            .map(|(_, name)| name.clone())
+    }
+
+    pub(super) fn far_brother_key(&self, id: &str) -> Option<String> {
+        self.far_brother_of(id)
     }
 
     fn far_brother_of(&self, id: &str) -> Option<String> {
@@ -1346,12 +1440,13 @@ impl App {
     /// that needs this PC's disk (its folder, files, changes). None for a
     /// tile of this PC's. More lines (a handoff) are the caller's to add.
     pub(super) fn far_menu(&self, id: &str, open: usize, rename: usize) -> Option<Vec<Item>> {
-        let (key, paused) = {
+        let (key, paused, diff) = {
             let r = self.shared.registry.lock().ok()?;
             let s = r.get(id)?;
             (
                 s.brother.as_ref()?.id.clone(),
                 s.phase == horadric_core::Phase::Paused,
+                s.diff.clone(),
             )
         };
         let p = self.far.peers.get(&key);
@@ -1361,7 +1456,14 @@ impl App {
             control: p.is_some_and(|p| p.control),
         };
         let name = p.map_or_else(|| crate::project::brother_name(&key), |p| p.name.clone());
-        Some(far_items(&name, can, open, rename))
+        let mut items = far_items(&name, can, open, rename);
+        if let Some(changes) = diff
+            .filter(|d| can.up && !d.is_empty())
+            .map(|d| far_changes(&d))
+        {
+            items.extend([Item::Separator, changes]);
+        }
+        Some(items)
     }
 
     /// Acts on a pick from [`App::far_menu`] that is its own; false for
@@ -1370,6 +1472,21 @@ impl App {
         if picked == FAR_HIDE {
             self.far_hide(&[id.to_string()]);
             self.reconcile(false);
+            return true;
+        }
+        if let Some(i) = picked
+            .checked_sub(FAR_CHANGES)
+            .filter(|&i| i < CHANGES_LISTED)
+        {
+            let path = self
+                .shared
+                .registry
+                .lock()
+                .ok()
+                .and_then(|r| Some(r.get(id)?.diff.as_ref()?.uncommitted.get(i)?.path.clone()));
+            if let Some(path) = path {
+                self.far_read_diff(id, &path);
+            }
             return true;
         }
         if picked != FAR_END {
@@ -1456,41 +1573,37 @@ impl App {
     }
 }
 
-/// A tile to put in a cluster's order: its id, the cluster, the place it
-/// takes when nothing stands there, and the tile whose place it takes.
-type Placed = (String, String, Option<usize>, String);
-
-/// Tile `gone` (session `remote`) went, leaving `left`. When the same
-/// session arrived on another brother a moment before, that tile takes
-/// its place now, and says where to put it; else the place is kept for
-/// it to arrive.
-fn went(
-    r: &mut Registry,
-    arrived: &mut HashMap<String, (String, SystemTime)>,
-    kept: &mut HashMap<String, afar::Left>,
-    remote: &str,
-    gone: &str,
-    left: afar::Left,
-) -> Option<Placed> {
-    let early = arrived
-        .get(remote)
-        .filter(|(id, _)| id != gone)
-        .map(|(id, ..)| id.clone());
-    if let Some(s) = early.as_deref().and_then(|id| r.get_mut(id)) {
-        afar::take_place(s, &left);
-        arrived.remove(remote);
-        let home = left.home.clone();
-        return Some((s.id.clone(), home, left.slot, gone.to_string()));
-    }
-    kept.insert(remote.to_string(), left);
-    None
-}
-
 /// The tile menu's id for ending a brother's session there.
 const FAR_END: usize = 2400;
 
 /// The tile menu's id for hiding a brother's tile here.
 const FAR_HIDE: usize = 2401;
+
+/// Where the tile menu's ids for a brother's session's changed files
+/// start, [`CHANGES_LISTED`] of them.
+const FAR_CHANGES: usize = 2410;
+
+/// The most changed files the menu lists. A menu taller than the screen
+/// scrolls by the pixel, which is no way to look at a change.
+const CHANGES_LISTED: usize = 40;
+
+/// What a brother's session changed, as the tile menu's submenu: each
+/// file with its counts, its diff shown on the stage when picked.
+fn far_changes(d: &horadric_core::diff::Diff) -> Item {
+    use horadric_core::diff as changes;
+    let files = &d.uncommitted;
+    let mut items: Vec<Item> = files
+        .iter()
+        .take(CHANGES_LISTED)
+        .enumerate()
+        .map(|(i, f)| Item::action(FAR_CHANGES + i, changes::menu_label(f)))
+        .collect();
+    if files.len() > CHANGES_LISTED {
+        let more = files.len() - CHANGES_LISTED;
+        items.push(Item::Disabled(format!("and {more} more")));
+    }
+    Item::Submenu(format!("Changes	{}", changes::glance(d.totals())), items)
+}
 
 /// How many hidden tiles are remembered. One is not dropped when its
 /// brother stops listing it, since a brother coming back up may list its
@@ -1602,6 +1715,27 @@ pub(super) fn ask_node() -> Option<Result<String, String>> {
     list.last().map(|n| Ok(n.name.clone()))
 }
 
+/// "Name this PC": what its brothers and phones call it. Only this PC can
+/// say it, since its roster entry is signed by its own key. Left empty it
+/// goes back to the computer's name. Gives the name it goes by now.
+pub(super) fn ask_name() -> Option<Result<String, String>> {
+    let dir = horadric_hooks::state_dir()?;
+    let now = crate::portal_pair::pc_name();
+    let question = crate::ask::Ask {
+        title: "Name this PC",
+        prompt: "What your other PCs, nodes and phones call this one, like Laptop or \
+                 Desk. Leave it empty for the computer's own name.",
+        initial: &now,
+        placeholder: "Laptop",
+        verb: "name it",
+        notes: false,
+        secret: false,
+        pick: None,
+    };
+    let a = super::ask_beside(None, &question)?;
+    Some(horadric_core::naming::choose(&dir, &a.text).map(|_| crate::portal_pair::pc_name()))
+}
+
 /// "Forget": node `name` off the list. Its link and tiles go at the next
 /// check; nothing on the node changes.
 pub(super) fn forget_node(name: &str) {
@@ -1618,6 +1752,7 @@ pub(super) fn forget_node(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horadric_core::Registry;
 
     fn labels(items: &[Item]) -> Vec<String> {
         items
@@ -1645,6 +1780,7 @@ mod tests {
             since: None,
             agent: Some(horadric_core::Agent::Claude),
             talked: true,
+            worktree: false,
         };
         let beta = afar::OnBrother {
             id: "b".into(),

@@ -22,13 +22,14 @@ use std::time::{Duration, SystemTime};
 
 use horadric_core::overlap::{self, Claims, Overlap};
 use horadric_core::spend::uptake;
-use horadric_core::{Agent, HookEvent, Limits, Status};
+use horadric_core::{HookEvent, Limits, Status};
 use serde_json::{json, Value};
 
 use crate::{
-    checkpoint, client, pace, transcript, AGENT_HEADER, BROWSER_PATH, COMMAND_HEADER, GLOW_PATH,
-    HOOK_PATH, KNOW_PATH, NEW_PATH, OWNER_HEADER, RECALL_PATH, RELOAD_PATH, SESSION_HEADER,
-    STATE_HEADER, STATUS_PATH, TASKS_PATH,
+    checkpoint, client, otel, pace, transcript, BROWSER_PATH, COMMAND_HEADER, GLOW_PATH,
+    HEAVY_PATH, HOOK_PATH, KNOW_PATH, NEW_PATH, OWNER_HEADER, RECALL_PATH, RELOAD_PATH,
+    SECRET_NAMES_PATH, SECRET_RUN_PATH, SECRET_SET_PATH, SESSION_HEADER, STATE_HEADER, STATUS_PATH,
+    TASKS_PATH,
 };
 
 /// A hook event together with the Horadric session id from the header.
@@ -36,10 +37,8 @@ use crate::{
 pub struct Tagged {
     pub horadric_id: String,
     pub event: HookEvent,
-    /// Which agent sent it, whose limits `limits` are.
-    pub agent: Agent,
-    /// The account's limits, when the event brought them: a status line's,
-    /// or those at the end of a Codex transcript when a turn stops.
+    /// The account's limits, when the event brought them, as a status
+    /// line's do.
     pub limits: Option<Limits>,
 }
 
@@ -50,14 +49,11 @@ pub struct NewSession {
     pub cwd: String,
     /// Passed to the agent as they are.
     pub args: Vec<String>,
-    /// Which agent to start. A request without one is for Claude Code.
-    pub agent: Agent,
 }
 
 impl NewSession {
     pub fn to_json(&self) -> String {
-        json!({ "name": self.name, "cwd": self.cwd, "args": self.args, "agent": self.agent })
-            .to_string()
+        json!({ "name": self.name, "cwd": self.cwd, "args": self.args }).to_string()
     }
 
     pub fn from_json(body: &[u8]) -> Option<Self> {
@@ -72,16 +68,14 @@ impl NewSession {
                 .map(|x| x.as_str().map(str::to_string))
                 .collect::<Option<Vec<_>>>()?,
         };
-        let agent = match v.get("agent") {
-            None | Some(Value::Null) => Agent::Claude,
-            Some(a) => Agent::from_name(a.as_str()?)?,
-        };
-        Some(NewSession {
-            name,
-            cwd,
-            args,
-            agent,
-        })
+        // An older `horadric new` could ask for another agent, which is
+        // not started as Claude.
+        match v.get("agent") {
+            None | Some(Value::Null) => {}
+            Some(a) if a.as_str()?.eq_ignore_ascii_case("claude") => {}
+            Some(_) => return None,
+        }
+        Some(NewSession { name, cwd, args })
     }
 }
 
@@ -185,6 +179,289 @@ pub struct RecallCall {
     pub reply: Reply,
 }
 
+/// `horadric secret run`: a program the app is to start with secrets in its
+/// environment. The values never leave the app; only the masked output and
+/// the exit code come back, through [`SecretStream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretRun {
+    /// The session that asked, from its header. Empty means none, which
+    /// the app refuses.
+    pub session: String,
+    /// The session's `HORADRIC_SECRET_KEY`, for the app to check.
+    pub key: String,
+    /// The secrets the program gets, by name.
+    pub names: Vec<String>,
+    /// Of those, the ones also written to its input, in order.
+    pub stdin: Vec<String>,
+    /// The program as typed. The app finds its full path on the session's
+    /// `PATH` itself, never in `cwd`.
+    pub program: String,
+    pub args: Vec<String>,
+    /// The folder the CLI ran in, where the program starts.
+    pub cwd: String,
+    pub out: SecretStream,
+}
+
+/// `horadric secret set`: a value to keep. Any terminal may ask, with or
+/// without a session; the app asks the human before it keeps anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSet {
+    pub session: Option<String>,
+    /// The session's `HORADRIC_SECRET_KEY`, empty without one. A call
+    /// that names a session must prove it is that session's.
+    pub key: String,
+    /// The folder it was run in, which names the project.
+    pub cwd: String,
+    pub name: String,
+    pub value: String,
+    /// `"project"`, `"everywhere"` or `"identity:<slug>"`.
+    pub owner: String,
+    /// Answer `{"text": "..."}` (printed, optional) or `{"error": "..."}`.
+    pub reply: Reply,
+}
+
+/// `horadric secret list`: the names a session may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretNames {
+    pub session: String,
+    pub key: String,
+    /// Answer `{"names": ["GITHUB_TOKEN", ...]}` or `{"error": "..."}`.
+    pub reply: Reply,
+}
+
+impl SecretRun {
+    /// Gives the stream back when the body is not one, to answer on.
+    fn from_json(session: String, body: &[u8], out: TcpStream) -> Result<SecretRun, TcpStream> {
+        match SecretRun::fields(body) {
+            Some((key, names, stdin, program, args, cwd)) => Ok(SecretRun {
+                session,
+                key,
+                names,
+                stdin,
+                program,
+                args,
+                cwd,
+                out: SecretStream::new(out),
+            }),
+            None => Err(out),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn fields(
+        body: &[u8],
+    ) -> Option<(
+        String,
+        Vec<String>,
+        Vec<String>,
+        String,
+        Vec<String>,
+        String,
+    )> {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let list = |k: &str| -> Option<Vec<String>> {
+            match v.get(k) {
+                None | Some(Value::Null) => Some(Vec::new()),
+                Some(Value::Array(a)) => a.iter().map(|s| s.as_str().map(str::to_string)).collect(),
+                Some(_) => None,
+            }
+        };
+        Some((
+            text("key").unwrap_or_default(),
+            list("names")?,
+            list("stdin")?,
+            text("program")?,
+            list("args")?,
+            text("cwd")?,
+        ))
+    }
+}
+
+/// The connection a [`SecretRun`] answers on, handed to the app so the
+/// listener thread is not held while the program runs. Clones share it, so
+/// a thread for stdout and one for stderr can each write.
+///
+/// The wire, after an `HTTP/1.1 200 OK` head with no length (the body runs
+/// to the close), is lines of one letter, a space and a value:
+///
+/// - `o <base64>`: bytes for stdout, already masked.
+/// - `e <base64>`: bytes for stderr.
+/// - `x <code>`: the program exited with this code. The last line.
+/// - `! <message>`: refused or failed, said to the human. The last line.
+///
+/// A connection that closes with neither `x` nor `!` (the app dropped every
+/// clone, or quit) is a failure to the CLI, never a hang.
+#[derive(Clone)]
+pub struct SecretStream {
+    inner: Arc<Mutex<Option<StreamState>>>,
+}
+
+struct StreamState {
+    stream: TcpStream,
+    /// Whether the HTTP head went out, which waits for the first frame so
+    /// the listener can still answer an error status before handing over.
+    headed: bool,
+}
+
+/// One line of the [`SecretStream`] wire, as the CLI reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    Exit(i32),
+    Fail(String),
+}
+
+impl Frame {
+    /// Reads one line, without its line end. None for a line no app sends.
+    pub fn parse(line: &str) -> Option<Frame> {
+        let (kind, value) = line.split_once(' ').unwrap_or((line, ""));
+        let bytes = || horadric_core::release::base64_decode(value);
+        Some(match kind {
+            "o" => Frame::Out(bytes()?),
+            "e" => Frame::Err(bytes()?),
+            "x" => Frame::Exit(value.trim().parse().ok()?),
+            "!" => Frame::Fail(value.to_string()),
+            _ => return None,
+        })
+    }
+}
+
+/// The most a stream line carries, so the CLI never holds a huge one.
+const FRAME_BYTES: usize = 3 * 16 * 1024;
+
+impl SecretStream {
+    fn new(stream: TcpStream) -> SecretStream {
+        // The program may say nothing for an hour, and a CLI that stops
+        // reading has gone, which the write learns as a reset.
+        let _ = stream.set_write_timeout(None);
+        SecretStream {
+            inner: Arc::new(Mutex::new(Some(StreamState {
+                stream,
+                headed: false,
+            }))),
+        }
+    }
+
+    /// Writes the program's stdout, masked by the caller.
+    pub fn out(&mut self, b: &[u8]) -> io::Result<()> {
+        for piece in b.chunks(FRAME_BYTES) {
+            self.line(&format!(
+                "o {}\n",
+                horadric_core::release::base64_encode(piece)
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the program's stderr, masked by the caller.
+    pub fn err(&mut self, b: &[u8]) -> io::Result<()> {
+        for piece in b.chunks(FRAME_BYTES) {
+            self.line(&format!(
+                "e {}\n",
+                horadric_core::release::base64_encode(piece)
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Ends the run with the program's exit code. Clones still writing
+    /// after this get an error.
+    pub fn exit(self, code: i32) {
+        let _ = self.line(&format!("x {code}\n"));
+        self.close();
+    }
+
+    /// Ends the run with why it could not go on, one line for the human.
+    pub fn fail(self, why: &str) {
+        let why = why.replace(['\r', '\n'], " ");
+        let _ = self.line(&format!("! {why}\n"));
+        self.close();
+    }
+
+    fn line(&self, line: &str) -> io::Result<()> {
+        let mut guard = self.inner.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let Some(state) = guard.as_mut() else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        if !state.headed {
+            (&state.stream).write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+            )?;
+            state.headed = true;
+        }
+        (&state.stream).write_all(line.as_bytes())
+    }
+
+    /// Sets `gone` once the CLI has left. It sends nothing after its
+    /// request, so a read that ends or fails means it went away, which
+    /// otherwise shows only when a write fails, and a program that prints
+    /// nothing would run on for nobody. The watch holds the connection
+    /// only weakly, and stops once the run is closed or dropped, so it
+    /// never keeps a CLI waiting on a connection the app is done with.
+    pub fn watch_gone(&self, gone: Arc<AtomicBool>) {
+        let Some(mut peer) = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.stream.try_clone().ok()))
+        else {
+            gone.store(true, Ordering::Relaxed);
+            return;
+        };
+        let _ = peer.set_read_timeout(Some(Duration::from_millis(500)));
+        let run = Arc::downgrade(&self.inner);
+        thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            loop {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        let open = run
+                            .upgrade()
+                            .is_some_and(|r| r.lock().is_ok_and(|s| s.is_some()));
+                        if !open {
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            gone.store(true, Ordering::Relaxed);
+        });
+    }
+
+    fn close(self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(state) = guard.take() {
+                let _ = state.stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for SecretStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("SecretStream")
+    }
+}
+
+/// Like [`Reply`], not part of what was asked.
+impl PartialEq for SecretStream {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SecretStream {}
+
 /// Where the app sends its answer, a JSON body. It is not part of what was
 /// asked, so any two are equal.
 #[derive(Debug, Clone)]
@@ -230,6 +507,9 @@ impl Eq for Reply {}
 /// answers, which takes over a second on a busy CI runner.
 const BROWSER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 90 });
 
+/// A `secret set` waits on the human confirming it on the tile.
+const SECRET_SET_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
+
 /// The mod asks again in a few seconds, so an app busy for longer than
 /// this is not worth waiting on.
 const KNOW_WAIT: Duration = Duration::from_secs(2);
@@ -259,6 +539,9 @@ pub enum Command {
     Browser(BrowserCall),
     Know(KnowCall),
     Recall(RecallCall),
+    SecretRun(SecretRun),
+    SecretSet(SecretSet),
+    SecretNames(SecretNames),
 }
 
 /// Starts listening on 127.0.0.1 and forwards every tagged event on `tx`,
@@ -316,8 +599,9 @@ fn handle(
     // it, or is reset when that child exits, though its call ran.
     let mut reader = BufReader::new(&stream);
 
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    let Some(request_line) = read_capped(&mut reader)? else {
+        return respond(&stream, "431 Request Header Fields Too Large");
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
@@ -328,12 +612,16 @@ fn handle(
     let mut command = String::new();
     let mut state = String::new();
     let mut from_browser = false;
-    let mut agent = None;
+    let mut foreign_host = false;
+    let mut count = 0;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        count += 1;
+        if count > MAX_HEADERS {
+            return respond(&stream, "431 Request Header Fields Too Large");
         }
+        let Some(line) = read_capped(&mut reader)? else {
+            return respond(&stream, "431 Request Header Fields Too Large");
+        };
         let line = line.trim_end();
         if line.is_empty() {
             break;
@@ -347,11 +635,19 @@ fn handle(
                 n if n == OWNER_HEADER => owner = value.parse::<u16>().ok(),
                 n if n == COMMAND_HEADER => command = value.to_string(),
                 n if n == STATE_HEADER => state = value.to_string(),
-                n if n == AGENT_HEADER => agent = Agent::from_name(value),
-                "origin" => from_browser = true,
+                "host" => foreign_host = !local_host(value, port),
+                n if n == "origin" || n.starts_with("sec-fetch-") => from_browser = true,
                 _ => {}
             }
         }
+    }
+
+    // Every path, hooks included: a page can post a hook with a no-cors
+    // fetch that needs no preflight, and Claude Code, its exporter and
+    // Horadric's own client never send an Origin. A Host that is not this
+    // machine is a page whose name was rebound to 127.0.0.1.
+    if from_browser || foreign_host {
+        return respond(&stream, "403 Forbidden");
     }
 
     let paths = [
@@ -364,6 +660,12 @@ fn handle(
         KNOW_PATH,
         GLOW_PATH,
         RECALL_PATH,
+        HEAVY_PATH,
+        SECRET_RUN_PATH,
+        SECRET_SET_PATH,
+        SECRET_NAMES_PATH,
+        otel::LOGS_PATH,
+        otel::METRICS_PATH,
     ];
     if method != "POST" || !paths.contains(&path) {
         return respond(&stream, "404 Not Found");
@@ -397,9 +699,20 @@ fn handle(
             let _ = tx.send(Tagged {
                 horadric_id,
                 event,
-                agent: Agent::Claude,
                 limits,
             });
+        }
+        return Ok(());
+    }
+
+    if path == otel::LOGS_PATH || path == otel::METRICS_PATH {
+        if from_browser {
+            return respond(&stream, "403 Forbidden");
+        }
+        // An empty object is a full success to an OTLP exporter.
+        respond(&stream, "200 OK")?;
+        if path == otel::LOGS_PATH && !horadric_id.is_empty() {
+            spent(&horadric_id, &body, tx);
         }
         return Ok(());
     }
@@ -423,6 +736,10 @@ fn handle(
             BROWSER_PATH => "browser",
             GLOW_PATH => "glow",
             RECALL_PATH => "recall",
+            HEAVY_PATH => "heavy",
+            SECRET_RUN_PATH => "secret-run",
+            SECRET_SET_PATH => "secret-set",
+            SECRET_NAMES_PATH => "secret-names",
             _ => "reload",
         };
         if from_browser || command != wanted {
@@ -438,7 +755,10 @@ fn handle(
             );
         }
         if path == GLOW_PATH {
-            return glow(&stream, horadric_id, &body, tx);
+            return glow(&stream, horadric_id, &body, tx, HookEvent::GLOW);
+        }
+        if path == HEAVY_PATH {
+            return glow(&stream, horadric_id, &body, tx, HookEvent::HEAVY);
         }
         let Some(commands) = commands else {
             return respond(&stream, "503 Service Unavailable");
@@ -448,6 +768,17 @@ fn handle(
         }
         if path == RECALL_PATH {
             return recall(&stream, &body, commands);
+        }
+        if path == SECRET_SET_PATH {
+            return secret_set(&stream, horadric_id, &body, commands);
+        }
+        if path == SECRET_NAMES_PATH {
+            return secret_names(&stream, horadric_id, &body, commands);
+        }
+        if path == SECRET_RUN_PATH {
+            // The reader borrows the stream, and nothing more is read.
+            drop(reader);
+            return secret_run(stream, horadric_id, &body, commands);
         }
         let request = match path {
             NEW_PATH => NewSession::from_json(&body).map(Command::New),
@@ -461,17 +792,11 @@ fn handle(
         return respond(&stream, "200 OK");
     }
 
-    // Grok runs Claude's hooks as well as its own. Should it ever reach
-    // Claude's `http` hook, its command hook has sent the event already.
-    if agent.unwrap_or_default() == Agent::Claude && Agent::is_grok_shaped(&body) {
-        return respond(&stream, "200 OK");
-    }
-
     // Parsing is all that happens before the reply, which tells an agent
     // that just edited a file another session is still changing. A
     // prompt's reply waits for the memory instead, after the event is
     // handed on, so the tile turns to working at once.
-    let parsed = agent.unwrap_or_default().event(&body);
+    let parsed = HookEvent::from_json(&body).ok().and_then(sane);
     // A turn's checkpoint is taken before the agent hears back, so its
     // first edit cannot come before it. Only the app keeps them, and only
     // for sessions it holds: an event passed on is the owner's to keep.
@@ -480,7 +805,7 @@ fn handle(
     }
     let prompt = parsed
         .as_ref()
-        .filter(|_| agent.unwrap_or_default() == Agent::Claude && !horadric_id.is_empty())
+        .filter(|_| !horadric_id.is_empty())
         .and_then(|e| prompt_recall(&horadric_id, e, &body));
     let overlap = match &parsed {
         Some(event) => claims()
@@ -495,7 +820,7 @@ fn handle(
     };
     let wide = parsed
         .as_ref()
-        .filter(|_| agent.unwrap_or_default() == Agent::Claude && !horadric_id.is_empty())
+        .filter(|_| !horadric_id.is_empty())
         .and_then(|e| pace().lock().ok()?.hear(&horadric_id, e));
     let known = match (known, wide) {
         (Some(k), Some(w)) => Some(format!("{k}\n\n{w}")),
@@ -525,11 +850,7 @@ fn handle(
         // not bounce back. Nobody listening there means the event is lost,
         // which is what it would be without the hop.
         let body = String::from_utf8_lossy(&body);
-        let agent = agent.unwrap_or_default().program();
-        let headers = [
-            (SESSION_HEADER, horadric_id.as_str()),
-            (AGENT_HEADER, agent),
-        ];
+        let headers = [(SESSION_HEADER, horadric_id.as_str())];
         if prompt.is_none() {
             let _ = client::post(owner, HOOK_PATH, &headers, &body);
             return Ok(());
@@ -546,20 +867,15 @@ fn handle(
     if let Some(mut event) = parsed {
         if event.may_retitle() {
             event.title = transcript::title(&event.transcript_path);
+            event.title = transcript::best_title(event.title.take(), &event.session_id);
         } else if event.may_peek_title() {
             event.title = transcript::tail_title(std::path::Path::new(&event.transcript_path));
+            event.title = transcript::best_title(event.title.take(), &event.session_id);
         }
-        let agent = agent.unwrap_or_default();
-        // Codex writes its limits into the transcript, not to a hook, and
-        // a turn that stopped has just had them counted.
-        let limits = (agent == Agent::Codex && event.hook_event_name == "Stop")
-            .then(|| transcript::codex_limits(std::path::Path::new(&event.transcript_path)))
-            .flatten();
         let _ = tx.send(Tagged {
             horadric_id,
             event,
-            agent,
-            limits,
+            limits: None,
         });
     }
     match (prompt, commands) {
@@ -567,6 +883,30 @@ fn handle(
         (Some(_), None) => respond(&stream, "200 OK"),
         (None, _) => Ok(()),
     }
+}
+
+/// The event as far as it may be believed, or None when it is no event of
+/// Claude Code's. Its session id names files and its transcript is read,
+/// so an id that is not a plain name is dropped and a transcript that is
+/// not a local `.jsonl` is forgotten; everything after reads the paths
+/// from here, the memory keeper and the folio's watch of a subagent's
+/// transcript included.
+fn sane(mut event: HookEvent) -> Option<HookEvent> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if event.session_id.len() > 128 || !event.session_id.chars().all(plain) {
+        return None;
+    }
+    if !event.transcript_path.is_empty() && transcript::trusted(&event.transcript_path).is_none() {
+        event.transcript_path.clear();
+    }
+    if event
+        .agent_transcript_path
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && transcript::trusted(p).is_none())
+    {
+        event.agent_transcript_path = None;
+    }
+    Some(event)
 }
 
 /// What the memory is asked on a Claude Code prompt of session
@@ -706,9 +1046,17 @@ fn before_search(session: &str, event: &HookEvent, commands: &Sender<Command>) -
     ))
 }
 
-/// Hands what a lore tool showed a session to the app as a
-/// [`HookEvent::GLOW`]. Nothing waits on it: it is light, not work.
-fn glow(stream: &TcpStream, session: String, body: &[u8], tx: &Sender<Tagged>) -> io::Result<()> {
+/// Hands news of a session that is not a hook to the app as Horadric's
+/// own event `name`: what a lore tool showed it ([`HookEvent::GLOW`]) or
+/// that its `horadric heavy` waits ([`HookEvent::HEAVY`]). Nothing waits
+/// on it: it is news, not work.
+fn glow(
+    stream: &TcpStream,
+    session: String,
+    body: &[u8],
+    tx: &Sender<Tagged>,
+    name: &str,
+) -> io::Result<()> {
     let Ok(input) = serde_json::from_slice::<Value>(body) else {
         return respond(stream, "400 Bad Request");
     };
@@ -718,12 +1066,11 @@ fn glow(stream: &TcpStream, session: String, body: &[u8], tx: &Sender<Tagged>) -
     respond(stream, "200 OK")?;
     let event = HookEvent {
         tool_input: Some(input),
-        ..HookEvent::synthetic(HookEvent::GLOW)
+        ..HookEvent::synthetic(name)
     };
     let _ = tx.send(Tagged {
         horadric_id: session,
         event,
-        agent: Agent::Claude,
         limits: None,
     });
     Ok(())
@@ -762,6 +1109,123 @@ fn browser(
     }
 }
 
+/// Hands a `secret run` to the app with the connection itself, which the
+/// app answers on as the program runs. Only a session's: the key is
+/// checked by the app, which knows the live ones.
+fn secret_run(
+    stream: TcpStream,
+    session: String,
+    body: &[u8],
+    commands: &Sender<Command>,
+) -> io::Result<()> {
+    if session.is_empty() {
+        return respond_with(
+            &stream,
+            "400 Bad Request",
+            &json!({ "error": "this terminal was not started by Horadric, so it has no secrets" })
+                .to_string(),
+        );
+    }
+    let call = match SecretRun::from_json(session, body, stream) {
+        Ok(call) => call,
+        Err(stream) => return respond(&stream, "400 Bad Request"),
+    };
+    if let Err(std::sync::mpsc::SendError(Command::SecretRun(call))) =
+        commands.send(Command::SecretRun(call))
+    {
+        call.out.fail("Horadric is not taking commands");
+    }
+    Ok(())
+}
+
+/// Hands a `secret set` to the app and answers with what it answers. The
+/// human confirms first, so this waits long.
+fn secret_set(
+    stream: &TcpStream,
+    session: String,
+    body: &[u8],
+    commands: &Sender<Command>,
+) -> io::Result<()> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return respond(stream, "400 Bad Request");
+    };
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let (Some(cwd), Some(name), Some(value)) = (text("cwd"), text("name"), text("value")) else {
+        return respond(stream, "400 Bad Request");
+    };
+    let (reply, rx) = Reply::new();
+    let call = SecretSet {
+        session: Some(session).filter(|s| !s.is_empty()),
+        key: text("key").unwrap_or_default(),
+        cwd,
+        name,
+        value,
+        owner: text("owner").unwrap_or_else(|| "project".into()),
+        reply: reply.clone(),
+    };
+    wait_reply(
+        stream,
+        Command::SecretSet(call),
+        reply,
+        rx,
+        SECRET_SET_WAIT,
+        commands,
+    )
+}
+
+/// Hands a `secret list` to the app and answers with what it answers.
+fn secret_names(
+    stream: &TcpStream,
+    session: String,
+    body: &[u8],
+    commands: &Sender<Command>,
+) -> io::Result<()> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return respond(stream, "400 Bad Request");
+    };
+    let (reply, rx) = Reply::new();
+    let call = SecretNames {
+        session,
+        key: v
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        reply: reply.clone(),
+    };
+    wait_reply(
+        stream,
+        Command::SecretNames(call),
+        reply,
+        rx,
+        KNOW_WAIT * 5,
+        commands,
+    )
+}
+
+/// Sends a command carrying `reply` and answers the caller with what comes
+/// back on `rx`, or a timeout.
+fn wait_reply(
+    stream: &TcpStream,
+    command: Command,
+    reply: Reply,
+    rx: Receiver<String>,
+    wait: Duration,
+    commands: &Sender<Command>,
+) -> io::Result<()> {
+    if commands.send(command).is_err() {
+        return respond(stream, "503 Service Unavailable");
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    match rx.recv_timeout(wait) {
+        Ok(answer) => respond_with(stream, "200 OK", &answer),
+        Err(_) => {
+            reply.give_up();
+            respond(stream, "504 Gateway Timeout")
+        }
+    }
+}
+
 /// Hands a recall to the app and answers with what the app answers.
 fn recall(stream: &TcpStream, body: &[u8], commands: &Sender<Command>) -> io::Result<()> {
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
@@ -792,10 +1256,7 @@ fn recall(stream: &TcpStream, body: &[u8], commands: &Sender<Command>) -> io::Re
 /// Hands the mod's question to the app with the files its session shares,
 /// and answers with what the app answers.
 fn know(stream: &TcpStream, session: String, commands: &Sender<Command>) -> io::Result<()> {
-    let overlaps = claims()
-        .lock()
-        .map(|c| c.shared(&session, SystemTime::now()))
-        .unwrap_or_default();
+    let overlaps = shared_files(&session);
     let (reply, rx) = Reply::new();
     let call = KnowCall {
         session,
@@ -811,6 +1272,16 @@ fn know(stream: &TcpStream, session: String, commands: &Sender<Command>) -> io::
     }
 }
 
+/// The files `session` shares with other sessions, as `/horadric/know`
+/// would answer. A Folio's band asks here, in the process that serves the
+/// listener, rather than over the port.
+pub fn shared_files(session: &str) -> Vec<Overlap> {
+    claims()
+        .lock()
+        .map(|c| c.shared(session, SystemTime::now()))
+        .unwrap_or_default()
+}
+
 /// Every session's turn as [`pace::Pace`] counts it.
 fn pace() -> &'static Mutex<pace::Pace> {
     static PACE: OnceLock<Mutex<pace::Pace>> = OnceLock::new();
@@ -821,6 +1292,68 @@ fn pace() -> &'static Mutex<pace::Pace> {
 fn claims() -> &'static Mutex<Claims> {
     static CLAIMS: OnceLock<Mutex<Claims>> = OnceLock::new();
     CLAIMS.get_or_init(Default::default)
+}
+
+/// Passes on what an OTLP export says the session tagged `horadric_id`
+/// spent, one event per conversation in it, which picks its tile as a
+/// status line's id does.
+fn spent(horadric_id: &str, body: &[u8], tx: &Sender<Tagged>) {
+    let mut by: Vec<(String, Vec<horadric_core::usage::Spent>)> = Vec::new();
+    for (session, s) in otel::api_requests(body) {
+        match by.iter_mut().find(|(id, _)| *id == session) {
+            Some((_, list)) => list.push(s),
+            None => by.push((session, vec![s])),
+        }
+    }
+    for (session_id, spent) in by {
+        let event = HookEvent {
+            session_id,
+            spent,
+            ..HookEvent::synthetic(HookEvent::SPENT)
+        };
+        let _ = tx.send(Tagged {
+            horadric_id: horadric_id.to_string(),
+            event,
+            limits: None,
+        });
+    }
+}
+
+/// Longer than any header Claude Code or Horadric sends; a line past it is
+/// not read on, so a client cannot make a thread hold megabytes.
+const MAX_LINE: u64 = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+
+/// One line of the head, or None when it runs past [`MAX_LINE`]. Empty at
+/// the end of the stream.
+fn read_capped(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let read = reader.take(MAX_LINE).read_until(b'\n', &mut line)?;
+    Ok((read < MAX_LINE as usize || line.ends_with(b"\n")).then(|| header_text(&line)))
+}
+
+/// A line of the head as text. Claude Code sends a header's value as
+/// Latin-1, so a session named after a folder with an å sends one byte
+/// that is not UTF-8. Read as UTF-8 only, the line failed, the connection
+/// closed with no reply, and every hook of that session was lost.
+fn header_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// Whether a Host header names this machine on `port`. A bare address is
+/// what Horadric's own client sends.
+fn local_host(value: &str, port: u16) -> bool {
+    let (name, at) = match value.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && !p.contains(']') => (n, Some(p)),
+        _ => (value, None),
+    };
+    let named = ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h));
+    named && at.is_none_or(|p| p.parse::<u16>() == Ok(port))
 }
 
 fn respond(stream: &TcpStream, status: &str) -> io::Result<()> {
@@ -885,7 +1418,7 @@ mod tests {
     fn post(port: u16, headers: &str, body: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let req = format!(
-            "POST {HOOK_PATH} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            "POST {HOOK_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -926,6 +1459,106 @@ mod tests {
     }
 
     #[test]
+    fn a_header_is_read_as_utf8_or_else_as_latin1() {
+        assert_eq!(header_text("stopårsager\r\n".as_bytes()), "stopårsager\r\n");
+        assert_eq!(header_text(b"stop\xe5rsager\r\n"), "stopårsager\r\n");
+        assert_eq!(header_text(b""), "");
+    }
+
+    #[test]
+    fn a_session_with_an_a_ring_in_its_name_is_heard_however_it_is_spelled() {
+        let (port, rx) = start();
+        let body = r#"{"session_id":"c","hook_event_name":"Stop"}"#;
+        let spellings: [&[u8]; 2] = [b"stop\xe5rsager-1", "stopårsager-1".as_bytes()];
+        for name in spellings {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut req =
+                format!("POST {HOOK_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Horadric-Session: ")
+                    .into_bytes();
+            req.extend_from_slice(name);
+            req.extend_from_slice(
+                format!("\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+            );
+            s.write_all(&req).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(
+                out.starts_with("HTTP/1.1 200"),
+                "no reply for {name:?}: {out:?}"
+            );
+            let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(got.horadric_id, "stopårsager-1");
+        }
+    }
+
+    #[test]
+    fn a_hook_from_a_web_page_or_a_rebound_name_is_refused() {
+        let (port, rx) = start();
+        let body = r#"{"session_id":"c","hook_event_name":"Stop"}"#;
+        for headers in [
+            "X-Horadric-Session: t\r\nOrigin: https://a.b\r\n".to_string(),
+            "X-Horadric-Session: t\r\nSec-Fetch-Mode: no-cors\r\n".to_string(),
+        ] {
+            assert!(post(port, &headers, body).starts_with("HTTP/1.1 403"));
+        }
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "POST {HOOK_PATH} HTTP/1.1\r\nHost: evil.example:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn only_this_machine_on_this_port_is_a_local_host() {
+        assert!(local_host("127.0.0.1", 43117));
+        assert!(local_host("127.0.0.1:43117", 43117));
+        assert!(local_host("LocalHost:43117", 43117));
+        assert!(local_host("[::1]:43117", 43117));
+        assert!(local_host("[::1]", 43117));
+        assert!(!local_host("127.0.0.1:43118", 43117));
+        assert!(!local_host("evil.example:43117", 43117));
+        assert!(!local_host("127.0.0.1.evil.example", 43117));
+        assert!(!local_host("", 43117));
+    }
+
+    #[test]
+    fn an_odd_session_id_is_dropped_and_a_foreign_transcript_forgotten() {
+        let (port, rx) = start();
+        post(
+            port,
+            "X-Horadric-Session: t\r\n",
+            r#"{"session_id":"..\\x","hook_event_name":"Stop"}"#,
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        post(
+            port,
+            "X-Horadric-Session: t\r\n",
+            r#"{"session_id":"c","hook_event_name":"Stop","transcript_path":"\\\\evil@80\\s\\t.jsonl"}"#,
+        );
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got.event.transcript_path, "");
+        post(
+            port,
+            "X-Horadric-Session: t\r\n",
+            r#"{"session_id":"c","hook_event_name":"SubagentStop","agent_transcript_path":"//evil/s/a.jsonl"}"#,
+        );
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got.event.agent_transcript_path, None);
+    }
+
+    #[test]
+    fn an_endless_header_line_is_refused() {
+        let (port, _rx) = start();
+        let long = format!("X-Pad: {}\r\n", "a".repeat(MAX_LINE as usize));
+        assert!(post(port, &long, "{}").starts_with("HTTP/1.1 431"));
+    }
+
+    #[test]
     fn an_edit_to_a_file_another_session_changed_is_answered_with_a_warning() {
         let (port, _rx) = start();
         let edit = r#"{"session_id":"c","hook_event_name":"PostToolUse","tool_name":"Edit",
@@ -952,27 +1585,6 @@ mod tests {
         assert_eq!(got.horadric_id, "tile-9");
         assert_eq!(got.event.hook_event_name, "Stop");
         assert!(host_rx.recv_timeout(Duration::from_millis(200)).is_err());
-    }
-
-    #[test]
-    fn an_event_from_another_agent_is_read_in_its_shape() {
-        let (host, _host_rx) = start();
-        let (dev, dev_rx) = start();
-        let grok = r#"{"sessionId":"g","hookEventName":"stop","reason":"end_turn"}"#;
-        post(
-            host,
-            &format!(
-                "X-Horadric-Session: tile-4
-X-Horadric-Agent: grok
-X-Horadric-Port: {dev}
-"
-            ),
-            grok,
-        );
-        // Passed on with its agent, or the owner could not read it.
-        let got = dev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(got.event.session_id, "g");
-        assert_eq!(got.event.hook_event_name, "Stop");
     }
 
     #[test]
@@ -1041,7 +1653,7 @@ X-Horadric-Port: {dev}
     fn post_to(port: u16, path: &str, headers: &str, body: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -1057,7 +1669,6 @@ X-Horadric-Port: {dev}
             name: Some("fix-login".into()),
             cwd: "C:/dev/app".into(),
             args: vec!["--model".into(), "haiku".into()],
-            agent: Agent::Codex,
         };
         let reply = post_new(port, "X-Horadric-Command: new\r\n", &want.to_json());
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
@@ -1171,6 +1782,127 @@ X-Horadric-Port: {dev}
         app.join().unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert!(reply.ends_with(r#"{"open":false}"#), "{reply}");
+    }
+
+    fn secret_run_lines(port: u16, rx: mpsc::Receiver<Command>, drop_it: bool) -> Vec<String> {
+        let app = thread::spawn(move || match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Command::SecretRun(call)) => {
+                assert_eq!(call.session, "tile-s");
+                assert_eq!((call.key.as_str(), call.program.as_str()), ("k", "gh"));
+                assert_eq!(call.names, ["A", "B"]);
+                assert_eq!(call.args, ["pr", "create"]);
+                let mut out = call.out;
+                // A watch must never hold the connection open itself.
+                out.watch_gone(Arc::new(AtomicBool::new(false)));
+                // Written after the listener thread is gone, from a clone.
+                thread::sleep(Duration::from_millis(50));
+                out.clone().err(b"warn").unwrap();
+                out.out(b"[A]\n").unwrap();
+                if !drop_it {
+                    out.exit(7);
+                }
+            }
+            other => panic!("{other:?}"),
+        });
+        let body = json!({
+            "key": "k", "names": ["A", "B"], "program": "gh",
+            "args": ["pr", "create"], "cwd": "C:/x",
+        });
+        let headers = [(COMMAND_HEADER, "secret-run"), (SESSION_HEADER, "tile-s")];
+        let (status, reader) =
+            client::open(port, SECRET_RUN_PATH, &headers, &body.to_string()).unwrap();
+        app.join().unwrap();
+        assert_eq!(status, 200);
+        reader.lines().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_secret_run_notices_the_cli_leave() {
+        let (port, rx) = start_with_new();
+        let app = thread::spawn(move || match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Command::SecretRun(call)) => {
+                let gone = Arc::new(AtomicBool::new(false));
+                call.out.watch_gone(Arc::clone(&gone));
+                let mut out = call.out;
+                out.out(b"x").unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while !gone.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                gone.load(Ordering::Relaxed)
+            }
+            other => panic!("{other:?}"),
+        });
+        let body =
+            json!({ "key": "k", "names": ["A"], "program": "gh", "args": [], "cwd": "C:/x" });
+        let headers = [(COMMAND_HEADER, "secret-run"), (SESSION_HEADER, "tile-s")];
+        let (status, reader) =
+            client::open(port, SECRET_RUN_PATH, &headers, &body.to_string()).unwrap();
+        assert_eq!(status, 200);
+        drop(reader);
+        assert!(app.join().unwrap(), "the app never heard the CLI go");
+    }
+
+    #[test]
+    fn a_secret_run_streams_its_output_and_exit_code() {
+        let (port, rx) = start_with_new();
+        let lines = secret_run_lines(port, rx, false);
+        let frames: Vec<_> = lines.iter().map(|l| Frame::parse(l).unwrap()).collect();
+        assert_eq!(
+            frames,
+            [
+                Frame::Err(b"warn".to_vec()),
+                Frame::Out(b"[A]\n".to_vec()),
+                Frame::Exit(7)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_secret_run_the_app_drops_ends_without_an_exit_code() {
+        let (port, rx) = start_with_new();
+        let lines = secret_run_lines(port, rx, true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| !l.starts_with("x ")));
+    }
+
+    #[test]
+    fn a_secret_run_needs_a_session_and_its_command_header() {
+        let (port, rx) = start_with_new();
+        let body = r#"{"program":"gh","cwd":"C:/x"}"#;
+        let no_session = post_to(
+            port,
+            SECRET_RUN_PATH,
+            "X-Horadric-Command: secret-run\r\n",
+            body,
+        );
+        assert!(no_session.starts_with("HTTP/1.1 400"), "{no_session}");
+        let no_command = post_to(port, SECRET_RUN_PATH, "X-Horadric-Session: s\r\n", body);
+        assert!(no_command.starts_with("HTTP/1.1 403"), "{no_command}");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_secret_set_is_answered_with_what_the_app_answers() {
+        let (port, rx) = start_with_new();
+        let app = thread::spawn(move || match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Command::SecretSet(call)) => {
+                assert_eq!(call.session, None);
+                assert_eq!((call.name.as_str(), call.value.as_str()), ("A", "v"));
+                assert_eq!(call.owner, "everywhere");
+                call.reply.send(json!({ "text": "kept" }));
+            }
+            other => panic!("{other:?}"),
+        });
+        let body = r#"{"cwd":"C:/x","name":"A","value":"v","owner":"everywhere"}"#;
+        let reply = post_to(
+            port,
+            SECRET_SET_PATH,
+            "X-Horadric-Command: secret-set\r\n",
+            body,
+        );
+        app.join().unwrap();
+        assert!(reply.ends_with(r#"{"text":"kept"}"#), "{reply}");
     }
 
     #[test]
@@ -1435,10 +2167,10 @@ Origin: https://a.b
         let n = NewSession::from_json(br#"{"cwd":"C:/x"}"#).unwrap();
         assert_eq!(n.name, None);
         assert!(n.args.is_empty());
-        assert_eq!(n.agent, Agent::Claude);
         assert_eq!(NewSession::from_json(br#"{"name":"x"}"#), None);
+        assert!(NewSession::from_json(br#"{"cwd":"C:/x","agent":"claude"}"#).is_some());
         assert_eq!(
-            NewSession::from_json(br#"{"cwd":"C:/x","agent":"gemini"}"#),
+            NewSession::from_json(br#"{"cwd":"C:/x","agent":"codex"}"#),
             None
         );
     }
@@ -1447,7 +2179,7 @@ Origin: https://a.b
     fn wrong_path_is_404() {
         let (port, _rx) = start();
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.write_all(b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();

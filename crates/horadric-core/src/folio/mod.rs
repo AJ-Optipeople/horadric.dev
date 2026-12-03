@@ -18,18 +18,32 @@
 //! the first two become [`Block::Question`] and [`Block::Plan`] when the
 //! CLI asks, the last is [`Folio::todos`].
 
+pub mod afar;
+pub mod backlog;
+pub mod compaction;
 mod edits;
-mod plain;
+mod launch;
+mod map;
+mod mcp;
+mod results;
 mod send;
 mod session;
+mod shell;
+mod sign_in;
 mod tools;
 mod transcript;
 
 pub use edits::*;
-pub use plain::plain;
+pub use launch::*;
+pub use map::*;
+pub use mcp::*;
+pub use results::*;
 pub use send::*;
 pub use session::*;
+pub use shell::*;
+pub use sign_in::*;
 pub use tools::*;
+pub use transcript::{prompt_point, rewind_point, Rewind};
 
 use std::collections::{HashMap, HashSet};
 
@@ -49,10 +63,34 @@ pub struct Step {
     pub edit: Option<FileEdit>,
     /// What the subagent an Agent (or Task) step started did.
     pub lane: Option<Lane>,
-    /// The end of its result's text, at most [`OUTPUT_TAIL`] bytes: a
-    /// shell command's last lines, an error.
+    /// The end of its result's text, cleaned (see [`clean_text`]), at most
+    /// [`OUTPUT_TAIL`] bytes: a shell command's last lines, an error.
     pub output: String,
+    /// Its result whole and read into parts, once it came.
+    pub result: Option<ToolResult>,
+    /// Images its result carried, such as a screenshot a tool took.
+    pub images: Vec<PromptImage>,
+    /// When it started and when its result came, in Unix milliseconds:
+    /// None where no clock was known (a host's replay).
+    pub began: Option<u64>,
+    pub ended: Option<u64>,
 }
+
+/// Told to every Folio's agent, since a Folio is where the human hands
+/// over many tasks at once and watches its subagents work as hirelings,
+/// and left to itself Claude does nearly everything in its own context.
+pub const SUBAGENT_PROMPT: &str =
+    "Work subagent first. The human often gives you several tasks in \
+one message, or one task with independent parts, and wants them done in parallel by subagents, \
+without having to ask for that. Your own role is to plan, delegate, review and integrate. Split \
+the work into independent pieces and start one subagent per piece with the Agent tool, sending \
+all of them in a single message so they run at the same time. Give each a complete brief: the \
+goal, the files involved, what is already known and decided, and what to report back. Hand \
+broad searches and codebase exploration to an Explore agent rather than reading many files \
+yourself. Do the work inline only when it is a quick lookup or a small edit of a few tool \
+calls, or when the pieces depend so tightly on each other that splitting them would cost more \
+than it saves. While subagents run, do not repeat their work. When they report, check what \
+they did, fix what clashes, and tell the human the outcome.";
 
 /// How much of a step's result text is kept.
 pub const OUTPUT_TAIL: usize = 4000;
@@ -69,6 +107,11 @@ pub struct Lane {
     pub progress: String,
     pub tokens: u64,
     pub tool_uses: u64,
+    /// The CLI's id for it as a task, from `task_started`.
+    pub task_id: String,
+    /// Its task is alive. A background agent's step is done the moment
+    /// it starts, so the step's state cannot say.
+    pub working: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +153,40 @@ pub enum Reply<'a> {
     Always,
     /// Deny, with what Claude should do instead; empty says only no.
     Deny(&'a str),
+    /// Allow an edit with the human's own text in place of what Claude
+    /// wrote (see [`edit_text`]).
+    Change(&'a str),
+}
+
+/// The id Horadric's PreToolUse hook goes by, which the Folio registers
+/// at `initialize` for the edit tools, so that with [`Folio::review`] on
+/// each edit comes as an ask whatever the permission mode.
+pub const REVIEW_HOOK: &str = "horadric-review";
+
+/// How long, in seconds, the CLI waits for the review hook's answer. An
+/// answer that never comes blocks the edit (checked on 2.1.316), so this
+/// is long: while no app is attached a reviewed edit waits for one, as
+/// an ask does.
+const REVIEW_WAIT_S: u64 = 24 * 60 * 60;
+
+/// The tools whose work review holds back.
+const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
+
+/// The field of an edit tool's input holding the text it writes, which
+/// the human may change before it lands.
+fn edit_field(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Edit" => Some("new_string"),
+        "Write" => Some("content"),
+        "NotebookEdit" => Some("new_source"),
+        _ => None,
+    }
+}
+
+/// The text an edit tool's `input` writes, for the human to change. None
+/// for a tool with no one such text, such as MultiEdit.
+pub fn edit_text(tool: &str, input: &Value) -> Option<String> {
+    input[edit_field(tool)?].as_str().map(str::to_string)
 }
 
 /// Something the CLI says about the session between replies.
@@ -123,8 +200,6 @@ pub enum Notice {
         pre_tokens: u64,
         post_tokens: Option<u64>,
     },
-    /// `/clear` started a new conversation; what is above is not in it.
-    Cleared,
     /// An API call failed and is tried again; a later retry of the same
     /// call replaces this one.
     Retrying {
@@ -142,22 +217,27 @@ pub enum Notice {
     /// A line the CLI wants the human to read, such as a notification, a
     /// warning or a model falling back.
     Info(String),
-    /// A usage limit is near or reached, from `rate_limit_event`. Said
-    /// only as its status moves off `allowed`, so a stream of them that
-    /// says nothing new shows nothing.
-    Limit {
-        /// Such as `five_hour` or `seven_day`.
+    /// The API refused the turn for a reason other than the login, which
+    /// the CLI words as if Claude had replied: a usage limit, billing, a
+    /// request too large, the service down.
+    ApiError {
+        /// The assistant message's `error`, such as `rate_limit`.
         kind: String,
-        /// Such as `allowed_warning` or `rejected`.
-        status: String,
-        /// When it resets, seconds since 1970, when the CLI says.
-        resets_at: Option<u64>,
+        /// What the CLI said of it.
+        text: String,
     },
-    /// Why a turn failed, from its `result`, just above its footer.
-    Failed(String),
-    /// The CLI is not logged in, or its login was refused: only the
-    /// terminal's `/login` mends that.
-    Login,
+}
+
+/// What a [`Notice::ApiError`] of `kind` is called.
+pub fn api_error_title(kind: &str) -> &'static str {
+    match kind {
+        "rate_limit" => "Usage limit reached",
+        "billing_error" => "Billing problem",
+        "invalid_request" => "Request refused",
+        "server_error" => "Claude's service failed",
+        "max_output_tokens" => "Reply cut short",
+        _ => "API error",
+    }
 }
 
 /// A task running in the background of a session.
@@ -230,6 +310,9 @@ pub struct QueuedPrompt {
     pub text: String,
     pub images: Vec<ImageData>,
     pub priority: Priority,
+    /// Horadric sent it on its own ([`Folio::relay_prompt`]), so it is
+    /// never the human's to take back into the composer.
+    pub relayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,19 +369,48 @@ pub enum Block {
         duration_ms: u64,
         ending: Ending,
         usage: TurnUsage,
+        /// When it ended, in Unix milliseconds, where known.
+        at: Option<u64>,
     },
+    /// A question put aside with `/btw`: answered from the conversation
+    /// without becoming part of it.
+    Aside {
+        request_id: String,
+        question: String,
+        /// None while it is being answered.
+        answer: Option<String>,
+        failed: bool,
+    },
+    /// A command the human ran with `!`, its output going to Claude with
+    /// the next prompt.
+    Shell(ShellRun),
     Notice(Notice),
+    /// A login is needed, or runs, from the Folio itself.
+    SignIn(SignIn),
+    /// MCP servers and their status: those in trouble, or all of `/mcp`.
+    Mcp(McpCard),
+    /// An MCP server asks the human: a form, or a page to open.
+    Elicitation(Elicitation),
     /// A line we do not understand, kept rather than dropped.
     Raw(String),
 }
 
 /// A control request we sent, waiting for its response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Sent {
     Initialize,
     Mode,
     Model,
     Context,
+    StopTask,
+    McpStatus,
+    /// By the server each is about.
+    McpAuth(String),
+    McpReconnect(String),
+    McpToggle(String),
+    RewindFiles,
+    Title,
+    Aside,
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +422,8 @@ pub struct Folio {
     pub busy: bool,
     /// What `system/init` and `initialize` said, latest wins.
     pub info: SessionInfo,
+    /// The plugin load errors already shown as notices.
+    plugin_errors_said: Vec<String>,
     /// The todo list as TodoWrite last wrote it.
     pub todos: Vec<Todo>,
     /// The context window, from the last result or `get_context_usage`.
@@ -317,14 +431,15 @@ pub struct Folio {
     /// What the CLI says it is doing, such as `requesting` or `compacting`;
     /// None when it says nothing.
     pub status: Option<String>,
-    /// Each usage limit's status as `rate_limit_event` last said, by its
-    /// type, so a notice comes only as one moves.
-    limits: HashMap<String, String>,
     /// Prompts sent while busy that have not started yet, oldest first.
     pub queued: Vec<QueuedPrompt>,
     /// Prompts the CLI dropped unstarted when the turn was stopped, for the
     /// composer to take back so nothing typed is lost.
     pub dropped: Vec<QueuedPrompt>,
+    /// Horadric's own prompts the CLI dropped the same way. Kept apart:
+    /// they are not the human's words, so they never go into the draft,
+    /// and go again by themselves with [`Folio::resend_relayed`].
+    pub relayed_dropped: Vec<QueuedPrompt>,
     /// How many blocks came from a transcript, before this process's own.
     pub history: usize,
     /// The background tasks alive now (shells, monitors, agents), as the
@@ -333,6 +448,28 @@ pub struct Folio {
     /// Whether the CLI has listed its background tasks at all, so an empty
     /// list means none run rather than a CLI that never says.
     pub background_heard: bool,
+    /// How many times `/clear` emptied it, for the view to see one happen.
+    pub cleared: u32,
+    /// The account's limits as the last `rate_limit_event` told them, not
+    /// yet taken by the app. A headless CLI runs no status line, so this is
+    /// the only way a Folio's work reaches the usage bars.
+    pub limits: Option<crate::usage::Limits>,
+    /// The MCP servers as last heard, and what waits on them.
+    pub mcp: McpState,
+    /// How the last turn failed, as a hook's `StopFailure` names it
+    /// (`rate_limit`, `authentication_failed`, `unknown`), until a turn
+    /// ends well or the next prompt goes. The tile shows it and a usage
+    /// limit switches account, as for a terminal.
+    pub failed: Option<String>,
+    /// The error an `assistant` message of this turn carried, which the
+    /// turn's `result` only flags.
+    turn_error: Option<String>,
+    /// Each Edit or Write waits for the human, shown as a diff to accept,
+    /// change or reject, even in a mode that would let it through.
+    pub review: bool,
+    /// How the last [`Folio::rewind_files`] went, the CLI's error when it
+    /// did not, until the app takes it.
+    pub files_rewound: Option<Result<(), String>>,
     /// The blocks of the message streaming now, by content index.
     open: HashMap<u64, Open>,
     /// The id of the message streaming now.
@@ -345,6 +482,9 @@ pub struct Folio {
     outbox: Vec<(String, String)>,
     /// Whether `initialize` went to this process, sent here or replayed.
     pub initialized: bool,
+    /// Whether that `initialize` registered the review hook, which only
+    /// one sent with [`Folio::review`] on does.
+    pub review_hooked: bool,
     /// The input of each AskUserQuestion and ExitPlanMode ask, by request
     /// id, for the answer to echo back whether or not it named its tool use.
     ask_inputs: HashMap<String, Value>,
@@ -359,7 +499,44 @@ pub struct Folio {
     requests: HashMap<String, Sent>,
     /// For request ids and queued prompts' uuids.
     sent: u64,
+    /// Whether any line of the stream was one the Folio knows, and how
+    /// many it could not read before one was, for [`Folio::unreadable`].
+    understood: bool,
+    unread: u32,
+    /// The stream has ended.
+    stream_ended: bool,
+    /// The time of the line being fed, in Unix milliseconds, set by whoever
+    /// feeds it: the live stream's clock, or a transcript line's own
+    /// timestamp. None for a replay, whose lines carry no time.
+    pub clock: Option<u64>,
+    /// What the conversation is called, as the CLI made it up.
+    pub title: Option<String>,
+    /// Whether a title was asked for, so it is asked once.
+    pub title_asked: bool,
+    /// The prompt the CLI guesses the human sends next, until a prompt goes.
+    pub suggestion: Option<String>,
 }
+
+/// How many lines a stream may start with that the Folio cannot read
+/// before it is taken for one it never will: the CLI's protocol moved
+/// from under it. A few, since a CLI may print a warning line first.
+pub const UNREADABLE_AFTER: u32 = 6;
+
+/// The types of stdout line the Folio reads.
+const KNOWN_LINES: &[&str] = &[
+    "stream_event",
+    "assistant",
+    "user",
+    "result",
+    "control_request",
+    "control_cancel_request",
+    "control_response",
+    "command_lifecycle",
+    "conversation_reset",
+    "rate_limit_event",
+    "system",
+    "prompt_suggestion",
+];
 
 /// A content block between its `content_block_start` and its stop.
 #[derive(Debug)]
@@ -407,6 +584,19 @@ fn result_text(content: &Value) -> String {
     }
 }
 
+/// The images in a tool result's content.
+fn result_images(content: &Value) -> Vec<PromptImage> {
+    (content.as_array().into_iter().flatten())
+        .filter(|b| b["type"] == "image" && b["source"]["type"] == "base64")
+        .map(|b| {
+            PromptImage::new(&ImageData {
+                media_type: text_of(&b["source"], "media_type"),
+                base64: text_of(&b["source"], "data"),
+            })
+        })
+        .collect()
+}
+
 /// The last `max` bytes of `s`, cut at a char boundary.
 fn tail(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -433,7 +623,7 @@ fn find_step<'a>(steps: &'a mut [Step], id: &str) -> Option<&'a mut Step> {
     None
 }
 
-fn new_step(id: &str, tool: &str, input: &Value) -> Step {
+fn new_step(id: &str, tool: &str, input: &Value, began: Option<u64>) -> Step {
     Step {
         id: id.to_string(),
         tool: tool.to_string(),
@@ -446,6 +636,10 @@ fn new_step(id: &str, tool: &str, input: &Value) -> Step {
             ..Lane::default()
         }),
         output: String::new(),
+        result: None,
+        images: Vec::new(),
+        began,
+        ended: None,
     }
 }
 
@@ -472,10 +666,16 @@ impl Folio {
         Self::default()
     }
 
-    /// The human sent a prompt.
+    /// The human sent a prompt. The output of `!` commands that went with
+    /// it shows as their own blocks, once.
     pub fn push_prompt(&mut self, text: &str) {
+        let (runs, text) = split_shell(text);
+        self.shells_sent(runs);
         self.blocks.push(Block::Prompt(text.to_string()));
+        self.suggestion = None;
         self.busy = true;
+        self.failed = None;
+        self.turn_error = None;
     }
 
     /// The human sent a prompt with images. Returns the line to write.
@@ -504,8 +704,51 @@ impl Folio {
             text: text.to_string(),
             images: images.to_vec(),
             priority,
+            relayed: false,
         });
         line
+    }
+
+    /// Horadric sent a prompt on its own: a quest's nudge, Warriv's answer,
+    /// a runeword's line. Returns the line to write, marked as not typed by
+    /// the human. While busy it waits for the turn to end, see
+    /// [`relayed_queued_line`]. A slash command goes as typed: it is for
+    /// the CLI, not words for Claude.
+    pub fn relay_prompt(&mut self, text: &str) -> String {
+        if text.trim_start().starts_with('/') {
+            let waits = self.busy;
+            let line = self.queue_prompt(text, &[], Priority::Next);
+            // Unmarked on the wire, yet still not the human's to take back.
+            if let Some(q) = self.queued.last_mut().filter(|_| waits) {
+                q.relayed = true;
+            }
+            return line;
+        }
+        if !self.busy {
+            self.push_prompt(text);
+            return relayed_prompt_line(text);
+        }
+        let uuid = self.next_uuid();
+        let line = relayed_queued_line(text, &uuid);
+        self.queued.push(QueuedPrompt {
+            uuid,
+            text: text.to_string(),
+            images: Vec::new(),
+            priority: Priority::Later,
+            relayed: true,
+        });
+        line
+    }
+
+    /// Sends again what [`Folio::relayed_dropped`] holds, each by itself
+    /// and marked as before: a quest's nudge must not be lost because the
+    /// human pressed Esc. Returns the lines to write, the first starting a
+    /// turn when Claude rests. Call it once the interrupt has settled. It
+    /// empties the list, so one drop is one resend and a prompt dropped
+    /// over and over cannot spin without the human stopping it each time.
+    pub fn resend_relayed(&mut self) -> Vec<String> {
+        let again = std::mem::take(&mut self.relayed_dropped);
+        again.iter().map(|q| self.relay_prompt(&q.text)).collect()
     }
 
     /// The permission mode the CLI is in now, such as `default`, `plan`,
@@ -526,18 +769,29 @@ impl Folio {
             return false;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
+            self.unread += 1;
             return self.raw(line);
         };
+        match KNOWN_LINES.contains(&v["type"].as_str().unwrap_or_default()) {
+            true => self.understood = true,
+            false => self.unread += 1,
+        }
         if let Some(parent) = v["parent_tool_use_id"].as_str() {
             return self.subagent(parent, &v);
         }
         match v["type"].as_str().unwrap_or_default() {
             "stream_event" => self.stream_event(&v["event"]),
             "assistant" => {
-                let shown = self.assistant(&v["message"]);
-                let login = (v["error"].as_str()).is_some_and(|e| e.contains("authentication"))
-                    || needs_login(&text_of(&v["message"]["content"][0], "text"));
-                (login && self.login_notice()) || shown
+                if let Some(e) = v["error"].as_str().filter(|e| !e.is_empty()) {
+                    self.turn_error = Some(e.to_string());
+                }
+                match v["error"].as_str().filter(|e| is_auth_error(e)) {
+                    Some(_) => self.need_sign_in(&text_in(&v["message"])),
+                    None => match self.api_error(&v) {
+                        Some(changed) => changed,
+                        None => self.assistant(&v["message"]),
+                    },
+                }
             }
             "user" => self.user(&v),
             "result" => self.result(&v),
@@ -545,12 +799,26 @@ impl Folio {
             "control_cancel_request" => self.cancel(v["request_id"].as_str().unwrap_or_default()),
             "control_response" => self.control_response(&v),
             "command_lifecycle" => self.lifecycle(&v),
-            "conversation_reset" => {
-                self.todos.clear();
-                self.notice(Notice::Cleared)
+            "conversation_reset" => self.reset(),
+            "rate_limit_event" => {
+                if let Some(l) = crate::usage::Limits::from_rate_limit_event(&v) {
+                    self.limits = Some(l);
+                }
+                false
             }
-            "rate_limit_event" => self.rate_limit(&v["rate_limit_info"]),
             "system" => self.system(&v, line),
+            "prompt_suggestion" => {
+                let s = v["suggestion"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                // One that lands after the human already wrote again is stale.
+                if self.busy {
+                    return false;
+                }
+                self.suggestion = s.map(str::to_string);
+                true
+            }
             _ => self.raw(line),
         }
     }
@@ -584,12 +852,18 @@ impl Folio {
                 let kind = match v["request"]["subtype"].as_str().unwrap_or_default() {
                     "initialize" => {
                         self.initialized = true;
+                        self.review_hooked = !v["request"]["hooks"].is_null();
                         Sent::Initialize
                     }
                     "set_permission_mode" => Sent::Mode,
                     "set_model" => Sent::Model,
                     "get_context_usage" => Sent::Context,
-                    _ => return false,
+                    "stop_task" => Sent::StopTask,
+                    "rewind_files" => Sent::RewindFiles,
+                    s => match self.mcp_sent(s, &v["request"]) {
+                        Some(kind) => kind,
+                        None => return false,
+                    },
                 };
                 self.requests.insert(id.to_string(), kind);
                 false
@@ -627,6 +901,7 @@ impl Folio {
                 text,
                 images,
                 priority,
+                relayed: v["isSynthetic"] == true,
             });
             return true;
         }
@@ -637,6 +912,9 @@ impl Folio {
     fn sent_answer(&mut self, r: &Value) -> bool {
         let id = r["request_id"].as_str().unwrap_or_default();
         let body = &r["response"];
+        if body["action"].is_string() {
+            return self.elicitation_answered(id, body);
+        }
         let allow = body["behavior"] == "allow";
         let to = if allow {
             AskState::Allowed
@@ -728,6 +1006,13 @@ impl Folio {
                 serde_json::json!({"behavior": "deny", "message": reason.trim()}),
             ),
             Reply::Deny(_) => control_response(request_id, false, input),
+            Reply::Change(text) => {
+                let mut input = input;
+                if let Some(field) = edit_field(input_tool(&self.blocks, request_id)) {
+                    input[field] = Value::String(text.to_string());
+                }
+                control_response(request_id, true, input)
+            }
         })
     }
 
@@ -788,53 +1073,6 @@ impl Folio {
         ))
     }
 
-    /// Answers the oldest ask as a terminal's numbered menu would: `pick`
-    /// 1 is yes (Enter), 2 is yes and don't ask again, 3 is no. A plan
-    /// reads 2 as approve with edits accepted; a question takes option
-    /// `pick` of each of its questions, the last where it has fewer. So a
-    /// keystroke from a Runetome stone, Warriv or the phone answers a
-    /// Folio as it would a terminal. None when nothing waits.
-    pub fn pick_oldest(&mut self, pick: usize) -> Option<String> {
-        let id = self.pending_asks().first()?.to_string();
-        enum Kind {
-            Ask,
-            Question,
-            Plan,
-        }
-        let kind = self.blocks.iter().find_map(|b| match b {
-            Block::Ask { request_id, .. } if *request_id == id => Some(Kind::Ask),
-            Block::Question { request_id, .. } if *request_id == id => Some(Kind::Question),
-            Block::Plan { request_id, .. } if *request_id == id => Some(Kind::Plan),
-            _ => None,
-        })?;
-        match (kind, pick) {
-            (Kind::Ask, 1) => self.reply(&id, Reply::Allow),
-            (Kind::Ask, 2) => self.reply(&id, Reply::Always),
-            (Kind::Ask, _) => self.reply(&id, Reply::Deny("")),
-            (Kind::Plan, 1) => self.approve_plan(&id, None),
-            (Kind::Plan, 2) => self.approve_plan(&id, Some("acceptEdits")),
-            (Kind::Plan, _) => self.keep_planning(&id, ""),
-            (Kind::Question, _) => {
-                let picks: Vec<Vec<String>> = (self.blocks.iter())
-                    .find_map(|b| match b {
-                        Block::Question {
-                            request_id,
-                            questions,
-                            ..
-                        } if *request_id == id => Some(questions),
-                        _ => None,
-                    })?
-                    .iter()
-                    .map(|q| {
-                        let at = pick.max(1).min(q.options.len()).saturating_sub(1);
-                        q.options.get(at).map(|o| o.label.clone()).into_iter().collect()
-                    })
-                    .collect();
-                self.answer_question(&id, &picks)
-            }
-        }
-    }
-
     fn settle_plan(&mut self, request_id: &str, to: AskState, said: &str) -> Option<()> {
         self.blocks.iter_mut().find_map(|b| match b {
             Block::Plan {
@@ -867,12 +1105,81 @@ impl Folio {
         !self.busy && self.turn_over()
     }
 
+    /// Whether the stream is one the Folio cannot read at all: not one
+    /// line of it known, and [`UNREADABLE_AFTER`] it could not read, or
+    /// any before the CLI ended. A session the Folio cannot draw goes on
+    /// in a terminal instead.
+    pub fn unreadable(&self) -> bool {
+        !self.understood
+            && (self.unread >= UNREADABLE_AFTER || (self.stream_ended && self.unread > 0))
+    }
+
     /// Whether the last prompt of this process has its footer.
     fn turn_over(&self) -> bool {
         let own = self.blocks.get(self.history..).unwrap_or_default();
         let last =
             (own.iter().rev()).find(|b| matches!(b, Block::Prompt(_) | Block::Footer { .. }));
         matches!(last, Some(Block::Footer { .. }))
+    }
+
+    /// The text of the last turn's last reply, empty when it had none: what
+    /// a failed turn said of its error.
+    pub fn last_reply(&self) -> String {
+        (self.blocks.iter().rev())
+            .take_while(|b| !matches!(b, Block::Prompt(_)))
+            .find_map(|b| match b {
+                Block::Reply(t) | Block::Notice(Notice::ApiError { text: t, .. }) => {
+                    Some(t.trim().to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The oldest ask still waiting on the human, as a hook names it: the
+    /// tool and its input, so a tile and a notification say what it asks
+    /// as they do for a terminal's.
+    pub fn first_ask(&self) -> Option<(String, Value)> {
+        self.blocks.iter().find_map(|b| match b {
+            Block::Ask {
+                request_id,
+                tool,
+                input,
+                state: AskState::Waiting,
+                ..
+            } if !request_id.is_empty() => Some((tool.clone(), input.clone())),
+            Block::Question {
+                request_id,
+                questions,
+                state: AskState::Waiting,
+                ..
+            } if !request_id.is_empty() => {
+                let questions: Vec<Value> = (questions.iter())
+                    .map(|q| {
+                        serde_json::json!({
+                            "question": q.question,
+                            "header": q.header,
+                            "multiSelect": q.multi_select,
+                            "options": (q.options.iter())
+                                .map(|o| serde_json::json!({"label": o.label}))
+                                .collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let input = serde_json::json!({ "questions": questions });
+                Some(("AskUserQuestion".to_string(), input))
+            }
+            Block::Plan {
+                request_id,
+                plan,
+                state: AskState::Waiting,
+                ..
+            } if !request_id.is_empty() => Some((
+                "ExitPlanMode".to_string(),
+                serde_json::json!({ "plan": plan }),
+            )),
+            _ => None,
+        })
     }
 
     /// The asks, questions and plans still waiting on the human, oldest
@@ -929,11 +1236,175 @@ impl Folio {
     /// `initialize`: the line to write. The answer fills
     /// [`SessionInfo::commands`] with descriptions for the `/` list, and
     /// [`SessionInfo::models`] with each model's effort levels. Optional:
-    /// the CLI works without it.
+    /// the CLI works without it. It also asks for a guess at the next
+    /// prompt after each turn, [`Folio::suggestion`].
     pub fn initialize(&mut self) -> String {
         self.initialized = true;
         let id = self.request(Sent::Initialize);
-        control_request_line(&id, "initialize", serde_json::json!({}))
+        // Hooks can only be given here. Only with review on, since an
+        // edit waits on the hook's answer, which no app gives while none
+        // is attached; once on, the answer is what turns review off.
+        self.review_hooked = self.review;
+        let fields = match self.review {
+            true => serde_json::json!({"promptSuggestions": true, "hooks": {"PreToolUse": [{
+                "matcher": EDIT_TOOLS,
+                "hookCallbackIds": [REVIEW_HOOK],
+                "timeout": REVIEW_WAIT_S,
+            }]}}),
+            false => serde_json::json!({"promptSuggestions": true}),
+        };
+        control_request_line(&id, "initialize", fields)
+    }
+
+    /// `generate_session_title` from what the conversation is about: the
+    /// line to write, or None when one was asked for already or the
+    /// conversation is known by a title. The CLI writes the title into the
+    /// transcript, where the tile reads it as a terminal's, and the answer
+    /// sets [`Folio::title`].
+    pub fn ask_title(&mut self) -> Option<String> {
+        if self.title_asked || self.title.is_some() {
+            return None;
+        }
+        let about = (self.blocks.iter())
+            .find_map(|b| match b {
+                Block::Prompt(t) if !t.trim().is_empty() && !t.starts_with('/') => Some(t.trim()),
+                _ => None,
+            })?
+            .chars()
+            .take(2000)
+            .collect::<String>();
+        self.title_asked = true;
+        let id = self.request(Sent::Title);
+        Some(control_request_line(
+            &id,
+            "generate_session_title",
+            serde_json::json!({"description": about, "persist": true}),
+        ))
+    }
+
+    fn set_title(&mut self, title: Option<&str>) -> bool {
+        let t = title.map(str::trim).filter(|t| !t.is_empty());
+        if t.is_none() || t == self.title.as_deref() {
+            return false;
+        }
+        self.title = t.map(str::to_string);
+        true
+    }
+
+    /// `/btw`: a side question answered from the conversation without
+    /// joining it, shown as a [`Block::Aside`]. The line to write.
+    pub fn side_question(&mut self, question: &str) -> String {
+        let id = self.request(Sent::Aside);
+        self.blocks.push(Block::Aside {
+            request_id: id.clone(),
+            question: question.to_string(),
+            answer: None,
+            failed: false,
+        });
+        control_request_line(
+            &id,
+            "side_question",
+            serde_json::json!({"question": question}),
+        )
+    }
+
+    fn aside_answered(&mut self, id: &str, said: Result<Option<String>, String>) -> bool {
+        let block = (self.blocks.iter_mut().rev())
+            .find(|b| matches!(b, Block::Aside { request_id, .. } if request_id == id));
+        let Some(Block::Aside { answer, failed, .. }) = block else {
+            return false;
+        };
+        match said {
+            Ok(a) => *answer = Some(a.unwrap_or_else(|| "No answer.".into())),
+            Err(e) => {
+                *answer = Some(e);
+                *failed = true;
+            }
+        }
+        true
+    }
+
+    /// A `!` command the human started: its block, by index, to fill
+    /// with [`Folio::shell_done`].
+    pub fn shell_started(&mut self, command: &str) -> usize {
+        self.blocks.push(Block::Shell(ShellRun {
+            command: command.to_string(),
+            running: true,
+            ..ShellRun::default()
+        }));
+        self.blocks.len() - 1
+    }
+
+    /// The `!` command `command` at block `at` ended with `output` and
+    /// `code`. The command is checked, since a `/clear` may have emptied
+    /// the page while it ran.
+    pub fn shell_done(&mut self, at: usize, command: &str, output: &str, code: Option<i32>) {
+        if let Some(Block::Shell(run)) = self.blocks.get_mut(at) {
+            if run.command == command && run.running {
+                run.output = tail(output, OUTPUT_TAIL);
+                run.code = code;
+                run.running = false;
+            }
+        }
+    }
+
+    /// What the `!` commands run since the last prompt said, to go before
+    /// the next prompt's text so Claude reads it too, once: they are marked
+    /// sent. Empty when none ran.
+    pub fn shell_context(&mut self) -> String {
+        let from = (self.blocks.iter())
+            .rposition(|b| matches!(b, Block::Prompt(_)))
+            .map_or(0, |i| i + 1);
+        (self.blocks[from..].iter_mut())
+            .filter_map(|b| match b {
+                Block::Shell(r) if !r.running && !r.sent => {
+                    r.sent = true;
+                    Some(shell_text(r))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `!` commands a prompt carried: those shown since the last prompt
+    /// stand for themselves, the rest (a replay) get blocks of their own.
+    fn shells_sent(&mut self, runs: Vec<ShellRun>) {
+        let from = (self.blocks.iter())
+            .rposition(|b| matches!(b, Block::Prompt(_)))
+            .map_or(0, |i| i + 1);
+        let mut seen = from;
+        for run in runs {
+            let shown = (self.blocks.iter().enumerate().skip(seen))
+                .find(|(_, b)| matches!(b, Block::Shell(r) if r.command == run.command))
+                .map(|(i, _)| i);
+            match shown {
+                Some(i) => seen = i + 1,
+                None => self
+                    .blocks
+                    .push(Block::Shell(ShellRun { sent: true, ..run })),
+            }
+        }
+    }
+
+    /// `stop_task`, for a background task such as a subagent: the line
+    /// to write. A refusal shows as a notice; the stop itself arrives as
+    /// the task's notification.
+    pub fn stop_task(&mut self, task_id: &str) -> String {
+        let id = self.request(Sent::StopTask);
+        control_request_line(&id, "stop_task", serde_json::json!({"task_id": task_id}))
+    }
+
+    /// Asks the CLI to put the files back as they were when the prompt
+    /// `user_message_id` (its transcript uuid) was sent. The CLI keeps
+    /// the files' earlier states only when it runs with file
+    /// checkpointing on. The answer lands in [`Folio::files_rewound`].
+    pub fn rewind_files(&mut self, user_message_id: &str) -> String {
+        let id = self.request(Sent::RewindFiles);
+        control_request_line(
+            &id,
+            "rewind_files",
+            serde_json::json!({"user_message_id": user_message_id}),
+        )
     }
 
     fn request(&mut self, kind: Sent) -> String {
@@ -982,38 +1453,80 @@ impl Folio {
         self.notice(n)
     }
 
+    /// `/clear` started a new conversation: nothing of the old one is in
+    /// it, so nothing of it stays on the page either.
+    fn reset(&mut self) -> bool {
+        self.blocks.clear();
+        self.history = 0;
+        self.todos.clear();
+        self.context = None;
+        self.open.clear();
+        self.streamed.clear();
+        self.hidden.clear();
+        self.cleared += 1;
+        true
+    }
+
     fn notice(&mut self, n: Notice) -> bool {
         self.blocks.push(Block::Notice(n));
         true
     }
 
-    /// Tells the human to log in, once in a row: a refused login fails
-    /// every turn the same way.
-    fn login_notice(&mut self) -> bool {
-        let said = (self.blocks.iter().rev())
-            .find_map(|b| match b {
-                Block::Notice(n) => Some(n == &Notice::Login),
-                Block::Prompt(_) => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
-        !said && self.notice(Notice::Login)
+    /// An `assistant` line that is the CLI's words for a failed API call
+    /// rather than Claude's, as a notice: None when it is a reply. Only a
+    /// message no model wrote counts, so a real reply that ran out of
+    /// room is still the reply.
+    fn api_error(&mut self, v: &Value) -> Option<bool> {
+        let kind = v["error"].as_str().filter(|e| !e.is_empty());
+        let kind = kind.or_else(|| (v["isApiErrorMessage"] == true).then_some("unknown"))?;
+        let model = v["message"]["model"].as_str().unwrap_or_default();
+        if !(model.is_empty() || model.starts_with('<')) {
+            return None;
+        }
+        Some(self.notice(Notice::ApiError {
+            kind: kind.to_string(),
+            text: text_in(&v["message"]).trim().to_string(),
+        }))
     }
 
-    /// A `rate_limit_event`: a notice once a limit's status moves off
-    /// `allowed` or changes again, nothing while it stays put.
-    fn rate_limit(&mut self, info: &Value) -> bool {
-        let kind = info["rateLimitType"].as_str().unwrap_or_default().to_string();
-        let status = info["status"].as_str().unwrap_or_default().to_string();
-        let was = self.limits.insert(kind.clone(), status.clone());
-        if status.is_empty() || status == "allowed" || was.as_deref() == Some(status.as_str()) {
-            return false;
-        }
-        self.notice(Notice::Limit {
-            kind,
-            status,
-            resets_at: info["resetsAt"].as_u64(),
+    /// A line of the app's own for the human, such as who it logged in as.
+    pub fn note(&mut self, text: &str) {
+        self.notice(Notice::Info(text.to_string()));
+    }
+
+    /// The sign-in card of this turn, the one since the last prompt.
+    pub fn sign_in_card(&mut self) -> Option<&mut SignIn> {
+        let from = (self.blocks.iter())
+            .rposition(|b| matches!(b, Block::Prompt(_)))
+            .map_or(0, |i| i + 1);
+        self.blocks[from..].iter_mut().rev().find_map(|b| match b {
+            Block::SignIn(s) => Some(s),
+            _ => None,
         })
+    }
+
+    /// The turn failed for want of a login: a card offers one. A turn says
+    /// so twice (the refused call, then its error), so it shows once.
+    fn need_sign_in(&mut self, why: &str) -> bool {
+        if let Some(card) = self.sign_in_card() {
+            if card.state != SignInState::Needed || why.trim().is_empty() || card.why == why.trim()
+            {
+                return false;
+            }
+            card.why = why.trim().to_string();
+            return true;
+        }
+        self.blocks.push(Block::SignIn(SignIn::needed(why)));
+        true
+    }
+
+    /// The human asked to log in: a card for run `run`, the one this turn
+    /// has when there is one.
+    pub fn sign_in_started(&mut self, run: u64) {
+        match self.sign_in_card() {
+            Some(card) => card.begin(run),
+            None => self.blocks.push(Block::SignIn(SignIn::started(run))),
+        }
     }
 
     fn system(&mut self, v: &Value, line: &str) -> bool {
@@ -1024,7 +1537,18 @@ impl Folio {
                 let model = v["model"].as_str().map(str::to_string);
                 let mode = self.info.permission_mode.clone();
                 self.info.read_init(v);
-                let changed = id != self.session_id
+                let mcp = self.mcp_init();
+                // Init comes again with every turn: each error is said once.
+                let mut said = false;
+                for e in self.info.plugin_errors.clone() {
+                    if !self.plugin_errors_said.contains(&e) {
+                        self.plugin_errors_said.push(e.clone());
+                        said |= self.notice(Notice::Info(e));
+                    }
+                }
+                let changed = mcp
+                    || said
+                    || id != self.session_id
                     || model != self.model
                     || mode != self.info.permission_mode;
                 self.session_id = id.or(self.session_id.take());
@@ -1072,6 +1596,10 @@ impl Folio {
                 if let Some(t) = v["subagent_type"].as_str() {
                     lane.agent_type = t.to_string();
                 }
+                if let Some(id) = v["task_id"].as_str() {
+                    lane.task_id = id.to_string();
+                }
+                lane.working = true;
                 if let Some(d) = v["description"].as_str() {
                     lane.progress = d.to_string();
                 }
@@ -1091,9 +1619,13 @@ impl Folio {
                         ambient: t["ambient"].as_bool().unwrap_or_default(),
                     })
                     .collect();
-                let changed = tasks != self.background;
+                let mut changed = tasks != self.background;
                 self.background = tasks;
                 self.background_heard = true;
+                let alive: HashSet<String> = (self.background.iter())
+                    .map(|t| t.task_id.clone())
+                    .collect();
+                changed |= self.rest_lanes(|l| !alive.contains(&l.task_id));
                 changed
             }
             // A finished task leaves the set by the next
@@ -1103,12 +1635,21 @@ impl Folio {
                 let id = v["task_id"].as_str().unwrap_or_default();
                 let before = self.background.len();
                 self.background.retain(|t| t.task_id != id);
-                before != self.background.len()
+                let rested = self.rest_lanes(|l| l.task_id == id);
+                rested || before != self.background.len()
             }
+            "elicitation_complete" => self.elicitation_complete(v),
+            "session_title_changed" => self.set_title(v["title"].as_str()),
             "commands_changed" => {
                 self.info.read_commands(&v["commands"]);
                 false
             }
+            // Retried calls show as `api_retry`; only a refused login is
+            // worth a word here, and the turn's error says it again.
+            "api_error" => match is_auth_api_error(&v["error"]) {
+                true => self.need_sign_in(v["error"]["message"].as_str().unwrap_or_default()),
+                false => false,
+            },
             "local_command_output" => match said(&v["content"]) {
                 Some(t) => self.command_notice(t),
                 None => false,
@@ -1138,11 +1679,9 @@ impl Folio {
             | "task_summary"
             | "stop_hook_summary"
             | "session_state_changed"
-            | "session_title_changed"
             | "session_metadata"
             | "turn_duration"
             | "post_turn_summary"
-            | "api_error"
             | "permission_denied"
             | "permission_retry"
             | "permission_check_status"
@@ -1150,7 +1689,6 @@ impl Folio {
             | "files_persisted"
             | "file_snapshot"
             | "file_attachments_missing"
-            | "elicitation_complete"
             | "control_request_progress"
             | "memory_recall"
             | "memory_saved"
@@ -1204,7 +1742,9 @@ impl Folio {
                 .into_iter()
                 .partition(|q| still.contains(&q.uuid));
             self.queued = kept;
-            self.dropped.extend::<Vec<_>>(dropped);
+            let (relayed, typed): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|q| q.relayed);
+            self.dropped.extend(typed);
+            self.relayed_dropped.extend(relayed);
             if self.queued.len() != before && self.queued.is_empty() && self.turn_over() {
                 self.busy = false;
             }
@@ -1213,6 +1753,31 @@ impl Folio {
         let Some(kind) = self.requests.remove(id) else {
             return false;
         };
+        if matches!(
+            kind,
+            Sent::McpStatus | Sent::McpAuth(_) | Sent::McpReconnect(_) | Sent::McpToggle(_)
+        ) {
+            return self.mcp_response(kind, r);
+        }
+        if kind == Sent::RewindFiles {
+            let error = r["error"].as_str().or(r["response"]["error"].as_str());
+            self.files_rewound = Some(match (r["subtype"] == "error", error) {
+                (false, _) if r["response"]["canRewind"] != false => Ok(()),
+                (_, e) => Err(e.unwrap_or("The files could not be put back.").to_string()),
+            });
+            return false;
+        }
+        if kind == Sent::Aside {
+            let said = match r["subtype"] == "error" {
+                true => Err(r["error"].as_str().unwrap_or("Not answered.").to_string()),
+                false => Ok(r["response"]["response"].as_str().map(str::to_string)),
+            };
+            return self.aside_answered(id, said);
+        }
+        // An old CLI that cannot make a title is not worth a word.
+        if kind == Sent::Title {
+            return self.set_title(r["response"]["title"].as_str());
+        }
         if r["subtype"] == "error" {
             let error = r["error"].as_str().unwrap_or("refused");
             return self.notice(Notice::Refused(error.to_string()));
@@ -1232,7 +1797,17 @@ impl Folio {
                 self.model = Some(m.to_string());
             }
             Sent::Context => self.context = Some(ContextUsage::from_response(body)),
-            Sent::Initialize => self.info.read_initialize(body),
+            Sent::Initialize => {
+                self.info.read_initialize(body);
+                crate::usage::learn_models(&crate::usage::offered_models(&self.info.models));
+            }
+            // The task's end comes as its own notification.
+            Sent::StopTask => return false,
+            Sent::Title | Sent::Aside => return false,
+            Sent::McpStatus | Sent::McpAuth(_) | Sent::McpReconnect(_) | Sent::McpToggle(_) => {
+                return false
+            }
+            Sent::RewindFiles => return false,
         }
         true
     }
@@ -1426,7 +2001,7 @@ impl Folio {
         if self.step_mut(id).is_some() {
             return self.set_step_input(id, input);
         }
-        let step = new_step(id, tool, input);
+        let step = new_step(id, tool, input, self.clock);
         match self.blocks.last_mut() {
             Some(Block::Tools(steps)) => steps.push(step),
             _ => self.blocks.push(Block::Tools(vec![step])),
@@ -1468,6 +2043,58 @@ impl Folio {
         })
     }
 
+    /// Marks the working lanes `done` picks as no longer working.
+    /// Returns whether one changed.
+    fn rest_lanes(&mut self, done: impl Fn(&Lane) -> bool) -> bool {
+        fn rest(steps: &mut [Step], done: &dyn Fn(&Lane) -> bool) -> bool {
+            let mut changed = false;
+            for s in steps {
+                if let Some(lane) = s.lane.as_mut() {
+                    if lane.working && done(lane) {
+                        lane.working = false;
+                        changed = true;
+                    }
+                    changed |= rest(&mut lane.steps, done);
+                }
+            }
+            changed
+        }
+        let mut changed = false;
+        for b in &mut self.blocks {
+            if let Block::Tools(steps) = b {
+                changed |= rest(steps, &done);
+            }
+        }
+        changed
+    }
+
+    /// Where the agent of task `task_id` is: its block, and the ids of the
+    /// steps down to the one that started it, outermost first.
+    pub fn find_task(&self, task_id: &str) -> Option<(usize, Vec<String>)> {
+        fn path(steps: &[Step], task_id: &str) -> Option<Vec<String>> {
+            steps.iter().find_map(|s| {
+                let lane = s.lane.as_ref()?;
+                if lane.task_id == task_id {
+                    return Some(vec![s.id.clone()]);
+                }
+                let mut p = path(&lane.steps, task_id)?;
+                p.insert(0, s.id.clone());
+                Some(p)
+            })
+        }
+        if task_id.is_empty() {
+            return None;
+        }
+        self.blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, b)| match b {
+                Block::Tools(steps) => Some((i, path(steps, task_id)?)),
+                _ => None,
+            })
+    }
+
     /// The lane of the Agent step `tool_use`, made if it has none.
     fn lane_mut(&mut self, tool_use: &str) -> Option<&mut Lane> {
         let step = self.step_mut(tool_use)?;
@@ -1477,6 +2104,7 @@ impl Folio {
     /// A line of a subagent's own: its words and steps go to its lane.
     /// Its lines do not stream, so each comes whole.
     fn subagent(&mut self, parent: &str, v: &Value) -> bool {
+        let clock = self.clock;
         match v["type"].as_str().unwrap_or_default() {
             "assistant" => {
                 let mut changed = false;
@@ -1505,7 +2133,7 @@ impl Folio {
                             } else if let Some(s) = find_step(&mut lane.steps, id) {
                                 changed |= set_input(s, input);
                             } else {
-                                lane.steps.push(new_step(id, tool, input));
+                                lane.steps.push(new_step(id, tool, input, clock));
                                 changed = true;
                             }
                         }
@@ -1567,11 +2195,16 @@ impl Folio {
                 (true, true) => StepState::Stopped,
                 (true, false) => StepState::Failed,
             };
+            let clock = self.clock;
             let Some(step) = self.step_mut(id) else {
                 continue;
             };
             step.state = state;
-            step.output = tail(&text, OUTPUT_TAIL);
+            let result = read_result(&step.tool, &step.input, &text, failed, detail);
+            step.output = tail(&result.whole_text(), OUTPUT_TAIL);
+            step.result = Some(result);
+            step.images = result_images(&block["content"]);
+            step.ended = clock;
             if let Some(edit) = step.edit.as_mut() {
                 if detail.is_object() {
                     edit.apply_result(detail);
@@ -1685,6 +2318,21 @@ impl Folio {
             (true, false) => Ending::Failed,
             (false, false) => Ending::Done,
         };
+        // The CLI may flag a refused turn a success, with the error only on
+        // its message, so either says it failed.
+        let error = self.turn_error.take();
+        // A turn the API refused said why in its own notice already.
+        if ending == Ending::Failed && error.is_none() {
+            let why = failure(v);
+            if !why.is_empty() {
+                self.notice(Notice::Info(format!("The turn failed: {why}")));
+            }
+        }
+        self.failed = match ending {
+            Ending::Stopped => None,
+            Ending::Failed => Some(error.unwrap_or_else(|| "unknown".into())),
+            Ending::Done => error,
+        };
         let usage = TurnUsage::from_result(v);
         if let (Some(used), Some(limit)) = (usage.context_used, usage.context_limit) {
             let c = self.context.get_or_insert_with(ContextUsage::default);
@@ -1693,19 +2341,15 @@ impl Folio {
         }
         self.settle_turn();
         self.status = None;
-        if ending == Ending::Failed {
-            let why = failure(v);
-            if needs_login(&why) {
-                self.login_notice();
-            } else if !why.is_empty() {
-                self.notice(Notice::Failed(why));
-            }
+        // The `/clear` turn's own result: a page just emptied stays empty.
+        if !self.blocks.is_empty() {
+            self.blocks.push(Block::Footer {
+                duration_ms: v["duration_ms"].as_u64().unwrap_or_default(),
+                ending,
+                usage,
+                at: self.clock,
+            });
         }
-        self.blocks.push(Block::Footer {
-            duration_ms: v["duration_ms"].as_u64().unwrap_or_default(),
-            ending,
-            usage,
-        });
         if let Some(id) = v["session_id"].as_str() {
             self.session_id = Some(id.to_string());
         }
@@ -1726,12 +2370,27 @@ impl Folio {
     /// The stream ended: claude.exe exited or its pipe broke. Whatever the
     /// turn left open is over. Returns whether anything changed.
     pub fn end(&mut self) -> bool {
+        self.stream_ended = true;
         let was = self.busy || !self.queued.is_empty() || !self.background.is_empty();
-        self.dropped.append(&mut self.queued);
+        let (relayed, mut typed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|q| q.relayed);
+        self.dropped.append(&mut typed);
+        // No later start takes them: a resume builds a new Folio, and its
+        // first prompt goes as the human's. So they are said, not sent.
+        let unsent: Vec<_> = self.relayed_dropped.drain(..).chain(relayed).collect();
+        for q in unsent {
+            let line = q.text.lines().next().unwrap_or_default();
+            let said: String = line.chars().take(80).collect();
+            self.notice(Notice::Info(format!(
+                "Claude ended before this prompt of Horadric's ran: {said}"
+            )));
+        }
         // The CLI's background tasks die with it, and a new process says
         // nothing of them until its set first changes.
         self.background.clear();
-        self.settle_turn() || was
+        let rested = self.rest_lanes(|_| true);
+        self.settle_turn() || was || rested
     }
 
     /// How many agents work in the background, such as subagents started
@@ -1772,6 +2431,7 @@ impl Folio {
                 _ => {}
             }
         }
+        changed |= self.elicitation_withdrawn(None);
         self.busy = false;
         self.open.clear();
         self.streamed.clear();
@@ -1793,6 +2453,27 @@ impl Folio {
     fn control_request(&mut self, v: &Value, line: &str) -> bool {
         let request = &v["request"];
         let request_id = v["request_id"].as_str().unwrap_or_default().to_string();
+        if request["subtype"] == "elicitation" {
+            return self.elicitation(request_id, request);
+        }
+        if request["subtype"] == "hook_callback" && request["callback_id"] == REVIEW_HOOK {
+            // An ask makes the CLI ask as `can_use_tool`, which becomes
+            // the ask card; nothing said lets the edit go as the mode
+            // would.
+            let tool = request["input"]["tool_name"].as_str().unwrap_or_default();
+            let edits = EDIT_TOOLS.split('|').any(|t| t == tool);
+            let answer = match self.review && edits {
+                true => serde_json::json!({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": "The human reviews each edit.",
+                }}),
+                false => serde_json::json!({}),
+            };
+            self.outbox
+                .push((request_id.clone(), control_success(&request_id, answer)));
+            return false;
+        }
         if request["subtype"] != "can_use_tool" {
             // Unanswered, the CLI may wait on it for good. An error is what
             // it gets from any client that does not know a subtype.
@@ -1860,6 +2541,9 @@ impl Folio {
         if let Some(tool_use) = self.asked.get(request_id) {
             self.withdrawn.insert(tool_use.clone());
         }
+        if self.elicitation_withdrawn(Some(request_id)) {
+            return true;
+        }
         self.blocks.iter_mut().any(|b| match b {
             Block::Ask {
                 request_id: r,
@@ -1890,6 +2574,20 @@ fn said(v: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// The tool of the ask `request_id` among `blocks`.
+fn input_tool<'a>(blocks: &'a [Block], request_id: &str) -> &'a str {
+    (blocks.iter())
+        .find_map(|b| match b {
+            Block::Ask {
+                request_id: r,
+                tool,
+                ..
+            } if r == request_id => Some(tool.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// What a slash command printed, from the user message the CLI wraps it
 /// in, or None for any other text.
 fn command_output(s: &str) -> Option<String> {
@@ -1903,36 +2601,6 @@ fn command_output(s: &str) -> Option<String> {
             Some(s[start..end].trim().to_string())
         })?;
     (!inner.is_empty()).then_some(inner)
-}
-
-/// Why a failed `result` failed, in words: its errors, else its text,
-/// else what its subtype means. Empty when it says nothing.
-fn failure(v: &Value) -> String {
-    let errors: Vec<&str> = (v["errors"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .collect();
-    if !errors.is_empty() {
-        return errors.join(" ");
-    }
-    if let Some(text) = v["result"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-        return text.to_string();
-    }
-    match v["subtype"].as_str().unwrap_or_default() {
-        "error_max_turns" => "It took as many turns as it may.".to_string(),
-        "error_max_budget_usd" => "It spent as much as it may.".to_string(),
-        "error_during_execution" => "Something went wrong while it ran.".to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Whether what the CLI said means it must log in again.
-fn needs_login(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    ["/login", "invalid api key", "authentication_error", "oauth token has expired"]
-        .iter()
-        .any(|w| t.contains(w))
 }
 
 /// The line that sets the effort level. The CLI has no control request for
@@ -1963,6 +2631,28 @@ fn ask_shown(tool: &str, input: &Value) -> String {
     s
 }
 
+/// Why a failed `result` failed, in words: its errors, else its text,
+/// else what its subtype means. Empty when it says nothing.
+fn failure(v: &Value) -> String {
+    let errors: Vec<&str> = (v["errors"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    if !errors.is_empty() {
+        return errors.join(" ");
+    }
+    if let Some(text) = v["result"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        return text.to_string();
+    }
+    match v["subtype"].as_str().unwrap_or_default() {
+        "error_max_turns" => "It took as many turns as it may.".to_string(),
+        "error_max_budget_usd" => "It spent as much as it may.".to_string(),
+        "error_during_execution" => "Something went wrong while it ran.".to_string(),
+        _ => String::new(),
+    }
+}
+
 /// The answer to a control request the Folio cannot serve, shaped as the
 /// SDK shapes its errors.
 pub fn control_error(request_id: &str, error: &str) -> String {
@@ -1970,24 +2660,6 @@ pub fn control_error(request_id: &str, error: &str) -> String {
         "type": "control_response",
         "response": {"subtype": "error", "request_id": request_id, "error": error},
     })
-    .to_string()
-}
-
-/// A worktree's setup command `command` as the CLI would say it starts a
-/// Bash step, so a Folio shows its setup as it shows Claude's own shell
-/// work, before Claude starts. `id` names the step.
-pub fn setup_started(id: &str, command: &str) -> String {
-    serde_json::json!({"type": "assistant", "message": {"id": format!("setup-{id}"),
-        "role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash",
-        "input": {"command": command, "description": "Worktree setup"}}]}})
-    .to_string()
-}
-
-/// How setup step `id` ended, with what it printed, as the CLI would say
-/// it: the line that closes the step [`setup_started`] opened.
-pub fn setup_ended(id: &str, output: &str, ok: bool) -> String {
-    serde_json::json!({"type": "user", "message": {"role": "user", "content": [
-        {"tool_use_id": id, "type": "tool_result", "content": output, "is_error": !ok}]}})
     .to_string()
 }
 
@@ -2042,6 +2714,15 @@ fn first_line(text: &str) -> String {
     } else {
         first.to_string()
     }
+}
+
+/// All the text of a message's content, such as an error the CLI wrote
+/// as the reply.
+fn text_in(message: &Value) -> String {
+    let texts = (message["content"].as_array().into_iter().flatten())
+        .filter(|b| b["type"] == "text")
+        .map(|b| text_of(b, "text"));
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 fn text_of(block: &Value, field: &str) -> String {
@@ -2480,105 +3161,27 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_is_said_only_as_its_status_moves() {
+    fn the_first_ask_names_its_tool_for_the_tile() {
         let mut f = Folio::new();
-        let event = |status: &str| {
-            format!(
-                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1793316000,"rateLimitType":"five_hour"}}}}"#
-            )
-        };
-        assert!(!f.feed(&event("allowed")), "allowed says nothing");
-        assert!(f.feed(&event("allowed_warning")));
-        assert!(!f.feed(&event("allowed_warning")), "the same again says nothing");
-        assert!(f.feed(&event("rejected")));
-        assert!(!f.feed(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#));
+        f.push_prompt("p");
+        assert_eq!(f.first_ask(), None);
+        let input =
+            serde_json::json!({"questions": [{"question": "Q?", "options": [{"label": "A"}]}]});
+        let q = serde_json::json!({"type": "control_request", "request_id": "q1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input}});
+        f.feed(&q.to_string());
+        let bash = serde_json::json!({"type": "control_request", "request_id": "b1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}});
+        f.feed(&bash.to_string());
+        let (tool, asked) = f.first_ask().unwrap();
+        assert_eq!(tool, "AskUserQuestion");
+        assert_eq!(asked["questions"][0]["question"], "Q?");
+        assert_eq!(asked["questions"][0]["options"][0]["label"], "A");
+        f.answer_question("q1", &[vec!["A".into()]]);
         assert_eq!(
-            notices(&f).last(),
-            Some(&&Notice::Limit {
-                kind: "five_hour".into(),
-                status: "rejected".into(),
-                resets_at: Some(1793316000),
-            })
+            f.first_ask(),
+            Some(("Bash".into(), serde_json::json!({"command": "ls"})))
         );
-        assert_eq!(notices(&f).len(), 2);
-    }
-
-    #[test]
-    fn a_failed_turn_says_why_above_its_footer() {
-        let mut f = Folio::new();
-        f.push_prompt("p");
-        f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Tool crashed"]}"#);
-        assert_eq!(notices(&f), [&Notice::Failed("Tool crashed".into())]);
-        assert!(matches!(f.blocks.last(), Some(Block::Footer { ending: Ending::Failed, .. })));
-
-        f.push_prompt("again");
-        f.feed(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#);
-        assert_eq!(
-            notices(&f).last(),
-            Some(&&Notice::Failed("It took as many turns as it may.".into()))
-        );
-
-        f.push_prompt("fine");
-        f.feed(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#);
-        assert_eq!(notices(&f).len(), 2, "a turn that went well says nothing");
-    }
-
-    #[test]
-    fn a_refused_login_asks_for_login_once_a_turn() {
-        let mut f = Folio::new();
-        f.push_prompt("p");
-        let said = r#"{"type":"assistant","error":"authentication_failed","message":{"id":"m1","model":"<synthetic>","content":[{"type":"text","text":"Invalid API key · Please run /login"}]}}"#;
-        assert!(f.feed(said));
-        f.feed(r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login"}"#);
-        assert_eq!(notices(&f), [&Notice::Login]);
-        f.push_prompt("again");
-        f.feed(said);
-        assert_eq!(notices(&f), [&Notice::Login, &Notice::Login]);
-    }
-
-    #[test]
-    fn setup_commands_show_as_shell_steps() {
-        let mut f = Folio::new();
-        f.feed(&setup_started("s0", "npm install"));
-        f.feed(&setup_ended("s0", "added 12 packages", true));
-        f.feed(&setup_started("s1", "make db"));
-        f.feed(&setup_ended("s1", "no rule", false));
-        let all = steps(&f);
-        assert_eq!(all.len(), 2, "{:#?}", f.blocks);
-        assert_eq!((all[0].tool.as_str(), all[0].state), ("Bash", StepState::Done));
-        assert!(all[0].output.contains("added 12"));
-        assert_eq!(all[1].state, StepState::Failed);
-        assert!(!f.busy, "no turn runs");
-    }
-
-    #[test]
-    fn a_keystroke_answers_the_oldest_ask_as_a_terminal_menu_would() {
-        let ask = |f: &mut Folio, id: &str, tool: &str, input: Value| {
-            let line = serde_json::json!({"type": "control_request", "request_id": id,
-                "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input}});
-            f.feed(&line.to_string());
-        };
-        let behavior = |line: Option<String>| {
-            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            v["response"]["response"].clone()
-        };
-        let mut f = Folio::new();
-        f.push_prompt("p");
-        assert!(f.pick_oldest(1).is_none(), "nothing waits");
-        ask(&mut f, "b1", "Bash", serde_json::json!({"command": "ls"}));
-        let q = serde_json::json!({"questions": [
-            {"question": "Q?", "options": [{"label": "A"}, {"label": "B"}]},
-            {"question": "R?", "options": [{"label": "C"}]}]});
-        ask(&mut f, "q1", "AskUserQuestion", q);
-        ask(&mut f, "p1", "ExitPlanMode", serde_json::json!({"plan": "Do it."}));
-
-        assert_eq!(behavior(f.pick_oldest(3))["behavior"], "deny");
-        let answered = behavior(f.pick_oldest(2));
-        assert_eq!(answered["updatedInput"]["answers"]["Q?"], "B");
-        assert_eq!(answered["updatedInput"]["answers"]["R?"], "C");
-        let plan = behavior(f.pick_oldest(2));
-        assert_eq!(plan["updatedPermissions"][0]["mode"], "acceptEdits");
-        assert!(f.pending_asks().is_empty());
     }
 
     #[test]
@@ -2793,6 +3396,120 @@ mod tests {
     }
 
     #[test]
+    fn review_turns_each_edit_into_an_ask_that_can_be_changed() {
+        let mut f = Folio::new();
+        let init: Value = serde_json::from_str(&f.initialize()).unwrap();
+        assert!(init["request"]["hooks"].is_null() && !f.review_hooked);
+        let mut f = Folio::new();
+        f.review = true;
+        let line = f.initialize();
+        let init: Value = serde_json::from_str(&line).unwrap();
+        assert!(f.review_hooked);
+        let mut g = Folio::new();
+        g.feed_sent(&line);
+        assert!(g.review_hooked);
+        f.review = false;
+        let hook = &init["request"]["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["hookCallbackIds"][0], REVIEW_HOOK);
+        assert!(hook["matcher"].as_str().unwrap().contains("Write"));
+        let callback = |id: &str, tool: &str| {
+            serde_json::json!({"type": "control_request", "request_id": id, "request": {
+                "subtype": "hook_callback", "callback_id": REVIEW_HOOK,
+                "input": {"hook_event_name": "PreToolUse", "tool_name": tool,
+                    "tool_input": {}}}})
+            .to_string()
+        };
+        // Off, the edit goes as the mode says.
+        f.feed(&callback("h1", "Write"));
+        let out: Value = serde_json::from_str(&f.take_outbox()[0]).unwrap();
+        assert_eq!(out["response"]["request_id"], "h1");
+        assert_eq!(out["response"]["response"], serde_json::json!({}));
+        f.review = true;
+        f.feed(&callback("h2", "Write"));
+        let out: Value = serde_json::from_str(&f.take_outbox()[0]).unwrap();
+        let said = &out["response"]["response"]["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "ask");
+        // Anything but an edit is not held back.
+        f.feed(&callback("h3", "Bash"));
+        let out: Value = serde_json::from_str(&f.take_outbox()[0]).unwrap();
+        assert_eq!(out["response"]["response"], serde_json::json!({}));
+        // The ask that follows can land with the human's own text.
+        let input = serde_json::json!({"file_path": "a.txt", "content": "four"});
+        assert_eq!(edit_text("Write", &input).as_deref(), Some("four"));
+        f.feed(
+            &serde_json::json!({"type": "control_request", "request_id": "r1",
+            "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": input}})
+            .to_string(),
+        );
+        let line = f.reply("r1", Reply::Change("five")).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["response"]["response"]["behavior"], "allow");
+        assert_eq!(v["response"]["response"]["updatedInput"]["content"], "five");
+        assert_eq!(
+            v["response"]["response"]["updatedInput"]["file_path"],
+            "a.txt"
+        );
+        assert_eq!(edit_text("MultiEdit", &serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_rewind_of_the_files_says_how_it_went() {
+        let mut f = Folio::new();
+        let line = f.rewind_files("u-1");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["request"]["subtype"], "rewind_files");
+        assert_eq!(v["request"]["user_message_id"], "u-1");
+        let id = v["request_id"].as_str().unwrap().to_string();
+        let ok = serde_json::json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": id, "response": {"canRewind": true}}});
+        f.feed(&ok.to_string());
+        assert_eq!(f.files_rewound.take(), Some(Ok(())));
+        let line = f.rewind_files("u-2");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let id = v["request_id"].as_str().unwrap().to_string();
+        let refused = serde_json::json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": id, "error": "File rewinding is not enabled."}});
+        f.feed(&refused.to_string());
+        assert_eq!(
+            f.files_rewound.take(),
+            Some(Err("File rewinding is not enabled.".into()))
+        );
+        assert!(f.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_stream_with_no_line_it_knows_is_unreadable() {
+        let mut f = Folio::new();
+        for _ in 0..UNREADABLE_AFTER - 1 {
+            f.feed("not json at all");
+        }
+        assert!(!f.unreadable());
+        f.feed(r#"{"type":"brand_new_kind"}"#);
+        assert!(f.unreadable());
+        // A CLI that printed a little and quit is unreadable too.
+        let mut f = Folio::new();
+        f.feed("Warning: something");
+        assert!(!f.unreadable());
+        f.end();
+        assert!(f.unreadable());
+        // One line it knows, and the rest is the protocol growing.
+        let mut f = Folio::new();
+        f.feed("Warning: something");
+        for line in PLAIN.lines().take(1) {
+            f.feed(line);
+        }
+        for _ in 0..2 * UNREADABLE_AFTER {
+            f.feed(r#"{"type":"brand_new_kind"}"#);
+        }
+        f.end();
+        assert!(!f.unreadable());
+        // A CLI that ended silent failed to start, which says why itself.
+        let mut f = Folio::new();
+        f.end();
+        assert!(!f.unreadable());
+    }
+
+    #[test]
     fn unknown_lines_are_kept_raw() {
         let mut f = Folio::new();
         assert!(f.feed("not json"));
@@ -2851,6 +3568,8 @@ mod tests {
         include_str!("../../tests/fixtures/headless/transcript_edits.jsonl");
     const TRANSCRIPT_IMAGE: &str =
         include_str!("../../tests/fixtures/headless/transcript_image.jsonl");
+    const BACKGROUND_AGENT: &str =
+        include_str!("../../tests/fixtures/headless/background_agent.jsonl");
     const TRANSCRIPT_SUBAGENT: &str =
         include_str!("../../tests/fixtures/headless/transcript_subagent.jsonl");
 
@@ -3167,6 +3886,35 @@ mod tests {
         assert!(!f.blocks.iter().any(|b| matches!(b, Block::Raw(_))));
     }
 
+    #[test]
+    fn a_background_agent_works_on_after_its_step_is_done() {
+        let lines: Vec<&str> = BACKGROUND_AGENT.lines().collect();
+        let notified = (lines.iter())
+            .position(|l| l.contains("\"subtype\":\"task_notification\""))
+            .unwrap();
+        let f = play(
+            "p",
+            &lines[..notified].join(
+                "
+",
+            ),
+        );
+        let agent = steps(&f).into_iter().find(|s| s.tool == "Agent").unwrap();
+        assert_eq!(agent.state, StepState::Done, "launched is done");
+        let lane = agent.lane.as_ref().unwrap();
+        assert!(lane.working);
+        assert_eq!(lane.task_id, "a7548526e7c37b501");
+        assert_eq!(lane.steps[0].tool, "Read");
+        let (i, path) = f.find_task("a7548526e7c37b501").unwrap();
+        assert!(matches!(f.blocks[i], Block::Tools(_)));
+        assert_eq!(path, std::slice::from_ref(&agent.id));
+        assert!(f.find_task("").is_none());
+
+        let f = play("p", BACKGROUND_AGENT);
+        let agent = steps(&f).into_iter().find(|s| s.tool == "Agent").unwrap();
+        assert!(!agent.lane.as_ref().unwrap().working);
+    }
+
     fn red() -> ImageData {
         ImageData::from_bytes(&crate::release::base64_decode(RED_PNG).unwrap()).unwrap()
     }
@@ -3339,7 +4087,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_and_clear_are_notices() {
+    fn compact_is_a_notice_and_clear_empties_the_page() {
         let f = play_two(COMPACT, |v| v);
         let n = notices(&f);
         assert!(
@@ -3354,7 +4102,8 @@ mod tests {
         assert!(!f.blocks.iter().any(|b| matches!(b, Block::Raw(_))));
 
         let f = play_two(CLEAR, |v| v);
-        assert_eq!(notices(&f), [&Notice::Cleared]);
+        assert!(f.blocks.is_empty(), "{:#?}", f.blocks);
+        assert_eq!(f.cleared, 1);
         assert_eq!(
             f.session_id.as_deref(),
             Some("1fa7444a-1827-43b3-9f5c-c648973cfe3f"),
@@ -3387,6 +4136,20 @@ mod tests {
             .unwrap()
             .starts_with("Set effort level to high"));
         assert_eq!(f.model.as_deref(), Some("claude-fable-5-1"));
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_unless_the_api_said_it() {
+        let mut f = Folio::new();
+        f.push_prompt("p");
+        f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Tool crashed"]}"#);
+        assert_eq!(notices(&f), [&Notice::Info("The turn failed: Tool crashed".into())]);
+        f.push_prompt("again");
+        f.feed(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#);
+        assert_eq!(notices(&f).len(), 2);
+        f.push_prompt("fine");
+        f.feed(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#);
+        assert_eq!(notices(&f).len(), 2, "a turn that went well says nothing");
     }
 
     #[test]
@@ -3440,6 +4203,20 @@ mod tests {
             f.session_id.as_deref(),
             Some("4792f003-15a6-47f5-8cdd-efd07abf2ea4")
         );
+    }
+
+    #[test]
+    fn a_subagents_own_transcript_reads_with_its_task_first() {
+        let jsonl = concat!(
+            r#"{"isSidechain":true,"type":"user","message":{"role":"user","content":"Find the hook events"}}"#,
+            "
+",
+            r#"{"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Found them"}]}}"#,
+        );
+        assert!(Folio::from_transcript(jsonl).blocks.is_empty());
+        let f = Folio::from_sidechain(jsonl);
+        assert!(matches!(&f.blocks[0], Block::Prompt(p) if p == "Find the hook events"));
+        assert_eq!(replies(&f), ["Found them"]);
     }
 
     #[test]
@@ -3532,6 +4309,164 @@ mod tests {
     }
 
     #[test]
+    fn a_relayed_prompt_is_marked_and_waits_for_the_turn_to_end() {
+        let mut f = Folio::new();
+        let v: Value = serde_json::from_str(&f.relay_prompt("Go on.")).unwrap();
+        assert_eq!(v["isSynthetic"], true);
+        assert!(v["priority"].is_null());
+        assert_eq!(f.blocks, [Block::Prompt("Go on.".into())]);
+        assert!(f.busy);
+
+        // While that turn runs: marked, and held until it ends.
+        let line = f.relay_prompt("And then stop.");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["isSynthetic"], true);
+        assert_eq!(v["priority"], "later");
+        assert_eq!(f.queued.len(), 1);
+        assert_eq!(f.blocks.len(), 1);
+        let started = serde_json::json!({"type": "command_lifecycle",
+            "command_uuid": v["uuid"], "state": "started"});
+        assert!(f.feed(&started.to_string()));
+        assert!(f.queued.is_empty());
+        assert_eq!(
+            f.blocks.last(),
+            Some(&Block::Prompt("And then stop.".into()))
+        );
+
+        // What went rebuilds the same Folio for a UI that attaches.
+        let mut r = Folio::new();
+        r.feed_sent(&relayed_prompt_line("Go on."));
+        r.feed_sent(&line);
+        r.feed(&started.to_string());
+        assert_eq!(r.blocks, f.blocks);
+    }
+
+    /// What an interrupt answers when nothing still waits.
+    const NONE_STILL_QUEUED: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"still_queued":[]}}}"#;
+
+    /// A turn running with a typed prompt and a relayed one waiting, then
+    /// the interrupt's answer that drops both.
+    fn stopped_with_both_waiting() -> Folio {
+        let mut f = Folio::new();
+        f.push_prompt("Look around");
+        f.queue_prompt("Also check docs", &[], Priority::Next);
+        f.relay_prompt("Quest: go on.");
+        assert_eq!(f.queued.len(), 2);
+        f.feed(NONE_STILL_QUEUED);
+        f
+    }
+
+    fn texts(q: &[QueuedPrompt]) -> Vec<&str> {
+        q.iter().map(|q| q.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_dropped_relayed_prompt_is_kept_apart_from_the_humans() {
+        let f = stopped_with_both_waiting();
+        assert!(f.queued.is_empty());
+        assert_eq!(texts(&f.dropped), ["Also check docs"]);
+        assert_eq!(texts(&f.relayed_dropped), ["Quest: go on."]);
+
+        // The same from what went, for a UI that attaches.
+        let mut r = Folio::new();
+        r.push_prompt("Look around");
+        r.feed_sent(&relayed_queued_line("Quest: go on.", "u1"));
+        r.feed_sent(&queued_prompt_line(
+            "Also check docs",
+            &[],
+            "u2",
+            Priority::Next,
+        ));
+        r.feed(NONE_STILL_QUEUED);
+        assert_eq!(texts(&r.dropped), ["Also check docs"]);
+        assert_eq!(texts(&r.relayed_dropped), ["Quest: go on."]);
+    }
+
+    #[test]
+    fn a_dropped_relayed_prompt_is_sent_again_marked_and_once() {
+        let mut f = stopped_with_both_waiting();
+        f.relayed_dropped.push(QueuedPrompt {
+            text: "Warriv: and this.".into(),
+            ..f.relayed_dropped[0].clone()
+        });
+        f.busy = false;
+        let lines = f.resend_relayed();
+        assert_eq!(lines.len(), 2);
+        // The first starts a turn, the second waits for its end.
+        let v: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(v["isSynthetic"], true);
+        assert_eq!(v["message"]["content"], "Quest: go on.");
+        assert!(v["priority"].is_null());
+        assert_eq!(
+            f.blocks.last(),
+            Some(&Block::Prompt("Quest: go on.".into()))
+        );
+        let v: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(v["isSynthetic"], true);
+        assert_eq!(v["message"]["content"], "Warriv: and this.");
+        assert_eq!(v["priority"], "later");
+        assert!(f.queued[0].relayed);
+        // The human's stays the composer's, and nothing goes twice.
+        assert_eq!(texts(&f.dropped), ["Also check docs"]);
+        assert!(f.relayed_dropped.is_empty());
+        assert!(f.resend_relayed().is_empty());
+    }
+
+    #[test]
+    fn a_relayed_prompt_claude_ended_under_is_said_not_drafted() {
+        let mut f = Folio::new();
+        f.push_prompt("Look around");
+        f.queue_prompt("Also check docs", &[], Priority::Next);
+        f.relay_prompt("Quest: go on.\nAnd more.");
+        f.end();
+        assert_eq!(texts(&f.dropped), ["Also check docs"]);
+        assert!(f.relayed_dropped.is_empty());
+        let said = "Claude ended before this prompt of Horadric's ran: Quest: go on.";
+        assert_eq!(
+            f.blocks.last(),
+            Some(&Block::Notice(Notice::Info(said.into())))
+        );
+    }
+
+    #[test]
+    fn a_relayed_slash_command_goes_as_typed() {
+        let mut f = Folio::new();
+        let v: Value = serde_json::from_str(&f.relay_prompt("/compact")).unwrap();
+        assert!(v.get("isSynthetic").is_none());
+        assert_eq!(v["message"]["content"], "/compact");
+    }
+
+    #[test]
+    fn a_prompt_the_cli_echoes_back_is_not_drawn_twice() {
+        let mut f = Folio::new();
+        f.push_prompt("hi");
+        // As `--replay-user-messages` echoes one, and as the CLI echoes a
+        // relayed one taken up mid turn without the flag.
+        let typed = serde_json::json!({"type": "user", "uuid": "u1", "isReplay": true,
+            "parent_tool_use_id": null, "message": {"role": "user", "content": "hi"}});
+        let relayed = serde_json::json!({"type": "user", "uuid": "u2", "isReplay": true,
+            "isSynthetic": true, "origin": {"kind": "unclassified"}, "parent_tool_use_id": null,
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}});
+        assert!(!f.feed(&typed.to_string()));
+        assert!(!f.feed(&relayed.to_string()));
+        assert_eq!(f.blocks, [Block::Prompt("hi".into())]);
+    }
+
+    #[test]
+    fn a_plugin_that_did_not_load_is_said_once() {
+        let init = serde_json::json!({"type": "system", "subtype": "init", "session_id": "s",
+            "plugin_errors": [{"plugin": "lint", "type": "dependency-unsatisfied",
+                "message": "needs base 2"}]})
+        .to_string();
+        let mut f = Folio::new();
+        assert!(f.feed(&init));
+        // Init comes again with the next turn.
+        f.feed(&init);
+        let said = Notice::Info("Plugin lint did not load: needs base 2".into());
+        assert_eq!(f.blocks, [Block::Notice(said)]);
+    }
+
+    #[test]
     fn a_replayed_control_request_takes_its_response() {
         let (f, sent) = controls();
         let ids: Vec<(&str, Value)> = ["init_1", "c1", "c2", "c3"]
@@ -3553,5 +4488,129 @@ mod tests {
         // A request made after the replay does not reuse an id.
         let next = request_id(&r.set_model("opus"));
         assert!(sent.iter().all(|l| request_id(l) != next));
+    }
+
+    #[test]
+    fn a_refused_login_shows_one_sign_in_card() {
+        let mut f = Folio::new();
+        f.push_prompt("hi");
+        let refused = r#"{"type":"system","subtype":"api_error","level":"error","error":{"status":401,"message":"401 OAuth token has expired"},"retryAttempt":0,"maxRetries":10}"#;
+        assert!(f.feed(refused));
+        let said = "OAuth token has expired \u{b7} Please run /login";
+        let error = serde_json::json!({
+            "type": "assistant",
+            "error": "authentication_failed",
+            "message": {"id": "m1", "model": "<synthetic>", "role": "assistant",
+                "content": [{"type": "text", "text": said}]},
+        });
+        assert!(f.feed(&error.to_string()));
+        let cards: Vec<&SignIn> = (f.blocks.iter())
+            .filter_map(|b| match b {
+                Block::SignIn(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].state, SignInState::Needed);
+        assert_eq!(cards[0].why, said);
+        assert!(!f.blocks.iter().any(|b| matches!(b, Block::Reply(_))));
+        // Asked for, the same card runs the login.
+        f.sign_in_started(7);
+        assert_eq!(f.sign_in_card().map(|c| c.run), Some(7));
+        assert_eq!(
+            f.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::SignIn(_)))
+                .count(),
+            1
+        );
+        // A later turn's failure gets a card of its own.
+        f.push_prompt("again");
+        f.feed(&error.to_string());
+        assert_eq!(
+            f.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::SignIn(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn other_api_errors_are_notices_of_their_own() {
+        let mut f = Folio::new();
+        let error = serde_json::json!({
+            "type": "assistant",
+            "error": "rate_limit",
+            "message": {"id": "m1", "model": "<synthetic>", "role": "assistant",
+                "content": [{"type": "text", "text": "API Error: Rate limit reached"}]},
+        });
+        f.feed(&error.to_string());
+        assert_eq!(
+            f.blocks.last(),
+            Some(&Block::Notice(Notice::ApiError {
+                kind: "rate_limit".into(),
+                text: "API Error: Rate limit reached".into(),
+            }))
+        );
+        assert!(!f.blocks.iter().any(|b| matches!(b, Block::Reply(_))));
+        let retry =
+            r#"{"type":"system","subtype":"api_error","level":"error","error":{"status":529}}"#;
+        assert!(!f.feed(retry));
+        // A reply a model wrote stays the reply, whatever ended it.
+        let cut = serde_json::json!({
+            "type": "assistant",
+            "error": "max_output_tokens",
+            "message": {"id": "m2", "model": "claude-opus-4-1", "role": "assistant",
+                "content": [{"type": "text", "text": "Half a reply"}]},
+        });
+        f.feed(&cut.to_string());
+        assert!(matches!(f.blocks.last(), Some(Block::Reply(t)) if t == "Half a reply"));
+    }
+
+    #[test]
+    fn a_transcript_s_api_error_is_a_notice_too() {
+        let jsonl = [
+            serde_json::json!({"type": "user", "uuid": "a", "parentUuid": null,
+                "message": {"role": "user", "content": "hi"}}),
+            serde_json::json!({"type": "assistant", "uuid": "b", "parentUuid": "a",
+                "isApiErrorMessage": true, "error": "billing_error",
+                "message": {"id": "m", "model": "<synthetic>", "role": "assistant",
+                    "content": [{"type": "text", "text": "Credit balance too low"}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let f = Folio::from_transcript(&jsonl);
+        assert!(matches!(
+            f.blocks.last(),
+            Some(Block::Notice(Notice::ApiError { kind, .. })) if kind == "billing_error"
+        ));
+        assert_eq!(f.last_reply(), "Credit balance too low");
+    }
+
+    #[test]
+    fn a_failed_turn_names_its_error_until_the_next_prompt() {
+        let mut f = Folio::new();
+        f.push_prompt("hi");
+        let limited = serde_json::json!({
+            "type": "assistant",
+            "error": "rate_limit",
+            "message": {"id": "m1", "role": "assistant",
+                "content": [{"type": "text", "text": "You've hit your limit"}]},
+        });
+        f.feed(&limited.to_string());
+        f.feed(r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":5}"#);
+        assert_eq!(f.failed.as_deref(), Some("rate_limit"));
+        assert_eq!(f.last_reply(), "You've hit your limit");
+        f.push_prompt("again");
+        assert_eq!(f.failed, None);
+        f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":5}"#);
+        assert_eq!(f.failed.as_deref(), Some("unknown"));
+        f.push_prompt("stop");
+        f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","duration_ms":5}"#);
+        assert_eq!(f.failed, None);
+        f.push_prompt("fine");
+        f.feed(r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":5}"#);
+        assert_eq!(f.failed, None);
     }
 }

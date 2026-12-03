@@ -23,7 +23,10 @@ the human picking the one to keep, were built and then removed
 (2026-10-30): nobody used them. So was `horadric bench`, one task run
 under different settings in throwaway clones to measure tokens, and
 `horadric guard`, the hook that turned whole reads of long files into
-outlines: the lore's wording did its job without it.
+outlines: the lore's wording did its job without it. Warriv's rounds
+went too (2026-10-30), its hourly look at the whole project and the
+daily look back: a session popping up out of nowhere to look at
+everything was noise. Warriv wakes only for an event now.
 
 ## Driving a phone
 
@@ -57,10 +60,6 @@ What it costs:
 - Horadric would have to draw everything the TUI draws today: diffs,
   plan mode, questions, slash commands, `/rewind`, images. And keep up
   each time Claude Code adds something.
-- Codex and Grok would need their own paths. The Agent Client Protocol
-  (https://agentclientprotocol.com) covers Claude (through
-  `claude-agent-acp`), Codex through an adapter, Gemini and others, but
-  not Grok.
 - Whether a subscription login works the same through the SDK as in the
   CLI has to be checked before anything else.
 

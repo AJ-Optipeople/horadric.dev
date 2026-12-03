@@ -18,6 +18,7 @@ use crate::portal::{
     answer_version, asked_size, fingerprint, fresh_message, newly_waiting, out_messages,
     session_name, size_message, size_owner, Kind, Viewer,
 };
+use crate::team::Kin;
 
 /// Work that would hold the server up, such as git over a big tree: run
 /// it off the serving thread and send what it answers to the channel. A
@@ -33,6 +34,10 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(240);
 pub const PUSH_GAP: Duration = Duration::from_secs(60);
 /// How often new lore is looked for to send a linked brother.
 pub const LORE_EVERY: Duration = Duration::from_secs(2);
+/// How often a phone's control is asked again, so "Phones can type
+/// here" switched off, or its voucher losing control, bites on a phone
+/// already connected. Not every look: the asking reads files.
+pub const CONTROL_EVERY: Duration = Duration::from_secs(2);
 
 /// Where a session's output is, as far as this machine can serve it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +98,8 @@ pub trait Serve {
     fn hold_size(&mut self, id: &str, size: Option<(u16, u16)>);
 
     /// Whether `who` may type, start and resume, or only look. Asked at
-    /// each hello.
+    /// each hello, for a brother again when the roster changes and for a
+    /// phone every [`CONTROL_EVERY`].
     fn control(&self, _who: &str, _kind: Kind) -> bool {
         true
     }
@@ -125,6 +131,17 @@ pub trait Serve {
     /// What a session changed (`path` None) or one file's diff.
     fn changes(&self, _id: &str, _path: Option<&str>) -> Job {
         Box::new(|| json!({"t": "error", "text": "Changes cannot be seen here."}))
+    }
+    /// The files tile of a project this machine serves, as `afar_files`
+    /// sends it. Read only.
+    fn tree(&self, project: &str) -> Job {
+        let project = project.to_string();
+        Box::new(move || afar_files_error(&project, "", NO_FILES))
+    }
+    /// One file of a project this machine serves, if git lists it.
+    fn read(&self, project: &str, path: &str) -> Job {
+        let (project, path) = (project.to_string(), path.to_string());
+        Box::new(move || afar_files_error(&project, &path, NO_FILES))
     }
     /// Keeps a phone's push subscription, the page's JSON.
     fn subscribe(&mut self, _who: &str, _sub: &Value) {}
@@ -162,6 +179,21 @@ pub trait Serve {
     }
     /// Takes in the entries a brother sent, `b64` as `entries` carries it.
     fn lore_import(&mut self, _project: &Value, _b64: &str) {}
+    /// Whose machine brother `who` is, which decides what lore crosses:
+    /// all of it with the human's own, with a teammate's only through
+    /// [`Serve::lore_export_team`] and [`Serve::lore_import_team`].
+    fn lore_kin(&self, _who: &str) -> Kin {
+        Kin::Own
+    }
+    /// [`Serve::lore_export`] for a teammate's machine: only this
+    /// machine's own notes and quest summaries, never a conversation, and
+    /// only of a project switched on for teammates. None by default.
+    fn lore_export_team(&mut self, _project: &Value, _theirs: &mut Value) -> Option<Job> {
+        None
+    }
+    /// [`Serve::lore_import`] for a teammate's machine, which takes only
+    /// its notes, and only for a project switched on for teammates.
+    fn lore_import_team(&mut self, _project: &Value, _b64: &str) {}
     /// `handoff`: hand session `id` to the brother named `to` once its
     /// turn ends (see `crate::handing`).
     fn handoff(&mut self, _id: &str, _to: &str) -> Result<(), String> {
@@ -268,6 +300,8 @@ struct Asked {
     creates: Vec<(u32, String, String)>,
     /// Channel, session, and a path for one file's diff.
     changes: Vec<(u32, String, Option<String>)>,
+    /// A brother's `tree` and `read`: channel, project, and the path read.
+    files: Vec<(u32, String, Option<String>)>,
     /// Channel, project path, title, notes.
     quest_adds: Vec<(u32, String, String, String)>,
     renames: Vec<(u32, String, String)>,
@@ -280,8 +314,8 @@ struct Asked {
     unsubs: Vec<String>,
     /// A brother's `lore`: channel, project.
     lores: Vec<(u32, String)>,
-    /// A brother's `entries`: project, b64.
-    entries: Vec<(Value, String)>,
+    /// A brother's `entries`: who, project, b64.
+    entries: Vec<(String, Value, String)>,
     /// Channel, session, the brother to hand it to.
     handoffs: Vec<(u32, String, String)>,
     /// A brother's `bases` and `bundle`: channel, who, the message.
@@ -311,6 +345,7 @@ pub struct Server {
     /// The state last told the brothers and when, for the heartbeat.
     told: Option<(&'static str, Instant)>,
     lore_looked: Option<Instant>,
+    control_looked: Option<Instant>,
 }
 
 impl Server {
@@ -435,6 +470,18 @@ impl Server {
                     asked.changes.push((ch, id, Some(path)));
                 }
             }
+            // Only a brother: a phone has no files tile, and a project's
+            // files are more than its sessions show.
+            "tree" if c.kind == Kind::Brother => {
+                if let Some(project) = text("project") {
+                    asked.files.push((ch, project, None));
+                }
+            }
+            "read" if c.kind == Kind::Brother => {
+                if let (Some(project), Some(path)) = (text("project"), text("path")) {
+                    asked.files.push((ch, project, Some(path)));
+                }
+            }
             "quests" => {
                 c.quests = true;
                 c.quests_sent = None;
@@ -515,7 +562,9 @@ impl Server {
             }
             "entries" if c.kind == Kind::Brother => {
                 if let (false, Some(b64)) = (msg["project"].is_null(), text("b64")) {
-                    asked.entries.push((msg["project"].clone(), b64));
+                    asked
+                        .entries
+                        .push((c.who.clone(), msg["project"].clone(), b64));
                 }
             }
             _ => {}
@@ -577,6 +626,13 @@ impl Server {
         for (ch, id, path) in asked.changes {
             out.later.push((ch, serve.changes(&id, path.as_deref())));
         }
+        for (ch, project, path) in asked.files {
+            let job = match path {
+                None => serve.tree(&project),
+                Some(path) => serve.read(&project, &path),
+            };
+            out.later.push((ch, job));
+        }
         for (ch, id, name) in asked.renames {
             if let Err(e) = serve.rename(&id, &name) {
                 out.send(ch, error(&e));
@@ -619,17 +675,21 @@ impl Server {
                 out.later.push((*ch, job));
             }
         }
-        for (project, b64) in &asked.entries {
-            serve.lore_import(project, b64);
+        for (who, project, b64) in &asked.entries {
+            match serve.lore_kin(who) {
+                Kin::Own => serve.lore_import(project, b64),
+                Kin::Team => serve.lore_import_team(project, b64),
+            }
         }
         for (ch, key) in asked.lores {
             let Some(c) = self.clients.get_mut(&ch) else {
                 continue;
             };
+            let kin = serve.lore_kin(&c.who);
             let Some((project, theirs)) = c.lore.get_mut(&key) else {
                 continue;
             };
-            if let Some(job) = serve.lore_export(project, theirs) {
+            if let Some(job) = export_lore(serve, kin, project, theirs) {
                 out.later.push((ch, job));
             }
         }
@@ -834,6 +894,7 @@ impl Server {
             serve.push(&id, count);
         }
         self.brothers(serve, out);
+        self.phones_control(serve);
         for (&ch, c) in self.clients.iter_mut() {
             let Some(id) = c.watch.clone() else {
                 continue;
@@ -872,6 +933,23 @@ impl Server {
         for (&ch, _) in self.clients.iter().filter(|(_, c)| c.brother()) {
             for (project, have) in &lore {
                 out.send(ch, lore_message(project, have));
+            }
+        }
+    }
+
+    /// Asks again whether each phone may act. A brother's is asked when
+    /// the roster changes, which a phone is never sent.
+    fn phones_control(&mut self, serve: &mut impl Serve) {
+        if self
+            .control_looked
+            .is_some_and(|at| at.elapsed() < CONTROL_EVERY)
+        {
+            return;
+        }
+        self.control_looked = Some(Instant::now());
+        for c in self.clients.values_mut() {
+            if c.hello() && !c.brother() {
+                c.control = serve.control(&c.who, c.kind);
             }
         }
     }
@@ -919,12 +997,28 @@ impl Server {
         }
         self.lore_looked = Some(Instant::now());
         for (&ch, c) in self.clients.iter_mut().filter(|(_, c)| c.brother()) {
+            // The kin is asked here too: this timer once sent a teammate
+            // everything once it had told a `lore`.
+            let kin = serve.lore_kin(&c.who);
             for (project, theirs) in c.lore.values_mut() {
-                if let Some(job) = serve.lore_export(project, theirs) {
+                if let Some(job) = export_lore(serve, kin, project, theirs) {
                     out.later.push((ch, job));
                 }
             }
         }
+    }
+}
+
+/// The export a brother of `kin` gets for a project it told its `lore` of.
+fn export_lore(
+    serve: &mut impl Serve,
+    kin: Kin,
+    project: &Value,
+    theirs: &mut Value,
+) -> Option<Job> {
+    match kin {
+        Kin::Own => serve.lore_export(project, theirs),
+        Kin::Team => serve.lore_export_team(project, theirs),
     }
 }
 
@@ -979,6 +1073,16 @@ fn stream(
             st.next = Some(start + bytes.len() as u64);
         }
     }
+}
+
+/// Why a machine answers no `tree` or `read`.
+const NO_FILES: &str = "Files cannot be seen here.";
+
+/// A `tree` or `read` refused, naming what was asked so the asker knows
+/// which tile or view it was for.
+pub fn afar_files_error(project: &str, path: &str, why: &str) -> Value {
+    let what = if path.is_empty() { "tree" } else { "read" };
+    json!({"t": "error", "for": what, "project": project, "path": path, "text": why})
 }
 
 fn error(text: &str) -> Value {
@@ -1159,6 +1263,29 @@ mod tests {
         }
         fn handing_answer(&mut self, who: &str, msg: &Value) {
             self.answers.push((who.into(), msg.clone()));
+        }
+        fn lore_kin(&self, who: &str) -> Kin {
+            if who == "Mate" {
+                Kin::Team
+            } else {
+                Kin::Own
+            }
+        }
+        fn tree(&self, project: &str) -> Job {
+            let project = project.to_string();
+            Box::new(move || crate::afar_files::tree_message(&project, &["a.rs".to_string()], &[]))
+        }
+        fn read(&self, project: &str, path: &str) -> Job {
+            let (project, path) = (project.to_string(), path.to_string());
+            Box::new(move || {
+                crate::afar_files::file_message(
+                    &project,
+                    &path,
+                    b"text
+"
+                    .to_vec(),
+                )
+            })
         }
         fn keeping(&mut self, who: &str, msg: &Value) -> Option<Job> {
             self.kept.push((who.into(), msg.clone()));
@@ -1618,6 +1745,68 @@ mod tests {
     }
 
     #[test]
+    fn a_teammates_machine_gets_and_gives_lore_only_the_team_way() {
+        let mut serve = Fake::default();
+        let hello = json!({"t": "hello", "v": 3, "kind": "brother"});
+        let (mut server, _) = greeted(&mut serve, "Mate", hello);
+        let as_mate = |server: &mut Server, serve: &mut Fake, n: u64, mut msg: Value| {
+            msg["s"] = json!("S");
+            msg["n"] = json!(n);
+            server.heard(1, "Mate", &msg, 0, || unreachable!());
+            sent(server.answer(serve, 0))
+        };
+        let lore = json!({"t": "lore", "project": "repo", "have": {"me": 1}});
+        let msgs = as_mate(&mut server, &mut serve, 1, lore);
+        assert!(of(&msgs, "entries").is_empty());
+        let entries = json!({"t": "entries", "project": "repo", "b64": "eA"});
+        as_mate(&mut server, &mut serve, 2, entries);
+        assert!(serve.imported.is_empty());
+        // Nor does the timer send it the whole lore later.
+        server.lore_looked = None;
+        let mut out = Out::default();
+        server.look(&mut serve, &mut out);
+        assert!(out.later.is_empty());
+    }
+
+    #[test]
+    fn a_brother_even_view_only_reads_a_projects_files_and_a_phone_never() {
+        let mut serve = Fake {
+            locked: true,
+            ..Fake::default()
+        };
+        let hello = json!({"t": "hello", "v": 3, "kind": "brother"});
+        let (mut server, _) = greeted(&mut serve, "Desk", hello);
+        let tree = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "tree", "project": "/p"}),
+            0,
+        );
+        assert_eq!(of(&tree, "tree")[0]["files"], json!(["a.rs"]));
+        let read = json!({"t": "read", "project": "/p", "path": "a.rs"});
+        let file = say(&mut server, &mut serve, 2, read, 0);
+        assert_eq!(
+            of(&file, "file")[0]["text"],
+            "text
+"
+        );
+
+        let mut serve = Fake::default();
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let tree = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "tree", "project": "/p"}),
+            0,
+        );
+        assert!(of(&tree, "tree").is_empty());
+        let read = json!({"t": "read", "project": "/p", "path": "a.rs"});
+        assert!(of(&say(&mut server, &mut serve, 2, read, 0), "file").is_empty());
+    }
+
+    #[test]
     fn answers_to_the_machines_own_handoffs_reach_it_from_a_brother_only() {
         let mut serve = Fake::default();
         let hello = json!({"t": "hello", "v": 3, "kind": "brother"});
@@ -1737,6 +1926,21 @@ mod tests {
         let photo = json!({"t": "attach", "id": "s1", "data": "AAAA", "name": "a.png"});
         let msgs = say(&mut server, &mut serve, 6, photo, 0);
         assert_eq!(of(&msgs, "error")[0]["for"], "attach");
+    }
+
+    #[test]
+    fn phones_typing_switched_off_bites_on_a_phone_already_connected() {
+        let mut serve = Fake::default();
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let input = json!({"t": "input", "id": "s1", "data": "a"});
+        say(&mut server, &mut serve, 1, input.clone(), 0);
+        assert_eq!(serve.typed.len(), 1);
+        serve.locked = true;
+        server.control_looked = None;
+        server.answer(&mut serve, 0);
+        let msgs = say(&mut server, &mut serve, 2, input, 0);
+        assert_eq!(of(&msgs, "error")[0]["for"], "input");
+        assert_eq!(serve.typed.len(), 1);
     }
 
     #[test]

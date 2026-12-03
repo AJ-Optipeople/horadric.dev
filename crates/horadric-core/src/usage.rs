@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::RwLock;
 
 use crate::agent::Agent;
 
@@ -21,8 +22,8 @@ pub struct Limit {
     /// Unix seconds.
     #[serde(default)]
     pub resets_at: Option<u64>,
-    /// How long the window is, when the agent says. Codex does, and a free
-    /// plan's first limit is a month long, not five hours.
+    /// How long the window is, when the source says, which then names it
+    /// over its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minutes: Option<u32>,
 }
@@ -67,18 +68,6 @@ impl Limit {
             used: v.get("used_percentage")?.as_f64()? as f32,
             resets_at: v.get("resets_at").and_then(Value::as_u64),
             minutes: None,
-        })
-    }
-
-    /// One of Codex's `rate_limits`, where the percent is `used_percent`.
-    fn from_codex(v: &Value) -> Option<Limit> {
-        Some(Limit {
-            used: v.get("used_percent")?.as_f64()? as f32,
-            resets_at: v.get("resets_at").and_then(Value::as_u64),
-            minutes: v
-                .get("window_minutes")
-                .and_then(Value::as_u64)
-                .and_then(|m| u32::try_from(m).ok()),
         })
     }
 
@@ -140,28 +129,25 @@ impl Limits {
         .collect()
     }
 
-    /// The limits in the newest `token_count` of a Codex rollout, `text`
-    /// being its end. Its `primary` is the short window and `secondary` the
-    /// long one, as Claude's five hour and weekly limits are. A count with
-    /// no limits, as an API key's has, is passed over for an older one.
-    pub fn from_codex(text: &str) -> Option<Limits> {
-        text.lines().rev().find_map(|line| {
-            if !line.contains("\"token_count\"") {
-                return None;
-            }
-            let v: Value = serde_json::from_str(line).ok()?;
-            let p = v.get("payload")?;
-            if p.get("type")?.as_str()? != "token_count" {
-                return None;
-            }
-            let r = p.get("rate_limits")?;
-            let limits = Limits {
-                five_hour: r.get("primary").and_then(Limit::from_codex),
-                seven_day: r.get("secondary").and_then(Limit::from_codex),
-                spend: None,
-            };
-            (!limits.is_empty()).then_some(limits)
-        })
+    /// The limits in a headless CLI's `rate_limit_event`, from its
+    /// `unifiedWindows`, where use is a fraction and not a percent. An
+    /// older CLI's event names only which limit applies, and tells nothing.
+    pub fn from_rate_limit_event(v: &Value) -> Option<Limits> {
+        let windows = v.pointer("/rate_limit_info/unifiedWindows")?;
+        let limit = |name: &str| {
+            let w = windows.get(name)?;
+            Some(Limit {
+                used: (w.get("utilization")?.as_f64()? * 100.0) as f32,
+                resets_at: w.get("resetsAt").and_then(Value::as_u64),
+                minutes: None,
+            })
+        };
+        let limits = Limits {
+            five_hour: limit("five_hour"),
+            seven_day: limit("seven_day"),
+            spend: None,
+        };
+        (!limits.is_empty()).then_some(limits)
     }
 
     /// When the account can work again, in Unix seconds, if a limit is
@@ -291,6 +277,16 @@ pub struct Status {
     /// How full the context window is, in percent.
     pub context: Option<f32>,
     pub limits: Limits,
+    /// What the conversation has cost so far in US dollars, as Claude Code
+    /// reckons it at list prices. A subscription pays none of it, so it
+    /// reads as what the work would have cost on the API. `/clear` starts
+    /// it over.
+    pub cost: Option<f64>,
+    /// The reasoning effort the session runs at, "high". None on a model
+    /// that takes no effort.
+    pub effort: Option<String>,
+    /// Whether fast mode is on for the session.
+    pub fast: bool,
 }
 
 impl Status {
@@ -315,15 +311,39 @@ impl Status {
                 seven_day: limit("seven_day"),
                 spend: limit("spend_limit"),
             },
+            cost: v
+                .pointer("/cost/total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0),
+            effort: v
+                .pointer("/effort/level")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            fast: v.get("fast_mode").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 
-    /// What the status line prints in the terminal: the model, the context
-    /// and the five hour limit, which is the one that runs out first.
+    /// The model with what it runs at, "Opus 5.5 (high, fast)", for
+    /// wherever the model is named. None until the model is known.
+    pub fn model_label(&self) -> Option<String> {
+        let model = self.model.as_deref()?;
+        let how: Vec<&str> = (self.effort.as_deref().into_iter())
+            .chain(self.fast.then_some("fast"))
+            .collect();
+        Some(if how.is_empty() {
+            model.to_string()
+        } else {
+            format!("{model} ({})", how.join(", "))
+        })
+    }
+
+    /// What the status line prints in the terminal: the model with its
+    /// effort, the context and the five hour limit, which is the one that
+    /// runs out first.
     pub fn line(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(m) = &self.model {
-            parts.push(m.clone());
+        if let Some(m) = self.model_label() {
+            parts.push(m);
         }
         if let Some(c) = self.context {
             parts.push(format!("context {}%", c.round()));
@@ -333,6 +353,98 @@ impl Status {
         }
         parts.join(" \u{00B7} ")
     }
+}
+
+/// One API request of a session, from Claude Code's OpenTelemetry
+/// `api_request` event.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spent {
+    /// The turn it belongs to, OpenTelemetry's `prompt.id`.
+    pub prompt: String,
+    pub model: String,
+    pub cost: f64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_creation: u64,
+}
+
+/// What one turn spent: every request made between a prompt and the
+/// next, subagents' too.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Turn {
+    pub prompt: String,
+    pub cost: f64,
+    pub requests: u32,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_creation: u64,
+}
+
+/// A session's spending turn by turn, as OpenTelemetry tells it. Kept in
+/// memory only and only the latest turns: the status line already gives
+/// the running total, and this is for what the last turns cost.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Turns(Vec<Turn>);
+
+/// How many turns a session keeps.
+const KEEP_TURNS: usize = 100;
+
+impl Turns {
+    pub fn hear(&mut self, spent: &[Spent]) {
+        for s in spent {
+            // Batches can come out of order, so a late request still finds
+            // its turn among the last few.
+            let i = match self.0.iter().rposition(|t| t.prompt == s.prompt) {
+                Some(i) => i,
+                None => {
+                    self.0.push(Turn {
+                        prompt: s.prompt.clone(),
+                        ..Turn::default()
+                    });
+                    self.0.len() - 1
+                }
+            };
+            let t = &mut self.0[i];
+            t.cost += s.cost;
+            t.requests += 1;
+            t.input += s.input;
+            t.output += s.output;
+            t.cache_read += s.cache_read;
+            t.cache_creation += s.cache_creation;
+        }
+        let over = self.0.len().saturating_sub(KEEP_TURNS);
+        self.0.drain(..over);
+    }
+
+    pub fn last(&self) -> Option<&Turn> {
+        self.0.last()
+    }
+
+    pub fn all(&self) -> &[Turn] {
+        &self.0
+    }
+}
+
+/// "$0.42", "$12.30", "$1,204": dollars as a menu line says them, cents
+/// only while they still matter.
+pub fn format_cost(usd: f64) -> String {
+    if usd > 0.0 && usd < 0.005 {
+        return "under $0.01".into();
+    }
+    if usd < 1000.0 {
+        return format!("${usd:.2}");
+    }
+    let whole = format!("{:.0}", usd);
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("${out}")
 }
 
 /// "40 min", "2 h 10 min", "3 d 4 h". Only as fine as a reset needs.
@@ -361,6 +473,98 @@ pub enum Setting {
 /// What Claude Code reads the workflow agents' model from.
 pub const WORKFLOW_MODEL_ENV: &str = "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL";
 
+/// The models offered until a session has told us Claude Code's own list.
+/// An older model picked before, such as Fable 5.1, still runs: it only
+/// reads as "Custom" here until that list comes.
+const BUILT_IN_MODELS: &[(&str, &str)] = &[
+    ("claude-fable-5-2", "Fable 5.2"),
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-opus-5-5[1m]", "Opus 5.5 1M"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-haiku-5-5", "Haiku 5.5"),
+];
+
+/// The models Claude Code offered last, so Settings lists a new model the
+/// day it ships and not the day Horadric is updated. Each new list is
+/// leaked to give [`Setting::choices`] its static lifetime; it changes a
+/// handful of times a year.
+static LEARNED: RwLock<Option<&'static [(&'static str, &'static str)]>> = RwLock::new(None);
+
+/// Takes the models Claude Code offers, full id and name, from a session's
+/// `initialize` or from what was saved. An empty list changes nothing.
+pub fn learn_models(models: &[(String, String)]) {
+    if models.is_empty() || known_models() == models {
+        return;
+    }
+    let list: Vec<(&'static str, &'static str)> = models
+        .iter()
+        .map(|(id, name)| -> (&'static str, &'static str) {
+            (id.clone().leak(), name.clone().leak())
+        })
+        .collect();
+    if let Ok(mut l) = LEARNED.write() {
+        *l = Some(list.leak());
+    }
+}
+
+/// The models learned with [`learn_models`], empty before any, to save.
+pub fn known_models() -> Vec<(String, String)> {
+    LEARNED
+        .read()
+        .ok()
+        .and_then(|l| *l)
+        .unwrap_or_default()
+        .iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect()
+}
+
+/// `claude-opus-5-5` is "Opus 5.5", `claude-sonnet-4-5-20250929` is
+/// "Sonnet 4.5".
+pub fn pretty_id(id: &str) -> String {
+    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let rest = rest.split('[').next().unwrap_or(rest);
+    let mut parts = rest.split('-');
+    let Some(family) = parts.next() else {
+        return id.to_string();
+    };
+    let version: Vec<&str> = parts
+        .take_while(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let mut name: String = family
+        .chars()
+        .take(1)
+        .flat_map(char::to_uppercase)
+        .chain(family.chars().skip(1))
+        .collect();
+    if !version.is_empty() {
+        name.push(' ');
+        name.push_str(&version.join("."));
+    }
+    name
+}
+
+/// The models `/model` offers as Settings lists them: by full id, each
+/// once, without the `default` alias, which Settings has a line of its own
+/// for.
+pub fn offered_models(models: &[crate::folio::ModelInfo]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for m in models {
+        if m.value == "default"
+            || m.resolved.is_empty()
+            || out.iter().any(|(id, _)| *id == m.resolved)
+        {
+            continue;
+        }
+        let mut name = pretty_id(&m.resolved);
+        if m.resolved.ends_with("[1m]") {
+            name.push_str(" 1M");
+        }
+        out.push((m.resolved.clone(), name));
+    }
+    out
+}
+
 impl Setting {
     pub const ALL: [Setting; 3] = [Setting::Model, Setting::Effort, Setting::Permissions];
 
@@ -373,50 +577,26 @@ impl Setting {
         }
     }
 
-    /// What `agent` takes, and what the window calls it. Models by their
+    /// What it takes, and what the window calls it. Models by their
     /// full names, so the version picked is the version that runs, and an
     /// alias moving on to a newer model never changes it behind your back.
     /// The last permission mode sits apart in its list, so it is never
-    /// picked by a slip. Codex's and Grok's are what their own pickers
-    /// list, and they have no permission modes to pick here.
-    pub fn choices(self, agent: Agent) -> &'static [(&'static str, &'static str)] {
-        match (agent, self) {
-            (Agent::Codex, Setting::Model) => &[
-                ("gpt-6-luna", "GPT-6 Luna"),
-                ("gpt-5.6-terra", "GPT-5.6 Terra"),
-                ("gpt-5.6-luna", "GPT-5.6 Luna"),
-                ("gpt-5.5", "GPT-5.5"),
-            ],
-            (Agent::Codex, Setting::Effort) => &[
+    /// picked by a slip.
+    pub fn choices(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Setting::Model | Setting::Workflow => LEARNED
+                .read()
+                .ok()
+                .and_then(|l| *l)
+                .unwrap_or(BUILT_IN_MODELS),
+            Setting::Effort => &[
                 ("low", "Low"),
                 ("medium", "Medium"),
                 ("high", "High"),
                 ("xhigh", "Extra high"),
                 ("max", "Max"),
             ],
-            (Agent::Grok, Setting::Model) => &[("grok-4.7", "Grok 4.7")],
-            (Agent::Grok, Setting::Effort) => &[
-                ("low", "Low"),
-                ("medium", "Medium"),
-                ("high", "High"),
-                ("xhigh", "Extra high"),
-            ],
-            (Agent::Codex | Agent::Grok, Setting::Permissions | Setting::Workflow) => &[],
-            (Agent::Claude, Setting::Model | Setting::Workflow) => &[
-                ("claude-fable-5-1", "Fable 5.1"),
-                ("claude-opus-5-5", "Opus 5.5"),
-                ("claude-opus-5-5[1m]", "Opus 5.5 1M"),
-                ("claude-sonnet-5", "Sonnet 5"),
-                ("claude-haiku-4-5-20251001", "Haiku 4.5"),
-            ],
-            (Agent::Claude, Setting::Effort) => &[
-                ("low", "Low"),
-                ("medium", "Medium"),
-                ("high", "High"),
-                ("xhigh", "Extra high"),
-                ("max", "Max"),
-            ],
-            (Agent::Claude, Setting::Permissions) => &[
+            Setting::Permissions => &[
                 ("manual", "Ask first"),
                 ("acceptEdits", "Accept edits"),
                 ("plan", "Plan"),
@@ -453,11 +633,11 @@ impl Setting {
 
     /// What a value is called, or "Default" for none, which leaves it to
     /// the agent's own settings.
-    pub fn name_of(self, agent: Agent, value: Option<&str>) -> &'static str {
+    pub fn name_of(self, value: Option<&str>) -> &'static str {
         let Some(value) = value else {
             return "Default";
         };
-        self.choices(agent)
+        self.choices()
             .iter()
             .find(|(v, _)| *v == value)
             .map_or("Custom", |(_, name)| name)
@@ -476,6 +656,10 @@ pub struct Defaults {
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub workflow_model: Option<String>,
+    /// The models Claude Code offered last, kept so Settings lists them
+    /// after a restart before any session has started. See [`learn_models`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<(String, String)>,
 }
 
 impl Defaults {
@@ -497,20 +681,19 @@ impl Defaults {
         }
     }
 
-    /// The environment a session of `agent` starts with. Only Claude Code
-    /// has workflows, and none set leaves the variable to whatever the
-    /// user's own environment says.
-    pub fn env(&self, agent: Agent) -> Vec<(String, String)> {
-        match (agent, &self.workflow_model) {
-            (Agent::Claude, Some(m)) => vec![(WORKFLOW_MODEL_ENV.into(), m.clone())],
-            _ => Vec::new(),
-        }
+    /// The environment a session starts with. None set leaves the
+    /// variable to whatever the user's own environment says.
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.workflow_model
+            .iter()
+            .map(|m| (WORKFLOW_MODEL_ENV.into(), m.clone()))
+            .collect()
     }
 
-    /// The flags to put before the own `args` of a session of `agent`,
-    /// spelled its way. A setting its arguments already make is left to
-    /// them.
-    pub fn flags(&self, agent: Agent, args: &[String]) -> Vec<String> {
+    /// The flags to put before a session's own `args`. A setting its
+    /// arguments already make is left to them.
+    pub fn flags(&self, args: &[String]) -> Vec<String> {
+        let agent = Agent::Claude;
         let mut out = Vec::new();
         for s in Setting::ALL {
             let Some(value) = self.get(s) else {
@@ -527,15 +710,16 @@ impl Defaults {
     /// `flags`, with permission prompts bypassed in place of the mode
     /// picked when `bypass`. A mode the session's own `args` chose still
     /// wins.
-    pub fn flags_for(&self, agent: Agent, args: &[String], bypass: bool) -> Vec<String> {
+    pub fn flags_for(&self, args: &[String], bypass: bool) -> Vec<String> {
         if !bypass {
-            return self.flags(agent, args);
+            return self.flags(args);
         }
+        let agent = Agent::Claude;
         let others = Defaults {
             permission_mode: None,
             ..self.clone()
         };
-        let mut out = others.flags(agent, args);
+        let mut out = others.flags(args);
         if !agent.chosen(Setting::Permissions, args) {
             out.extend(agent.bypass_args());
         }
@@ -608,6 +792,7 @@ mod tests {
             })
         );
         assert_eq!(s.limits.seven_day.map(|l| l.used), Some(12.0));
+        assert_eq!(s.cost, Some(0.42));
         assert_eq!(s.limits.spend, None);
         let names: Vec<&str> = s.limits.named().iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["Session", "Week"]);
@@ -627,6 +812,61 @@ mod tests {
     }
 
     #[test]
+    fn reads_effort_and_fast_mode_when_they_are_there() {
+        let s = Status::from_json(
+            br#"{"model": {"display_name": "Opus 5.5"},
+            "fast_mode": true,
+            "effort": {"level": "xhigh"},
+            "thinking": {"enabled": true},
+            "workspace": {"git_worktree": "feature-xyz"},
+            "rate_limits": {"seven_day": {"used_percentage": 62.8, "resets_at": 1740787200}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.effort.as_deref(), Some("xhigh"));
+        assert!(s.fast);
+        assert_eq!(s.limits.five_hour, None);
+        assert_eq!(s.limits.seven_day.map(|l| l.used), Some(62.8));
+        assert_eq!(s.line(), "Opus 5.5 (xhigh, fast)");
+
+        // An API key on a model without effort sends none of them.
+        let bare = Status::from_json(FULL).unwrap();
+        assert_eq!(bare.effort, None);
+        assert!(!bare.fast);
+        let odd = Status::from_json(
+            br#"{"model": {"display_name": "Haiku 5.5"}, "fast_mode": null, "effort": "high"}"#,
+        )
+        .unwrap();
+        assert_eq!((odd.effort, odd.fast), (None, false));
+        assert_eq!(
+            Status::from_json(br#"{"effort": {"level": "low"}}"#)
+                .unwrap()
+                .model_label(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_models_offered_first_are_the_current_ones() {
+        let ids: Vec<&str> = BUILT_IN_MODELS.iter().map(|(id, _)| *id).collect();
+        for id in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(ids.contains(&id), "{id}");
+        }
+        assert!(!ids.contains(&"claude-fable-5-1"));
+        for (id, name) in BUILT_IN_MODELS.iter().filter(|(id, _)| !id.contains('[')) {
+            assert_eq!(pretty_id(id), *name);
+        }
+        // An old transcript's model still gets its name.
+        assert_eq!(pretty_id("claude-fable-5-1"), "Fable 5.1");
+        let efforts: Vec<&str> = Setting::Effort.choices().iter().map(|c| c.0).collect();
+        assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
     fn the_line_says_model_context_and_session() {
         let s = Status::from_json(FULL).unwrap();
         assert_eq!(
@@ -634,81 +874,6 @@ mod tests {
             "Opus 5.5 \u{00B7} context 23% \u{00B7} session 41%"
         );
         assert_eq!(Status::default().line(), "");
-    }
-
-    const CODEX: &str = r#"{"timestamp":"t","type":"session_meta","payload":{"id":"x"}}
-{"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":3.0,"window_minutes":300,"resets_at":100},"secondary":{"used_percent":20.5,"window_minutes":10080,"resets_at":900},"credits":null}}}
-{"type":"response_item","payload":{"type":"message","content":"token_count"}}
-{"type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"limit_id":"codex","primary":{"used_percent":1.0,"window_minutes":43200,"resets_at":1793333433},"secondary":null,"plan_type":"free"}}}
-{"type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":null}}
-{"type":"event_msg","payload":{"type":"agent_message","message":"pong"}}"#;
-
-    #[test]
-    fn codex_limits_come_from_its_newest_token_count() {
-        let l = Limits::from_codex(CODEX).unwrap();
-        assert_eq!(
-            l.five_hour,
-            Some(Limit {
-                used: 1.0,
-                resets_at: Some(1793333433),
-                minutes: Some(43200),
-            })
-        );
-        assert_eq!(l.seven_day, None);
-        // A free plan's one limit is a month long, and says so.
-        let names: Vec<&str> = l.named().iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["Month"]);
-        // Cut before the newest, the one before it is the newest.
-        let older = &CODEX[..CODEX
-            .find(
-                "
-{\"type\":\"response_item",
-            )
-            .unwrap()];
-        let l = Limits::from_codex(older).unwrap();
-        assert_eq!(l.five_hour.map(|l| l.used), Some(3.0));
-        assert_eq!(l.seven_day.map(|l| l.used), Some(20.5));
-        let names: Vec<&str> = l.named().iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["Session", "Week"]);
-        assert_eq!(
-            Limits::from_codex("{\"type\":\"token_count\"} not json"),
-            None
-        );
-        assert_eq!(Limits::from_codex(""), None);
-    }
-
-    #[test]
-    fn a_window_of_no_usual_length_keeps_its_place_name() {
-        let l = Limits {
-            five_hour: Some(Limit {
-                used: 1.0,
-                resets_at: None,
-                minutes: Some(90 * 60),
-            }),
-            ..Limits::default()
-        };
-        assert_eq!(l.named()[0].0, "Session");
-        assert_eq!(
-            serde_json::to_string(&l.five_hour).unwrap(),
-            r#"{"used":1.0,"resets_at":null,"minutes":5400}"#
-        );
-    }
-
-    #[test]
-    fn a_limit_past_its_reset_is_empty() {
-        let l = Limit {
-            used: 80.0,
-            resets_at: Some(1000),
-            minutes: None,
-        };
-        assert_eq!(l.at(400), (80.0, Some(600)));
-        assert_eq!(l.at(1000), (0.0, None));
-        let open = Limit {
-            used: 5.0,
-            resets_at: None,
-            minutes: None,
-        };
-        assert_eq!(open.at(1000), (5.0, None));
     }
 
     fn limit(used: f32, resets_at: u64) -> Option<Limit> {
@@ -904,23 +1069,21 @@ mod tests {
             permission_mode: Some("plan".into()),
             // An environment variable, never a flag.
             workflow_model: Some("claude-sonnet-5".into()),
+            models: Vec::new(),
         };
         assert_eq!(
-            d.flags(Agent::Claude, &[]),
+            d.flags(&[]),
             args("--model opus --effort high --permission-mode plan")
         );
         assert_eq!(
-            d.flags(
-                Agent::Claude,
-                &args("--model=haiku --dangerously-skip-permissions")
-            ),
+            d.flags(&args("--model=haiku --dangerously-skip-permissions")),
             args("--effort high")
         );
         assert_eq!(
-            d.flags(Agent::Claude, &args("--effort max --permission-mode auto")),
+            d.flags(&args("--effort max --permission-mode auto")),
             args("--model opus")
         );
-        assert!(Defaults::default().flags(Agent::Claude, &[]).is_empty());
+        assert!(Defaults::default().flags(&[]).is_empty());
     }
 
     #[test]
@@ -930,14 +1093,13 @@ mod tests {
             ..Defaults::default()
         };
         assert_eq!(
-            d.env(Agent::Claude),
+            d.env(),
             vec![(
                 WORKFLOW_MODEL_ENV.to_string(),
                 "claude-haiku-4-5-20251001".to_string()
             )]
         );
-        assert!(d.env(Agent::Codex).is_empty());
-        assert!(Defaults::default().env(Agent::Claude).is_empty());
+        assert!(Defaults::default().env().is_empty());
         assert_eq!(Setting::Workflow.command(Some("x")), None);
         assert!(!Setting::ALL.contains(&Setting::Workflow));
     }
@@ -949,26 +1111,16 @@ mod tests {
             effort: None,
             permission_mode: Some("plan".into()),
             workflow_model: None,
+            models: Vec::new(),
         };
         assert_eq!(
-            d.flags_for(Agent::Claude, &[], true),
+            d.flags_for(&[], true),
             args("--model opus --permission-mode bypassPermissions")
         );
+        assert_eq!(d.flags_for(&[], false), d.flags(&[]));
         assert_eq!(
-            d.flags_for(Agent::Claude, &[], false),
-            d.flags(Agent::Claude, &[])
-        );
-        assert_eq!(
-            d.flags_for(Agent::Claude, &args("--permission-mode auto"), true),
+            d.flags_for(&args("--permission-mode auto"), true),
             args("--model opus")
-        );
-        assert_eq!(
-            Defaults::default().flags_for(Agent::Codex, &[], true),
-            args("--dangerously-bypass-approvals-and-sandbox")
-        );
-        assert_eq!(
-            Defaults::default().flags_for(Agent::Grok, &args("--always-approve"), true),
-            Vec::<String>::new()
         );
     }
 
@@ -981,37 +1133,53 @@ mod tests {
     }
 
     #[test]
+    fn settings_list_the_models_claude_code_offers() {
+        let info = |value: &str, resolved: &str| crate::folio::ModelInfo {
+            value: value.into(),
+            resolved: resolved.into(),
+            ..Default::default()
+        };
+        let offered = offered_models(&[
+            info("default", "claude-opus-5-5"),
+            info("fable", "claude-fable-5-2"),
+            info("opus", "claude-opus-5-5"),
+            info("opus[1m]", "claude-opus-5-5[1m]"),
+            info("opus-again", "claude-opus-5-5"),
+        ]);
+        assert_eq!(
+            offered,
+            [
+                ("claude-fable-5-2".to_string(), "Fable 5.2".to_string()),
+                ("claude-opus-5-5".into(), "Opus 5.5".into()),
+                ("claude-opus-5-5[1m]".into(), "Opus 5.5 1M".into()),
+            ]
+        );
+        learn_models(&offered);
+        assert_eq!(known_models(), offered);
+        assert_eq!(
+            Setting::Model.name_of(Some("claude-fable-5-2")),
+            "Fable 5.2"
+        );
+        assert_eq!(Setting::Workflow.choices().len(), 3);
+        learn_models(&[]);
+        assert_eq!(known_models(), offered);
+    }
+
+    #[test]
     fn settings_name_their_values() {
         let mut d = Defaults::default();
-        let claude = Agent::Claude;
-        assert_eq!(
-            Setting::Effort.name_of(claude, d.get(Setting::Effort)),
-            "Default"
-        );
+        assert_eq!(Setting::Effort.name_of(d.get(Setting::Effort)), "Default");
         d.set(Setting::Effort, Some("xhigh".into()));
         assert_eq!(
-            Setting::Effort.name_of(claude, d.get(Setting::Effort)),
+            Setting::Effort.name_of(d.get(Setting::Effort)),
             "Extra high"
         );
-        assert_eq!(
-            Setting::Model.name_of(claude, Some("claude-opus-5-5")),
-            "Opus 5.5"
-        );
-        assert_eq!(Setting::Model.name_of(claude, Some("opus")), "Custom");
-        assert_eq!(
-            Setting::Model.name_of(Agent::Codex, Some("gpt-5.5")),
-            "GPT-5.5"
-        );
-        for a in Agent::ALL {
-            for &s in a.settings() {
-                assert!(!s.choices(a).is_empty(), "{a:?} {s:?}");
-            }
+        assert_eq!(Setting::Model.name_of(Some("claude-opus-5-5")), "Opus 5.5");
+        assert_eq!(Setting::Model.name_of(Some("opus")), "Custom");
+        for s in Setting::ALL {
+            assert!(!s.choices().is_empty(), "{s:?}");
         }
-        // Each agent's own scale: Grok's stops short of Max.
-        let last = |a: Agent| Setting::Effort.choices(a).last().map(|c| c.0);
-        assert_eq!(last(Agent::Claude), Some("max"));
-        assert_eq!(last(Agent::Codex), Some("max"));
-        assert_eq!(last(Agent::Grok), Some("xhigh"));
+        assert_eq!(Setting::Effort.choices().last().map(|c| c.0), Some("max"));
     }
 
     #[test]
@@ -1057,5 +1225,38 @@ mod tests {
         };
         let back: Usage = serde_json::from_str(&serde_json::to_string(&u).unwrap()).unwrap();
         assert_eq!(back, u);
+    }
+
+    #[test]
+    fn a_cost_reads_in_dollars_and_cents_while_they_matter() {
+        assert_eq!(format_cost(0.0), "$0.00");
+        assert_eq!(format_cost(0.001), "under $0.01");
+        assert_eq!(format_cost(0.42), "$0.42");
+        assert_eq!(format_cost(12.3), "$12.30");
+        assert_eq!(format_cost(1204.4), "$1,204");
+        assert_eq!(format_cost(1234567.0), "$1,234,567");
+    }
+
+    #[test]
+    fn requests_add_up_by_turn_and_old_turns_go() {
+        let spent = |prompt: &str, cost: f64| Spent {
+            prompt: prompt.into(),
+            cost,
+            output: 10,
+            ..Spent::default()
+        };
+        let mut t = Turns::default();
+        t.hear(&[spent("a", 0.1), spent("a", 0.2), spent("b", 1.0)]);
+        t.hear(&[spent("a", 0.3)]);
+        assert_eq!(t.all().len(), 2);
+        assert!((t.all()[0].cost - 0.6).abs() < 1e-9);
+        assert_eq!(t.all()[0].requests, 3);
+        assert_eq!(t.last().map(|l| l.output), Some(10));
+        let many: Vec<Spent> = (0..KEEP_TURNS + 5)
+            .map(|i| spent(&i.to_string(), 0.0))
+            .collect();
+        t.hear(&many);
+        assert_eq!(t.all().len(), KEEP_TURNS);
+        assert_eq!(t.last().map(|l| l.prompt.as_str()), Some("104"));
     }
 }

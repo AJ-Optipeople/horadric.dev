@@ -184,13 +184,12 @@ pub fn fresh_s(nanos: u128, ch: u32) -> String {
     format!("{:032x}", nanos ^ ((ch as u128) << 96))
 }
 
-/// Whether `program` is `agent` itself, which takes Horadric's flags,
+/// Whether `program` is `claude` itself, which takes Horadric's flags,
 /// and not a shell put in its place with `HORADRIC_AGENT`.
-pub fn is_agent(program: &Path, agent: Agent) -> bool {
+pub fn is_claude(program: &Path) -> bool {
     program
         .file_stem()
-        .and_then(|s| Agent::from_name(&s.to_string_lossy()))
-        == Some(agent)
+        .is_some_and(|s| s.eq_ignore_ascii_case(Agent::Claude.program()))
 }
 
 /// This program's path as `current_exe` gave it, less the ` (deleted)`
@@ -234,13 +233,10 @@ pub fn pick_brother(name: &str, among: &[(String, String)]) -> Result<(String, S
 }
 
 /// The name a node gives itself: `HORADRIC_PC_NAME`, as a PC's, else
-/// its host name as `hostname` holds it, else "linux".
-pub fn node_name(env: Option<&str>, hostname: Option<&str>) -> String {
-    env.map(str::trim)
-        .filter(|n| !n.is_empty())
-        .or_else(|| hostname.map(str::trim).filter(|h| !h.is_empty()))
-        .unwrap_or("linux")
-        .to_string()
+/// the one its human chose, else its host name as `hostname` holds it,
+/// else "linux".
+pub fn node_name(env: Option<&str>, chosen: Option<&str>, hostname: Option<&str>) -> String {
+    horadric_core::naming::pick(env, chosen, hostname, "linux")
 }
 
 #[cfg(test)]
@@ -250,11 +246,8 @@ mod tests {
 
     #[test]
     fn a_stand_in_for_the_agent_gets_none_of_its_flags() {
-        let claude = Path::new("/home/a/.local/bin/claude");
-        assert!(is_agent(claude, Agent::Claude));
-        assert!(!is_agent(claude, Agent::Codex));
-        assert!(!is_agent(Path::new("/bin/bash"), Agent::Claude));
-        assert!(is_agent(Path::new("/usr/bin/codex"), Agent::Codex));
+        assert!(is_claude(Path::new("/home/a/.local/bin/claude")));
+        assert!(!is_claude(Path::new("/bin/bash")));
     }
 
     #[test]
@@ -398,17 +391,9 @@ mod tests {
 
     #[test]
     fn a_node_is_named_as_asked_else_by_its_host() {
-        assert_eq!(node_name(Some(" vps "), Some("h1")), "vps");
-        assert_eq!(
-            node_name(
-                Some(""),
-                Some(
-                    "h1
-"
-                )
-            ),
-            "h1"
-        );
-        assert_eq!(node_name(None, None), "linux");
+        assert_eq!(node_name(Some(" vps "), Some("Box"), Some("h1")), "vps");
+        assert_eq!(node_name(None, Some("Box"), Some("h1")), "Box");
+        assert_eq!(node_name(Some(""), None, Some("h1\n")), "h1");
+        assert_eq!(node_name(None, None, None), "linux");
     }
 }

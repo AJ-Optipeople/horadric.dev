@@ -179,9 +179,12 @@ pub fn cluster(hit: Hit) -> Option<&'static str> {
         Hit::Browser(_) => "Show this session's browser (Ctrl+Shift+B on the stage)",
         Hit::Code(_) => "Open this session's worktree in VS Code",
         Hit::Page(_) => "Show this tab on the stage",
-        Hit::Add => "Start another session in this project",
+        Hit::Add => "Start a Claude Code session in a terminal in this project",
         Hit::Shell => "Open a terminal in this project (Ctrl+Shift+T on the stage)",
-        Hit::Folio => "A new chat with Claude in this project. Experimental: a headless session drawn as a chat",
+        Hit::Band(_) => "Show this session on the stage",
+        Hit::Folio => "Start a Claude session in this project as a chat. Right click the header for the CLI or a terminal",
+        Hit::Web => "Open this project's browser on the stage (Ctrl+Shift+B)",
+        Hit::Forge => "Open this project's Forge, its files to read and make (Ctrl+Shift+O)",
         Hit::FilesHeader => "Fold or unfold the changed files",
         Hit::File(_) => "Open on the stage, or with Ctrl in your editor. A folder opens or closes",
         Hit::TasksHeader => "Fold or unfold the quest log. Right click to pick how quests run",
@@ -224,7 +227,6 @@ pub fn start(hit: StartHit) -> Option<&'static str> {
 /// `locked` saying whether the padlock is closed.
 pub fn usage(hit: UsageHit, row: Option<Row>, locked: bool) -> Option<&'static str> {
     Some(match (hit, row) {
-        (UsageHit::Header, _) => "Show the next agent's limits",
         (UsageHit::Lock, _) if locked => "Unpin, so this scrolls with the tiles and drags",
         (UsageHit::Lock, _) => "Pin this to the top while the tiles below it scroll",
         (UsageHit::Limits, _) => "Fold or unfold the limits",
@@ -339,6 +341,7 @@ pub fn tab(hit: TabHit) -> &'static str {
         TabHit::Tab(_) => "Show this tab. A middle click closes it. Ctrl+Tab steps through the tabs, Ctrl+1 to 9 jumps to one",
         TabHit::Close(_) => "Close this tab (Ctrl+W)",
         TabHit::New => "Open a new tab (Ctrl+T)",
+        TabHit::Forge => "The Forge: this project's files, to open one or start one (Ctrl+Shift+O)",
     }
 }
 
@@ -748,6 +751,9 @@ mod tests {
             Hit::Add,
             Hit::Shell,
             Hit::Folio,
+            Hit::Web,
+            Hit::Forge,
+            Hit::Band(0),
             Hit::FilesHeader,
             Hit::File(0),
             Hit::TasksHeader,
@@ -838,7 +844,7 @@ mod tests {
         for h in [BarHit::Back, BarHit::Size, BarHit::Place(Side::Top)] {
             lines.extend(bar(h, None));
         }
-        for h in [TabHit::Tab(0), TabHit::Close(0), TabHit::New] {
+        for h in [TabHit::Tab(0), TabHit::Close(0), TabHit::New, TabHit::Forge] {
             lines.push(tab(h));
         }
         for l in lines {

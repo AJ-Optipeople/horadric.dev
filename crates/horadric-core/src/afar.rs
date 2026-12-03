@@ -178,12 +178,16 @@ pub struct Entry {
     /// When it took its phase there, Unix seconds. None from a brother
     /// older than the field.
     pub since: Option<u64>,
-    /// The agent it runs, None for a plain shell, which cannot be handed
-    /// off. Claude Code from a brother older than the field.
+    /// The agent it runs, None for a plain shell or another agent's
+    /// session, which cannot be handed off. Claude Code from a brother
+    /// older than the field.
     pub agent: Option<Agent>,
     /// Whether it has a conversation to carry on, which handing it off
     /// needs. True from a brother older than the field.
     pub talked: bool,
+    /// It works in a worktree of its own there, so what it changed is its
+    /// own to show on its tile. False from a brother older than the field.
+    pub worktree: bool,
 }
 
 /// What one message from a brother says.
@@ -348,16 +352,18 @@ fn entry(v: &Value) -> Option<Entry> {
         line: text("line"),
         paused,
         since: v.get("since").and_then(Value::as_u64).filter(|s| *s > 0),
-        agent: match v.get("shell").and_then(Value::as_bool) {
-            Some(true) => None,
-            _ => Some(
-                v.get("agent")
-                    .and_then(Value::as_str)
-                    .and_then(Agent::from_name)
-                    .unwrap_or_default(),
-            ),
+        // An older brother may still run another agent's session, which
+        // cannot be handed to Claude, so it is taken like a shell's.
+        agent: match (
+            v.get("shell").and_then(Value::as_bool),
+            v.get("agent").and_then(Value::as_str),
+        ) {
+            (Some(true), _) => None,
+            (_, None | Some("claude")) => Some(Agent::Claude),
+            _ => None,
         },
         talked: v.get("talked").and_then(Value::as_bool).unwrap_or(true),
+        worktree: v.get("worktree").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -467,7 +473,6 @@ pub fn session(brother: &OnBrother, e: &Entry, was: Option<&Session>, now: Syste
     s.name = e.name.clone();
     s.renamed = true;
     s.shell = e.agent.is_none();
-    s.agent = e.agent.unwrap_or_default();
     s.prompted = e.talked;
     // A phone hears a finished turn as idle, so done here is idle there.
     let same = s.phase == e.phase || (s.phase == Phase::Done && e.phase == Phase::Idle);
@@ -668,6 +673,7 @@ mod tests {
             since: None,
             agent: None,
             talked: true,
+            worktree: false,
         };
         let list = vec![entry("s1"), entry("s2"), entry("s3")];
         let owner = |b: &str| crate::brotherhood::Owner {
@@ -743,6 +749,7 @@ mod tests {
             since: None,
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
         };
         let t = SystemTime::UNIX_EPOCH;
         let (sa, sb) = (session(&a, &e, None, t), session(&b, &e, None, t));
@@ -761,6 +768,7 @@ mod tests {
             since: None,
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
         }
     }
 
@@ -832,6 +840,7 @@ mod tests {
             since: None,
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
         };
         let s = session(&desk, &e, None, t0);
         let b = s.brother.clone().unwrap();
@@ -1018,6 +1027,7 @@ mod tests {
             since: None,
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
         };
         let s = session(&on("vps"), &e, None, t0);
         assert_eq!(s.id, "a@vps");
@@ -1056,6 +1066,7 @@ mod tests {
             since: Some(400),
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
         };
         // A client that just started still shows when the phase began.
         let s = session(&on("vps"), &e, None, t0);
@@ -1066,6 +1077,7 @@ mod tests {
             since: Some(5_000),
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
             ..e.clone()
         };
         assert_eq!(session(&on("vps"), &ahead, None, t0).since, t0);
@@ -1075,6 +1087,7 @@ mod tests {
             since: Some(900),
             agent: Some(Agent::Claude),
             talked: true,
+            worktree: false,
             ..e.clone()
         };
         let done = session(&on("vps"), &idle, Some(&s), t0);
@@ -1112,7 +1125,7 @@ mod tests {
             [
                 Some(Agent::Claude),
                 Some(Agent::Claude),
-                Some(Agent::Codex),
+                None,
                 None,
                 Some(Agent::Claude)
             ]
@@ -1121,9 +1134,7 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let shell = session(&on("b"), &l[3], None, t0);
         assert!(shell.shell);
-        let codex = session(&on("b"), &l[2], None, t0);
-        assert!(!codex.shell);
-        assert_eq!(codex.agent, Agent::Codex);
+        assert!(session(&on("b"), &l[2], None, t0).shell);
         assert!(!session(&on("b"), &l[4], None, t0).prompted);
     }
 }

@@ -1,0 +1,246 @@
+/* Restyle the deck here: every colour, font and size is one variable in
+   this block, and nothing below names a colour or font of its own. */
+:root {
+  --accent: #2f5bea;          /* links, kickers, highlights and the section slides */
+  --on-accent: #ffffff;       /* text set on the accent */
+  --bg: #ffffff;              /* slide background */
+  --text: #0b0d12;            /* headings and body text */
+  --muted: #5d6370;           /* secondary text: leads, labels, sources */
+  --surface: #f3f4f6;         /* cards and picture placeholders */
+  --line: #e2e4e9;            /* rules, table lines, the unlit bars */
+
+  --font-heading: "Segoe UI Variable Display", "Segoe UI", -apple-system, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; /* headings, numbers, quotes */
+  --font-body: "Segoe UI Variable Text", "Segoe UI", -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; /* everything else */
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, "SF Mono", Menlo, monospace; /* code */
+  --heading-weight: 650;      /* how heavy headings are, 400 to 800 */
+  --heading-tracking: -0.025em; /* letter spacing of headings; near 0 for a serif */
+
+  --size: 40px;               /* body text; every other size follows from it */
+  --ratio: 1.25;              /* how much bigger each step of the type scale is */
+
+  --pad-x: 144px;             /* space at the slide's sides */
+  --pad-y: 112px;             /* space at the slide's top and bottom */
+  --gap: 56px;                /* space between blocks on a slide */
+  --radius: 20px;             /* corners of cards and pictures */
+
+  --slide-width: 1920px;      /* the design size, 16:9; the Forge scales it */
+  --slide-height: 1080px;
+}
+
+/* The dark variant: put class="dark" on <html> for the whole deck, or on
+   one <section> for one slide. Only the colours change. */
+.dark {
+  --accent: #7b9bff;
+  --on-accent: #0b0d12;
+  --bg: #0c0d10;
+  --text: #f3f4f6;
+  --muted: #9aa0ad;
+  --surface: #17191e;
+  --line: #2a2d35;
+}
+
+/* The type scale, worked out from --size and --ratio. Change those two
+   rather than these. */
+:root {
+  --s-1: calc(var(--size) / var(--ratio));
+  --s1: calc(var(--size) * var(--ratio));
+  --s2: calc(var(--s1) * var(--ratio));
+  --s3: calc(var(--s2) * var(--ratio));
+  --s4: calc(var(--s3) * var(--ratio));
+  --s5: calc(var(--s4) * var(--ratio));
+  --s6: calc(var(--s5) * var(--ratio));
+}
+
+/* ---------------------------------------------------------------- base */
+
+* { box-sizing: border-box; }
+
+/* Outside the Forge the slides stack on a page a shade off the slides. */
+html, body {
+  margin: 0;
+  background: color-mix(in srgb, var(--bg) 90%, var(--text));
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Every slide is the same flex column with its content centred top to
+   bottom, so a short slide sits balanced rather than crowded at the top.
+   The Forge shows all slides with the first one's display, so no layout
+   may change it. */
+section.slide {
+  position: relative;
+  width: var(--slide-width);
+  height: var(--slide-height);
+  margin: 40px auto;
+  padding: var(--pad-y) var(--pad-x);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 var(--size)/1.4 var(--font-body);
+}
+
+aside.notes { display: none; }
+
+/* Zero specificity, so the spacing rules after it always win. */
+:where(.slide) :where(h1, h2, h3, p, ul, ol, blockquote, figure, table) { margin: 0; }
+:is(.slide, .cols > *) > * + * { margin-top: var(--gap); }
+.slide .kicker + * { margin-top: 24px; }
+
+/* ---------------------------------------------------------------- type */
+
+h1, h2, h3, blockquote, strong {
+  font-family: var(--font-heading);
+  font-weight: var(--heading-weight);
+  letter-spacing: var(--heading-tracking);
+  line-height: 1.04;
+  text-wrap: balance;
+}
+h1 { font-size: var(--s5); max-width: 15em; }
+h2 { font-size: var(--s4); max-width: 18em; }
+h3 { font-size: var(--s2); line-height: 1.15; }
+p { max-width: 34em; text-wrap: pretty; }
+
+/* The short label above a heading. */
+.kicker {
+  font-size: var(--s-1);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+/* The sentence under a title that says what the reader gets. */
+.lead { font-size: var(--s2); line-height: 1.3; color: var(--muted); max-width: 26em; }
+.slide h1 + .lead, .slide h2 + .lead { margin-top: 40px; }
+
+/* Small print: sources, dates, names. */
+.small { font-size: var(--s-1); color: var(--muted); }
+
+ul, ol { padding-left: 1.1em; font-size: var(--s1); line-height: 1.3; }
+.slide li + li { margin-top: 0.6em; }
+li::marker { color: var(--accent); }
+code { font: 0.9em var(--font-mono); }
+a { color: var(--accent); text-decoration: none; }
+
+/* -------------------------------------------------------------- blocks */
+
+/* Side by side, as many columns as it has children, all one width. */
+.cols {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: var(--gap);
+}
+
+.card {
+  padding: 56px 52px;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.card > * + * { margin-top: 20px; }
+.card p:not(.kicker) { color: var(--muted); }
+
+/* -------------------------------------------------------------- layouts */
+
+/* title: the deck's name. The date and presenter sit at the foot. */
+.slide.title h1 { font-size: var(--s6); }
+.slide.title .small { position: absolute; left: var(--pad-x); bottom: var(--pad-y); }
+
+/* section: a break between parts, on the accent. */
+.slide.section { background: var(--accent); color: var(--on-accent); }
+.slide.section .kicker { color: inherit; opacity: 0.75; }
+.slide.section h1 { font-size: var(--s6); }
+
+/* split: a heading on the left, the substance on the right. */
+.slide.split .cols { align-items: center; }
+.slide.split .cols > * + * { padding: 24px 0 24px var(--gap); border-left: 3px solid var(--line); }
+.slide.split .cols > * + :is(ul, ol) { padding-left: calc(var(--gap) + 1.1em); }
+
+/* stat: big numbers, each over a line of what it means. */
+.slide.stat .cols > * { padding-top: 40px; border-top: 3px solid var(--line); }
+.slide.stat strong { display: block; font-size: var(--s6); color: var(--accent); line-height: 1; }
+.slide.stat .cols p { margin-top: 28px; font-size: var(--s1); line-height: 1.3; }
+
+/* chart: bars, each a label, a bar of width --v and its value just past
+   the bar's end. The row with class hi is the one that makes the point.
+   A bar at 100% stops short of the edge so its value still fits. */
+.bars {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 28px 48px;
+  font-size: var(--s1);
+}
+.bars > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  --bar: calc(var(--v, 50%) * 0.86);
+}
+.bars span { color: var(--muted); }
+.bars :is(i, b) { grid-area: 1 / 2; }
+.bars i { display: block; width: var(--bar); height: 64px; border-radius: 8px; background: color-mix(in srgb, var(--muted) 30%, var(--bg)); }
+.bars b { margin-left: calc(var(--bar) + 24px); font-family: var(--font-heading); font-weight: var(--heading-weight); font-variant-numeric: tabular-nums; }
+.bars .hi span { color: var(--text); }
+.bars .hi i { background: var(--accent); }
+.bars .hi b { color: var(--accent); }
+
+/* table: rows parted by hairlines, figures right aligned. The row with
+   class hi is the one to look at. */
+table { width: 100%; border-collapse: collapse; font-size: var(--size); }
+th {
+  padding: 0 0 24px;
+  border-bottom: 3px solid var(--text);
+  text-align: left;
+  font-size: var(--s-1);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+td { padding: 30px 0; border-bottom: 2px solid var(--line); }
+th + th, td + td { padding-left: 48px; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.hi td { color: var(--accent); font-weight: 600; }
+
+/* quote: someone's words, large. */
+/* The opening quote mark hangs in the margin so the words line up. */
+blockquote { font-size: var(--s4); font-weight: 500; line-height: 1.12; max-width: 17em; text-indent: -0.4em; }
+.slide.quote .small { font-size: var(--s1); }
+.slide.quote .small b { color: var(--text); font-weight: 600; }
+
+/* image: the words on the left half, the picture filling the right. */
+.slide.image > :not(figure) { max-width: calc(var(--slide-width) / 2 - var(--pad-x) - var(--gap)); }
+.slide.image figure {
+  position: absolute;
+  inset: 0 0 0 50%;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--s-1);
+}
+.slide.image figure img { width: 100%; height: 100%; object-fit: cover; }
+
+/* end: the ask or the next step. */
+.slide.end h1 { font-size: var(--s5); }
+
+/* --------------------------------------------------------------- print */
+
+/* One 16:9 page per slide, the size the Forge prints at, so a deck
+   prints alike from a browser and from the Forge. */
+@media print {
+  @page { size: 13.333in 7.5in; margin: 0; }
+  html, body { background: none; }
+  * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  html:not(.forge-deck) section.slide {
+    margin: 0;
+    zoom: 0.66666;
+    break-after: page;
+    break-inside: avoid;
+  }
+  html:not(.forge-deck) section.slide:last-of-type { break-after: auto; }
+}

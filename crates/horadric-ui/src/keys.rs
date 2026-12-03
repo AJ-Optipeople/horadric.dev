@@ -254,6 +254,13 @@ pub enum CharAction {
     /// Ctrl+Shift+G: the project's Arcane Sanctuary, its graph. Plain
     /// Ctrl+G still reaches the program.
     Sanctuary,
+    /// Ctrl+Shift+R: the newest session the human closed, back. Not
+    /// Ctrl+Shift+T as in a browser, which is the new terminal. Plain
+    /// Ctrl+R still reaches the program, Claude Code's history search.
+    Reopen,
+    /// Ctrl+Shift+O: the Forge's home for the project, to open a file or
+    /// start one. Plain Ctrl+O still reaches the program.
+    Forge,
 }
 
 /// Maps a `WM_CHAR` (or `WM_SYSCHAR` when `mods.alt`) to its bytes.
@@ -266,6 +273,8 @@ pub fn char_action(c: char, mods: Mods) -> CharAction {
         '\u{14}' if mods.shift && mods.ctrl => return CharAction::NewShell,
         '\u{2}' if mods.shift && mods.ctrl => return CharAction::Browse,
         '\u{7}' if mods.shift && mods.ctrl => return CharAction::Sanctuary,
+        '\u{12}' if mods.shift && mods.ctrl => return CharAction::Reopen,
+        '\u{f}' if mods.shift && mods.ctrl => return CharAction::Forge,
         // Meta+Enter is the newline Claude Code understands everywhere.
         '\r' if mods.shift => out.extend_from_slice(b"\x1b\r"),
         '\t' if mods.shift => out.extend_from_slice(b"\x1b[Z"),
@@ -319,6 +328,9 @@ pub enum Chord {
     Font(FontStep),
     /// Ctrl+Shift+F: search the history, as in Windows Terminal.
     Find,
+    /// Ctrl+Shift+W: the war table, the session's turn and its hirelings
+    /// over time, or the grid back.
+    WarTable,
 }
 
 // Virtual key codes, which Windows has kept the same since forever.
@@ -329,6 +341,7 @@ const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_0: u16 = 0x30;
 const VK_F: u16 = 0x46;
+const VK_W: u16 = 0x57;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_ADD: u16 = 0x6B;
 const VK_SUBTRACT: u16 = 0x6D;
@@ -346,6 +359,7 @@ pub fn chord(vk: u16, mods: Mods) -> Option<Chord> {
     let chord = match vk {
         VK_RETURN if shift && !alt => Chord::Zoom,
         VK_F if shift && !alt => Chord::Find,
+        VK_W if shift && !alt => Chord::WarTable,
         VK_LEFT if alt && !shift => Chord::Focus(Dir::Left),
         VK_RIGHT if alt && !shift => Chord::Focus(Dir::Right),
         VK_UP if alt && !shift => Chord::Focus(Dir::Up),
@@ -666,10 +680,13 @@ mod tests {
         };
         assert_eq!(char_action('\u{3}', ctrl_shift), CharAction::Copy);
         assert_eq!(char_action('\u{14}', ctrl_shift), CharAction::NewShell);
+        assert_eq!(char_action('\u{12}', ctrl_shift), CharAction::Reopen);
         assert_eq!(char_action('\u{14}', CTRL), CharAction::Send(vec![0x14]));
         assert_eq!(char_action('\u{2}', ctrl_shift), CharAction::Browse);
         assert_eq!(char_action('\u{7}', ctrl_shift), CharAction::Sanctuary);
         assert_eq!(char_action('\u{2}', CTRL), CharAction::Send(vec![0x02]));
+        assert_eq!(char_action('\u{f}', ctrl_shift), CharAction::Forge);
+        assert_eq!(char_action('\u{f}', CTRL), CharAction::Send(vec![0x0f]));
     }
 
     #[test]

@@ -13,10 +13,11 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::backup::config::To;
 use horadric_core::saved::Discord;
-use horadric_core::{Agent, Defaults, Setting};
+use horadric_core::{Defaults, Setting};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -36,15 +37,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HHOOK,
-    HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, KBDLLHOOKSTRUCT, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
-    WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, MINMAXINFO,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, PostMessageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HHOOK, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    KBDLLHOOKSTRUCT, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETICON,
+    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::app::{self, Input};
@@ -67,7 +69,12 @@ pub enum Section {
     Appearance,
     Sessions,
     Projects,
+    /// The towns, each with its own login and browser if it asks.
+    Towns,
+    /// Whose git and logins a project's sessions get.
+    Identities,
     Keys,
+    Dictation,
     Memory,
     Backup,
     About,
@@ -75,12 +82,15 @@ pub enum Section {
 
 impl Section {
     /// Most used first, About last, as Windows' own Settings has it.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Appearance,
         Section::Sessions,
         Section::Projects,
+        Section::Towns,
+        Section::Identities,
         Section::Keys,
+        Section::Dictation,
         Section::Memory,
         Section::Backup,
         Section::About,
@@ -92,7 +102,10 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Sessions => "Sessions",
             Section::Projects => "Projects",
+            Section::Towns => "Towns",
+            Section::Identities => "Identities",
             Section::Keys => "Keys",
+            Section::Dictation => "Dictation",
             Section::Memory => "Memory",
             Section::Backup => "Backup",
             Section::About => "About",
@@ -107,23 +120,31 @@ pub enum Field {
     Theme,
     Font,
     Screen,
-    /// Whether Tristram's tile shows.
-    Town,
+    /// A row of the Towns section, which takes its clicks itself.
+    Town(crate::town_settings::Row),
     /// Whether anything moves.
     Animations,
     Notify,
     Sounds,
-    /// Whose session defaults the rows under it show.
-    Agent,
+    /// What Ctrl+Space dictation listens to.
+    Microphone,
+    /// The Whisper model dictation listens with.
+    DictationModel,
+    /// The language a multilingual model hears.
+    DictationLanguage,
+    /// Opens the words dictation should know.
+    DictationWords,
+    /// Whether Haiku tidies what was dictated.
+    TidyDictation,
+    /// Whether the companion follows the work in other programs.
+    Companion,
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
     /// Whether a usage limit switches to the account with the most left.
     SwitchAccounts,
-    /// Whether new Claude sessions open as a chat.
-    ChatSessions,
-    /// Whether a project's menu offers to start the agent.
-    Offered,
+    /// Whether new Claude sessions open in a terminal, not a chat.
+    TerminalSessions,
     Autostart,
     /// "Open in Horadric" on folders in Explorer.
     Explorer,
@@ -159,11 +180,16 @@ pub enum Field {
     AddHost,
     Drive,
     ShipsPublic,
+    /// Whether files its sessions write open in the Forge by themselves.
+    Forge,
     /// A global shortcut: a click listens for its new chord.
     Key(Action),
     /// What the Keys section has to say: how to set one, or why the last
     /// try did not take.
     KeysNote,
+    /// A row of the Vault's: a project's identity, its secrets and web
+    /// logins, and the identities. The window takes its clicks itself.
+    Vault(crate::vault::settings::Row),
 }
 
 impl Field {
@@ -172,20 +198,26 @@ impl Field {
     pub fn help(self) -> &'static str {
         match self {
             Field::Theme => "The colours of the tiles, the terminal and every window",
-            Field::Font => "The typeface sessions are drawn in",
+            Field::Font => "The typeface terminals and a Folio's code are drawn in",
             Field::Screen => "The monitor the tiles stand on",
-            Field::Town => "The tile for work that belongs to no project",
+            Field::Town(row) => crate::town_settings::help(row),
             Field::Animations => "Runes, breathing lights and moving tiles",
             Field::Notify => "A Windows notification when a session needs you",
             Field::Sounds => "A soft sound when a turn finishes or work lands",
-            Field::Agent => "The agent the defaults below are for",
+            Field::Microphone => "What dictation listens to",
+            Field::DictationModel => "Larger ones hear better and take longer",
+            Field::DictationLanguage => "What you speak, for a model that hears any language",
+            Field::DictationWords => "Names it mishears, and what you meant",
+            Field::TidyDictation => "Haiku drops the ums and carries out \"scratch that\"",
+            Field::Companion => {
+                "Follows what you work on in other programs, kept on this PC for seven days"
+            }
             Field::Default(Setting::Model) => "The model new sessions start on",
             Field::Default(Setting::Effort) => "How long new sessions think before they answer",
             Field::Default(Setting::Permissions) => "What new sessions may do without asking",
             Field::Default(Setting::Workflow) => "The model of the agents a workflow starts",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
-            Field::ChatSessions => "A chat window in place of a terminal",
-            Field::Offered => "Offer this agent in each project's menu",
+            Field::TerminalSessions => "The Claude CLI in place of a chat window",
             Field::Autostart => "Open Horadric when you sign in to Windows",
             Field::Explorer => "Adds it to a folder's right-click menu",
             Field::Updates => "Horadric also looks by itself now and then",
@@ -206,10 +238,20 @@ impl Field {
             Field::AddHost => "Another machine to reach over ssh",
             Field::Drive => "Warriv works its quest log while you are away",
             Field::ShipsPublic => "Warriv may also cut a public release",
+            Field::Forge => "Pages, documents and pictures a session writes open beside it",
             Field::Key(Action::Next) => "Jumps to the session waiting longest",
             Field::Key(Action::Listen) => "What happened while you were away",
             Field::Key(Action::Stop) => "Stops Warriv in every project at once",
             Field::Key(Action::Account) => "The accounts to switch to",
+            Field::Key(Action::Dictate) => "Talk into a session or chat, tap or hold",
+            Field::Key(Action::DictateAnywhere) => "Talk into the program you are in, tap or hold",
+            Field::Key(Action::Toggle) => "Puts the terminal and tiles away, or brings them back",
+            Field::Key(Action::CompanionTakeOver) => {
+                "Say what to do with what you are working on, tap or hold"
+            }
+            Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
+            Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
+            Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
     }
@@ -271,19 +313,25 @@ pub struct Values {
     pub screen: Option<usize>,
     pub notify: bool,
     pub sounds: bool,
-    /// Tristram's tile shows.
-    pub town: bool,
+    /// The microphone dictation listens to, by name.
+    pub microphone: String,
+    /// The model dictation listens with, by its label.
+    pub dictation_model: String,
+    /// The language it hears, by name.
+    pub dictation_language: String,
+    /// Haiku tidies what was dictated before it is typed.
+    pub tidy: bool,
+    /// The companion follows the work in other programs.
+    pub companion: bool,
+    /// The towns, as their rows show them.
+    pub towns: Vec<crate::town_settings::View>,
     pub animations: bool,
-    /// The agent the Sessions section shows, and its defaults.
-    pub agent: Agent,
+    /// What the sessions Horadric starts get.
     pub defaults: Defaults,
-    /// Whether its project menu line is on. None where it can not be
-    /// turned off, Claude Code, and Some(None) where it is not installed.
-    pub offered: Option<Option<bool>>,
     /// Claude Code switches account by itself when one runs out.
     pub switch_accounts: bool,
-    /// New Claude sessions open as a Folio, a chat.
-    pub chat_sessions: bool,
+    /// New Claude sessions open in a terminal, not as a Folio, a chat.
+    pub terminal_sessions: bool,
     /// None where the switch is not offered, a dev instance.
     pub autostart: Option<bool>,
     /// The same for "Open in Horadric" in Explorer.
@@ -362,6 +410,9 @@ fn thousands(n: i64) -> String {
 pub struct Project {
     /// Its place in [`Values::projects`].
     pub index: usize,
+    /// Its folder key, which the Vault's rows read its identity and
+    /// secrets by.
+    pub key: String,
     pub colour: String,
     /// Whether each session gets a worktree of its own, None outside a
     /// repository, where there is no choice.
@@ -374,11 +425,13 @@ pub struct Project {
     pub drive: Option<bool>,
     /// Shipping held until a fix lands.
     pub held: bool,
+    /// Whether files its sessions write open in the Forge by themselves.
+    pub forge: bool,
 }
 
 /// The rows the Projects section has with a project picked, which the
 /// window is sized for even before there is one.
-const PROJECT_ROWS: usize = 7;
+const PROJECT_ROWS: usize = 8;
 
 /// The project's hosts in a row's room: a few by name, the rest counted.
 fn hosts_line(hosts: &[String]) -> String {
@@ -431,13 +484,11 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 (Some(s), _) => (s.as_str(), Control::Fixed),
                 (None, _) => ("Primary", Control::Fixed),
             };
-            let (town, t) = switch(v.town);
             let (moves, m) = switch(v.animations);
             vec![
                 line(Field::Theme, "Theme", v.theme.label(), Control::List),
-                line(Field::Font, "Terminal font", &v.font, Control::List),
+                line(Field::Font, "Code font", &v.font, Control::List),
                 line(Field::Screen, "Tiles on screen", name, control),
-                line(Field::Town, "Show Tristram", town, t),
                 line(Field::Animations, "Animations", moves, m),
             ]
         }
@@ -451,6 +502,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             };
             let (notify, n) = switch(v.notify);
             let (sounds, s) = switch(v.sounds);
+            let (companion, c) = switch(v.companion);
             vec![
                 shown(Field::Autostart, "Start with Windows", v.autostart),
                 shown(Field::Explorer, "Open in Horadric in Explorer", v.explorer),
@@ -462,52 +514,62 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     v.discord.label(),
                     Control::List,
                 ),
+                line(Field::Companion, "Companion", companion, c),
+            ]
+        }
+        Section::Dictation => {
+            let (tidy, t) = switch(v.tidy);
+            vec![
+                line(
+                    Field::Microphone,
+                    "Microphone",
+                    &v.microphone,
+                    Control::List,
+                ),
+                line(
+                    Field::DictationModel,
+                    "Model",
+                    &v.dictation_model,
+                    Control::List,
+                ),
+                line(
+                    Field::DictationLanguage,
+                    "Language",
+                    &v.dictation_language,
+                    Control::List,
+                ),
+                line(
+                    Field::DictationWords,
+                    "Words it should know",
+                    "Edit",
+                    Control::Button,
+                ),
+                line(Field::TidyDictation, "Tidy with Haiku", tidy, t),
             ]
         }
         Section::Sessions => {
-            let mut rows = vec![line(Field::Agent, "Agent", v.agent.label(), Control::List)];
-            // Workflows are Claude Code's alone.
-            let workflow = (v.agent == Agent::Claude).then_some(&Setting::Workflow);
-            rows.extend(v.agent.settings().iter().chain(workflow).map(|s| {
-                let value = s.name_of(v.agent, v.defaults.get(*s));
-                line(Field::Default(*s), s.label(), value, Control::List)
-            }));
-            let offered = match v.offered {
-                None => line(
-                    Field::Offered,
-                    "In the project menu",
-                    "Always",
-                    Control::Fixed,
-                ),
-                Some(None) => line(
-                    Field::Offered,
-                    "In the project menu",
-                    "Not installed",
-                    Control::Fixed,
-                ),
-                Some(Some(on)) => {
-                    let (word, c) = switch(on);
-                    line(Field::Offered, "In the project menu", word, c)
-                }
-            };
-            rows.push(offered);
-            // The limit that stops a turn is Claude Code's to report.
-            if v.agent == Agent::Claude {
-                let (word, c) = switch(v.switch_accounts);
-                rows.push(line(
-                    Field::SwitchAccounts,
-                    "Switch account when one runs out",
-                    word,
-                    c,
-                ));
-                let (word, c) = switch(v.chat_sessions);
-                rows.push(line(
-                    Field::ChatSessions,
-                    "New Claude sessions open as a chat (experimental)",
-                    word,
-                    c,
-                ));
-            }
+            let mut rows: Vec<Line> = Setting::ALL
+                .iter()
+                .chain([&Setting::Workflow])
+                .map(|s| {
+                    let value = s.name_of(v.defaults.get(*s));
+                    line(Field::Default(*s), s.label(), value, Control::List)
+                })
+                .collect();
+            let (word, c) = switch(v.switch_accounts);
+            rows.push(line(
+                Field::SwitchAccounts,
+                "Switch account when one runs out",
+                word,
+                c,
+            ));
+            let (word, c) = switch(v.terminal_sessions);
+            rows.push(line(
+                Field::TerminalSessions,
+                "New Claude sessions open in a terminal",
+                word,
+                c,
+            ));
             rows
         }
         Section::Keys => {
@@ -654,8 +716,17 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 ),
                 drive,
                 public,
+                {
+                    let (word, c) = switch(p.forge);
+                    line(Field::Forge, "Show files it writes", word, c)
+                },
             ]
+            .into_iter()
+            .chain(crate::vault::settings::project_lines(&p.key))
+            .collect()
         }
+        Section::Identities => crate::vault::settings::identity_lines(),
+        Section::Towns => crate::town_settings::lines(&v.towns),
     }
 }
 
@@ -752,23 +823,34 @@ fn height(section: Section, v: &Values) -> f32 {
 }
 
 /// How tall the tallest section's rows stand, which sets the window's
-/// height. The Sessions section counts with whichever agent has the
-/// most, so picking another does not leave the window a size its rows no
-/// longer fill.
+/// height.
 fn tallest(v: &Values) -> f32 {
-    let sessions = Agent::ALL.iter().map(|a| {
-        let v = Values {
-            agent: *a,
-            ..v.clone()
-        };
-        height(Section::Sessions, &v)
-    });
     let project = PROJECT_ROWS as f32 * Line::height(&lines(Section::Projects, v)[0]);
     Section::ALL
         .iter()
         .map(|s| height(*s, v))
-        .chain(sessions)
         .fold(project, f32::max)
+}
+
+/// The open window, 0 for none, for the Vault's rows to say they changed
+/// from any thread.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Sent to the window when the Vault's rows should be read again.
+const WM_VAULT_CHANGED: u32 = WM_APP + 0x56;
+
+/// Has the open window read the Vault's rows again, from any thread.
+pub(crate) fn vault_changed() {
+    let h = WINDOW.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut c_void)),
+                WM_VAULT_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 thread_local! {
@@ -942,6 +1024,8 @@ impl SettingsWindow {
         section: Section,
         icon: HICON,
     ) -> Result<Box<Self>> {
+        crate::vault::settings::set_shared(Rc::clone(&shared));
+        crate::town_settings::set_shared(Rc::clone(&shared));
         let natural = layout::settings_size(&shared.metrics, Section::ALL.len(), tallest(&values));
         let mut cursor = POINT::default();
         let mut info = MONITORINFO {
@@ -1011,6 +1095,7 @@ impl SettingsWindow {
                 Some(&*win as *const SettingsWindow as *const c_void),
             )?;
             win.hwnd = hwnd;
+            WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
             let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1035,6 +1120,12 @@ impl SettingsWindow {
 
     pub fn destroy(&self) {
         LAST_SIZE.with(|c| c.set(Some(self.size.get())));
+        let _ = WINDOW.compare_exchange(
+            self.hwnd.0 as isize,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         hook(self.hwnd, false);
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -1055,6 +1146,7 @@ impl SettingsWindow {
         }
         hook(self.hwnd, values.listening.is_some());
         *self.values.borrow_mut() = values;
+        crate::vault::settings::stale();
         self.relayout();
     }
 
@@ -1313,6 +1405,14 @@ impl SettingsWindow {
                 if matches!(line.control, Control::Fixed | Control::Note) {
                     return;
                 }
+                if let Field::Vault(row) = line.field {
+                    crate::vault::settings::click(row);
+                    return;
+                }
+                if let Field::Town(row) = line.field {
+                    crate::town_settings::click(row);
+                    return;
+                }
                 if let Some(row) = self.row_on_screen(i) {
                     app::push(Input::SettingsClick(line.field, row));
                 }
@@ -1348,6 +1448,18 @@ impl SettingsWindow {
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_VAULT_CHANGED => {
+                crate::vault::settings::stale();
+                self.relayout();
+                Some(LRESULT(0))
+            }
+            // Back from a console a tool was logged in from, or anything
+            // else that may have changed the Vault: read it again.
+            WM_ACTIVATE if wparam.0 & 0xFFFF != 0 => {
+                crate::vault::settings::stale();
+                self.relayout();
+                None
+            }
             // The sizing frame stays, for its edges, but the client is the
             // whole window: the plate draws its own edge.
             WM_NCCALCSIZE if wparam.0 != 0 => Some(LRESULT(0)),
@@ -1560,16 +1672,19 @@ mod tests {
             screen: Some(1),
             notify: true,
             sounds: false,
-            town: true,
+            microphone: "Windows default".into(),
+            dictation_model: "Small, English".into(),
+            dictation_language: "English".into(),
+            tidy: false,
+            companion: false,
+            towns: Vec::new(),
             animations: true,
-            agent: Agent::Claude,
             defaults: Defaults {
                 effort: Some("xhigh".into()),
                 ..Default::default()
             },
-            offered: None,
             switch_accounts: false,
-            chat_sessions: false,
+            terminal_sessions: false,
             autostart: Some(true),
             explorer: Some(false),
             discord: Discord::Unnamed,
@@ -1590,12 +1705,14 @@ mod tests {
             projects: vec!["app".into(), "site".into()],
             project: Some(Project {
                 index: 1,
+                key: String::new(),
                 colour: "Violet".into(),
                 branches: Some(false),
                 hosts: vec!["pi".into()],
                 log: true,
                 drive: None,
                 held: false,
+                forge: true,
             }),
         }
     }
@@ -1607,10 +1724,7 @@ mod tests {
     #[test]
     fn the_backup_section_shows_only_what_its_target_needs() {
         let mut v = values();
-        assert_eq!(
-            fields(Section::Backup, &v),
-            [Field::BackupTo]
-        );
+        assert_eq!(fields(Section::Backup, &v), [Field::BackupTo]);
         v.backup.to = To::Drive;
         assert_eq!(
             fields(Section::Backup, &v),
@@ -1650,13 +1764,7 @@ mod tests {
         let v = values();
         assert_eq!(
             fields(Section::Appearance, &v),
-            [
-                Field::Theme,
-                Field::Font,
-                Field::Screen,
-                Field::Town,
-                Field::Animations
-            ]
+            [Field::Theme, Field::Font, Field::Screen, Field::Animations]
         );
         assert_eq!(
             fields(Section::General, &v),
@@ -1665,24 +1773,30 @@ mod tests {
                 Field::Explorer,
                 Field::Notify,
                 Field::Sounds,
-                Field::Discord
+                Field::Discord,
+                Field::Companion
             ]
         );
         assert_eq!(
-            fields(Section::About, &v),
-            [Field::Version, Field::Updates]
+            fields(Section::Dictation, &v),
+            [
+                Field::Microphone,
+                Field::DictationModel,
+                Field::DictationLanguage,
+                Field::DictationWords,
+                Field::TidyDictation
+            ]
         );
+        assert_eq!(fields(Section::About, &v), [Field::Version, Field::Updates]);
         assert_eq!(
             fields(Section::Sessions, &v),
             [
-                Field::Agent,
                 Field::Default(Setting::Model),
                 Field::Default(Setting::Effort),
                 Field::Default(Setting::Permissions),
                 Field::Default(Setting::Workflow),
-                Field::Offered,
                 Field::SwitchAccounts,
-                Field::ChatSessions,
+                Field::TerminalSessions,
             ]
         );
         assert_eq!(
@@ -1703,6 +1817,12 @@ mod tests {
                 Field::Key(Action::Listen),
                 Field::Key(Action::Stop),
                 Field::Key(Action::Account),
+                Field::Key(Action::Dictate),
+                Field::Key(Action::DictateAnywhere),
+                Field::Key(Action::Toggle),
+                Field::Key(Action::CompanionTakeOver),
+                Field::Key(Action::CompanionType),
+                Field::Key(Action::CompanionPause),
                 Field::KeysNote
             ]
         );
@@ -1715,11 +1835,12 @@ mod tests {
                 Field::Hosts,
                 Field::AddHost,
                 Field::Drive,
-                Field::ShipsPublic
+                Field::ShipsPublic,
+                Field::Forge
             ]
         );
-        // Claude Code's Sessions rows, a row more than a project's.
-        assert_eq!(tallest(&v), (PROJECT_ROWS + 1) as f32 * 52.0);
+        // The shortcuts, the tallest section.
+        assert_eq!(tallest(&v), height(Section::Keys, &v));
     }
 
     #[test]
@@ -1795,8 +1916,8 @@ mod tests {
         let rows = lines(Section::Projects, &v);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].control, Control::Fixed);
-        // Claude Code's Sessions rows, a row more than a project's.
-        assert_eq!(tallest(&v), (PROJECT_ROWS + 1) as f32 * 52.0);
+        // Room for a project's settings even before there is one.
+        assert!(tallest(&v) >= height(Section::Projects, &values()));
     }
 
     #[test]
@@ -1822,51 +1943,16 @@ mod tests {
     }
 
     #[test]
-    fn the_sessions_rows_show_the_picked_agents_defaults() {
-        let mut v = values();
+    fn the_sessions_rows_show_the_defaults() {
+        let v = values();
         let rows = lines(Section::Sessions, &v);
         let values: Vec<&str> = rows.iter().map(|l| l.value.as_str()).collect();
         assert_eq!(
             values,
-            [
-                "Claude Code",
-                "Default",
-                "Extra high",
-                "Default",
-                "Default",
-                "Always",
-                "Off",
-                "Off"
-            ]
+            ["Default", "Extra high", "Default", "Default", "Off", "Off"]
         );
-        assert_eq!(rows[5].control, Control::Fixed);
-        assert_eq!(rows[6].control, Control::Switch(false));
-        assert_eq!(rows[7].field, Field::ChatSessions);
-        v.agent = Agent::Codex;
-        v.defaults = Defaults {
-            model: Some("gpt-5.5".into()),
-            ..Default::default()
-        };
-        v.offered = Some(Some(false));
-        let rows = lines(Section::Sessions, &v);
-        assert_eq!(
-            rows.iter().map(|l| l.field).collect::<Vec<_>>(),
-            [
-                Field::Agent,
-                Field::Default(Setting::Model),
-                Field::Default(Setting::Effort),
-                Field::Offered,
-            ]
-        );
-        assert_eq!(rows[1].value, "GPT-5.5");
-        assert!(tallest(&v) >= 6.0 * 52.0);
-        assert_eq!(rows[3].control, Control::Switch(false));
-        v.offered = Some(None);
-        let rows = lines(Section::Sessions, &v);
-        assert_eq!(
-            (rows[3].value.as_str(), rows[3].control),
-            ("Not installed", Control::Fixed)
-        );
+        assert_eq!(rows[4].control, Control::Switch(false));
+        assert_eq!(rows[5].field, Field::TerminalSessions);
     }
 
     #[test]
@@ -1912,21 +1998,24 @@ mod tests {
 
     #[test]
     fn the_keys_show_their_chords_and_listen_for_one() {
+        // The note comes after every shortcut's row.
+        const NOTE: usize = hotkey::COUNT;
         let mut v = values();
         let keys = lines(Section::Keys, &v);
         assert_eq!(keys[0].value, "Ctrl+Alt+Space");
         assert_eq!(keys[2].value, "Ctrl+Alt+W");
+        assert_eq!(keys[4].value, "Ctrl+Space");
         assert_eq!(keys[0].control, Control::Button);
-        assert_eq!(keys[4].control, Control::Note);
-        assert_eq!(keys[4].value, "Click a shortcut, then press its new keys");
+        assert_eq!(keys[NOTE].control, Control::Note);
+        assert_eq!(keys[NOTE].value, "Click a shortcut, then press its new keys");
         v.listening = Some(Action::Listen);
         let keys = lines(Section::Keys, &v);
         assert_eq!(keys[1].value, "Press the keys\u{2026}");
         assert_eq!(keys[0].value, "Ctrl+Alt+Space");
-        assert!(keys[4].value.starts_with("Esc keeps it"));
+        assert!(keys[NOTE].value.starts_with("Esc keeps it"));
         v.keys_note = Some("Hold Ctrl, Alt or Win with the key".into());
         assert_eq!(
-            lines(Section::Keys, &v)[4].value,
+            lines(Section::Keys, &v)[NOTE].value,
             "Hold Ctrl, Alt or Win with the key"
         );
     }
@@ -1953,7 +2042,7 @@ mod tests {
         v.keys[1].live = false;
         let keys = lines(Section::Keys, &v);
         assert_eq!(keys[1].value, "Ctrl+Alt+Home, taken");
-        assert_eq!(keys[4].value, "Ctrl+Alt+Home is taken by another program");
+        assert_eq!(keys[hotkey::COUNT].value, "Ctrl+Alt+Home is taken by another program");
     }
 
     #[test]
@@ -1962,8 +2051,8 @@ mod tests {
         let found = |q: &str| search(q, &v).iter().map(|l| l.field).collect::<Vec<_>>();
         // By name, whatever the case.
         assert_eq!(found("THEME"), [Field::Theme]);
-        // By what the help says: Tristram's row is about work in no project.
-        assert!(found("no project").contains(&Field::Town));
+        // By what the help says: adding a town is about work in no project.
+        assert!(found("no project").contains(&Field::Town(crate::town_settings::Row::Add)));
         // By section: every Backup row.
         assert_eq!(found("backup"), fields(Section::Backup, &v));
         // A note is no setting to find.
@@ -1980,11 +2069,13 @@ mod tests {
         assert_eq!(focus_step(&rows, None, 1), Some(1));
         assert_eq!(focus_step(&rows, Some(1), 1), Some(1));
         let rows = lines(Section::Projects, &v);
-        // "And ships public" only says while Warriv does not drive.
-        assert_eq!(focus_step(&rows, None, -1), Some(5));
+        // The Forge's switch comes last.
+        assert_eq!(focus_step(&rows, None, -1), Some(7));
         // SSH hosts only says, so Tab steps over it.
         assert_eq!(focus_step(&rows, Some(2), 1), Some(4));
-        assert_eq!(focus_step(&rows, Some(5), 1), Some(0));
+        // "And ships public" only says while Warriv does not drive.
+        assert_eq!(focus_step(&rows, Some(5), 1), Some(7));
+        assert_eq!(focus_step(&rows, Some(7), 1), Some(0));
         assert_eq!(focus_step(&[], None, 1), None);
     }
 

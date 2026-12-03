@@ -33,6 +33,10 @@ use super::look::Scene;
 use super::menu::{self, Item, Status};
 use super::stage::{self, Pane, Stage};
 use super::{autostart, dialog, path, queue, snapshot, update};
+use crate::quests::Runner as _;
+
+#[path = "questing.rs"]
+mod questing;
 
 /// Between a tile column's windows, and round the edge of the screen.
 const GAP: f32 = 8.0;
@@ -66,6 +70,23 @@ pub enum Input {
     Commands,
     Console(Note, usize),
     Tick,
+    /// The relay link, a brother's ask or the sign in said something.
+    Kin(super::brothers::Note),
+    /// The brothers' server looks for what changed.
+    KinTick,
+    /// A Folio's stream moved its tile: busy, asking, ended.
+    FolioState(String, crate::folio_session::State),
+    /// A Folio asks for what only the app does: to go on in the same tile
+    /// once its claude ended, to show a file, to end.
+    Folio(String, super::folio::Ask),
+    /// A files tile's scan came back, or its folder changed.
+    Files(super::files::Note),
+    /// A files tile's booked scan is due.
+    FilesDue(String),
+    /// The wheel over a files tile: points or lines, and which.
+    FilesWheel(String, f64, bool),
+    /// A control in the Settings window was used.
+    Setting(super::settings::Pick),
 }
 
 thread_local! {
@@ -121,7 +142,12 @@ const ABOUT: usize = 9;
 const QUIT: usize = 10;
 const NEW_TERMINAL: usize = 11;
 const NEXT_WAITING: usize = 12;
+/// Claude in a terminal, where New Session opens a Folio.
+const NEW_CLI_SESSION: usize = 13;
+const SETTINGS: usize = 14;
+const USAGE: usize = 15;
 const THEME_TAG: usize = 50;
+const DISCORD_TAG: usize = 60;
 const RECENT_TAG: usize = 100;
 
 /// How a console is started.
@@ -132,19 +158,19 @@ enum Run {
 
 pub struct App {
     mtm: MainThreadMarker,
-    registry: Arc<Mutex<Registry>>,
-    consoles: HashMap<String, Arc<Console>>,
+    pub(super) registry: Arc<Mutex<Registry>>,
+    pub(super) consoles: HashMap<String, Arc<Console>>,
     next_serial: usize,
     /// Sessions whose agent is not running, by id, as saved.
-    paused: HashMap<String, SavedSession>,
-    clusters: Vec<Cluster>,
+    pub(super) paused: HashMap<String, SavedSession>,
+    pub(super) clusters: Vec<Cluster>,
     /// The order projects stand in the column, by key.
     order: Vec<String>,
     collapsed: HashSet<String>,
     stage: Stage,
     status: Status,
     requests: Arc<Mutex<Vec<Command>>>,
-    recent: Vec<String>,
+    pub(super) recent: Vec<String>,
     status_settings: Option<PathBuf>,
     font_size: f32,
     last_saved: Option<SavedState>,
@@ -157,6 +183,38 @@ pub struct App {
     quit: bool,
     frozen: bool,
     update: update::Updater,
+    /// What the Mac keeps of its brothers, the server they ask included.
+    pub(super) kin: super::brothers::Kin,
+    /// Each Folio's own arguments, as a chat takes them, for its resume.
+    folio_args: HashMap<String, Vec<String>>,
+    /// Folios reattached whose replay has not said where they stand yet.
+    resync: HashSet<String>,
+    /// "Show on Discord", the client while it is on, and the run of work
+    /// the profile counts up from.
+    discord: horadric_core::saved::Discord,
+    rich: Option<crate::discord::Discord>,
+    run: horadric_core::presence::Run,
+    /// Files shown read only on the stage, by pane id: the project each
+    /// is shown with, its console, and when the file last changed.
+    views: HashMap<String, View>,
+    /// Each project's files tile.
+    files: super::files::Files,
+    /// The model, effort and permission mode every session starts with,
+    /// unless its own arguments say otherwise.
+    defaults: horadric_core::Defaults,
+    /// The account's limits as last heard from a session's status line,
+    /// or from a brother's.
+    pub(super) usage: Arc<Mutex<Option<horadric_core::Usage>>>,
+    /// The quest logs, their runner and Warriv.
+    quests: questing::Quests,
+}
+
+/// A file shown read only on the stage, a pane with no program behind it
+/// and no tile.
+struct View {
+    key: String,
+    console: Arc<Console>,
+    changed: Option<SystemTime>,
 }
 
 /// Runs the app until it quits.
@@ -193,7 +251,13 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
     }
     let registry = Arc::new(Mutex::new(registry));
     let requests: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
-    listen(port, Arc::clone(&registry), Arc::clone(&requests));
+    let usage = Arc::new(Mutex::new(saved.usage.clone()));
+    listen(
+        port,
+        Arc::clone(&registry),
+        Arc::clone(&requests),
+        Arc::clone(&usage),
+    );
 
     let how = saved.carry(reload);
     let carry = if how.resumes() {
@@ -235,8 +299,28 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
         quit: false,
         frozen: false,
         update: update::Updater::new(saved.update_told.clone()),
+        kin: super::brothers::Kin::default(),
+        folio_args: HashMap::new(),
+        resync: HashSet::new(),
+        discord: saved.discord,
+        rich: None,
+        run: Default::default(),
+        views: HashMap::new(),
+        quests: questing::Quests::new(&saved),
+        files: super::files::Files::folded(
+            (saved.clusters.iter())
+                .filter(|c| c.files_collapsed)
+                .map(|c| c.key.clone())
+                .collect(),
+        ),
+        defaults: {
+            horadric_core::usage::learn_models(&saved.defaults.models);
+            saved.defaults.clone()
+        },
+        usage,
     };
     app.attach_hosts();
+    app.reattach_folios();
     for id in &carry {
         let heard = app
             .registry
@@ -251,6 +335,18 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
     }
     app.reconcile();
     app.save();
+    if let Some(crash) = crate::crashlog::take_last_crash() {
+        let log = crate::crashlog::log_path()
+            .map_or_else(|| "horadric.log".to_string(), |p| p.display().to_string());
+        // Once the run loop turns, so the stage is up behind the alert
+        // rather than held back by it.
+        queue::after_main(Duration::from_secs(1), move || {
+            dialog::error(
+                "Horadric closed unexpectedly last time",
+                &format!("{crash}\nThe log is in {log}"),
+            );
+        });
+    }
     app.menus();
     if let Some(key) = saved.on_stage.as_deref().and_then(|id| app.project_of(id)) {
         app.show_project(&key, saved.on_stage.as_deref());
@@ -259,11 +355,15 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
         app.stage.present();
     }
     APP.with(|a| *a.borrow_mut() = Some(app));
+    // It waits for a sign in before it dials, so a Mac that never joins a
+    // brotherhood never reaches the relay.
+    super::brothers::start();
     tick_soon();
     snapshot::start();
 
     ns_app.activate();
     ns_app.run();
+    crate::crashlog::clean_exit();
     APP.with(|a| {
         if let Some(mut app) = a.borrow_mut().take() {
             app.freeze();
@@ -272,17 +372,12 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The cube in the Dock, drawn as the tiles' icon is, red for a dev
-/// instance.
+/// The rune stone in the Dock, red for a dev instance.
 fn set_dock_icon(app: &NSApplication) {
-    const SIZE: u32 = 512;
-    let pixels = if horadric_hooks::dev() {
-        crate::icon::dev_pixels(SIZE)
-    } else {
-        crate::icon::pixels(SIZE)
+    let Some(png) = crate::icon::png(512, horadric_hooks::dev()) else {
+        return;
     };
-    let png = crate::icns::png(SIZE, SIZE, &pixels);
-    let data = objc2_foundation::NSData::with_bytes(&png);
+    let data = objc2_foundation::NSData::with_bytes(png);
     if let Some(image) =
         objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data)
     {
@@ -299,7 +394,12 @@ fn tick_soon() {
 
 /// The listener on its thread, and the feeder that applies its events to
 /// the registry and wakes the app.
-fn listen(port: u16, registry: Arc<Mutex<Registry>>, requests: Arc<Mutex<Vec<Command>>>) {
+fn listen(
+    port: u16,
+    registry: Arc<Mutex<Registry>>,
+    requests: Arc<Mutex<Vec<Command>>>,
+    usage: Arc<Mutex<Option<horadric_core::Usage>>>,
+) {
     let (tx, rx) = mpsc::channel::<Tagged>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     thread::spawn(move || {
@@ -312,6 +412,21 @@ fn listen(port: u16, registry: Arc<Mutex<Registry>>, requests: Arc<Mutex<Vec<Com
             // The Mac has no sanctuary to light yet.
             if t.event.hook_event_name == HookEvent::GLOW {
                 continue;
+            }
+            // The limits are the account's, so every session's reading
+            // counts, the truer of each kept, as on Windows.
+            if let Some(limits) = t.limits.as_ref().filter(|l| !l.is_empty()) {
+                let now = unix_now();
+                if let Ok(mut u) = usage.lock() {
+                    let merged = match u.as_ref() {
+                        Some(held) => held.limits.merge(limits, now),
+                        None => limits.clone(),
+                    };
+                    *u = Some(horadric_core::Usage {
+                        limits: merged,
+                        at: now,
+                    });
+                }
             }
             let target =
                 registry
@@ -380,6 +495,11 @@ fn default_stage_frame(mtm: MainThreadMarker, saved: &SavedState) -> NSRect {
     )
 }
 
+/// When the file at `path` last changed, None when it cannot be read.
+fn file_changed(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -412,21 +532,40 @@ impl App {
             Input::Console(Note::Output, serial) => self.output(serial),
             Input::Console(Note::Exit, serial) => self.exited(serial),
             Input::Tick => self.tick(),
+            Input::Kin(note) => super::brothers::heard(self, note),
+            Input::KinTick => super::brothers::tick(self),
+            Input::FolioState(id, state) => self.folio_state(&id, state),
+            Input::Folio(id, ask) => self.folio_ask(&id, ask),
+            Input::Files(note) => {
+                if self.files.heard(note) {
+                    self.reconcile();
+                }
+            }
+            Input::FilesDue(key) => self.files.due(&key),
+            Input::Setting(pick) => self.setting(pick),
+            Input::FilesWheel(key, dy, precise) => {
+                if self.files.wheel(&key, dy, precise) {
+                    self.reconcile();
+                }
+            }
         }
     }
 
     fn console_by_serial(&self, serial: usize) -> Option<&Arc<Console>> {
-        self.consoles.values().find(|c| c.serial == serial)
+        self.consoles
+            .values()
+            .find(|c| c.serial == serial)
+            .or_else(|| self.kin.far.console_by_serial(serial))
     }
 
-    fn project_of(&self, id: &str) -> Option<String> {
+    pub(super) fn project_of(&self, id: &str) -> Option<String> {
         let r = self.registry.lock().ok()?;
         r.get(id).map(project_key)
     }
 
     /// The folder new sessions in the project with this key start in: a
     /// session's own, which keeps the case the key lost, or the key.
-    fn project_dir(&self, key: &str) -> Option<PathBuf> {
+    pub(super) fn project_dir(&self, key: &str) -> Option<PathBuf> {
         let from_session = self.registry.lock().ok().and_then(|r| {
             r.all()
                 .filter(|s| project_key(s) == key)
@@ -482,13 +621,291 @@ impl App {
             .unwrap_or_else(|| "session".into());
         let base = name.clone().unwrap_or_else(|| folder.clone());
         let id = self.unique_id(&base);
+        // A bare Claude opens as a Folio, as on Windows; one with a name or
+        // arguments of its own was asked for as a terminal.
+        let chat = agent == Agent::Claude && name.is_none() && args.is_empty();
         let shown = name.unwrap_or(folder);
-        if let Err(e) = self.launch(&id, &shown, cwd, args, Run::Agent(agent)) {
+        let started = match chat {
+            true => self.open_chat(&id, &shown, cwd, None, Vec::new(), false),
+            false => self.launch(&id, &shown, cwd, args, Run::Agent(agent)),
+        };
+        if let Err(e) = started {
             dialog::error("Horadric could not start a session", &e);
             return;
         }
         if let Some(key) = self.project_of(&id) {
             self.show_project(&key, Some(&id));
+        }
+    }
+
+    /// Starts Claude in a new session in `cwd` for a brother, without
+    /// showing it here or asking anything: the brother hears why not.
+    pub(super) fn start_afar(&mut self, cwd: PathBuf) -> Result<String, String> {
+        let base = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "session".into());
+        let id = self.unique_id(&base);
+        self.launch(&id, &base, cwd, Vec::new(), Run::Agent(Agent::Claude))?;
+        Ok(id)
+    }
+
+    /// Starts Claude in a terminal in a new session in `cwd`, for New CLI
+    /// Session, where a bare start opens a Folio.
+    fn start_cli(&mut self, cwd: PathBuf) {
+        let base = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "session".into());
+        let id = self.unique_id(&base);
+        if let Err(e) = self.launch(&id, &base, cwd, Vec::new(), Run::Agent(Agent::Claude)) {
+            dialog::error("Horadric could not start a session", &e);
+            return;
+        }
+        if let Some(key) = self.project_of(&id) {
+            self.show_project(&key, Some(&id));
+        }
+    }
+
+    /// Starts session `id`, named `name`, as a Folio in `dir` on `own`,
+    /// its own arguments as a chat takes them, carrying on `resume`. A
+    /// tile that `existed` stays, paused, when it does not start.
+    fn open_chat(
+        &mut self,
+        id: &str,
+        name: &str,
+        dir: PathBuf,
+        resume: Option<String>,
+        own: Vec<String>,
+        existed: bool,
+    ) -> Result<(), String> {
+        if horadric_pty::headless::claude_exe().is_none() {
+            return Err(
+                "claude was not found. Install it, or check it is on the PATH your login shell sets."
+                    .into(),
+            );
+        }
+        // An ended chat of the same tile, kept for its last words, goes.
+        super::folio::close(id);
+        self.remember(&dir);
+        self.register_folio(id, &dir, name, resume.as_deref());
+        let key = self.project_of(id).unwrap_or_default();
+        let mut all = self.defaults.flags(&own);
+        all.extend(super::web::claude_args());
+        all.extend(own.iter().cloned());
+        let flags =
+            horadric_core::folio::headless_args(&all, Some(horadric_core::folio::SUBAGENT_PROMPT));
+        let options = horadric_pty::headless::Options {
+            args: flags,
+            env_set: vec![
+                (horadric_hooks::SESSION_ENV.to_string(), id.to_string()),
+                (
+                    horadric_hooks::OWNER_ENV.to_string(),
+                    horadric_hooks::port().to_string(),
+                ),
+                (TASKS_ENV.to_string(), String::new()),
+                // The CLI keeps what each prompt's edits overwrote only when
+                // told to off a terminal.
+                (
+                    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".to_string(),
+                    "1".to_string(),
+                ),
+            ]
+            .into_iter()
+            .chain(self.defaults.env())
+            .collect(),
+            ..Default::default()
+        };
+        let tag = crate::folio_session::Tag {
+            key,
+            name: name.to_string(),
+            resume,
+            history: 0,
+            at: None,
+        };
+        if let Err(e) = super::folio::open(id, &dir, tag, &options) {
+            if let Ok(mut r) = self.registry.lock() {
+                if existed {
+                    r.apply(
+                        id,
+                        &HookEvent::synthetic(HookEvent::PAUSE),
+                        SystemTime::now(),
+                    );
+                } else {
+                    r.remove(id);
+                }
+            }
+            return Err(e);
+        }
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.consoles.insert(
+            id.to_string(),
+            Console::folio(id.to_string(), serial, id.to_string()),
+        );
+        self.folio_args.insert(id.to_string(), own);
+        self.reconcile();
+        Ok(())
+    }
+
+    /// Gives a Folio its tile, as `launch` does a terminal session's.
+    fn register_folio(&mut self, id: &str, dir: &Path, name: &str, resume: Option<&str>) {
+        let register = HookEvent {
+            cwd: dir.to_string_lossy().to_string(),
+            name: Some(name.to_string()),
+            ..HookEvent::synthetic(HookEvent::REGISTER)
+        };
+        if let Ok(mut r) = self.registry.lock() {
+            r.apply(id, &register, SystemTime::now());
+            if let Some(s) = r.get_mut(id) {
+                s.shell = false;
+                if let Some(conversation) = resume {
+                    s.claude_session_id = Some(conversation.to_string());
+                    s.prompted = true;
+                }
+            }
+        }
+    }
+
+    /// Finds the Folios whose hosts ran on while no app did, after a
+    /// reload, a crash or a Quit that kept them, and gives each its tile
+    /// and pane again. Their phase follows as their replay comes in.
+    fn reattach_folios(&mut self) {
+        for found in super::folio::reattach() {
+            let super::folio::Found { id, dir, tag } = found;
+            // Saved as a paused chat too: the host it still has wins.
+            if let Some(saved) = self.paused.remove(&id) {
+                self.folio_args.insert(id.clone(), saved.args);
+            }
+            self.register_folio(&id, &dir, &tag.name, tag.resume.as_deref());
+            self.resync.insert(id.clone());
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            self.consoles
+                .insert(id.clone(), Console::folio(id.clone(), serial, id));
+        }
+    }
+
+    /// A Folio's tile follows what its stream says, where its hooks say
+    /// nothing: an ask, which headless never posts as a hook, and where a
+    /// turn stands after a reattach, since hooks went nowhere meanwhile.
+    fn folio_state(&mut self, id: &str, state: crate::folio_session::State) {
+        let conversation = super::folio::conversation(id);
+        {
+            let Ok(mut r) = self.registry.lock() else {
+                return;
+            };
+            let Some(session) = r.get_mut(id) else {
+                return;
+            };
+            let now = SystemTime::now();
+            if let Some(c) = conversation {
+                session.follow(&c, now);
+            }
+            // Once no background task runs, the turn's end is not a wait
+            // on one.
+            if state.background == Some(0) {
+                session.loot.outstanding.clear();
+            }
+            session.stream_agents = state.agents.clone();
+            if let (Some(t), None) = (&state.title, &session.title) {
+                session.title = Some(horadric_core::title::Title {
+                    text: t.clone(),
+                    custom: false,
+                });
+            }
+            if let Some(status) = state.status() {
+                session.status = Some(status);
+            }
+            let resync = state.live && self.resync.remove(id);
+            if let Some(event) = state.event(&session.phase, session.waits_on.as_deref(), resync) {
+                r.apply(id, &event, now);
+            }
+        }
+        if state.gone {
+            self.folio_gone(id);
+        }
+        self.reconcile();
+    }
+
+    /// What a Folio asks of the app.
+    fn folio_ask(&mut self, id: &str, ask: super::folio::Ask) {
+        use super::folio::{Ask, Leave};
+        match ask {
+            Ask::View(path) => {
+                if let Some(key) = self.project_of(id) {
+                    self.open_file(&key, path);
+                }
+            }
+            Ask::Exit => self.end(id),
+            // Its claude has ended and its host gone: the same tile goes
+            // on, in a terminal or as a Folio started again.
+            Ask::Left(left) => {
+                let mut own = self.folio_args.remove(id).unwrap_or_default();
+                super::folio::close(id);
+                self.consoles.remove(id);
+                let started = match left.leave {
+                    Leave::Terminal => {
+                        let args = Agent::Claude.carry_on(left.conversation.as_deref(), &own);
+                        let went =
+                            self.launch(id, &left.name, left.dir, args, Run::Agent(Agent::Claude));
+                        // Its hooks name the conversation once it runs; the
+                        // tile knows it meanwhile, to resume it.
+                        if let (Some(c), Ok(mut r)) = (left.conversation, self.registry.lock()) {
+                            if let Some(s) = r.get_mut(id) {
+                                s.claude_session_id = Some(c);
+                                s.prompted = true;
+                            }
+                        }
+                        went
+                    }
+                    Leave::Again(again) => {
+                        own.extend(again.own.iter().cloned());
+                        let resume = again.resume.clone();
+                        if resume.is_none() {
+                            if let Ok(mut r) = self.registry.lock() {
+                                if let Some(s) = r.get_mut(id) {
+                                    s.claude_session_id = None;
+                                    s.prompted = false;
+                                }
+                            }
+                        }
+                        super::folio::prepare(id, again);
+                        self.open_chat(id, &left.name, left.dir, resume, own, true)
+                    }
+                };
+                if let Err(e) = started {
+                    dialog::error("Horadric could not start the session again", &e);
+                    return;
+                }
+                if let Some(key) = self.project_of(id) {
+                    self.show_project(&key, Some(id));
+                }
+            }
+        }
+    }
+
+    /// A Folio whose claude ended on its own pauses, as a terminal that
+    /// crashed does, so its tile resumes the conversation. The pane stays
+    /// for what it last said to be read.
+    fn folio_gone(&mut self, id: &str) {
+        if self.paused.contains_key(id) {
+            return;
+        }
+        let args = self.folio_args.get(id).cloned().unwrap_or_default();
+        if let Ok(mut r) = self.registry.lock() {
+            if let Some(s) = r.get(id) {
+                let saved = SavedSession {
+                    chat: true,
+                    ..SavedSession::from_session(s, args, false)
+                };
+                self.paused.insert(id.to_string(), saved);
+                r.apply(
+                    id,
+                    &HookEvent::synthetic(HookEvent::PAUSE),
+                    SystemTime::now(),
+                );
+            }
         }
     }
 
@@ -535,12 +952,16 @@ impl App {
             })?,
             Run::Shell => console::shell_program().ok_or("no shell found (set HORADRIC_SHELL)")?,
         };
-        self.remember(&cwd);
+        let fresh = self.quests.take_tree(id);
+        if fresh.is_none() {
+            self.remember(&cwd);
+        }
         let register = HookEvent {
             cwd: cwd.to_string_lossy().to_string(),
             name: Some(name.to_string()),
             ..HookEvent::synthetic(HookEvent::REGISTER)
         };
+        let mut own_tree = None;
         let was_known = self
             .registry
             .lock()
@@ -549,14 +970,19 @@ impl App {
                 r.apply(id, &register, SystemTime::now());
                 if let Some(s) = r.get_mut(id) {
                     s.shell = shell;
-                    if let Run::Agent(agent) = run {
-                        s.agent = console::agent_of(&program).unwrap_or(agent);
+                    if let Some((w, _)) = &fresh {
+                        s.worktree = Some(w.clone());
                     }
+                    own_tree = s.worktree.clone();
                 }
                 known
             })
             .unwrap_or(false);
-        let extra = self.extra_args(&program, &args);
+        let extra = match shell {
+            true => Vec::new(),
+            false => self.claude_extra(id, &program, &args, &cwd),
+        };
+        let (env, env_remove) = crate::quests::session_env(id, own_tree.as_ref(), &cwd);
         let serial = self.next_serial;
         self.next_serial += 1;
         let console = Console::spawn(
@@ -568,8 +994,9 @@ impl App {
                 extra,
                 cwd,
                 shell,
-                env: vec![(TASKS_ENV.into(), String::new())],
-                setup: Vec::new(),
+                env,
+                env_remove,
+                setup: fresh.map(|(_, setup)| setup).unwrap_or_default(),
             },
             super::Notify,
         )
@@ -581,8 +1008,8 @@ impl App {
                         &HookEvent::synthetic(HookEvent::PAUSE),
                         SystemTime::now(),
                     );
-                } else {
-                    r.remove(id);
+                } else if let Some(w) = r.remove(id).and_then(|s| s.worktree) {
+                    crate::worktree::remove(w);
                 }
             }
             format!("could not start the agent: {e}")
@@ -592,30 +1019,26 @@ impl App {
         Ok(())
     }
 
-    /// Horadric's status line for Claude Code, unless the session brought
-    /// settings of its own.
-    fn extra_args(&self, program: &Path, args: &[String]) -> Vec<String> {
-        if !console::is_claude(program) || args.iter().any(|a| a == "--settings") {
-            return Vec::new();
-        }
-        match &self.status_settings {
-            Some(path) => vec!["--settings".into(), path.to_string_lossy().into_owned()],
-            None => Vec::new(),
-        }
-    }
-
     /// Resumes a paused session in the same tile, with its conversation.
-    fn resume(&mut self, id: &str, show: bool) -> Result<(), String> {
+    pub(super) fn resume(&mut self, id: &str, show: bool) -> Result<(), String> {
+        // Taken over on a brother: it runs there, and two must not run.
+        if let Some(line) = super::keeping::fenced(id) {
+            return Err(line);
+        }
         let Some(saved) = self.paused.remove(id) else {
             return Ok(());
         };
         self.consoles.remove(id);
         let cwd = PathBuf::from(&saved.cwd);
-        let result = if cwd.is_dir() {
+        let result = if cwd.is_dir() && saved.chat {
+            let conversation = (saved.claude_session_id.clone()).filter(|_| saved.prompted);
+            let own = saved.args.clone();
+            self.open_chat(id, &saved.name, cwd, conversation, own, true)
+        } else if cwd.is_dir() {
             let run = if saved.shell {
                 Run::Shell
             } else {
-                Run::Agent(saved.agent)
+                Run::Agent(Agent::Claude)
             };
             let args = if saved.shell {
                 Vec::new()
@@ -649,7 +1072,6 @@ impl App {
                 serial,
                 saved.args.clone(),
                 saved.shell,
-                saved.agent,
                 PathBuf::from(&saved.cwd),
                 super::Notify,
             ) {
@@ -679,6 +1101,11 @@ impl App {
     }
 
     fn output(&mut self, serial: usize) {
+        if self.views.values().any(|v| v.console.serial == serial) {
+            // A file's colours came in.
+            self.stage.output(serial);
+            return;
+        }
         let Some(console) = self.console_by_serial(serial).cloned() else {
             return;
         };
@@ -735,21 +1162,42 @@ impl App {
     }
 
     /// Takes a session off the tiles for good.
-    fn forget(&mut self, id: &str) {
+    pub(super) fn forget(&mut self, id: &str) {
         if let Some(c) = self.consoles.remove(id) {
-            if c.exit_code().is_none() {
+            if c.folio.is_some() {
+                super::folio::close(id);
+                self.folio_args.remove(id);
+            } else if c.exit_code().is_none() {
                 c.kill();
             }
         }
         self.paused.remove(id);
-        if let Ok(mut r) = self.registry.lock() {
-            r.remove(id);
+        let own_tree = (self.registry.lock().ok())
+            .and_then(|mut r| r.close(id, SystemTime::now()))
+            .and_then(|s| Some((project_key(&s), s.worktree?)));
+        if let Some((key, w)) = own_tree {
+            self.remove_tree(key, w);
         }
     }
 
     /// Ends a session: its program is told to stop, and its tile goes.
-    fn end(&mut self, id: &str) {
+    pub(super) fn end(&mut self, id: &str) {
+        // A brother's session runs there: its tile menu asks it to end.
+        if super::far::is_brothers(self, id) {
+            return;
+        }
         match self.consoles.get(id) {
+            // A Folio's claude gets its stdin closed and ends itself, and
+            // no exit comes back to a console: the tile goes now.
+            Some(c) if c.folio.is_some() => {
+                super::folio::close(id);
+                self.consoles.remove(id);
+                self.folio_args.remove(id);
+                self.paused.remove(id);
+                if let Ok(mut r) = self.registry.lock() {
+                    r.apply(id, &HookEvent::synthetic("SessionEnd"), SystemTime::now());
+                }
+            }
             Some(c) if c.exit_code().is_none() => {
                 // A clean end: the tile goes when the exit arrives.
                 self.ending.insert(id.to_string());
@@ -780,7 +1228,7 @@ impl App {
 
     /// Makes the clusters match the projects in the registry, places them
     /// and redraws them, and brings the stage up to date.
-    fn reconcile(&mut self) {
+    pub(super) fn reconcile(&mut self) {
         let now = SystemTime::now();
         let sessions: Vec<horadric_core::Session> = self
             .registry
@@ -824,6 +1272,10 @@ impl App {
         let stage_key = self.stage.key().filter(|_| self.stage.is_visible());
         let focused = self.stage.focused_id();
         let m = Metrics::default();
+        let dirs: Vec<(String, PathBuf)> = (keys.iter())
+            .filter_map(|k| Some((k.clone(), self.project_dir(k)?)))
+            .collect();
+        self.files.keep(&dirs);
         for c in &mut self.clusters {
             let mut mine: Vec<horadric_core::Session> = sessions
                 .iter()
@@ -834,7 +1286,9 @@ impl App {
             let collapsed = self.collapsed.contains(&c.key);
             c.collapsed = collapsed;
             let shown = if collapsed { 0 } else { mine.len() };
-            let layout = layout::cluster(&m, shown, 0, collapsed, None, None, None);
+            let body = self.files.body(&c.key, &m).filter(|_| !collapsed);
+            let layout = layout::cluster(&m, shown, 0, collapsed, None, None, body);
+            let files = (layout.files.as_ref()).and_then(|f| self.files.view(&c.key, f.rows.len()));
             let (hot, pressed) = c.hover();
             let on_stage = stage_key.as_deref() == Some(c.key.as_str());
             let selected = focused
@@ -854,11 +1308,13 @@ impl App {
                 selected,
                 now,
                 ambient: true,
+                files,
             });
         }
         self.place_clusters();
         self.sync_stage(&sessions);
         self.attention(&sessions);
+        self.sync_discord(&sessions);
         self.menus();
         self.save();
     }
@@ -884,6 +1340,38 @@ impl App {
         };
         app.dockTile().setBadgeLabel(badge.as_deref());
         self.waiting = waiting;
+    }
+
+    /// Hands the Discord client what the profile should say now; it drops
+    /// what did not change, and only ever takes it on a channel, so a hung
+    /// Discord never holds the app.
+    fn sync_discord(&mut self, sessions: &[horadric_core::Session]) {
+        if self.discord.is_off() || self.frozen {
+            // Dropped, not stopped: the client clears and closes on its
+            // own thread.
+            self.rich = None;
+            self.run = Default::default();
+            return;
+        }
+        let stage = self
+            .stage
+            .key()
+            .filter(|_| self.stage.is_visible())
+            .map(|k| project_name(&k));
+        let named: Vec<(&horadric_core::Session, String)> = sessions
+            .iter()
+            .map(|s| (s, project_name(&project_key(s))))
+            .collect();
+        let seen: Vec<horadric_core::presence::Seen> = named
+            .iter()
+            .map(|(session, project)| horadric_core::presence::Seen { session, project })
+            .collect();
+        let start = self.run.update(&seen, SystemTime::now());
+        let activity =
+            horadric_core::presence::presence(&seen, stage.as_deref(), self.discord, start);
+        self.rich
+            .get_or_insert_with(crate::discord::Discord::start)
+            .set(activity);
     }
 
     fn redraw_clusters(&mut self) {
@@ -913,16 +1401,87 @@ impl App {
         let mut mine: Vec<&horadric_core::Session> =
             sessions.iter().filter(|s| project_key(s) == key).collect();
         mine.sort_by_key(|s| s.created);
-        mine.into_iter()
+        let mut panes: Vec<Pane> = mine
+            .into_iter()
             .filter_map(|s| {
-                let c = self.consoles.get(&s.id)?;
+                let c = self
+                    .consoles
+                    .get(&s.id)
+                    .or_else(|| self.kin.far.console(&s.id))?;
                 let mut pane =
                     Pane::new(s.id.clone(), s.label().to_string(), Arc::clone(c), accent);
                 pane.phase =
                     (theme::edge_strength(&s.phase) > 0.0).then(|| theme::phase_color(&s.phase));
                 Some(pane)
             })
-            .collect()
+            .collect();
+        // The files open in the project, after its sessions, by name.
+        let mut views: Vec<(&String, &View)> =
+            self.views.iter().filter(|(_, v)| v.key == key).collect();
+        views.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, v) in views {
+            let name = (v.console.path())
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| id.clone());
+            panes.push(Pane::new(id.clone(), name, Arc::clone(&v.console), accent));
+        }
+        // The project's browser, last.
+        if let Some(c) = super::web::console_of(key) {
+            panes.push(Pane::new(
+                super::web::pane_id(key),
+                "Browser".into(),
+                c,
+                accent,
+            ));
+        }
+        panes
+    }
+
+    /// Shows the file at `path` read only on the stage, with the project
+    /// `key`, or brings it forward when it shows already.
+    fn open_file(&mut self, key: &str, path: PathBuf) {
+        let id = format!("view:{}", path.display());
+        if !self.views.contains_key(&id) {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            let detail = (path.parent())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let changed = file_changed(&path);
+            let console = Console::view(id.clone(), serial, path, detail, super::Notify);
+            self.views.insert(
+                id.clone(),
+                View {
+                    key: key.to_string(),
+                    console,
+                    changed,
+                },
+            );
+        }
+        self.show_project(key, Some(&id));
+    }
+
+    /// Asks for a file in the project `key` and shows it.
+    fn pick_file(&mut self, key: &str) {
+        let start = self.project_dir(key);
+        if let Some(path) = dialog::pick_file(self.mtm, start.as_deref()) {
+            self.open_file(key, path);
+        }
+    }
+
+    /// Reads again each file shown whose file changed since.
+    fn reload_views(&mut self) {
+        for v in self.views.values_mut() {
+            let Some(path) = v.console.path() else {
+                continue;
+            };
+            let now = file_changed(&path);
+            if now != v.changed {
+                v.changed = now;
+                v.console.reload(super::Notify);
+                self.stage.output(v.console.serial);
+            }
+        }
     }
 
     /// Keeps the stage's panes the project's consoles, and its colours
@@ -940,13 +1499,18 @@ impl App {
         let same_count = {
             let mut n = 0;
             for s in sessions {
-                if project_key(s) == key
-                    && self.consoles.contains_key(&s.id)
-                    && self.stage.shows(&s.id)
-                {
+                let console =
+                    self.consoles.contains_key(&s.id) || self.kin.far.console(&s.id).is_some();
+                if project_key(s) == key && console && self.stage.shows(&s.id) {
                     n += 1;
                 }
             }
+            n += (self.views.iter())
+                .filter(|(id, v)| v.key == key && self.stage.shows(id))
+                .count();
+            n += usize::from(
+                super::web::is_open(&key) && self.stage.shows(&super::web::pane_id(&key)),
+            );
             n == want.len()
         };
         if !(shown_all && same_count) {
@@ -966,7 +1530,7 @@ impl App {
     }
 
     /// Shows the project with this key on the stage and brings it forward.
-    fn show_project(&mut self, key: &str, focus: Option<&str>) {
+    pub(super) fn show_project(&mut self, key: &str, focus: Option<&str>) {
         let sessions: Vec<horadric_core::Session> = self
             .registry
             .lock()
@@ -996,6 +1560,7 @@ impl App {
                 let Some(id) = ids.get(i).cloned() else {
                     return;
                 };
+                super::far::reveal(self, &id);
                 if self.paused.contains_key(&id) {
                     if let Err(e) = self.resume(&id, true) {
                         dialog::error("Horadric could not resume the session", &e);
@@ -1005,6 +1570,9 @@ impl App {
                 }
             }
             Hit::Add => {
+                if super::far::start(self, key) {
+                    return;
+                }
                 if let Some(dir) = self.project_dir(key) {
                     self.start(None, dir, Vec::new(), Agent::Claude);
                 }
@@ -1017,6 +1585,11 @@ impl App {
                 self.reconcile();
             }
             Hit::New => self.pick_and_start(),
+            Hit::FilesHeader | Hit::File(_) => match self.files.click(key, hit) {
+                super::files::Click::Redraw => self.reconcile(),
+                super::files::Click::Open(path) => self.open_file(key, path),
+                super::files::Click::Nothing => {}
+            },
             _ => {
                 let _ = at;
             }
@@ -1051,10 +1624,15 @@ impl App {
         const SHELL: usize = 2;
         const REVEAL: usize = 3;
         const END_ALL: usize = 4;
+        const OPEN_FILE: usize = 5;
+        const BROWSER: usize = 6;
         let items = [
             Item::pick("New session", NEW),
             Item::pick("New terminal", SHELL),
+            Item::pick("Open file\u{2026}", OPEN_FILE),
+            Item::pick("Open browser", BROWSER),
             Item::pick("Show in Finder", REVEAL),
+            Item::Sub("Quest log".into(), self.quest_items(key)),
             Item::Separator,
             Item::pick("End every session in this project", END_ALL),
         ];
@@ -1065,6 +1643,9 @@ impl App {
                 }
             }
             Some(SHELL) => self.open_shell(key),
+            Some(t) if t >= questing::QUEST_TAG => self.quest_pick(key, t),
+            Some(OPEN_FILE) => self.pick_file(key),
+            Some(BROWSER) => super::web::open_for_user(self, key),
             Some(REVEAL) => {
                 if let Some(dir) = self.project_dir(key) {
                     let _ = std::process::Command::new("/usr/bin/open").arg(dir).spawn();
@@ -1101,20 +1682,37 @@ impl App {
         const RENAME: usize = 3;
         const END: usize = 4;
         let paused = self.paused.contains_key(id);
-        let mut items = Vec::new();
-        if paused {
-            items.push(Item::pick("Resume", RESUME));
-        } else {
-            items.push(Item::pick("Show", SHOW));
-        }
-        items.push(Item::pick("Rename\u{2026}", RENAME));
-        items.push(Item::Separator);
-        items.push(Item::pick(
+        let open = vec![
+            if paused {
+                Item::pick("Resume", RESUME)
+            } else {
+                Item::pick("Show", SHOW)
+            },
+            Item::pick("Rename\u{2026}", RENAME),
+        ];
+        let end = vec![Item::pick(
             if paused { "Forget" } else { "End session" },
             END,
-        ));
+        )];
+        // The groups of the Windows tile menu in its order (calls to action,
+        // open, what the session is doing, end), so a line the port gains
+        // lands where it is on Windows. The port has no calls to action
+        // yet; an empty group is left out.
+        let calls: Vec<Item> = Vec::new();
+        let doing: Vec<Item> = super::handing::menu(self, id);
+        let mut items = Vec::new();
+        for group in [calls, open, doing, end] {
+            if group.is_empty() {
+                continue;
+            }
+            if !items.is_empty() {
+                items.push(Item::Separator);
+            }
+            items.extend(group);
+        }
         match menu::popup(self.mtm, &items, at) {
             Some(SHOW) => {
+                super::far::reveal(self, id);
                 if let Some(key) = self.project_of(id) {
                     self.show_project(&key, Some(id));
                 }
@@ -1134,24 +1732,71 @@ impl App {
                 if let Some(name) =
                     dialog::ask("Rename session", "A name for its tile and pane.", &now)
                 {
-                    if let Ok(mut r) = self.registry.lock() {
-                        if let Some(s) = r.get_mut(id) {
-                            s.rename(Some(name.trim()).filter(|n| !n.is_empty()));
+                    if !super::far::rename(self, id, name.trim()) {
+                        if let Ok(mut r) = self.registry.lock() {
+                            if let Some(s) = r.get_mut(id) {
+                                s.rename(Some(name.trim()).filter(|n| !n.is_empty()));
+                            }
                         }
+                        self.reconcile();
                     }
-                    self.reconcile();
                 }
             }
-            Some(END) => self.end(id),
-            _ => {}
+            Some(END) => {
+                if !super::far::stop(self, id) {
+                    self.end(id);
+                }
+            }
+            Some(tag) => {
+                super::handing::picked(self, id, tag);
+            }
+            None => {}
         }
     }
 
     fn pane_menu(&mut self, id: &str, at: NSPoint) {
-        self.tile_menu(id, at);
+        // A browser pane's own bar has what it can do.
+        if super::web::owns(id) {
+            return;
+        }
+        let Some(view) = self.views.get(id) else {
+            self.tile_menu(id, at);
+            return;
+        };
+        const REVEAL: usize = 1;
+        const OPEN: usize = 2;
+        const CLOSE: usize = 3;
+        let path = view.console.path();
+        let key = view.key.clone();
+        let items = [
+            Item::pick("Show in Finder", REVEAL),
+            Item::pick("Open Another File\u{2026}", OPEN),
+            Item::Separator,
+            Item::pick("Close", CLOSE),
+        ];
+        match menu::popup(self.mtm, &items, at) {
+            Some(REVEAL) => {
+                if let Some(p) = path {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(p)
+                        .spawn();
+                }
+            }
+            Some(OPEN) => self.pick_file(&key),
+            Some(CLOSE) => self.close_pane(id),
+            _ => {}
+        }
     }
 
     fn close_pane(&mut self, id: &str) {
+        if super::far::close(self, id) || super::web::close_pane(self, id) {
+            return;
+        }
+        if self.views.remove(id).is_some() {
+            self.reconcile();
+            return;
+        }
         let live = self
             .consoles
             .get(id)
@@ -1206,7 +1851,7 @@ impl App {
 
     // Menus.
 
-    fn menus(&self) {
+    pub(super) fn menus(&self) {
         let waiting = self.waiting.len();
         let mut items = vec![
             Item::keyed("New Session\u{2026}", NEW_SESSION, "n"),
@@ -1228,13 +1873,22 @@ impl App {
             items.push(Item::Sub("Recent Projects".into(), recent));
         }
         items.push(Item::Separator);
+        items.push(super::brothers::menu(self));
         let themes: Vec<Item> = theme::Theme::ALL
             .iter()
             .enumerate()
             .map(|(i, t)| Item::checked(t.label(), THEME_TAG + i, theme::current() == *t))
             .collect();
         items.push(Item::Sub("Theme".into(), themes));
+        let discord: Vec<Item> = horadric_core::saved::Discord::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Item::checked(d.label(), DISCORD_TAG + i, self.discord == *d))
+            .collect();
+        items.push(Item::Sub("Show on Discord".into(), discord));
         items.push(Item::checked("Open at Login", LOGIN, autostart::enabled()));
+        items.push(Item::pick("Usage\u{2026}", USAGE));
+        items.push(Item::pick("Settings\u{2026}", SETTINGS));
         match self.update.offer() {
             Some(v) => items.push(Item::pick(format!("Update to {v}\u{2026}"), INSTALL_UPDATE)),
             None => items.push(Item::pick("Check for Updates", CHECK_UPDATE)),
@@ -1254,10 +1908,13 @@ impl App {
             ),
             Item::pick("Check for Updates", CHECK_UPDATE),
             Item::Separator,
+            Item::keyed("Settings\u{2026}", SETTINGS, ","),
+            Item::Separator,
             Item::keyed("Quit Horadric", QUIT, "q"),
         ];
         let session_items = [
             Item::keyed("New Session\u{2026}", NEW_SESSION, "n"),
+            Item::pick("New CLI Session\u{2026}", NEW_CLI_SESSION),
             Item::pick("New Terminal", NEW_TERMINAL),
             Item::keyed("Next Waiting Session", NEXT_WAITING, "j"),
             Item::Separator,
@@ -1266,9 +1923,70 @@ impl App {
         menu::set_main(self.mtm, &app_items, &session_items);
     }
 
+    /// What the usage window shows.
+    fn usage_values(&self) -> super::usage::Values {
+        super::usage::Values {
+            usage: self.usage.lock().ok().and_then(|u| u.clone()),
+            account: super::usage::account(),
+            now: unix_now(),
+        }
+    }
+
+    /// What the Settings window shows.
+    fn settings_values(&self) -> super::settings::Values {
+        super::settings::Values {
+            theme: theme::current(),
+            discord: self.discord,
+            login: autostart::enabled(),
+            defaults: self.defaults.clone(),
+        }
+    }
+
+    /// Applies what a control in the Settings window picked. The theme,
+    /// Discord and login go the way their menu items go, so both ways in
+    /// do the same.
+    fn setting(&mut self, pick: super::settings::Pick) {
+        use super::settings::Pick;
+        match pick {
+            Pick::Theme(t) => {
+                if let Some(i) = theme::Theme::ALL.iter().position(|x| *x == t) {
+                    self.menu_pick(THEME_TAG + i);
+                }
+            }
+            Pick::Discord(d) => {
+                if let Some(i) = horadric_core::saved::Discord::ALL
+                    .iter()
+                    .position(|x| *x == d)
+                {
+                    self.menu_pick(DISCORD_TAG + i);
+                }
+            }
+            Pick::Login(on) => {
+                if on != autostart::enabled() {
+                    self.menu_pick(LOGIN);
+                }
+            }
+            Pick::Default(s, value) => {
+                self.defaults.set(s, value);
+                self.save();
+            }
+        }
+        super::settings::refresh(&self.settings_values());
+    }
+
     fn menu_pick(&mut self, tag: usize) {
+        // Before the recent folders, whose tags run on from theirs.
+        if super::brothers::picked(self, tag) {
+            return;
+        }
         match tag {
             NEW_SESSION => self.pick_and_start(),
+            NEW_CLI_SESSION => {
+                let start = self.recent.first().map(PathBuf::from);
+                if let Some(dir) = dialog::pick_folder(self.mtm, start.as_deref()) {
+                    self.start_cli(dir);
+                }
+            }
             NEW_TERMINAL => {
                 if let Some(key) = self.stage.key() {
                     self.open_shell(&key);
@@ -1294,6 +2012,7 @@ impl App {
                     }
                 }
                 self.menus();
+                super::settings::refresh(&self.settings_values());
             }
             t if (THEME_TAG..THEME_TAG + theme::Theme::ALL.len()).contains(&t) => {
                 theme::set(theme::Theme::ALL[t - THEME_TAG]);
@@ -1301,6 +2020,15 @@ impl App {
                 self.stage.refresh(|_| {});
                 self.menus();
             }
+            t if (DISCORD_TAG..DISCORD_TAG + horadric_core::saved::Discord::ALL.len())
+                .contains(&t) =>
+            {
+                self.discord = horadric_core::saved::Discord::ALL[t - DISCORD_TAG];
+                // Reconciles, which hands the client the new setting.
+                self.reconcile();
+            }
+            SETTINGS => super::settings::show(self.mtm, &self.settings_values()),
+            USAGE => super::usage::show(self.mtm, &self.usage_values()),
             CHECK_UPDATE => self.update.check(true),
             INSTALL_UPDATE => self.install_update(),
             ABOUT => dialog::about(),
@@ -1341,18 +2069,24 @@ impl App {
             match c {
                 Command::New(n) => {
                     let name = n.name.filter(|s| !s.is_empty());
-                    self.start(name, PathBuf::from(n.cwd), n.args, n.agent);
+                    self.start(name, PathBuf::from(n.cwd), n.args, Agent::Claude);
                 }
                 Command::Reload(r) => self.reload(r),
-                // The quest log, overlaps, the browser pane and the memory
-                // are not on the Mac yet. Dropping a Know or Recall call
-                // closes its reply, so the caller hears no answer at once
-                // instead of waiting (a recall then answers by words).
-                Command::Tasks(_)
-                | Command::Overlap(_)
-                | Command::Browser(_)
-                | Command::Know(_)
-                | Command::Recall(_) => {}
+                // A session that just moved here is told so first. The
+                // memory is not on the Mac yet: dropping any other Recall
+                // call closes its reply, so the caller hears no answer at
+                // once instead of waiting (it then answers by words).
+                Command::Recall(call) => {
+                    let _ = super::handing::recall(call);
+                }
+                Command::Browser(call) => super::web::call(self, call),
+                Command::Tasks(t) => self.quest_command(&t),
+                // Overlaps are not on the Mac yet; a Know call is dropped
+                // as a Recall is.
+                Command::Overlap(_) | Command::Know(_) => {}
+                // No Vault on the Mac yet: dropping these ends the caller's
+                // wait at once with an error.
+                Command::SecretRun(_) | Command::SecretSet(_) | Command::SecretNames(_) => {}
             }
         }
     }
@@ -1399,8 +2133,19 @@ impl App {
                 c.redraw();
             }
             self.save();
+            // A run of work on the profile ends on time.
+            if !self.discord.is_off() {
+                let sessions: Vec<horadric_core::Session> = (self.registry.lock())
+                    .map(|r| r.all().cloned().collect())
+                    .unwrap_or_default();
+                self.sync_discord(&sessions);
+            }
         }
+        self.reload_views();
+        self.tick_quests();
+        super::usage::refresh(&self.usage_values());
         self.update.tick();
+        super::brothers::refresh(self);
         if let Some(checked) = self.update.take_checked() {
             // An update found is offered from the menu too, whatever the
             // answer to the question below.
@@ -1441,7 +2186,18 @@ impl App {
                     sessions.push(SavedSession::from_session(s, p.args.clone(), false));
                 } else if let Some(c) = self.consoles.get(&s.id) {
                     if c.exit_code().is_none() && s.phase != Phase::Ended {
-                        sessions.push(SavedSession::from_session(s, c.args.clone(), true));
+                        sessions.push(match c.folio.is_some() {
+                            // It resumes as a chat whatever new ones open as.
+                            true => SavedSession {
+                                chat: true,
+                                ..SavedSession::from_session(
+                                    s,
+                                    self.folio_args.get(&s.id).cloned().unwrap_or_default(),
+                                    true,
+                                )
+                            },
+                            false => SavedSession::from_session(s, c.args.clone(), true),
+                        });
                     }
                 }
             }
@@ -1453,14 +2209,14 @@ impl App {
             frame.size.width as i32,
             frame.size.height as i32,
         ];
-        SavedState {
+        let mut saved = SavedState {
             clusters: self
                 .clusters
                 .iter()
                 .map(|c| horadric_core::SavedCluster {
                     key: c.key.clone(),
                     collapsed: c.collapsed,
-                    files_collapsed: false,
+                    files_collapsed: self.files.folded.contains(&c.key),
                     tasks_collapsed: false,
                     tome_collapsed: false,
                 })
@@ -1475,8 +2231,16 @@ impl App {
             accents: theme::accents(),
             live: !self.quit,
             update_told: self.update.told(),
+            discord: self.discord,
+            defaults: horadric_core::Defaults {
+                models: horadric_core::usage::known_models(),
+                ..self.defaults.clone()
+            },
+            usage: self.usage.lock().ok().and_then(|u| u.clone()),
             ..Default::default()
-        }
+        };
+        self.quests.keep(&mut saved);
+        saved
     }
 
     fn save(&mut self) {
@@ -1501,6 +2265,8 @@ impl App {
     pub(crate) fn quit_now(&mut self) {
         self.quit = true;
         self.freeze();
+        // TerminateNow ends the process without `run` returning.
+        crate::crashlog::clean_exit();
     }
 
     fn ask_quit(&mut self) {
@@ -1519,6 +2285,7 @@ impl App {
         };
         self.quit = true;
         if stop {
+            super::folio::close_all();
             for c in self.consoles.values() {
                 if c.exit_code().is_none() {
                     c.kill();
@@ -1530,7 +2297,7 @@ impl App {
             // The kills go out on threads that end with this process.
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while std::time::Instant::now() < deadline
-                && self.consoles.values().any(|c| c.exit_code().is_none())
+                && (self.consoles.values()).any(|c| c.folio.is_none() && c.exit_code().is_none())
             {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1556,10 +2323,14 @@ impl App {
     /// Every session's screen as text, by id, whether the stage shows it
     /// or not.
     pub(crate) fn texts(&self) -> Vec<(String, String)> {
-        self.consoles
+        let mut out: Vec<(String, String)> = self
+            .consoles
             .iter()
+            .filter(|(_, c)| c.folio.is_none())
             .map(|(id, c)| (id.clone(), stage::screen_text(c)))
-            .collect()
+            .collect();
+        out.extend(super::folio::texts());
+        out
     }
 
     /// Every window's view, named for the snapshot files.
@@ -1571,6 +2342,15 @@ impl App {
         if self.stage.is_visible() {
             out.push(("stage".into(), self.stage.view().retain()));
         }
+        // Drawn whether or not it is open: a window need not be on screen
+        // to be drawn into a bitmap, and opening it would take the keys.
+        let values = self.settings_values();
+        out.push((
+            "settings".into(),
+            super::settings::content(self.mtm, &values),
+        ));
+        let values = self.usage_values();
+        out.push(("usage".into(), super::usage::content(self.mtm, &values)));
         out
     }
 }

@@ -136,14 +136,11 @@ impl Task {
         model_of(&self.notes)
     }
 
-    /// What its session is started with for its `Model:` line, Claude
-    /// Code's way. Other agents name their models otherwise, so they get
-    /// none.
-    pub fn model_args(&self, agent: crate::Agent) -> Vec<String> {
-        match (agent, self.model()) {
-            (crate::Agent::Claude, Some(m)) => vec!["--model".into(), m.into()],
-            _ => Vec::new(),
-        }
+    /// What its session is started with for its `Model:` line.
+    pub fn model_args(&self) -> Vec<String> {
+        self.model()
+            .map(|m| vec!["--model".into(), m.into()])
+            .unwrap_or_default()
     }
 
     /// The claude.ai connectors its `Connectors:` notes lines ask for, by
@@ -185,7 +182,7 @@ impl Task {
             return None;
         }
         Some(match &self.wait {
-            None => Waits::Human,
+            None | Some(Wait::Secret(_) | Wait::Login(_)) => Waits::Human,
             Some(Wait::Until(_)) => Waits::Time,
             Some(Wait::After | Wait::Quest(_)) => Waits::Quest,
             Some(Wait::Main(_) | Wait::File(_) | Wait::Cmd(_)) => Waits::Check,
@@ -529,6 +526,11 @@ pub enum Wait {
     /// Something outside, as said, that nothing here can check: a reply,
     /// a delivery. Only the human or its own session frees it.
     Outside(String),
+    /// A secret or web login of the Vault, by name, is kept for the
+    /// project and allowed. The app looks; only the human can add one.
+    Secret(String),
+    /// The project's identity has a login for a tool, `gh`.
+    Login(String),
 }
 
 impl Wait {
@@ -542,6 +544,8 @@ impl Wait {
             Wait::Cmd(c) => format!("{{on cmd: {}}}", one_line(c)),
             Wait::Until(t) => format!("{{until: {}}}", utc(*t)),
             Wait::Outside(o) => format!("{{on outside: {}}}", one_line(o)),
+            Wait::Secret(n) => format!("{{on secret: {}}}", one_line(n)),
+            Wait::Login(t) => format!("{{on login: {}}}", one_line(t)),
         }
     }
 
@@ -564,6 +568,8 @@ impl Wait {
             "on cmd" => Some(Wait::Cmd(v)),
             "until" => parse_utc(value).map(Wait::Until),
             "on outside" => Some(Wait::Outside(v)),
+            "on secret" => Some(Wait::Secret(v)),
+            "on login" => Some(Wait::Login(v)),
             _ => None,
         }
     }
@@ -576,6 +582,7 @@ impl Wait {
             Wait::After | Wait::Quest(_) => Some(true),
             Wait::Until(at) => Some(now >= *at),
             Wait::Main(_) | Wait::File(_) | Wait::Cmd(_) => None,
+            Wait::Secret(_) | Wait::Login(_) => None,
             Wait::Outside(_) => Some(false),
         }
     }
@@ -592,6 +599,8 @@ impl Wait {
             Wait::Until(t) if *t > now => format!("in {}", format_until(t - now)),
             Wait::Until(_) => "due".into(),
             Wait::Outside(o) => format!("on {}", short(o)),
+            Wait::Secret(n) => format!("needs {}", short(n)),
+            Wait::Login(t) => format!("needs {} login", short(t)),
         }
     }
 
@@ -605,6 +614,8 @@ impl Wait {
             Wait::Cmd(c) => format!("`{c}` exits 0"),
             Wait::Until(t) => format!("It is past {}", utc(*t)),
             Wait::Outside(o) => format!("{o} is in"),
+            Wait::Secret(n) => format!("{n} is kept for this project now"),
+            Wait::Login(t) => format!("{t} is logged in for this project's identity now"),
         }
     }
 }
@@ -1003,6 +1014,71 @@ pub fn take(text: &str, line: usize, title: &str, holder: &str) -> Option<String
         line,
         &item_line(Mark::Working, title, Some(holder), None, None),
     )
+}
+
+/// Files a quest that arrived with its session, handed here by a brother,
+/// as held by `holder`, that session's id: an open quest of the same title
+/// is the same quest (a committed log holds it on both brothers) and is
+/// taken, else it is added at the end with its `notes`. `review` keeps a
+/// quest its agent already called done waiting for the human. None when
+/// the title is held, done or matches several here, which only the human
+/// can sort out.
+pub fn arrive(
+    text: &str,
+    title: &str,
+    notes: &[String],
+    holder: &str,
+    review: bool,
+) -> Option<String> {
+    let mark = if review { Mark::Review } else { Mark::Working };
+    let title = one_line(title);
+    let title = title.as_str();
+    let held = |text: &str, line: usize, title: &str| {
+        replace_line(
+            text,
+            line,
+            &item_line(mark, title, Some(holder), None, None),
+        )
+    };
+    let tasks = parse(text);
+    let want = one_line(title).to_lowercase();
+    let same: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| one_line(&t.title).to_lowercase() == want)
+        .collect();
+    match same.as_slice() {
+        [] => {
+            let added = append_with_notes(text, title, &notes.join("\n"));
+            let line = parse(&added).last()?.line;
+            held(&added, line, title)
+        }
+        [t] if t.mark == Mark::Open => held(text, t.line, &t.title),
+        [t] if t.holder.as_deref() == Some(holder) && t.mark.held() => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+/// Lets go of the quest held by `holder` here, whose session was handed to
+/// brother `to`: blocked on something outside this log, so the runner
+/// neither starts it again as orphaned nor counts it done for the quests
+/// after it, and the human sees where it went. None when `holder` holds
+/// nothing here.
+pub fn moved_away(text: &str, holder: &str, to: &str, now: u64) -> Option<String> {
+    let task = parse(text)
+        .into_iter()
+        .find(|t| t.holder.as_deref() == Some(holder) && t.mark.held())?;
+    let why = format!("its session went to {to}, whose quest log holds it now");
+    let wait = Wait::Outside(format!("{to} finishes it"));
+    let line = blocked_line(
+        Mark::Blocked,
+        &task.title,
+        Some(holder),
+        Some(&why),
+        Some(&wait),
+        Some(now),
+        None,
+    );
+    replace_line(text, task.line, &line)
 }
 
 /// Sets the item on `line` titled `title` to `mark`. `Open` lets go of the
@@ -1499,6 +1575,134 @@ pub fn parallel(config: &str) -> usize {
         .ok()
         .and_then(|v| v.get("tasks")?.get("parallel")?.as_u64())
         .map_or(1, |n| (n as usize).clamp(1, MOST_PARALLEL))
+}
+
+// The settings that let the runner act by itself (its mode, how many
+// quests at once, Warriv's orchestrator) and the commands it may run
+// live on this machine, one entry per project in the app's state folder.
+// A repository's `config.json` is anyone's to commit, so what it says of
+// them is a suggestion: a clone must not start agents that skip their
+// permission prompts, or run its commands, before its human said so here.
+// An entry has a config's shape, so `mode`, `parallel` and `warriv::on`
+// read it as they read one, plus `"approved"`, the exact command texts the
+// human allowed for the project.
+
+/// A project's entry in the local store, by its key. None when the project
+/// was never seen, which is when its old settings may move in.
+pub fn local_entry(store: &str, key: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(store).ok()?;
+    let entry = v.get(key)?;
+    entry.is_object().then(|| entry.to_string())
+}
+
+/// `store` with the entry of `key` set to `entry`. A store that is not a
+/// JSON object starts afresh.
+pub fn with_local_entry(store: &str, key: &str, entry: &str) -> String {
+    let mut root = match serde_json::from_str::<Value>(store) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let entry = match serde_json::from_str::<Value>(entry) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => Value::Object(Map::new()),
+    };
+    root.insert(key.into(), entry);
+    let mut out = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
+    out.push('\n');
+    out
+}
+
+/// The command texts the human approved in a local entry.
+pub fn approved(entry: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(entry)
+        .ok()
+        .and_then(|v| {
+            v.get("approved")?.as_array().map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// `entry` with `command` approved, once.
+pub fn with_approved(entry: &str, command: &str) -> String {
+    let mut root = match serde_json::from_str::<Value>(entry) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let mut list = approved(entry);
+    let command = command.trim().to_string();
+    if !command.is_empty() && !list.contains(&command) {
+        list.push(command);
+    }
+    root.insert("approved".into(), Value::from(list));
+    Value::Object(root).to_string()
+}
+
+/// `entry` with Warriv's orchestrator on or off. Off takes the key out,
+/// since off is what no key means.
+pub fn with_orchestrator(entry: &str, on: bool) -> String {
+    let mut root = match serde_json::from_str::<Value>(entry) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    if on {
+        root.insert("orchestrator".into(), Value::Bool(true));
+    } else {
+        root.remove("orchestrator");
+    }
+    Value::Object(root).to_string()
+}
+
+/// Of `commands`, those `entry` has not approved, in order. Matched on the
+/// whole text, so a check edited in the repository after it was approved
+/// is a new one.
+pub fn unapproved(commands: &[String], entry: &str) -> Vec<String> {
+    let ok = approved(entry);
+    commands
+        .iter()
+        .filter(|c| !ok.iter().any(|a| a == c.trim()))
+        .cloned()
+        .collect()
+}
+
+/// The entry a project starts with, from its `config.json` as it is in the
+/// working tree and as `committed` holds it in HEAD. Only what this machine
+/// changed carries over: a setting the commit holds as it stands came from
+/// whoever made the commit, and stays a suggestion. Before settings moved
+/// here the app wrote them into that file, so a value that differs from the
+/// commit is the human's own.
+pub fn local_from(config: &str, committed: &str) -> String {
+    let now = serde_json::from_str::<Value>(config).unwrap_or(Value::Null);
+    let then = serde_json::from_str::<Value>(committed).unwrap_or(Value::Null);
+    let own = |path: &[&str]| -> Option<Value> {
+        let at = |v: &Value| path.iter().try_fold(v.clone(), |v, k| v.get(*k).cloned());
+        let mine = at(&now)?;
+        (at(&then).as_ref() != Some(&mine)).then_some(mine)
+    };
+    let mut root = Map::new();
+    let mut tasks = Map::new();
+    for key in ["mode", "parallel"] {
+        if let Some(v) = own(&["tasks", key]) {
+            tasks.insert(key.into(), v);
+        }
+    }
+    if !tasks.is_empty() {
+        root.insert("tasks".into(), Value::Object(tasks));
+    }
+    if let Some(v) = own(&["orchestrator"]) {
+        root.insert("orchestrator".into(), v);
+    }
+    let mut entry = Value::Object(root).to_string();
+    if own(&["checks"]).is_some() {
+        for c in crate::merge::checks(config) {
+            entry = with_approved(&entry, &c);
+        }
+    }
+    entry
 }
 
 /// Whether the list still has work in it, which keeps its project's
@@ -2254,6 +2458,9 @@ mod tests {
             Wait::Cmd("git diff --quiet".into()),
             Wait::Until(1_790_863_500),
             Wait::Until(1_790_863_501),
+            Wait::Outside("the reply".into()),
+            Wait::Secret("GITHUB_TOKEN".into()),
+            Wait::Login("gh".into()),
         ] {
             let line = item_line(Mark::Blocked, "T", Some("t-1"), Some("why"), Some(&w));
             let t = &parse(&line)[0];
@@ -2262,6 +2469,17 @@ mod tests {
         }
         assert_eq!(Wait::read("{until: soon}"), None);
         assert_eq!(Wait::read("{on quest:   }"), None);
+    }
+
+    #[test]
+    fn a_vault_wait_names_what_it_needs_and_the_app_checks_it() {
+        let secret = Wait::Secret("GITHUB_TOKEN".into());
+        let login = Wait::Login("gh".into());
+        assert_eq!(secret.spell(), "{on secret: GITHUB_TOKEN}");
+        assert_eq!(login.spell(), "{on login: gh}");
+        assert_eq!(secret.label(0), "needs GITHUB_TOKEN");
+        assert_eq!(login.label(0), "needs gh login");
+        assert_eq!((secret.met(0), login.met(0)), (None, None));
     }
 
     #[test]
@@ -2381,20 +2599,18 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_code_is_started_with_the_quests_model() {
+    fn a_quest_is_started_with_its_model() {
         let t = &parse(
             "- [ ] Q
   Model: haiku
 ",
         )[0];
-        assert_eq!(t.model_args(crate::Agent::Claude), ["--model", "haiku"]);
-        assert!(t.model_args(crate::Agent::Codex).is_empty());
-        assert!(t.model_args(crate::Agent::Grok).is_empty());
+        assert_eq!(t.model_args(), ["--model", "haiku"]);
         let none = &parse(
             "- [ ] Q
 ",
         )[0];
-        assert!(none.model_args(crate::Agent::Claude).is_empty());
+        assert!(none.model_args().is_empty());
     }
 
     #[test]
@@ -2963,6 +3179,60 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_arrives_with_its_session_once() {
+        let notes = vec!["Model: opus".to_string(), "After: Zero".to_string()];
+        // A log that never had it gets it at the end, held, notes and all.
+        let added = arrive("# Quests\n- [ ] Other\n", "Moved", &notes, "moved-1", false).unwrap();
+        assert_eq!(
+            added,
+            "# Quests\n- [ ] Other\n- [/] Moved @moved-1\n  Model: opus\n  After: Zero\n"
+        );
+        // Twice is once: a landing tried again finds it already held.
+        assert_eq!(
+            arrive(&added, "Moved", &notes, "moved-1", false),
+            Some(added.clone())
+        );
+        // The same quest open here, from a committed log, is taken as is.
+        let open = "- [ ] Moved\n  my notes\n";
+        assert_eq!(
+            arrive(open, "moved", &notes, "moved-1", true).unwrap(),
+            "- [?] Moved @moved-1\n  my notes\n"
+        );
+        // Held by another session here, or done, is the human's to sort.
+        assert_eq!(
+            arrive("- [/] Moved @mine-2\n", "Moved", &notes, "moved-1", false),
+            None
+        );
+        assert_eq!(
+            arrive("- [x] Moved @old-1\n", "Moved", &notes, "moved-1", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_quest_moved_away_waits_on_its_new_brother() {
+        let log = "- [/] Moved @moved-1\n  a note\n- [ ] After it\n  After: Moved\n";
+        let left = moved_away(log, "moved-1", "Laptop", 1_761_000_000).unwrap();
+        let t = &parse(&left)[0];
+        assert_eq!(t.mark, Mark::Blocked);
+        assert_eq!(t.holder.as_deref(), Some("moved-1"));
+        assert_eq!(t.wait, Some(Wait::Outside("Laptop finishes it".into())));
+        assert!(t.reason.as_deref().is_some_and(|r| r.contains("Laptop")));
+        assert_eq!(t.notes, ["a note"]);
+        // Never started again as an orphan, and the quest after it waits.
+        let next = next(
+            &parse(&left),
+            Mode::Auto,
+            1,
+            false,
+            |_| Holder::Gone,
+            |_| false,
+        );
+        assert_eq!(next, Next::Wait);
+        assert_eq!(moved_away(log, "other-1", "Laptop", 0), None);
+    }
+
+    #[test]
     fn shifting_swaps_with_the_next_item_and_leaves_what_is_between() {
         assert_eq!(
             shift(LOG, 7, "Second", true).unwrap(),
@@ -3282,5 +3552,55 @@ Kept.
             "- [x] A @a\n  A note.\n  Dropped: no longer needed\n- [ ] B\n"
         );
         assert_eq!(drop_quest(text, 0, "Other", "x"), None);
+    }
+
+    #[test]
+    fn only_what_this_machine_changed_moves_into_the_local_entry() {
+        let committed =
+            r#"{"tasks":{"mode":"auto","parallel":16},"orchestrator":true,"checks":["evil"]}"#;
+        // A clone as it came: nothing takes effect.
+        let entry = local_from(committed, committed);
+        assert_eq!(mode(&entry), Mode::Manual);
+        assert_eq!(parallel(&entry), 1);
+        assert!(!crate::warriv::on(&entry));
+        assert_eq!(unapproved(&["evil".into()], &entry), vec!["evil"]);
+        // The human picked another mode and checks here before the move.
+        let mine = r#"{"tasks":{"mode":"review","parallel":16},"checks":["cargo check"]}"#;
+        let entry = local_from(mine, committed);
+        assert_eq!(mode(&entry), Mode::Review);
+        assert_eq!(parallel(&entry), 1);
+        assert!(unapproved(&["cargo check".into()], &entry).is_empty());
+        // A config never committed is all the human's.
+        let entry = local_from(committed, "");
+        assert_eq!(mode(&entry), Mode::Auto);
+        assert_eq!(parallel(&entry), 16);
+        assert!(crate::warriv::on(&entry));
+        assert!(unapproved(&["evil".into()], &entry).is_empty());
+    }
+
+    #[test]
+    fn the_orchestrator_is_set_in_the_local_entry_keeping_the_rest() {
+        let entry = with_approved(&with_mode("{}", Mode::Auto), "make");
+        let on = with_orchestrator(&entry, true);
+        assert!(crate::warriv::on(&on));
+        assert_eq!(mode(&on), Mode::Auto);
+        assert!(unapproved(&["make".into()], &on).is_empty());
+        let off = with_orchestrator(&on, false);
+        assert!(!crate::warriv::on(&off));
+        assert!(!off.contains("orchestrator"));
+    }
+
+    #[test]
+    fn a_command_runs_only_as_approved_word_for_word() {
+        let entry = with_approved("{}", " cargo test ");
+        let entry = with_approved(&entry, "cargo test");
+        assert_eq!(approved(&entry), vec!["cargo test"]);
+        let asked = vec!["cargo test".to_string(), "cargo test --all".to_string()];
+        assert_eq!(unapproved(&asked, &entry), vec!["cargo test --all"]);
+        let store = with_local_entry("not json", "c:/p", &with_mode(&entry, Mode::Auto));
+        let back = local_entry(&store, "c:/p").unwrap();
+        assert_eq!(mode(&back), Mode::Auto);
+        assert_eq!(approved(&back), vec!["cargo test"]);
+        assert_eq!(local_entry(&store, "c:/other"), None);
     }
 }

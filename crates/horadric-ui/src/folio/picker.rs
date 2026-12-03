@@ -6,19 +6,59 @@ use horadric_core::folio::SessionInfo;
 
 /// Commands the Folio cannot run: they draw their own screens in the
 /// terminal. They show in the `/` list so they are not missed, marked.
-pub const TERMINAL_ONLY: &[&str] = &[
-    "login",
-    "logout",
-    "config",
-    "theme",
-    "doctor",
-    "ide",
-    "terminal-setup",
-    "plugin",
-    "agents",
-    "hooks",
-    "permissions",
+///
+/// None are left. Over stream-json `/config` (as `key=value`) and
+/// `/doctor` work in the CLI itself, and the ones that say "isn't
+/// available in this environment" there are in [`NATIVE`]. `/ide` and
+/// `/terminal-setup` mean nothing in a window Horadric draws, so they are
+/// not offered at all. What only a terminal can do (MCP OAuth, voice) has
+/// no command of its own here.
+pub const TERMINAL_ONLY: &[&str] = &[];
+
+/// Commands the Folio runs itself where the CLI would draw a screen,
+/// with what the `/` list says of each.
+pub const NATIVE: &[(&str, &str)] = &[
+    ("btw", "Ask aside, without it joining the conversation"),
+    ("all", "Send a prompt to every chat of this project"),
+    ("login", "Log in to Claude in your browser"),
+    ("logout", "Log out of Claude"),
+    ("mcp", "MCP servers: status, sign in, reconnect"),
+    ("memory", "Open a CLAUDE.md"),
+    ("agents", "Open a subagent's file"),
+    ("hooks", "The hooks the settings run"),
+    ("permissions", "The allow, ask and deny rules"),
+    ("plugin", "Plugins and marketplaces"),
+    ("theme", "Horadric's theme, in Settings"),
+    ("history", "Find an earlier conversation and carry it on"),
+    ("resume", "Carry on an earlier conversation"),
+    ("export", "Save the conversation as markdown"),
+    ("add-dir", "Let Claude work in another folder too"),
+    ("exit", "End this chat"),
 ];
+
+/// What follows a native command in the `/` list. One whose words are
+/// required waits for them instead of running when picked.
+pub const NATIVE_HINTS: &[(&str, &str, bool)] = &[
+    ("add-dir", "<folder>", true),
+    ("all", "<prompt>", true),
+    ("btw", "<question>", true),
+    ("export", "[file]", false),
+    ("history", "[words]", false),
+    ("resume", "[words]", false),
+    ("permissions", "[allow|ask|deny <rule>]", false),
+    ("plugin", "[install|uninstall|marketplace ...]", false),
+];
+
+/// The hint a native command shows, and whether its words are required.
+pub fn native_hint(name: &str) -> Option<(&'static str, bool)> {
+    NATIVE_HINTS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, h, needed)| (*h, *needed))
+}
+
+/// Commands the CLI lists that mean nothing in a Folio.
+const HIDDEN: &[&str] = &["ide", "terminal-setup"];
 
 /// Shown in a menu at most; the rest are a keystroke away.
 pub const SHOWN: usize = 8;
@@ -36,13 +76,108 @@ pub enum MenuKind {
     Tasks,
     /// The header's one button: each row opens a picker or does a thing.
     Settings,
+    /// A native command's list: picking a row does what its value says
+    /// (see `slash::act`).
+    Choice,
+    /// The folder's earlier conversations, filtered by the words after
+    /// `/history` or `/resume`: picking one carries it on.
+    History,
 }
 
 impl MenuKind {
     /// Opened from the header's button rather than by typing.
     pub fn is_picker(self) -> bool {
-        !matches!(self, MenuKind::Slash | MenuKind::Files)
+        !matches!(self, MenuKind::Slash | MenuKind::Files | MenuKind::History)
     }
+}
+
+/// The commands that open the history list. `/resume` is Claude Code's
+/// name for it, `/history` the one people look for.
+pub const HISTORY_COMMANDS: [&str; 2] = ["history", "resume"];
+
+/// The words that filter the history list, when the whole of `text` is
+/// one of [`HISTORY_COMMANDS`] and what follows it.
+pub fn history_command(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
+    HISTORY_COMMANDS.iter().find_map(|c| {
+        let after = rest.strip_prefix(c)?;
+        match after.chars().next() {
+            None => Some(""),
+            Some(w) if w.is_whitespace() => Some(after.trim()),
+            Some(_) => None,
+        }
+    })
+}
+
+/// Whether a session holds an earlier conversation now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    No,
+    /// The chat the list is open in.
+    Here,
+    /// Another tile: picking it shows that tile.
+    Open,
+}
+
+/// An earlier conversation as the history list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    /// The last thing the human typed in it, so alike titles tell apart.
+    pub asked: String,
+    /// How long ago it was last written to, as words.
+    pub ago: String,
+    pub held: Held,
+}
+
+/// The history list for the words typed: the conversations no tile holds
+/// first, newest first as given, then the ones a tile holds, marked, so
+/// the top row is never the chat already in front of you. Typing ranks
+/// them by how well their titles, or else their last prompts, match.
+pub fn history_items(all: &[Conversation], typed: &str) -> Vec<Item> {
+    let mut order: Vec<&Conversation> = all.iter().filter(|c| c.held == Held::No).collect();
+    order.extend(all.iter().filter(|c| c.held != Held::No));
+    let ranked = rank(typed, &order, |c, q| {
+        // A match in the title beats one found only in the prompt.
+        let title = score(q, &c.title).map(|s| s + 1000);
+        title.max(words_in(q, &c.asked))
+    });
+    ranked
+        .into_iter()
+        .map(|i| {
+            let c = order[i];
+            Item {
+                label: c.title.clone(),
+                hint: match c.held {
+                    Held::No => String::new(),
+                    Held::Here => "this chat".to_string(),
+                    Held::Open => "open in a tile".to_string(),
+                },
+                detail: if c.asked.is_empty() {
+                    c.ago.clone()
+                } else {
+                    format!("{}  \u{00B7}  {}", c.ago, c.asked)
+                },
+                value: c.id.clone(),
+                // Dimmed: picking it opens nothing new.
+                terminal: c.held != Held::No,
+                current: false,
+            }
+        })
+        .collect()
+}
+
+/// How well `text` holds every word of `query`, each found as typed:
+/// a prompt is long, and letters scattered through it match anything.
+fn words_in(query: &str, text: &str) -> Option<i32> {
+    let text = text.to_lowercase();
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Some(0);
+    }
+    (words.iter().all(|w| text.contains(w.as_str())))
+        .then(|| words.iter().map(|w| w.len() as i32).sum())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -196,6 +331,7 @@ pub fn slash_items(info: &SessionInfo, typed: &str) -> Vec<Item> {
     let mut all: Vec<Item> = info
         .slash_commands_for("")
         .into_iter()
+        .filter(|c| !HIDDEN.contains(&c.name.as_str()))
         .map(|c| Item {
             terminal: TERMINAL_ONLY.contains(&c.name.as_str()),
             detail: if c.description.is_empty() && c.skill {
@@ -217,6 +353,22 @@ pub fn slash_items(info: &SessionInfo, typed: &str) -> Vec<Item> {
                 value: format!("@agent-{a}"),
                 ..Default::default()
             });
+        }
+    }
+    for (name, detail) in NATIVE {
+        let hint = native_hint(name).map_or("", |(h, _)| h).to_string();
+        match all.iter_mut().find(|i| i.value == *name) {
+            Some(i) => {
+                i.detail = detail.to_string();
+                i.hint = hint;
+            }
+            None => all.push(Item {
+                label: format!("/{name}"),
+                detail: detail.to_string(),
+                value: name.to_string(),
+                hint,
+                ..Default::default()
+            }),
         }
     }
     for name in TERMINAL_ONLY {
@@ -349,18 +501,34 @@ mod tests {
     }
 
     #[test]
-    fn the_slash_list_marks_terminal_commands_and_filters() {
+    fn the_slash_list_runs_native_commands_and_filters() {
         let info = SessionInfo {
-            slash_commands: vec!["compact".into(), "login".into(), "review".into()],
+            slash_commands: vec![
+                "compact".into(),
+                "theme".into(),
+                "login".into(),
+                "review".into(),
+                "ide".into(),
+                "config".into(),
+            ],
             skills: vec!["review".into()],
             agents: vec!["planner".into()],
             ..Default::default()
         };
         let all = slash_items(&info, "");
-        let login = all.iter().find(|i| i.value == "login").unwrap();
-        assert!(login.terminal);
-        assert_eq!(login.detail, "Opens in terminal");
-        assert!(all.iter().any(|i| i.value == "theme" && i.terminal));
+        assert!(all.iter().all(|i| !i.terminal));
+        let theme: Vec<&Item> = all.iter().filter(|i| i.value == "theme").collect();
+        assert_eq!(theme.len(), 1);
+        assert_eq!(theme[0].detail, "Horadric's theme, in Settings");
+        // Config works over stream-json, so it goes to the CLI as listed.
+        assert!(all.iter().any(|i| i.value == "config"));
+        assert!(!all.iter().any(|i| i.value == "ide"));
+        let login: Vec<&Item> = all.iter().filter(|i| i.value == "login").collect();
+        assert_eq!(login.len(), 1);
+        assert_eq!(login[0].detail, "Log in to Claude in your browser");
+        assert!(all.iter().any(|i| i.value == "logout"));
+        let add = all.iter().find(|i| i.value == "add-dir").unwrap();
+        assert_eq!(add.hint, "<folder>");
         assert!(all.iter().any(|i| i.label == "@agent-planner"));
         assert_eq!(
             all.iter().find(|i| i.value == "review").unwrap().detail,
@@ -370,6 +538,63 @@ mod tests {
         assert_eq!(some[0].value, "compact");
         let co = slash_items(&info, "co");
         assert_eq!(co[0].value, "compact");
+    }
+
+    #[test]
+    fn history_and_resume_take_the_words_after_them() {
+        assert_eq!(history_command("/history"), Some(""));
+        assert_eq!(history_command("/history  auth bug "), Some("auth bug"));
+        assert_eq!(history_command("/resume tiles"), Some("tiles"));
+        assert_eq!(history_command("/historyx"), None);
+        assert_eq!(history_command("history"), None);
+        assert_eq!(history_command("/his"), None);
+    }
+
+    #[test]
+    fn the_history_list_puts_what_no_tile_holds_first() {
+        let c = |id: &str, title: &str, held| Conversation {
+            id: id.into(),
+            title: title.into(),
+            asked: String::new(),
+            ago: String::new(),
+            held,
+        };
+        let all = vec![
+            c("a", "Fix the tile menu", Held::Here),
+            c("b", "Resume the stage", Held::Open),
+            c("c", "Draw the runes", Held::No),
+            c("d", "Fix the hooks", Held::No),
+        ];
+        let ids = |items: Vec<Item>| items.into_iter().map(|i| i.value).collect::<Vec<_>>();
+        let items = history_items(&all, "");
+        assert_eq!(items[0].hint, "");
+        assert_eq!(items[2].hint, "this chat");
+        assert!(items[3].terminal);
+        assert_eq!(ids(items), vec!["c", "d", "a", "b"]);
+        assert_eq!(ids(history_items(&all, "fix")), vec!["d", "a"]);
+    }
+
+    #[test]
+    fn the_history_list_finds_a_conversation_by_its_last_prompt() {
+        let c = |id: &str, title: &str, asked: &str| Conversation {
+            id: id.into(),
+            title: title.into(),
+            asked: asked.into(),
+            ago: "2 hours ago".into(),
+            held: Held::No,
+        };
+        let all = vec![
+            c("a", "Folio background", "make the runes more random"),
+            c("b", "Runes in the tile", "they glow too much"),
+            c("c", "Window size", "after the monitor unplug"),
+        ];
+        let ids = |items: Vec<Item>| items.into_iter().map(|i| i.value).collect::<Vec<_>>();
+        // The title match comes first, then the prompt that holds the word.
+        assert_eq!(ids(history_items(&all, "runes")), vec!["b", "a"]);
+        assert_eq!(ids(history_items(&all, "monitor unplug")), vec!["c"]);
+        let items = history_items(&all, "");
+        assert!(items[0].detail.starts_with("2 hours ago"));
+        assert!(items[0].detail.ends_with("random"));
     }
 
     #[test]
