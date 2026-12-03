@@ -2008,14 +2008,14 @@ pub fn log_prompt(horadric: &str, file: &str) -> String {
 /// one after the other, where agents at once would have done it in one
 /// sitting.
 pub const FAN_OUT: &str = "Work that fits in one session is done now, in this \
-     session, not queued as quests: use your Agent tool's subagents by your own \
-     judgment, without being asked. Send a search across many files to an Explore \
+     session, not queued as quests: use your Agent tool's subagents, \
+     without being asked. Send a search across many files to an Explore \
      agent so you keep its answer and not the file dumps, start the independent \
      parts of the work (separate files, research beside a build) as several \
      agents in one message so they run at once, and have a fresh agent review \
      your diff before you call it finished. Tell each agent which files it may \
-     change and never let two change the same one. Do small or tightly linked \
-     steps yourself, since an agent starts without your context. A quest is only \
+     change and never let two change the same one. Only a step of \
+     a few tool calls is yours to do. A quest is only \
      for work that has to wait (on the human, on something landing first, on a \
      time) or is too big for one session even with agents. Steps of one change \
      that each wait on the one before belong in one session with agents, never \

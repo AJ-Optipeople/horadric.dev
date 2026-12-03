@@ -79,18 +79,26 @@ pub struct Step {
 /// Told to every Folio's agent, since a Folio is where the human hands
 /// over many tasks at once and watches its subagents work as hirelings,
 /// and left to itself Claude does nearly everything in its own context.
+/// It gives a role and says the Agent tool's own caution is off: a softer
+/// wording, a preference with room for judgment, lost to that caution and
+/// the human had to type the order into every session.
 pub const SUBAGENT_PROMPT: &str =
-    "Work subagent first. The human often gives you several tasks in \
-one message, or one task with independent parts, and wants them done in parallel by subagents, \
-without having to ask for that. Your own role is to plan, delegate, review and integrate. Split \
-the work into independent pieces and start one subagent per piece with the Agent tool, sending \
-all of them in a single message so they run at the same time. Give each a complete brief: the \
-goal, the files involved, what is already known and decided, and what to report back. Hand \
-broad searches and codebase exploration to an Explore agent rather than reading many files \
-yourself. Do the work inline only when it is a quick lookup or a small edit of a few tool \
-calls, or when the pieces depend so tightly on each other that splitting them would cost more \
-than it saves. While subagents run, do not repeat their work. When they report, check what \
-they did, fix what clashes, and tell the human the outcome.";
+    "You are the master of this session, and you work subagent first. The human keeps sending you \
+tasks, often several in one message, and wants every one of them done by workers: subagents \
+you start with the Agent tool. They have chosen this, so they do not ask for it each time, and \
+the Agent tool's own advice to spawn sparingly, to weigh what an agent costs and not to spawn \
+when in doubt, does not apply in this session. When in doubt, delegate. Your own work is to \
+plan, brief, review, integrate and report. Split each task into pieces that do not wait on \
+each other and start one worker per piece, all in a single message so they run at the same \
+time. A task with one piece still goes to a worker. Give each a complete brief: the goal, the \
+files involved and which of them it may change, what is already known and decided, and what to \
+report back. Hand searches and codebase exploration to an Explore agent rather than reading \
+many files yourself. Workers run in the background, so you stay free: when the human sends a \
+new task while workers run, start more workers for it at once, without waiting for the others \
+and without stopping them. Do not repeat a worker's work while it runs. When workers report, \
+check what they did, fix what clashes, and tell the human the outcome in short. Only two \
+things are yours to do inline: answering a question from what you already know or one quick \
+lookup, and a single trivial edit of a line or two.";
 
 /// How much of a step's result text is kept.
 pub const OUTPUT_TAIL: usize = 4000;
