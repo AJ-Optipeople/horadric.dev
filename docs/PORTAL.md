@@ -488,6 +488,21 @@ Both sides say they know it, and only then is it used:
 - `seq` counts this phone's `folio` messages for this session from 1,
   starting again at each `watch` and each `folio_sync`. A gap means a
   lost message: the phone sends `folio_sync`.
+- `"more":true` is on every part of a split but the last (the caps after the
+  block types say when one is split): the changed blocks went in several
+  messages, and the phone holds its check for indices it never had until
+  a message without `more`, which alone leaves every index from `first`
+  accounted for. Each part still counts in `seq`, so a lost part is a
+  gap as any lost message is. A message that was not split has no
+  `more`.
+- `first` can rise as well as fall. When the blocks the phone never had
+  below the newest page come to more than a page (256 KB or 200
+  blocks), as when a cleared conversation fills again or a resumed one
+  loads its whole history, the PC starts the phone over at the newest
+  page: `first` is that page's lowest index, `blocks` holds every block
+  from it to `len - 1`, and the phone drops what it holds below `first`.
+  Older blocks then come by `folio_more`, as after a `watch`. Blocks the
+  phone already holds that changed are sent whatever their number.
 - The other fields are the Folio's state, sent whole in every message,
   each small:
   - `busy`: a turn runs. `status`: what the CLI says it does
@@ -505,6 +520,12 @@ Both sides say they know it, and only then is it used:
   On the first message after a `watch` or `folio_sync`, `first` is the
   lowest index whose blocks, newest first, fit in 256 KB of JSON and
   number at most 200.
+- A paused session is told as on the 0.39 screen: `watch`, and a
+  watched session pausing, answer `{"t":"error","text":"paused"}` (no
+  `for`), once each time it pauses, and the session's `sessions` entry
+  says `"paused":true`. The page shows Resume. When it runs again the PC
+  sends a `folio` at once even if no block changed, so the first
+  `folio` after a "paused" says it runs.
 
 Each block is an object with `i` and `type`. Strings are cut at a char
 boundary, at most the bytes named, and say `"cut":true` when they were
@@ -590,11 +611,16 @@ All of these name the session as `id`. Every one but `folio_sync` and
 - `{"t":"folio_more","id","before":<index>}`: the older blocks below
   `before`, newest first up to 256 KB and 200 blocks. The PC answers
   with a `folio` whose `first` is lower and whose `blocks` are those,
-  and tracks this phone's changes from the new `first` on.
+  and tracks this phone's changes from the new `first` on. It is always
+  answered: `{"t":"folio_done","id","for":"folio_more"}` when there is
+  nothing older, or `{"t":"error","id","for":"folio_more","text"}` with
+  "not watched" (the phone does not watch this session as blocks),
+  "paused", "not running" or "no folio".
 - `{"t":"folio_answer","id","req","reply":"allow"|"always"|"deny","text"}`:
   answers a permission. `text` is read only with `deny`: what Claude
   should do instead, may be empty. `always` without rules to add counts
-  as `allow`.
+  as `allow`. Any other `reply`, or none, is refused with "bad command"
+  and answers nothing.
 - `{"t":"folio_pick","id","req","answers":[["<label or own words>"]],"decline":false}`:
   answers a question, one list a question in order, each the labels
   picked or one string of the human's own words. `"decline":true`
@@ -602,7 +628,8 @@ All of these name the session as `id`. Every one but `folio_sync` and
 - `{"t":"folio_plan","id","req","do":"approve"|"approve_edits"|"keep","text"}`:
   approves a plan (`approve_edits` also leaves plan mode to
   `acceptEdits`, as the desktop's second button does) or sends it back
-  with `text`, may be empty.
+  with `text`, may be empty. Any other `do`, or none, is refused with
+  "bad command".
 - `{"t":"folio_send","id","text","images":[{"media","data"}]}`: a
   prompt. It starts a turn when none runs, and is folded into the one
   running otherwise (priority `next`), as the desktop composer does.
@@ -621,7 +648,8 @@ All of these name the session as `id`. Every one but `folio_sync` and
 The PC answers each of the five with `{"t":"folio_done","id","for":"<t>"}`
 once it went to the CLI, or `{"t":"error","id","for":"<t>","text"}`:
 "not waiting" (the `req` no longer waits, answered elsewhere or
-withdrawn), "not running" (no live CLI), "bad image", "too large" or
+withdrawn), "not running" (no live CLI), "bad image", "too large",
+"bad command" (a `reply` or `do` the protocol does not have) or
 "view only". What changed then arrives in `folio`.
 
 A PC before 0.45 ignores all seven; the page never sends them without

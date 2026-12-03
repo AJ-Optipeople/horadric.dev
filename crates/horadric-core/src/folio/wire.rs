@@ -7,6 +7,7 @@
 //! frame stays under the relay's 1 MB.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
@@ -48,11 +49,21 @@ pub const NOT_WAITING: &str = "not waiting";
 pub const NOT_RUNNING: &str = "not running";
 pub const BAD_IMAGE: &str = "bad image";
 pub const TOO_LARGE: &str = "too large";
+/// A command naming a choice the protocol does not have: refused rather
+/// than read as the most permissive one.
+pub const BAD_COMMAND: &str = "bad command";
+/// `folio_more` on a session the phone does not watch as blocks.
+pub const NOT_WATCHED: &str = "not watched";
+pub const PAUSED: &str = "paused";
+/// `folio_more` on a session with no Folio to page through.
+pub const NO_FOLIO: &str = "no folio";
 
 /// A Folio as JSON, made once and served to every phone watching it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
-    pub blocks: Vec<Value>,
+    /// Shared with [`Made`], so a view costs a block's JSON only when the
+    /// block changed.
+    pub blocks: Vec<Arc<Value>>,
     /// Each block's fingerprint and the length of its JSON.
     pub prints: Vec<(u64, usize)>,
     /// The state fields of every `folio` message.
@@ -61,18 +72,150 @@ pub struct View {
 
 /// The Folio `f` as JSON.
 pub fn view(f: &Folio) -> View {
-    let blocks: Vec<Value> = f.blocks.iter().map(block).collect();
-    let prints = blocks
-        .iter()
-        .map(|b| {
-            let text = b.to_string();
-            (hash(&text), text.len())
-        })
-        .collect();
+    view_with(f, &mut Made::default())
+}
+
+/// Each block's JSON as last made, by index, with the [`stamp`] it was
+/// made from. A view is asked for several times a second while a phone
+/// watches, and remaking a long conversation's every block that often
+/// would hold the UI thread.
+#[derive(Debug, Default)]
+pub struct Made {
+    stamps: Vec<u64>,
+    blocks: Vec<Arc<Value>>,
+    prints: Vec<(u64, usize)>,
+}
+
+/// The Folio `f` as JSON, making again only the blocks whose stamp moved
+/// since `made` last saw them.
+pub fn view_with(f: &Folio, made: &mut Made) -> View {
+    let len = f.blocks.len();
+    made.stamps.truncate(len);
+    made.blocks.truncate(len);
+    made.prints.truncate(len);
+    for (i, b) in f.blocks.iter().enumerate() {
+        let st = stamp(b);
+        if made.stamps.get(i) == Some(&st) {
+            continue;
+        }
+        let v = block(b);
+        let text = v.to_string();
+        let print = (hash(&text), text.len());
+        if i < made.stamps.len() {
+            made.stamps[i] = st;
+            made.blocks[i] = Arc::new(v);
+            made.prints[i] = print;
+        } else {
+            made.stamps.push(st);
+            made.blocks.push(Arc::new(v));
+            made.prints.push(print);
+        }
+    }
     View {
-        blocks,
-        prints,
+        blocks: made.blocks.clone(),
+        prints: made.prints.clone(),
         state: state(f),
+    }
+}
+
+/// What block `b`'s JSON is made from: when this changes, it is made
+/// again. Long texts go by their length and end, as the desktop's own
+/// stamp takes them: they only grow while they stream, and one settled
+/// after an interrupt is a different length.
+pub fn stamp(b: &Block) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(b).hash(&mut h);
+    match b {
+        Block::Prompt(t) | Block::Reply(t) | Block::Thinking(t) | Block::Raw(t) => {
+            hash_text(&mut h, t)
+        }
+        Block::Images(list) => {
+            for im in list {
+                (&im.media_type, im.size).hash(&mut h);
+            }
+        }
+        Block::Tools(steps) => {
+            for s in steps {
+                hash_step(&mut h, s);
+            }
+        }
+        Block::Ask {
+            request_id,
+            tool,
+            summary,
+            shown,
+            suggestions,
+            state,
+            ..
+        } => {
+            (request_id, tool, summary, *state as u8).hash(&mut h);
+            hash_text(&mut h, shown);
+            suggestions.as_array().is_some_and(|a| !a.is_empty()).hash(&mut h);
+        }
+        Block::Question {
+            request_id,
+            questions,
+            answers,
+            state,
+            ..
+        } => (request_id, questions.len(), answers, *state as u8).hash(&mut h),
+        Block::Plan {
+            request_id,
+            plan,
+            state,
+            feedback,
+            ..
+        } => {
+            (request_id, *state as u8, feedback).hash(&mut h);
+            hash_text(&mut h, plan);
+        }
+        Block::Footer {
+            duration_ms,
+            ending,
+            at,
+            ..
+        } => (duration_ms, *ending as u8, at).hash(&mut h),
+        Block::Aside {
+            question,
+            answer,
+            failed,
+            ..
+        } => (question, answer, failed).hash(&mut h),
+        Block::Shell(r) => {
+            (r.code, r.running).hash(&mut h);
+            hash_text(&mut h, &r.command);
+            hash_text(&mut h, &r.output);
+        }
+        Block::Notice(_) | Block::SignIn(_) | Block::Mcp(_) | Block::Elicitation(_) => {
+            format!("{b:?}").hash(&mut h)
+        }
+    }
+    h.finish()
+}
+
+fn hash_text(h: &mut impl Hasher, t: &str) {
+    t.len().hash(h);
+    let mut end = t.len().saturating_sub(64);
+    while !t.is_char_boundary(end) {
+        end += 1;
+    }
+    t[end..].hash(h);
+}
+
+fn hash_step(h: &mut impl Hasher, s: &Step) {
+    (&s.id, &s.tool, &s.summary, s.state as u8).hash(h);
+    hash_text(h, &s.output);
+    (s.began, s.ended).hash(h);
+    // A result can land without the tail or the state changing.
+    if let Some(r) = &s.result {
+        (r.text.len(), r.error).hash(h);
+    }
+    // What the step's line reads from its input besides the summary.
+    for k in ["command", "description"] {
+        s.input[k].as_str().unwrap_or_default().hash(h);
+    }
+    if let Some(l) = &s.lane {
+        (&l.agent_type, l.steps.len(), l.working, &l.progress).hash(h);
     }
 }
 
@@ -419,17 +562,34 @@ fn step(s: &Step, f: &mut Fields) -> Value {
 
 /// `v` with its longest strings halved until its JSON is under `max`,
 /// marked `cut`: the last resort when a block's own caps leave it too big,
-/// such as a run of fifty long commands.
+/// such as a run of fifty long commands. The size is kept by what each
+/// halving takes off rather than by writing the whole block out again.
 pub fn fit(mut v: Value, max: usize) -> Value {
-    while v.to_string().len() >= max {
-        let Some(s) = longest(&mut v) else {
-            break;
-        };
-        let (half, _) = cut(s, s.len() / 2);
-        *s = half;
-        v["cut"] = json!(true);
+    loop {
+        let mut size = v.to_string().len();
+        if size < max {
+            return v;
+        }
+        while size >= max {
+            let Some(s) = longest(&mut v) else {
+                return v;
+            };
+            let before = quoted_len(s);
+            let (half, _) = cut(s, s.len() / 2);
+            *s = half;
+            size -= before - quoted_len(s);
+            if v.get("cut").is_none() {
+                size += r#","cut":true"#.len();
+            }
+            v["cut"] = json!(true);
+        }
+        // Checked whole once more, in case the reckoning was off.
     }
-    v
+}
+
+/// How long `s` is as a JSON string, quotes and escapes and all.
+fn quoted_len(s: &str) -> usize {
+    serde_json::to_string(s).map_or(s.len() + 2, |q| q.len())
 }
 
 fn longest(v: &mut Value) -> Option<&mut String> {
@@ -498,6 +658,8 @@ pub struct Sent {
     /// The length and state last sent.
     len: usize,
     state: u64,
+    /// The next message goes even when nothing changed.
+    owed: bool,
 }
 
 impl Sent {
@@ -512,13 +674,22 @@ impl Sent {
         self.first.is_none()
     }
 
+    /// Makes the next [`Sent::messages`] send one even when nothing
+    /// changed: a page told the session paused learns it runs again from
+    /// the first `folio` after, and a Folio that came back as it was would
+    /// otherwise send none.
+    pub fn again(&mut self) {
+        self.owed = true;
+    }
+
     /// The `folio` messages that bring the phone up to `view`: every
     /// block from the first index that fits a page after a reset, else
     /// only what changed, split so each message stays under
-    /// [`MESSAGE_MAX`]. Nothing when nothing changed.
+    /// [`MESSAGE_MAX`], every part but the last saying `"more":true`.
+    /// Nothing when nothing changed.
     pub fn messages(&mut self, id: &str, view: &View) -> Vec<Value> {
         let len = view.blocks.len();
-        let first = match self.first {
+        let mut first = match self.first {
             // A conversation cleared below what the phone holds starts
             // the phone over too.
             Some(first) if first <= len => first,
@@ -527,14 +698,33 @@ impl Sent {
                 page_start(&view.prints, len)
             }
         };
-        let fresh = self.first != Some(first);
-        self.first = Some(first);
         self.prints.resize(len, None);
-        let changed: Vec<usize> = (first..len)
+        let mut changed: Vec<usize> = (first..len)
             .filter(|&i| self.prints[i] != Some(view.prints[i].0))
             .collect();
+        // More blocks the phone never had below the newest page than a
+        // page holds, as when a cleared conversation fills again or a
+        // resume loads its whole history: the phone starts over at the
+        // newest page instead, and older blocks come on asking, as after a
+        // watch. Blocks it holds that changed are sent whatever their
+        // number, since it already shows them. What `folio_more` asked for
+        // is never more than a page, so it is sent.
+        let page = page_start(&view.prints, len);
+        let below: Vec<usize> = (changed.iter().copied())
+            .filter(|&i| i < page && self.prints[i].is_none())
+            .collect();
+        if below.len() > PAGE_BLOCKS
+            || below.iter().map(|&i| view.prints[i].1).sum::<usize>() > PAGE_BYTES
+        {
+            self.prints.iter_mut().for_each(|p| *p = None);
+            first = page;
+            changed = (first..len).collect();
+        }
+        let fresh = self.first != Some(first);
+        self.first = Some(first);
         let state = hash(&Value::Object(view.state.clone()).to_string());
-        if !fresh && changed.is_empty() && self.len == len && self.state == state {
+        let owed = std::mem::take(&mut self.owed);
+        if !fresh && !owed && changed.is_empty() && self.len == len && self.state == state {
             return Vec::new();
         }
         self.len = len;
@@ -555,14 +745,16 @@ impl Sent {
                 size += n;
             }
         }
+        let parts = chunks.len();
         chunks
             .into_iter()
-            .map(|chunk| {
+            .enumerate()
+            .map(|(n, chunk)| {
                 self.seq += 1;
                 let blocks: Vec<Value> = chunk
                     .into_iter()
                     .map(|i| {
-                        let mut b = view.blocks[i].clone();
+                        let mut b = (*view.blocks[i]).clone();
                         b["i"] = json!(i);
                         b
                     })
@@ -574,6 +766,11 @@ impl Sent {
                 m.insert("len".into(), json!(len));
                 m.insert("first".into(), json!(first));
                 m.insert("blocks".into(), json!(blocks));
+                // The page holds its gap check until the last part, which
+                // alone leaves every index from `first` accounted for.
+                if n + 1 < parts {
+                    m.insert("more".into(), json!(true));
+                }
                 Value::Object(m)
             })
             .collect()
@@ -658,17 +855,27 @@ pub const ACTS: [&str; 5] = [
     "folio_stop",
 ];
 
+/// What `folio_answer`'s `reply` and `folio_plan`'s `do` may be.
+const REPLIES: [&str; 3] = ["allow", "always", "deny"];
+const PLANS: [&str; 3] = ["approve", "approve_edits", "keep"];
+
 /// Reads one of [`ACTS`]. Err with what to answer for a picture that is
-/// not what it says or a send too large; None for a message that is not
-/// one at all.
+/// not what it says, a send too large or a choice the protocol does not
+/// have; None for a message that is not one at all.
 pub fn act(msg: &Value) -> Option<Result<Act, &'static str>> {
     let s = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
     let act = match msg["t"].as_str()? {
-        "folio_answer" => Act::Answer {
-            req: s("req"),
-            reply: s("reply"),
-            text: s("text"),
-        },
+        "folio_answer" => {
+            let reply = s("reply");
+            if !REPLIES.contains(&reply.as_str()) {
+                return Some(Err(BAD_COMMAND));
+            }
+            Act::Answer {
+                req: s("req"),
+                reply,
+                text: s("text"),
+            }
+        }
         "folio_pick" => Act::Pick {
             req: s("req"),
             answers: (msg["answers"].as_array().into_iter().flatten())
@@ -680,11 +887,17 @@ pub fn act(msg: &Value) -> Option<Result<Act, &'static str>> {
                 .collect(),
             decline: msg["decline"].as_bool().unwrap_or(false),
         },
-        "folio_plan" => Act::Plan {
-            req: s("req"),
-            how: s("do"),
-            text: s("text"),
-        },
+        "folio_plan" => {
+            let how = s("do");
+            if !PLANS.contains(&how.as_str()) {
+                return Some(Err(BAD_COMMAND));
+            }
+            Act::Plan {
+                req: s("req"),
+                how,
+                text: s("text"),
+            }
+        }
         "folio_send" => match images(&msg["images"], s("text").len()) {
             Ok(images) => Act::Send {
                 text: s("text"),
@@ -741,8 +954,9 @@ pub fn apply(f: &mut Folio, act: &Act) -> Result<Vec<Typed>, &'static str> {
             });
             let reply = match reply.as_str() {
                 "always" if always => Reply::Always,
+                "allow" | "always" => Reply::Allow,
                 "deny" => Reply::Deny(text),
-                _ => Reply::Allow,
+                _ => return Err(BAD_COMMAND),
             };
             f.reply(req, reply)
         }
@@ -767,7 +981,8 @@ pub fn apply(f: &mut Folio, act: &Act) -> Result<Vec<Typed>, &'static str> {
             match how.as_str() {
                 "approve" => f.approve_plan(req, None),
                 "approve_edits" => f.approve_plan(req, Some("acceptEdits")),
-                _ => f.keep_planning(req, text),
+                "keep" => f.keep_planning(req, text),
+                _ => return Err(BAD_COMMAND),
             }
         }
         Act::Send { text, images } => {
@@ -1086,6 +1301,9 @@ mod tests {
         let mut all = Vec::new();
         for (n, m) in ms.iter().enumerate() {
             assert!(m.to_string().len() < MESSAGE_MAX);
+            // Every part but the last says more follow.
+            let last = n + 1 == ms.len();
+            assert_eq!(m.get("more"), (!last).then_some(&json!(true)));
             assert_eq!((m["len"].as_u64(), m["first"].as_u64()), (Some(12), Some(0)));
             assert_eq!(m["seq"].as_u64(), Some(seq + 1 + n as u64));
             all.extend(indices(m));
@@ -1102,6 +1320,58 @@ mod tests {
         let ms = sent.messages("s", &of(&f));
         assert_eq!(ms[0]["first"], 0);
         assert_eq!(indices(&ms[0]), [0, 1]);
+    }
+
+    #[test]
+    fn a_conversation_refilled_past_a_page_starts_the_phone_at_the_newest_page() {
+        let mut sent = Sent::default();
+        sent.messages("s", &of(&talk(1000, 100)));
+        // Cleared, then its history loaded again in one go.
+        let ms = sent.messages("s", &of(&talk(0, 0)));
+        assert_eq!((ms[0]["first"].as_u64(), ms[0]["len"].as_u64()), (Some(0), Some(0)));
+        let ms = sent.messages("s", &of(&talk(1000, 100)));
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0]["first"], 800);
+        assert_eq!(indices(&ms[0]), (800..1000).collect::<Vec<_>>());
+        assert!(ms[0].get("more").is_none());
+        // A watch of a Folio still loading is the same.
+        let mut sent = Sent::default();
+        sent.messages("s", &of(&talk(0, 0)));
+        assert_eq!(sent.messages("s", &of(&talk(1000, 100)))[0]["first"], 800);
+        // A few new blocks are only appended.
+        let mut sent = Sent::default();
+        sent.messages("s", &of(&talk(0, 0)));
+        let ms = sent.messages("s", &of(&talk(3, 10)));
+        assert_eq!((ms[0]["first"].as_u64(), indices(&ms[0])), (Some(0), vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn a_message_owed_goes_when_nothing_changed() {
+        let f = talk(3, 10);
+        let mut sent = Sent::default();
+        sent.messages("s", &of(&f));
+        assert!(sent.messages("s", &of(&f)).is_empty());
+        sent.again();
+        let ms = sent.messages("s", &of(&f));
+        assert_eq!((ms.len(), ms[0]["seq"].as_u64()), (1, Some(2)));
+        assert_eq!(indices(&ms[0]), Vec::<u64>::new());
+        assert!(sent.messages("s", &of(&f)).is_empty());
+    }
+
+    #[test]
+    fn only_the_blocks_that_changed_are_made_again() {
+        let mut f = talk(3, 10);
+        let mut made = Made::default();
+        let a = view_with(&f, &mut made);
+        f.blocks[1] = Block::Reply("changed".into());
+        f.blocks.push(Block::Reply("new".into()));
+        let b = view_with(&f, &mut made);
+        assert!(Arc::ptr_eq(&a.blocks[0], &b.blocks[0]));
+        assert!(Arc::ptr_eq(&a.blocks[2], &b.blocks[2]));
+        assert!(!Arc::ptr_eq(&a.blocks[1], &b.blocks[1]));
+        assert_eq!(b, view(&f));
+        f.blocks.truncate(1);
+        assert_eq!(view_with(&f, &mut made), view(&f));
     }
 
     fn asking() -> Folio {
@@ -1135,6 +1405,30 @@ mod tests {
             .unwrap();
         let acts = apply(&mut f, &a).unwrap();
         assert!(matches!(&acts[..], [Typed::Write(l)] if l.contains("allow") && !l.contains("updatedPermissions")));
+    }
+
+    #[test]
+    fn an_answer_or_plan_with_no_known_choice_is_refused_not_allowed() {
+        for reply in [json!(null), json!("yes"), json!("Allow")] {
+            let msg = json!({"t": "folio_answer", "req": "r1", "reply": reply});
+            assert_eq!(act(&msg), Some(Err(BAD_COMMAND)));
+        }
+        for how in [json!(null), json!("approved")] {
+            let msg = json!({"t": "folio_plan", "req": "p", "do": how});
+            assert_eq!(act(&msg), Some(Err(BAD_COMMAND)));
+        }
+        // Made some other way than from a message, still refused.
+        let mut f = asking();
+        let odd = Act::Answer {
+            req: "r1".into(),
+            reply: String::new(),
+            text: String::new(),
+        };
+        assert_eq!(apply(&mut f, &odd), Err(BAD_COMMAND));
+        assert_eq!(f.pending_asks(), ["r1"]);
+        let mut f = asking();
+        let allow = act(&json!({"t": "folio_answer", "req": "r1", "reply": "allow"}));
+        assert!(apply(&mut f, &allow.unwrap().unwrap()).is_ok());
     }
 
     #[test]

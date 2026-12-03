@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::ask::Ask;
 use horadric_core::folio::afar::{self as rules, Typed};
-use horadric_core::folio::wire::{self, Act, View};
+use horadric_core::folio::wire::{self, Act, Made, View};
 
 use super::{composer, redraw, select, with};
 
@@ -39,6 +39,9 @@ struct Afar {
     painted: u64,
     /// The blocks last made and when, shared by every phone watching.
     view: Option<(Instant, Arc<View>)>,
+    /// Each block's JSON as last made, so a new view makes only the
+    /// blocks that changed.
+    made: Made,
 }
 
 thread_local! {
@@ -141,9 +144,15 @@ pub fn view(id: &str) -> Option<Arc<View>> {
     }) {
         return Some(v);
     }
-    let v = Arc::new(with(id, |c| wire::view(&c.folio))?);
-    afar(id, |a| a.view = Some((Instant::now(), v.clone())));
-    Some(v)
+    let mut made = afar(id, |a| std::mem::take(&mut a.made));
+    let v = with(id, |c| wire::view_with(&c.folio, &mut made)).map(Arc::new);
+    afar(id, |a| {
+        a.made = made;
+        if let Some(v) = &v {
+            a.view = Some((Instant::now(), v.clone()));
+        }
+    });
+    v
 }
 
 /// The conversation as screen lines, with what was typed from afar.

@@ -772,20 +772,36 @@ impl Server {
             };
             out.send(ch, reply);
         }
+        // Always answered, so a page waiting on older blocks never waits
+        // for good.
         for (ch, id, before) in asked.mores {
             let Some(c) = self.clients.get_mut(&ch) else {
                 continue;
             };
-            if c.folio == 0 || c.watch.as_deref() != Some(id.as_str()) {
+            let t = "folio_more";
+            let view = if c.folio == 0 || c.watch.as_deref() != Some(id.as_str()) {
+                Err(wire::NOT_WATCHED)
+            } else {
+                match serve.running(&id) {
+                    Running::Here(_) => serve.folio(&id).ok_or(wire::NO_FOLIO),
+                    Running::Paused => Err(wire::PAUSED),
+                    Running::Elsewhere => Err(wire::NOT_RUNNING),
+                }
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(why) => {
+                    out.send(ch, folio_error(&id, t, why));
+                    continue;
+                }
+            };
+            if !c.folio_sent.more(before, &view) {
+                out.send(ch, json!({"t": "folio_done", "id": id, "for": t}));
                 continue;
             }
-            if let Some(view) = serve.folio(&id) {
-                if c.folio_sent.more(before, &view) {
-                    c.folio_at = Some(Instant::now());
-                    for m in c.folio_sent.messages(&id, &view) {
-                        out.send(ch, m);
-                    }
-                }
+            c.folio_at = Some(Instant::now());
+            for m in c.folio_sent.messages(&id, &view) {
+                out.send(ch, m);
             }
         }
         self.streams(serve, &mut out);
@@ -991,15 +1007,23 @@ impl Server {
                 if c.screen != Some(0) {
                     c.screen = Some(0);
                     let text = if running == Running::Paused {
-                        "paused"
+                        wire::PAUSED
                     } else {
                         "Open this session once on the PC, then watch it here."
                     };
                     out.send(ch, error(text));
+                    // A page that draws blocks learns it runs again from
+                    // the next `folio`, which must come at once and even
+                    // if the Folio is as it was.
+                    c.folio_sent.again();
+                    c.folio_at = None;
                 }
                 continue;
             }
             if let Some(view) = (c.folio > 0).then(|| serve.folio(&id)).flatten() {
+                // The screen's fingerprint is not used for blocks, but
+                // the pause above is told only while it is not Some(0).
+                c.screen = None;
                 let due = c.folio_at.is_none_or(|at| at.elapsed() >= FOLIO_PACE);
                 if c.folio_sent.fresh() || due {
                     let msgs = c.folio_sent.messages(&id, &view);
@@ -1256,6 +1280,8 @@ mod tests {
         /// `s1` is a Folio with these replies.
         replies: Option<Vec<String>>,
         acted: Vec<(String, Act)>,
+        /// `s1` is paused too.
+        s1_paused: bool,
     }
 
     impl Serve for Fake {
@@ -1292,8 +1318,8 @@ mod tests {
         }
         fn running(&self, id: &str) -> Running {
             match id {
-                "s1" => Running::Here(1),
-                "p1" => Running::Paused,
+                "s1" if !self.s1_paused => Running::Here(1),
+                "s1" | "p1" => Running::Paused,
                 _ => Running::Elsewhere,
             }
         }
@@ -2118,6 +2144,56 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
         assert_eq!(of(&msgs, "screen").len(), 1);
         assert!(of(&msgs, "folio").is_empty());
+    }
+
+    #[test]
+    fn folio_more_is_always_answered() {
+        let mut serve = Fake {
+            replies: Some(vec!["hi".into()]),
+            ..Fake::default()
+        };
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
+        let more = |id: &str| json!({"t": "folio_more", "id": id, "before": 0});
+        let error = |msgs: &[Value]| of(msgs, "error")[0]["text"].clone();
+        let msgs = say(&mut server, &mut serve, 1, more("s1"), 0);
+        assert_eq!(error(&msgs), wire::NOT_WATCHED);
+        say(&mut server, &mut serve, 2, json!({"t": "watch", "id": "s1"}), 0);
+        let msgs = say(&mut server, &mut serve, 3, more("s1"), 0);
+        assert_eq!(
+            of(&msgs, "folio_done")[0],
+            &json!({"t": "folio_done", "id": "s1", "for": "folio_more"})
+        );
+        serve.s1_paused = true;
+        let msgs = say(&mut server, &mut serve, 4, more("s1"), 0);
+        assert_eq!(of(&msgs, "error")[0]["for"], "folio_more");
+        assert!(of(&msgs, "error").iter().any(|e| e["text"] == wire::PAUSED));
+        serve.s1_paused = false;
+        serve.replies = None;
+        let msgs = say(&mut server, &mut serve, 5, more("s1"), 0);
+        assert_eq!(error(&msgs), wire::NO_FOLIO);
+    }
+
+    #[test]
+    fn a_watched_folio_paused_again_says_so_again_and_comes_back_with_a_folio() {
+        let mut serve = Fake {
+            replies: Some(vec!["hi".into()]),
+            ..Fake::default()
+        };
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
+        say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        let mut look = |serve: &mut Fake| {
+            server.looked = None;
+            sent(server.tick(serve))
+        };
+        for _ in 0..2 {
+            serve.s1_paused = true;
+            let msgs = look(&mut serve);
+            assert_eq!(of(&msgs, "error")[0]["text"], wire::PAUSED);
+            assert!(of(&look(&mut serve), "error").is_empty());
+            serve.s1_paused = false;
+            // Nothing in the Folio changed, yet the page hears it runs.
+            assert_eq!(of(&look(&mut serve), "folio").len(), 1);
+        }
     }
 
     #[test]
