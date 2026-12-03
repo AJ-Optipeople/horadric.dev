@@ -24,7 +24,7 @@ pub fn project_key(s: &Session) -> String {
 static BROTHERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// Names the brother keyed `key`, as its link says. Brothers link on
-/// Windows only for now, so the Mac build never calls it.
+/// Windows only, so no other build calls it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn name_brother(key: &str, name: &str) {
     if let Ok(mut b) = BROTHERS.lock() {

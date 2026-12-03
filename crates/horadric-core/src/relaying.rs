@@ -159,8 +159,8 @@ pub fn taking_asks(mut d: Dial) -> Dial {
 /// `d` saying the machine knows teams (`team`): it treats a machine the
 /// relay marks `"kin":"team"` as a teammate's. The relay lists teammates
 /// only between machines that dial so, since one that does not would take
-/// a teammate's machine for the human's own and give it every right. The
-/// Mac and a Linux node do not know teams yet, so never dial so.
+/// a teammate's machine for the human's own and give it every right. A
+/// Linux node does not know teams yet, so never dials so.
 pub fn knowing_teams(mut d: Dial) -> Dial {
     if d.headers.iter().any(|h| h.0 == "Authorization") {
         d.url.push_str(if d.url.contains('?') {

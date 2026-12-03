@@ -636,7 +636,7 @@ fn conflict_side(tree: &Path, branch: &str, into: &str, all: Vec<String>) -> mer
     }
 }
 
-/// Runs `command` with `cmd /c` in `dir`, `sh -c` on a Mac, with no
+/// Runs `command` with `cmd /c` in `dir`, `sh -c` off Windows, with no
 /// window: what it printed when it exits 0, else what it printed, stdout
 /// and stderr as they came.
 fn shell(dir: &Path, command: &str) -> Result<String, String> {

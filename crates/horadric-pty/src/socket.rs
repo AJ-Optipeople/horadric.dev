@@ -1,4 +1,5 @@
-//! Unix sockets for session hosts, both ends: the Mac's named pipes.
+//! Unix sockets for session hosts, both ends: what named pipes are
+//! on Windows.
 //!
 //! A host listens on `/tmp/horadric-<uid>/<name>`. Not under Application
 //! Support, where a long session id would overrun the 104 bytes a socket

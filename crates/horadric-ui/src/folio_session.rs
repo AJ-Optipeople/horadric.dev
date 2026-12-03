@@ -1,7 +1,6 @@
 //! What a Folio is to the app, apart from how it is drawn: the tag its
 //! host keeps, the state its tile hears, and reading a host's backlog
-//! back into a [`Folio`]. Shared by the Windows Folio (`folio`) and the
-//! Mac's (`mac::folio`).
+//! back into a [`Folio`].
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -1,10 +1,9 @@
-//! The quest log runner and Warriv, for both apps. The logic is
+//! The quest log runner and Warriv. The logic is
 //! [`runner::Runner`] and [`warriv::Warriv`], traits every [`Host`] has by
-//! a blanket impl, so the Windows app and the Mac app run one runner
-//! rather than two that drift apart. What each app gives them, its
-//! sessions, its notifications and the state it draws, is [`Host`].
+//! a blanket impl. What the app gives them, its sessions, its
+//! notifications and the state it draws, is [`Host`].
 //!
-//! The menus and dialogs that drive a quest log are each app's own.
+//! The menus and dialogs that drive a quest log are the app's own.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,7 +20,7 @@ pub(crate) mod runner;
 pub(crate) mod warriv;
 
 pub(crate) use runner::{Menu, Runner, State};
-// Only the Windows stones name it; the Mac's menu goes through `Menu`.
+// Only the Windows stones name it.
 #[cfg(windows)]
 pub(crate) use runner::Merge;
 pub(crate) use warriv::Warriv;

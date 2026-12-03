@@ -1,4 +1,4 @@
-//! What a Horadric on Linux or a Mac needs that Windows has built in: randomness,
+//! What a Horadric on Linux needs that Windows has built in: randomness,
 //! AES-GCM and ECDH P-256 (CNG there), and TLS, a WebSocket and HTTPS
 //! (WinHTTP there). Each speaks byte for byte what the Windows side
 //! speaks, so a node and a PC can seal for each other and agree on keys;

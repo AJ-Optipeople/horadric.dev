@@ -3,7 +3,7 @@
 //! sign and ask of the roster (`crate::mesh`, by the rules of
 //! docs/plan/brotherhood-ownership.md), with the roster's folder, this
 //! machine's relay id and the crypto it signs with bound once. A Windows
-//! PC, a Linux node and the Mac differ only in that crypto.
+//! PC and a Linux node differ only in that crypto.
 
 use std::path::{Path, PathBuf};
 

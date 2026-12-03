@@ -1,4 +1,5 @@
-//! One child process on one POSIX pseudo terminal: the Mac's ConPTY.
+//! One child process on one POSIX pseudo terminal: what ConPTY is on
+//! Windows.
 //!
 //! `forkpty` gives the child a fresh session with the terminal as its
 //! controlling one, so a Ctrl+C typed into the pane reaches the program

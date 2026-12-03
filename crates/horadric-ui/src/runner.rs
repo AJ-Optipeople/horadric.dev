@@ -1,6 +1,6 @@
 //! The Windows app's side of the quest log: the menus and dialogs that
 //! drive a list from its tile, and what the app gives the runner and
-//! Warriv, which are [`crate::quests`] and run alike on the Mac.
+//! Warriv, which are [`crate::quests`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

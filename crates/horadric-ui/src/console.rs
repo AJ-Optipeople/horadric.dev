@@ -54,11 +54,9 @@ use crate::viewer::{self, Cell, Hit, Mark, Row, Span};
 use crate::{clipboard, highlight, palette, shell};
 
 /// Who hears that a console has output to show or has ended: the app's
-/// message window on Windows, the main queue on a Mac.
+/// message window.
 #[cfg(windows)]
 pub type Notify = HWND;
-#[cfg(target_os = "macos")]
-pub type Notify = crate::mac::Notify;
 
 /// [`Notify`] as a reader thread holds it.
 #[derive(Clone, Copy)]
@@ -1586,11 +1584,6 @@ fn post(notify: Waker, note: Note, serial: usize) {
             LPARAM(0),
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-fn post(_: Waker, note: Note, serial: usize) {
-    crate::mac::console_note(note, serial);
 }
 
 /// Requests the terminal makes of the outside world while parsing. Runs on

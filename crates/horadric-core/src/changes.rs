@@ -1,7 +1,7 @@
 //! What a session changed, as a phone or a brother reads it (`changes`,
 //! `diff`): every file since the commit its work counts from, and one
-//! file's diff. Here so a Windows PC, the Mac and a Linux node all read
-//! git alike.
+//! file's diff. Here so a Windows PC and a Linux node read git
+//! alike.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

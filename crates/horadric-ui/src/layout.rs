@@ -155,17 +155,17 @@ pub struct ClusterLayout {
     /// Only Tristram has them. Empty when collapsed.
     pub pages: Vec<Rect>,
     /// The small button that starts another Claude session in this project
-    /// as a terminal. On macOS, which has no Folio yet, it is the wide one.
-    /// None when collapsed.
+    /// as a terminal. Always none now: the chat took its place in the row
+    /// and the CLI starts from the project menu.
     pub add: Option<Rect>,
     /// The small button at the right that opens a plain terminal in the
-    /// project. None when collapsed.
+    /// project. Always none now, for the same reason as `add`.
     pub shell: Option<Rect>,
     /// The wide button below the last tile that opens a new Folio, a chat,
     /// the way most sessions start. None when collapsed.
     pub folio: Option<Rect>,
     /// The small button right of the Folio's that opens the project's
-    /// browser pane. None when collapsed and on macOS.
+    /// browser pane. None when collapsed.
     pub web: Option<Rect>,
     /// The small button at the row's right end that opens the project's
     /// Forge home. None where `web` is.
@@ -278,8 +278,6 @@ pub fn cluster(
     let full = m.width - 2.0 * m.pad;
     let mut tiles = Vec::new();
     let mut page_rects = Vec::new();
-    let mut add = None;
-    let mut shell = None;
     let mut folio = None;
     let mut web = None;
     let mut forge = None;
@@ -296,20 +294,13 @@ pub fn cluster(
             page_rects.push(Rect::new(m.pad, y, full, m.tile_h));
             y += m.tile_h + m.gap;
         }
-        if cfg!(target_os = "macos") {
-            let wide = full - 2.0 * (m.shell_w + m.gap);
-            add = Some(Rect::new(m.pad, y, wide, m.add_h));
-            folio = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
-            shell = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
-        } else {
-            // The chat is the way in, so it is the wide button. The CLI
-            // and a terminal are in the project menu; the browser and the
-            // Forge are a click away beside it, as they are per project too.
-            let wide = full - 2.0 * (m.shell_w + m.gap);
-            folio = Some(Rect::new(m.pad, y, wide, m.add_h));
-            web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
-            forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
-        }
+        // The chat is the way in, so it is the wide button. The CLI
+        // and a terminal are in the project menu; the browser and the
+        // Forge are a click away beside it, as they are per project too.
+        let wide = full - 2.0 * (m.shell_w + m.gap);
+        folio = Some(Rect::new(m.pad, y, wide, m.add_h));
+        web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
+        forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
         y += m.add_h + m.gap;
         if let Some((approve, warriv)) = tasks {
             let l = tasks_tile(m, y, approve, warriv);
@@ -360,8 +351,8 @@ pub fn cluster(
         codes: vec![None; tiles.len()],
         tiles,
         pages: page_rects,
-        add,
-        shell,
+        add: None,
+        shell: None,
         folio,
         web,
         forge,
@@ -3332,32 +3323,18 @@ mod tests {
         assert_eq!(l.tiles.len(), 3);
         assert_eq!(l.tiles[1].y - l.tiles[0].bottom(), m.gap);
         let folio = l.folio.unwrap();
-        if cfg!(target_os = "macos") {
-            let (add, shell) = (l.add.unwrap(), l.shell.unwrap());
-            assert_eq!(add.y - l.tiles[2].bottom(), m.gap);
-            // Side by side, together as wide as a tile, the chat between.
-            assert_eq!(shell.y, add.y);
-            assert_eq!(folio.y, add.y);
-            assert_eq!(folio.x - add.right(), m.gap);
-            assert_eq!(shell.x - folio.right(), m.gap);
-            assert_eq!(shell.right(), l.tiles[2].right());
-            assert_eq!(add.x, l.tiles[2].x);
-            assert_eq!(hit(&l, add.x + 2.0, add.y + 1.0), Hit::Add);
-            assert_eq!(hit(&l, shell.x + 2.0, shell.y + 1.0), Hit::Shell);
-        } else {
-            // The wide chat, then the browser and the Forge, together as
-            // wide as a tile.
-            assert!(l.add.is_none() && l.shell.is_none());
-            let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
-            assert_eq!(folio.x, l.tiles[2].x);
-            assert_eq!(web.x - folio.right(), m.gap);
-            assert_eq!(forge.x - web.right(), m.gap);
-            assert_eq!(forge.right(), l.tiles[2].right());
-            assert_eq!((web.y, forge.y), (folio.y, folio.y));
-            assert_eq!(hit(&l, folio.right() - 2.0, folio.y + 1.0), Hit::Folio);
-            assert_eq!(hit(&l, web.x + 2.0, web.y + 1.0), Hit::Web);
-            assert_eq!(hit(&l, forge.right() - 2.0, forge.y + 1.0), Hit::Forge);
-        }
+        // The wide chat, then the browser and the Forge, together as
+        // wide as a tile.
+        assert!(l.add.is_none() && l.shell.is_none());
+        let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
+        assert_eq!(folio.x, l.tiles[2].x);
+        assert_eq!(web.x - folio.right(), m.gap);
+        assert_eq!(forge.x - web.right(), m.gap);
+        assert_eq!(forge.right(), l.tiles[2].right());
+        assert_eq!((web.y, forge.y), (folio.y, folio.y));
+        assert_eq!(hit(&l, folio.right() - 2.0, folio.y + 1.0), Hit::Folio);
+        assert_eq!(hit(&l, web.x + 2.0, web.y + 1.0), Hit::Web);
+        assert_eq!(hit(&l, forge.right() - 2.0, forge.y + 1.0), Hit::Forge);
         assert_eq!(folio.y - l.tiles[2].bottom(), m.gap);
         assert_eq!(l.size.1, folio.bottom() + m.pad);
         assert_eq!(hit(&l, 70.0, l.tiles[2].y + 1.0), Hit::Tile(2));

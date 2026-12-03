@@ -3,9 +3,8 @@
 //! some sends them all back as the denial, each quoting the lines it is
 //! about with where they are in the file, so Claude can revise.
 //!
-//! Shared by both faces: Windows draws the diff as rows with numbers to
-//! click, the Mac lists them in its transcript and takes the rows in a
-//! dialog. The model, the rows and the denial are the same.
+//! The model only: the Folio draws the diff as rows with numbers to
+//! click.
 
 use std::path::Path;
 

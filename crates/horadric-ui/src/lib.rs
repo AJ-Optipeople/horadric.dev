@@ -91,12 +91,6 @@ pub mod tilecube;
 pub mod viewer;
 pub mod viewport;
 
-#[cfg(target_os = "macos")]
-#[path = "mac/clipboard.rs"]
-mod clipboard;
-#[cfg(target_os = "macos")]
-pub mod mac;
-
 #[cfg(windows)]
 mod accounts;
 #[cfg(windows)]
@@ -123,9 +117,7 @@ mod clipboard;
 mod contextpanel;
 #[cfg(windows)]
 pub mod explorer;
-// The Mac has no file views or browser panes yet, which use the rest.
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod console;
 #[cfg(windows)]
 pub mod credential;
@@ -133,7 +125,7 @@ pub mod credential;
 mod dialog;
 #[cfg(windows)]
 mod dictate;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub mod discord;
 #[cfg(windows)]
 mod haiku;
@@ -184,19 +176,16 @@ mod link_interop;
 pub use horadric_memory::service as memory;
 #[cfg(windows)]
 mod folio;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 mod folio_session;
 // Ungated: `folio_text` reads it, and builds everywhere.
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_cli;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod folio_review;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_rewind;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_slash;
 #[cfg(windows)]
 mod menu;
@@ -223,15 +212,13 @@ pub mod portal_push;
 mod project;
 #[cfg(windows)]
 mod questlog;
-// The quest log runner and Warriv, shared by both apps.
 #[cfg(windows)]
 pub mod desk;
 #[cfg(windows)]
 pub mod companion;
 #[cfg(windows)]
 mod light;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod quests;
 #[cfg(windows)]
 mod recent;
@@ -253,12 +240,10 @@ mod snapping;
 mod sound;
 #[cfg(windows)]
 mod start;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub mod town;
 #[cfg(windows)]
 mod town_settings;
-// The journal, the chronicle and the MCP config wait for the Mac's quest log
-// and browser pane.
 #[cfg(windows)]
 mod favicon;
 #[cfg(windows)]
@@ -292,12 +277,11 @@ mod web;
 // WebKit's stand in for the DevTools protocol, pure and tested on Windows.
 #[cfg(windows)]
 mod web_window;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(test)]
 mod webkit_devtools;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]
 pub mod workos;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod worktree;

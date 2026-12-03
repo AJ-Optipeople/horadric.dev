@@ -3,8 +3,7 @@
 //! WorkOS's device code flow: it prints a short code and a link, the human
 //! confirms it in any browser, and the node polls until they have. The
 //! flow, the refresh token kept owner only in `workos.json` and the locks
-//! around its rotation are `horadric_link::signin`, which the Mac signs in
-//! with too; this prints what it shows.
+//! around its rotation are `horadric_link::signin`; this prints what it shows.
 
 use std::sync::{Arc, OnceLock};
 

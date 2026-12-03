@@ -1,6 +1,6 @@
 //! A headless `claude.exe` on pipes, speaking stream-json. The session's
 //! conversation is drawn by Horadric (the Folio), not a terminal. See
-//! docs/plan/headless.md. On a Mac the same, with a process group where
+//! docs/plan/headless.md. On unix the same, with a process group where
 //! Windows has a job.
 
 use std::collections::VecDeque;
@@ -379,8 +379,7 @@ pub fn claude_exe() -> Option<PathBuf> {
     crate::find_program("claude", &joined, &[".exe"], Path::is_file)
 }
 
-/// The installed `claude`: on `PATH` (the Mac app adopts its login shell's
-/// first), then where its native installer, npm, Homebrew and Bun put it.
+/// The installed `claude`: on `PATH`, then where its native installer, npm, Homebrew and Bun put it.
 #[cfg(unix)]
 pub fn claude_exe() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();

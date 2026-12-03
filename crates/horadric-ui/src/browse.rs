@@ -1,7 +1,7 @@
-//! The browser pane's half that is the same on both systems: which tab a
+//! The browser pane's half that needs no window: which tab a
 //! session's agent drives, what typed text means as an address, how the
-//! tabs move, and the agent's calls as `horadric mcp` sends them. Windows
-//! shows the pages in WebView2 (`web`), the Mac in WebKit (`mac/web`).
+//! tabs move, and the agent's calls as `horadric mcp` sends them. `web`
+//! shows the pages in WebView2.
 
 use serde_json::{json, Value};
 

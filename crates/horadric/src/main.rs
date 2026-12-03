@@ -15,7 +15,6 @@
 mod applog;
 #[cfg(windows)]
 mod backup;
-#[cfg(not(target_os = "macos"))]
 mod code;
 mod console;
 #[cfg(not(target_os = "linux"))]
@@ -30,10 +29,6 @@ mod headless_host_debug;
 mod heavy;
 #[cfg(windows)]
 mod install;
-#[cfg(target_os = "macos")]
-#[path = "install_mac.rs"]
-mod install;
-#[cfg(not(target_os = "macos"))]
 mod lore;
 #[cfg(windows)]
 mod takeover;
@@ -41,7 +36,6 @@ mod takeover;
 mod takeover_helper;
 #[cfg(windows)]
 mod takeover_programs;
-// The Mac serves the browser tools; the lore is not on it yet.
 mod mcp;
 #[cfg(target_os = "linux")]
 mod node;
@@ -84,8 +78,6 @@ use std::time::{Duration, Instant};
 /// Where a user finds the running app, to end the lines that mention it.
 #[cfg(windows)]
 const WHERE: &str = "Its icon is in the tray, by the clock.";
-#[cfg(target_os = "macos")]
-const WHERE: &str = "Its icon is in the menu bar.";
 
 const USAGE: &str = "\
 horadric: every Claude Code session as a tile on your desktop
@@ -232,9 +224,6 @@ Environment:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args()
         .skip(1)
-        // Older macOS hands an app started from Finder its process serial
-        // number, which is no command.
-        .filter(|a| !a.starts_with("-psn_"))
         .collect();
     // The hand is started by a RunOnce value, which carries no
     // environment: its flag stands in, before anything asks whether this
@@ -287,13 +276,6 @@ fn main() -> ExitCode {
         Some("hooks") => hooks(args.get(1).map(String::as_str)),
         #[cfg(windows)]
         Some("explorer") => explorer_command(args.get(1).map(String::as_str)),
-        // Started from Finder, the Dock or Spotlight there is no terminal,
-        // and the process LaunchServices started has to be the app.
-        #[cfg(target_os = "macos")]
-        None if !std::io::IsTerminal::is_terminal(&std::io::stdout()) => {
-            applog::start();
-            horadric_ui::mac::run(horadric_hooks::port(), false)
-        }
         #[cfg(target_os = "linux")]
         None => Err(format!(
             "on Linux Horadric is a node, see `horadric node`\n\n{USAGE}"
@@ -319,16 +301,6 @@ fn main() -> ExitCode {
                 args.get(1).is_some_and(|a| a == "--reload"),
             )
         }
-        #[cfg(target_os = "macos")]
-        Some("app") => {
-            applog::start();
-            horadric_ui::mac::run(
-                horadric_hooks::port(),
-                args.get(1).is_some_and(|a| a == "--reload"),
-            )
-        }
-        #[cfg(target_os = "macos")]
-        Some("bundle") => install::bundle_command(&args[1..]),
         #[cfg(not(target_os = "linux"))]
         Some("reload") => reload::request(&args[1..]),
         #[cfg(windows)]
@@ -577,53 +549,6 @@ fn uninstall_command() -> Result<(), String> {
         );
     }
     println!("saved sessions stay in %APPDATA%\\Horadric");
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn install_command() -> Result<(), String> {
-    let app = install::install(running())?;
-    let settings =
-        horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
-    horadric_hooks::install::install(&settings, horadric_hooks::port())
-        .map_err(|e| format!("{}: {e}", settings.display()))?;
-    for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
-        eprintln!("horadric: town hooks not written: {e}");
-    }
-    let exe = install::dir()
-        .ok_or("cannot find your home directory")?
-        .join("horadric");
-    horadric_hooks::install::forget_grok()?;
-    println!("installed Horadric in {}", app.display());
-    println!("  Launchpad and Spotlight: Horadric");
-    match install::link() {
-        Some((link, true)) => println!("  Terminal:   `horadric`, linked from {}", link.display()),
-        Some((link, false)) => println!(
-            "  Terminal:   linked from {}, which is not on your PATH yet",
-            link.display()
-        ),
-        None => {}
-    }
-    println!("  Opens at login (switch it off from the menu bar)");
-    println!("  Claude Code hooks in {}", settings.display());
-    launch(&exe)
-}
-
-#[cfg(target_os = "macos")]
-fn uninstall_command() -> Result<(), String> {
-    install::uninstall(running())?;
-    let settings =
-        horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
-    horadric_hooks::install::uninstall(&settings)
-        .map_err(|e| format!("{}: {e}", settings.display()))?;
-    for e in horadric_hooks::install::uninstall_towns() {
-        eprintln!("horadric: town hooks not removed: {e}");
-    }
-    horadric_hooks::install::forget_grok()?;
-    println!("uninstalled Horadric: the app, the command, opening at login and the hooks");
-    if let Some(dir) = horadric_hooks::state_dir() {
-        println!("saved sessions stay in {}", dir.display());
-    }
     Ok(())
 }
 

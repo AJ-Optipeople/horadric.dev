@@ -598,7 +598,7 @@ pub fn offer(heard: Heard, me_name: &str, now: u64) -> Option<String> {
 }
 
 /// Why session `name` is not taken over on this machine (`here`: "PC",
-/// "node", "Mac"), brothers named by `named`, and whether what is kept of
+/// "node"), brothers named by `named`, and whether what is kept of
 /// it goes: one that moved on since its snapshot, or ended, is behind for
 /// good.
 pub fn untakeable_text(

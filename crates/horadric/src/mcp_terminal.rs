@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 
 use super::{cap, text, tool};
 
-/// Whether this build has them: the Mac's app does not answer them yet.
+/// Whether this build has them: they are panes on the stage, which a
+/// Linux node has not.
 pub(super) const HAS_TERMINALS: bool = cfg!(windows);
 
 pub(super) fn tools() -> Vec<Value> {

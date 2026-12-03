@@ -1,7 +1,7 @@
 //! Child processes in pseudo consoles.
 //!
 //! A Horadric terminal is a real `claude` attached to a ConPTY on Windows,
-//! or a POSIX pseudo terminal on a Mac: we get a byte stream of VT output
+//! or a POSIX pseudo terminal elsewhere: we get a byte stream of VT output
 //! and send VT input back. This crate owns that plumbing and nothing else.
 //! Parsing the stream into a grid is the UI's job.
 //!
