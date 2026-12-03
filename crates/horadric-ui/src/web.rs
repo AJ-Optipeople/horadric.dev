@@ -145,6 +145,9 @@ struct Tab {
     /// Which document it shows, counted from its first: an agent's refs
     /// are of one document and mean something else in the next.
     doc: u64,
+    /// The navigation whose document `doc` last counted, since WebView2
+    /// tells of one document twice (see [`another_document`]).
+    counted: Option<u64>,
     /// How many snapshots agents took of it, since each numbers the
     /// page's refs anew.
     snap: u64,
@@ -179,6 +182,25 @@ fn fail(calls: Vec<Answer>, why: &str) {
             done(Err(why.to_string()));
         }
     }
+}
+
+/// Whether a new document told of during navigation `nav` is one more,
+/// given the navigation last `counted`, which it then becomes. WebView2
+/// tells of a document twice, as SourceChanged and then ContentLoading,
+/// and of some only once (one out of the back and forward cache has no
+/// content to load; a reload changes no source), so both are heard and
+/// the first to come counts. The second must not count again: an agent's
+/// snapshot can land between the two, and its refs, which are of the new
+/// document already, would be refused for a navigation that never was.
+/// One that cannot say which navigation it is of always counts, since a
+/// count too many only costs a snapshot and one too few lets a ref name
+/// something on another page.
+fn another_document(counted: &mut Option<u64>, nav: Option<u64>) -> bool {
+    if nav.is_some() && *counted == nav {
+        return false;
+    }
+    *counted = nav;
+    true
 }
 
 /// How soon after an agent's call a popup from its tab is the agent's.
@@ -224,6 +246,7 @@ impl Tab {
             busy: None,
             crashed: None,
             doc: 0,
+            counted: None,
             snap: 0,
             driven: 0,
             calls: Vec::new(),
@@ -2356,6 +2379,24 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
     }));
     let owned = key.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |view, args| {
+        // A move within the page, a fragment or a pushed state, has no
+        // load to wait for.
+        let mut new = BOOL(1);
+        if let Some(a) = args {
+            let _ = unsafe { a.IsNewDocument(&mut new) };
+        }
+        if new.as_bool() {
+            // Another document, for the refs an agent holds: counted
+            // here as well as in ContentLoading, which not every new
+            // document raises. Before anything else is told of it.
+            WEBS.with(|w| {
+                if let Some(tab) = w.borrow_mut().get_mut(&owned).and_then(|w| w.by_id(id)) {
+                    if another_document(&mut tab.counted, tab.busy) {
+                        tab.doc += 1;
+                    }
+                }
+            });
+        }
         if let Some(v) = view {
             let u = read(|p| unsafe { v.Source(p) });
             let was = read_tab(&owned, Some(id), starts);
@@ -2370,12 +2411,6 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
             if read_tab(&owned, Some(id), starts) != was {
                 show(&owned);
             }
-        }
-        // A move within the page, a fragment or a pushed state, has no
-        // load to wait for.
-        let mut new = BOOL(1);
-        if let Some(a) = args {
-            let _ = unsafe { a.IsNewDocument(&mut new) };
         }
         if new.as_bool() {
             site_zoom_for(&owned, id);
@@ -2396,7 +2431,9 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
                 // Only the page's own navigation, the one under way: were
                 // a frame's content ever told of here, every advert that
                 // loads would cost the agent its refs.
-                if nav.is_none() || tab.busy == nav {
+                if (nav.is_none() || tab.busy == nav)
+                    && another_document(&mut tab.counted, nav)
+                {
                     tab.doc += 1;
                 }
             }
@@ -3428,6 +3465,24 @@ mod tests {
         for n in 0..5 {
             assert!(may_rebuild(&mut recent, at(n * 40)));
         }
+    }
+
+    #[test]
+    fn a_document_told_of_twice_counts_once() {
+        let mut counted = None;
+        // A navigation: its source changes, then its content loads.
+        assert!(another_document(&mut counted, Some(7)));
+        assert!(!another_document(&mut counted, Some(7)));
+        // A reload changes no source, and is told of by its content only.
+        assert!(another_document(&mut counted, Some(8)));
+        // Back to a kept page: a source and no content.
+        assert!(another_document(&mut counted, Some(9)));
+        assert!(another_document(&mut counted, Some(10)));
+        assert!(!another_document(&mut counted, Some(10)));
+        // One that names no navigation counts every time.
+        assert!(another_document(&mut counted, None));
+        assert!(another_document(&mut counted, None));
+        assert!(another_document(&mut counted, Some(10)));
     }
 
     #[test]
