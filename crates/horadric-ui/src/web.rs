@@ -39,7 +39,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2_15,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -58,7 +60,7 @@ use webview2_com::{
 };
 use webview2_com::{
     FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
-    TrySuspendCompletedHandler,
+    ProcessFailedEventHandler, TrySuspendCompletedHandler,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -133,6 +135,9 @@ struct Tab {
     /// show a page loading and offer to stop it. By id, since a navigation
     /// cut short by the next one is told as ended after that one began.
     busy: Option<u64>,
+    /// When its renderer last died and the page was loaded again, so a
+    /// page that kills its renderer every time is not loaded for ever.
+    crashed: Option<Instant>,
     /// Agents' DevTools calls still unanswered. A hidden page draws
     /// nothing, and a screenshot or a click waits for it to draw, so a
     /// page off the stage is shown on the app's hidden window meanwhile.
@@ -154,6 +159,10 @@ const POPUP_AFTER_CALL: Duration = Duration::from_secs(3);
 /// How soon after an agent's call a page asking "Leave site?" is asking
 /// the agent, who has no way to answer it.
 const LEAVE_AFTER_CALL: Duration = Duration::from_secs(5);
+
+/// A renderer that dies again this soon after its page was loaded again
+/// would die the next time too.
+const CRASH_LOOP: Duration = Duration::from_secs(10);
 
 /// The size a page that was never on the stage lays out at while an agent
 /// drives it, in CSS pixels: a laptop's.
@@ -180,6 +189,7 @@ impl Tab {
             waiting: Vec::new(),
             loading: Vec::new(),
             busy: None,
+            crashed: None,
             driven: 0,
             driver: None,
             called: None,
@@ -267,7 +277,6 @@ enum Env {
     /// Asked for; these tabs wait on it.
     Starting(Vec<(String, u64)>),
     Ready(ICoreWebView2Environment),
-    Failed,
 }
 
 thread_local! {
@@ -1309,27 +1318,90 @@ pub fn pages() -> std::collections::BTreeMap<String, SavedPages> {
 /// filled) is lost, which is the price of not being on the wrong account.
 pub fn reprofile(key: &str) {
     let now = crate::town::profile_for(key);
-    let mut left = None;
-    let moved = WEBS.with(|w| {
+    let left = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key).filter(|web| web.profile != now)?;
         web.split = now.as_ref().and_then(|_| crate::town::split_for(key));
-        left = std::mem::replace(&mut web.profile, now);
+        Some(std::mem::replace(&mut web.profile, now))
+    });
+    let Some(left) = left else { return };
+    let Some(saved) = retab(key) else { return };
+    if let Some(left) = left {
+        drop_helper(&left);
+    }
+    reopen(key, saved);
+}
+
+/// Ends every tab of the project's browser, which stays, and says what to
+/// open again in it. Its cookie copying starts over with the new tabs.
+fn retab(key: &str) -> Option<Option<SavedPages>> {
+    let (tabs, saved) = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
         web.sync = Sync::Before;
         web.queued = None;
         let saved = saved_of(web);
         web.active = 0;
         Some((std::mem::take(&mut web.tabs), saved))
-    });
-    let Some((tabs, saved)) = moved else { return };
+    })?;
     for tab in tabs {
         end(tab);
     }
-    if let Some(left) = left {
-        drop_helper(&left);
+    Some(saved)
+}
+
+/// Opens what [`retab`] took. Tabs that were all blank leave nothing to
+/// open, and a browser with no tab at all is a pane with nothing in it
+/// that no key closes, so it gets one blank tab.
+fn reopen(key: &str, saved: Option<SavedPages>) {
+    match saved {
+        Some(saved) => restore(key, &saved),
+        None => add_tab(key, Tab::new(None), true),
     }
-    if let Some(saved) = saved {
-        restore(key, &saved);
+}
+
+/// The browser process went, and every page and the environment with it:
+/// each project's tabs are made again at their addresses in a new one, in
+/// the panes they were in. `ENV` was let go when the first page said so.
+pub fn rebuild() {
+    // The cookie helpers were pages of that browser too.
+    let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for helper in helpers.into_values() {
+        match helper {
+            Helper::Making(waiting) => waiting.into_iter().for_each(|f| f(None)),
+            Helper::Ready(c) => {
+                let _ = unsafe { c.Close() };
+            }
+        }
+    }
+    let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
+    for key in keys {
+        if let Some(saved) = retab(&key) {
+            reopen(&key, saved);
+        }
+    }
+}
+
+/// The tab `id`'s renderer died, which leaves its page blank: it is loaded
+/// again, once. A page that kills it again right away stays as it is, for
+/// the user to load, and whoever waits on it hears it did not load.
+pub fn reload_crashed(key: &str, id: u64) {
+    let view = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        let again = tab.crashed.is_none_or(|at| at.elapsed() > CRASH_LOOP);
+        tab.crashed = Some(Instant::now());
+        Some(again.then(|| tab.webview.clone()).flatten())
+    });
+    match view {
+        Some(Some(view)) => {
+            let _ = unsafe { view.Reload() };
+        }
+        Some(None) => {
+            set_busy(key, id, |busy| *busy = None);
+            loaded(key, id, false);
+        }
+        None => {}
     }
 }
 
@@ -1859,7 +1931,6 @@ fn make(key: &str, id: u64) {
                 waiting.push((key.to_string(), id));
                 None
             }
-            Env::Failed => None,
             Env::None => {
                 *e = Env::Starting(vec![(key.to_string(), id)]);
                 drop(e);
@@ -1873,46 +1944,58 @@ fn make(key: &str, id: u64) {
     }
 }
 
+/// The browser could not start. The tabs waiting on it go, so their panes
+/// close and their agents hear at once rather than wait out their call,
+/// and the next page opened tries again: what stopped it (another program
+/// holding the profile, a policy) may be gone by then.
+fn env_failed(why: &str) {
+    eprintln!("horadric: cannot start the browser: {why}");
+    let waiting = ENV.with(|e| {
+        let mut e = e.borrow_mut();
+        match std::mem::replace(&mut *e, Env::None) {
+            Env::Starting(waiting) => waiting,
+            ready => {
+                *e = ready;
+                Vec::new()
+            }
+        }
+    });
+    for (key, id) in waiting {
+        lost(&key, id);
+    }
+}
+
 fn start_env() {
-    let fail = |why: String| {
-        eprintln!("horadric: cannot start the browser: {why}");
-        ENV.with(|e| *e.borrow_mut() = Env::Failed);
-    };
     let Some(folder) = profile() else {
-        return fail("no LOCALAPPDATA".into());
+        return env_failed("no LOCALAPPDATA");
     };
     if let Some(why) = outside_arguments() {
-        return fail(why);
+        return env_failed(&why);
     }
     // No additional arguments, ever: a DevTools port would let any local
     // program drive the tabs, a filled login's among them.
     let options = CoreWebView2EnvironmentOptions::default();
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, env| {
-        if let Err(e) = &result {
-            if other_arguments(e) {
-                eprintln!("horadric: cannot start the browser: {HELD}");
+        let env = match (result, env) {
+            (Ok(()), Some(env)) => env,
+            (Err(e), _) if other_arguments(&e) => {
+                env_failed(HELD);
+                return Ok(());
             }
-        }
+            (r, _) => {
+                env_failed(&format!("{r:?}"));
+                return Ok(());
+            }
+        };
         let waiting = ENV.with(|e| {
-            let mut e = e.borrow_mut();
-            let waiting = match &mut *e {
-                Env::Starting(w) => std::mem::take(w),
+            match std::mem::replace(&mut *e.borrow_mut(), Env::Ready(env.clone())) {
+                Env::Starting(waiting) => waiting,
                 _ => Vec::new(),
-            };
-            *e = match (&result, &env) {
-                (Ok(()), Some(env)) => Env::Ready(env.clone()),
-                _ => Env::Failed,
-            };
-            waiting
-        });
-        match (result, env) {
-            (Ok(()), Some(env)) => {
-                for (key, id) in waiting {
-                    make_controller(&env, &key, id);
-                }
             }
-            (r, _) => eprintln!("horadric: cannot start the browser: {r:?}"),
+        });
+        for (key, id) in waiting {
+            make_controller(&env, &key, id);
         }
         Ok(())
     }));
@@ -1925,8 +2008,8 @@ fn start_env() {
         )
     };
     match started {
-        Err(e) if other_arguments(&e) => fail(HELD.into()),
-        Err(e) => fail(e.to_string()),
+        Err(e) if other_arguments(&e) => env_failed(HELD),
+        Err(e) => env_failed(&e.to_string()),
         Ok(()) => {}
     }
 }
@@ -2245,6 +2328,34 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         }
         Ok(())
     }));
+    // A dead renderer leaves a blank page, and a dead browser process
+    // every page of every project. Both are mended from the app's queue,
+    // not from inside the dying page's own call.
+    let owned = key.to_string();
+    let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        unsafe { args.ProcessFailedKind(&mut kind)? };
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+            app::push(Input::WebCrashed(Some((owned.clone(), id))));
+        } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+            // Every page says so: the first lets the environment go, which
+            // is how the rest know it was heard.
+            let first = ENV.with(|e| {
+                let mut e = e.borrow_mut();
+                let ready = matches!(*e, Env::Ready(_));
+                if ready {
+                    *e = Env::None;
+                }
+                ready
+            });
+            if first {
+                eprintln!("horadric: the browser process went, opening its pages again");
+                app::push(Input::WebCrashed(None));
+            }
+        }
+        Ok(())
+    }));
     let owned = key.to_string();
     let icon = FaviconChangedEventHandler::create(Box::new(move |view, _| {
         if let Some(v) = view.and_then(|v| v.cast::<ICoreWebView2_15>().ok()) {
@@ -2264,6 +2375,7 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         let _ = view.add_NavigationCompleted(&done, &mut token);
         let _ = view.add_NewWindowRequested(&popup, &mut token);
         let _ = view.add_WindowCloseRequested(&closing, &mut token);
+        let _ = view.add_ProcessFailed(&failed, &mut token);
         let opening = HSTRING::from("Page.javascriptDialogOpening");
         if let Ok(r) = view.GetDevToolsProtocolEventReceiver(&opening) {
             let _ = r.add_DevToolsProtocolEventReceived(&dialog, &mut token);

@@ -562,6 +562,10 @@ pub(crate) enum Input {
     Page(String, usize),
     /// A tab key in a browser pane's page, or its page closing itself.
     WebTab(String, web::TabStep),
+    /// A browser page's renderer died (the project and the tab's id), or
+    /// with None the whole browser process: mended from the queue, not
+    /// from inside the dying page's own call.
+    WebCrashed(Option<(String, u64)>),
     /// Something picked on the stage, as its reference: paste it into the
     /// prompt of the session with this id.
     Hand(String, String),
@@ -10468,6 +10472,8 @@ impl App {
                     self.carry_on_conversation(dir, past.id, None, Some(past.title), true);
                 }
                 Input::WebTab(key, step) => web::tab(&key, step),
+                Input::WebCrashed(Some((key, id))) => web::reload_crashed(&key, id),
+                Input::WebCrashed(None) => web::rebuild(),
                 Input::WebAsk(key, what) => {
                     self.web_ask = Some((key, what));
                     post(self.notify.0 as isize, WM_HORADRIC_WEB, 0);
