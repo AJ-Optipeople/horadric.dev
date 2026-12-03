@@ -49,7 +49,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
@@ -194,6 +195,16 @@ struct TabCarry {
     moved: bool,
 }
 
+/// Which of a browser pane's two address fields the mouse is selecting
+/// in, its button held since a press there.
+#[derive(Clone, Copy)]
+enum FieldDrag {
+    /// The one in the header.
+    Bar,
+    /// The one on the start page's glass.
+    Start,
+}
+
 #[derive(Clone, Copy)]
 struct Resize {
     grip: Grip,
@@ -333,6 +344,8 @@ pub struct Pane {
     /// A tab's cross held down, and how many tabs there were: it closes
     /// when the button comes up over it still.
     cross_held: Cell<Option<(usize, usize)>>,
+    /// The mouse is selecting in the address field.
+    field_drag: Cell<Option<FieldDrag>>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -433,6 +446,7 @@ impl Pane {
             tab_scroll: Cell::new(0.0),
             tab_seen: Cell::new((0, 0, 0)),
             cross_held: Cell::new(None),
+            field_drag: Cell::new(None),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -827,23 +841,59 @@ impl Pane {
             return true;
         }
         if new_tab::in_field(&l, x, y) && self.address.borrow().is_some() {
-            if let Some(f) = self.address.borrow_mut().as_mut() {
-                if self.address_up.replace(false) || double {
-                    f.select_all();
-                } else {
-                    let caret = field::utf16_at(&f.text, f.caret);
-                    let at = new_tab::offset_at(&self.shared.gpu, &l, &f.text, caret, x);
-                    f.set_caret(field::byte_at(&f.text, at), Self::mods().shift);
-                }
-            }
             unsafe {
                 let _ = SetFocus(Some(self.hwnd));
             }
-            self.invalidate();
+            if self.address_up.replace(false) || double {
+                if let Some(f) = self.address.borrow_mut().as_mut() {
+                    f.select_all();
+                }
+                self.invalidate();
+            } else {
+                self.place_start_caret(x, Self::mods().shift);
+                self.hold_field(FieldDrag::Start);
+            }
             return true;
         }
         self.focus();
         true
+    }
+
+    /// Puts the caret of the start page's field under `x`, DIPs from the
+    /// pane's left, the selection reaching to it when `extend`.
+    fn place_start_caret(&self, x: f32, extend: bool) {
+        let Some((l, _)) = self.start_page() else {
+            return;
+        };
+        if let Some(f) = self.address.borrow_mut().as_mut() {
+            let caret = field::utf16_at(&f.text, f.caret);
+            let at = new_tab::offset_at(&self.shared.gpu, &l, &f.text, caret, x);
+            f.set_caret(field::byte_at(&f.text, at), extend);
+        }
+        self.invalidate();
+    }
+
+    /// A press placed the caret in an address field: until the button
+    /// comes up the mouse selects from there, outside the pane too.
+    fn hold_field(&self, which: FieldDrag) {
+        self.field_drag.set(Some(which));
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    /// The mouse moved with its button held in an address field: the
+    /// selection reaches to where it is now.
+    fn drag_field(&self, lparam: LPARAM) {
+        let x = self.dip(lparam).0;
+        match self.field_drag.get() {
+            Some(FieldDrag::Bar) => {
+                let l = self.bar_layout();
+                self.place_caret(x - l.field.0 - BAR_INSET, false, true);
+            }
+            Some(FieldDrag::Start) => self.place_start_caret(x, true),
+            None => {}
+        }
     }
 
     /// The page listed under the mouse on the start page, lit.
@@ -2663,7 +2713,12 @@ impl Pane {
                     self.edit_address();
                 } else if self.address.borrow().is_some() {
                     let l = self.bar_layout();
-                    self.place_caret(self.dip(lparam).0 - l.field.0 - BAR_INSET, double);
+                    let x = self.dip(lparam).0 - l.field.0 - BAR_INSET;
+                    self.place_caret(x, double, Self::mods().shift);
+                    // A double click took it all: nothing to drag out.
+                    if !double {
+                        self.hold_field(FieldDrag::Bar);
+                    }
                 } else {
                     self.edit_address();
                 }
@@ -2860,9 +2915,10 @@ impl Pane {
     }
 
     /// A click in the field while it has the keyboard: the caret goes where
-    /// it landed, `x` DIPs into the text's view, or a double click takes it
-    /// all, as an address is copied whole.
-    fn place_caret(&self, x: f32, double: bool) {
+    /// it landed, `x` DIPs into the text's view, the selection reaching to
+    /// it when `extend`, or a double click takes it all, as an address is
+    /// copied whole.
+    fn place_caret(&self, x: f32, double: bool, extend: bool) {
         let mut slot = self.address.borrow_mut();
         let Some(f) = slot.as_mut() else {
             return;
@@ -2874,10 +2930,62 @@ impl Pane {
             let caret = crate::render::caret_at(&l, field::utf16_at(&f.text, f.caret));
             let scroll = glyphs::bar_scroll(caret.x, view);
             let at = crate::render::offset_at(&l, x + scroll, HEADER_H / 2.0);
-            f.set_caret(field::byte_at(&f.text, at), Self::mods().shift);
+            f.set_caret(field::byte_at(&f.text, at), extend);
         }
         drop(slot);
         self.invalidate();
+    }
+
+    /// The browser's own keys while its address field has the keyboard,
+    /// which would otherwise be lost or go to the stage: reload, back and
+    /// forward, find and the downloads, and the address field's own keys.
+    /// The page's zoom keys are kept from the stage, where they would
+    /// size every terminal's font. False for any other key.
+    fn page_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
+        let Some(key) = &self.console.web else {
+            return false;
+        };
+        if self.address.borrow().is_none() {
+            return false;
+        }
+        let Mods { shift, ctrl, alt } = mods;
+        let letter = |c: u8| vk.0 == c as u16;
+        let (plain, only_ctrl, only_alt) = (
+            !ctrl && !alt && !shift,
+            ctrl && !alt && !shift,
+            alt && !ctrl && !shift,
+        );
+        let step = if (vk == VK_F5 && !alt && !shift) || (only_ctrl && letter(b'R')) {
+            Some(web::Step::Reload)
+        } else if only_alt && vk == VK_LEFT {
+            Some(web::Step::Back)
+        } else if only_alt && vk == VK_RIGHT {
+            Some(web::Step::Forward)
+        } else {
+            None
+        };
+        // The start page is no page: nothing to reload, leave or search.
+        let page = self.start_key().is_none();
+        if let Some(step) = step.filter(|_| page) {
+            self.drop_char();
+            self.end_edit(false);
+            web::go(key, step);
+        } else if only_ctrl && letter(b'F') && page {
+            self.drop_char();
+            self.end_edit(false);
+            app::push(Input::WebAsk(key.clone(), app::WebAsk::Find));
+        } else if only_ctrl && letter(b'J') {
+            self.drop_char();
+            web::downloads(key);
+        } else if (plain && vk == VK_F6) || (only_alt && letter(b'D')) {
+            self.drop_char();
+            self.edit_address();
+        } else if matches!(keys::chord(vk.0, mods), Some(Chord::Font(_))) {
+            self.drop_char();
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Enter goes to what was typed and Esc leaves the page where it is.
@@ -2913,6 +3021,9 @@ impl Pane {
     /// A key while the address field has the keyboard. False for what it
     /// leaves to the pane: Alt, and the chords with Ctrl it has no use for.
     fn bar_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
+        if self.page_key(vk, mods) {
+            return true;
+        }
         if mods.alt {
             return false;
         }
@@ -2992,8 +3103,11 @@ impl Pane {
                     }
                     edited = true;
                 }
+                b'Z' => edited = f.undo(),
+                b'Y' => edited = f.redo(),
                 _ => return false,
             },
+            _ if mods.ctrl && vk.0 == b'Z' as u16 => edited = f.redo(),
             _ if mods.ctrl => return false,
             // A character comes as WM_CHAR.
             _ => return true,
@@ -3899,6 +4013,18 @@ impl Pane {
                 self.drop_tab();
                 Some(LRESULT(0))
             }
+            WM_MOUSEMOVE if self.field_drag.get().is_some() => {
+                self.drag_field(lparam);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if self.field_drag.get().is_some() => {
+                // Taken first, so losing the capture finds nothing to end.
+                self.field_drag.set(None);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEMOVE if self.resizing.get().is_some() => {
                 self.drag_grip(lparam);
                 Some(LRESULT(0))
@@ -3986,6 +4112,7 @@ impl Pane {
                 if self.cross_held.take().is_some() {
                     self.invalidate();
                 }
+                self.field_drag.set(None);
                 if self.resizing.take().is_some() {
                     self.invalidate();
                 }

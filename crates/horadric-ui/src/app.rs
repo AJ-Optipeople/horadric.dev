@@ -365,6 +365,8 @@ pub enum WebAsk {
     Downloads,
     /// Pin mode on or off in the shown tab.
     Pin,
+    /// What to find in the page.
+    Find,
 }
 
 const APP_CLASS: PCWSTR = w!("HoradricApp");
@@ -1539,6 +1541,7 @@ unsafe extern "system" fn app_proc(
                     WebAsk::Size => size_menu(&key),
                     WebAsk::Downloads => web::downloads(&key),
                     WebAsk::Pin => crate::forge::page_pins::toggle(&key),
+                    WebAsk::Find => ask_find(&key),
                 }
             }
             return LRESULT(0);
