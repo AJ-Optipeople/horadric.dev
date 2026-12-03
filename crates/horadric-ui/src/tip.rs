@@ -106,7 +106,9 @@ impl Tips {
     /// showing shows the new words, and one put away by a click stays
     /// away.
     pub fn over_item(&mut self, owner: isize, item: u64, text: Option<Line>, now: u64) -> Do {
-        if owner == self.owner && text == self.text {
+        // The item counts too: rows can share their words, and a tip
+        // clicked away on one must come back on the next.
+        if owner == self.owner && item == self.item && text == self.text {
             return Do::Nothing;
         }
         if owner == self.owner && item == self.item && self.text.is_some() {
@@ -854,6 +856,15 @@ mod tests {
         assert_eq!(t.due(), Do::Nothing);
         // Onto something else, it is told again after the wait.
         assert_eq!(t.over_item(1, 8, Some("b".into()), 900), Do::Wait(DELAY));
+    }
+
+    #[test]
+    fn a_click_away_on_one_row_does_not_hide_the_next_with_the_same_words() {
+        let mut t = Tips::default();
+        t.over_item(1, 7, Some("a".into()), 0);
+        t.due();
+        assert_eq!(t.press(1), Do::Hide);
+        assert_eq!(t.over_item(1, 8, Some("a".into()), 900), Do::Wait(DELAY));
     }
 
     #[test]
