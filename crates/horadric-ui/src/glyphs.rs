@@ -175,6 +175,24 @@ pub struct Bar<'a> {
     /// The tab being carried to a new place and how far, in DIPs.
     pub carried: Option<(usize, f32)>,
     /// The file the shown tab shows, its name and the Forge's buttons,
+    /// What the mouse is over, drawn a little brighter.
+    pub hot: Option<Hot>,
+    /// The mouse's button is down on what it is over.
+    pub pressed: bool,
+}
+
+/// A part of a browser pane's bar or tab strip that answers a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hot {
+    Bar(BarHit),
+    Tab(TabHit),
+    /// A button of the Forge's bar, in the address field's place.
+    Forge(crate::forge::bar::Button),
+}
+
+/// A button's ink under the mouse: most of the way to the text's.
+fn hot_ink(ink: Color) -> Color {
+    ink.mix(theme::text(), 0.7)
     /// which put the Forge's bar where the address would be. None for a
     /// web page.
     pub forge: Option<&'a crate::forge::bar::Shown>,
@@ -1485,6 +1503,8 @@ impl GridTarget {
         };
         let offsets = match bar.carried {
             Some((from, dx)) => tab_offsets(&l, from, dx),
+            let over_cross = bar.hot == Some(Hot::Tab(TabHit::Close(i)));
+            let over = over_cross || bar.hot == Some(Hot::Tab(TabHit::Tab(i)));
             None => vec![0.0; l.tabs.len()],
         };
         // The carried tab last, so it rides over the ones making way.
@@ -1535,10 +1555,10 @@ impl GridTarget {
             }
             let text_right = cross.unwrap_or(right - 4.0);
             let name: Vec<u16> = name.encode_utf16().collect();
-            self.brush.SetColor(&render::color(if shown {
-                theme::text()
-            } else {
-                theme::text_dim()
+            self.brush.SetColor(&render::color(match (shown, over) {
+                (true, _) => theme::text(),
+                (false, true) => hot_ink(theme::text_dim()),
+                (false, false) => theme::text_dim(),
             }));
             self.rt.DrawText(
                 &name,
@@ -1554,7 +1574,41 @@ impl GridTarget {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
             if let Some(c) = cross {
-                let ink = if shown {
+                let ink = if over_cross {
+                    // On a small disc, so it reads as a button of its own
+                    // on the tab's key.
+                    let strength = if bar.pressed { 0.24 } else { 0.13 };
+                    self.brush
+                        .SetColor(&render::color(theme::text().with_alpha(strength)));
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: c + TAB_CROSS / 2.0,
+        // Under the mouse a round key's sign brightens, and pressed it
+        // sits level with the plate as a latched tab does.
+        let round = |hit: TabHit, r: &D2D_RECT_F, sign: &str| {
+            let over = bar.hot == Some(Hot::Tab(hit));
+            if over && bar.pressed {
+                self.latched_key(gpu, r, (r.right - r.left) / 2.0);
+            } else {
+                self.raised_key(gpu, r, (r.right - r.left) / 2.0);
+            }
+            let ink = if over {
+                hot_ink(theme::text_dim())
+            } else {
+                theme::text_dim()
+            };
+            glyph(sign, r.left, r.right, ink);
+        };
+                                Y: (top + bottom) / 2.0,
+                            },
+                            radiusX: 7.5,
+                            radiusY: 7.5,
+                        },
+                        &self.brush,
+                    );
+                    theme::text()
+                } else if shown {
                     theme::text_dim()
                 } else {
                     theme::text_dim().with_alpha(0.6)
@@ -1571,17 +1625,15 @@ impl GridTarget {
             right: cx + d / 2.0,
             bottom: top + d,
         };
-        self.raised_key(gpu, &new, d / 2.0);
-        glyph("\u{E710}", new.left, new.right, theme::text_dim());
+        round(TabHit::New, &new, "\u{E710}");
         let cx = l.forge + TAB_NEW / 2.0;
         let forge = D2D_RECT_F {
             left: cx - d / 2.0,
             right: cx + d / 2.0,
             ..new
         };
-        self.raised_key(gpu, &forge, d / 2.0);
         let files = crate::forge::bar::glyph(crate::forge::bar::Button::Files);
-        glyph(files, forge.left, forge.right, theme::text_dim());
+        round(TabHit::Forge, &forge, files);
     }
 
     /// A key standing off the plate: its shadow on the plate, its side
@@ -2539,41 +2591,38 @@ impl GridTarget {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         };
-        let dim = |on: bool| {
-            if on {
-                theme::text_dim()
-            } else {
-                theme::text_dim().with_alpha(0.35)
-            }
+        // A button that can do nothing now does not answer the mouse.
+        let dim = |hit: BarHit, on: bool| match (on, bar.hot == Some(Hot::Bar(hit))) {
+            (true, true) if bar.pressed => theme::text(),
+            (true, true) => hot_ink(theme::text_dim()),
+            (true, false) => theme::text_dim(),
+            (false, _) => theme::text_dim().with_alpha(0.35),
         };
-        button("\u{E72B}", l.back, dim(bar.back));
-        button("\u{E72A}", l.forward, dim(bar.forward));
-        button("\u{E72C}", l.reload, dim(true));
+        // One already lit in the project's colour goes on to the text's.
+        let lit = |hit: BarHit, on: bool| match (on, bar.hot == Some(Hot::Bar(hit))) {
+            (true, false) => accent.mix(theme::text(), 0.35),
+            (true, true) => accent.mix(theme::text(), 0.7),
+            (false, _) => dim(hit, true),
+        };
+        button("\u{E72B}", l.back, dim(BarHit::Back, bar.back));
+        button("\u{E72A}", l.forward, dim(BarHit::Forward, bar.forward));
+        button("\u{E72C}", l.reload, dim(BarHit::Reload, true));
         // A phone for a page at a size of its own, a screen for one that
         // fills the pane.
-        let (glyph, ink) = if bar.sized {
-            ("\u{E8EA}", accent.mix(theme::text(), 0.35))
-        } else {
-            ("\u{E7F4}", theme::text_dim())
-        };
-        button(glyph, l.size, ink);
+        let glyph = if bar.sized { "\u{E8EA}" } else { "\u{E7F4}" };
+        button(glyph, l.size, lit(BarHit::Size, bar.sized));
         for &(side, at) in &l.places {
-            let ink = if bar.dock == Some(side) {
-                accent.mix(theme::text(), 0.35)
-            } else {
-                theme::text_dim()
-            };
-            self.place_icon(side, at, ink, bar.dock == Some(side));
+            let on = bar.dock == Some(side);
+            self.place_icon(side, at, lit(BarHit::Place(side), on), on);
         }
-        let ink = if bar.popped {
-            accent.mix(theme::text(), 0.35)
-        } else {
-            theme::text_dim()
-        };
-        self.pop_icon(l.pop, ink, bar.popped);
+        self.pop_icon(l.pop, lit(BarHit::Pop, bar.popped), bar.popped);
         // Ctrl+L still types an address over a file's tab.
         if let (Some(shown), None) = (bar.forge, bar.edit) {
-            self.forge_bar(gpu, shown, l);
+            let hot = match bar.hot {
+                Some(Hot::Forge(b)) => Some(b),
+                _ => None,
+            };
+            self.forge_bar(gpu, shown, l, hot);
             return;
         }
 
@@ -2701,7 +2750,13 @@ impl GridTarget {
 
     /// The Forge's bar in the address field's place: the file's name, then
     /// the Forge's buttons (`crate::forge::bar`).
-    unsafe fn forge_bar(&self, gpu: &Gpu, shown: &crate::forge::bar::Shown, l: &BarLayout) {
+    unsafe fn forge_bar(
+        &self,
+        gpu: &Gpu,
+        shown: &crate::forge::bar::Shown,
+        l: &BarLayout,
+        hot: Option<crate::forge::bar::Button>,
+    ) {
         let name = shown.name.as_str();
         let f = crate::forge::bar::layout(l.field, HEADER_H, &shown.buttons);
         let left = f.name.0 + BAR_INSET;
@@ -2727,10 +2782,11 @@ impl GridTarget {
             }
         }
         for &(b, at) in &f.buttons {
-            let ink = if shown.lit.contains(&b) {
-                theme::working()
-            } else {
-                theme::text_dim()
+            let ink = match (shown.lit.contains(&b), hot == Some(b)) {
+                (true, false) => theme::working(),
+                (true, true) => theme::working().mix(theme::text(), 0.4),
+                (false, true) => hot_ink(theme::text_dim()),
+                (false, false) => theme::text_dim(),
             };
             self.brush.SetColor(&render::color(ink));
             let glyph: Vec<u16> = crate::forge::bar::glyph(b).encode_utf16().collect();

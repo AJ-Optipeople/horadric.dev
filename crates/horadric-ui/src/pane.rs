@@ -84,7 +84,7 @@ use crate::field::{self, Field};
 use crate::folio;
 use crate::frame::{Decoration, Stroke};
 use crate::glyphs::{
-    self, Bar, BarEdit, BarHit, BarLayout, Buttons, CellSize, FindBar, GridTarget, Header,
+    self, Bar, BarEdit, BarHit, BarLayout, Buttons, CellSize, FindBar, GridTarget, Header, Hot,
     PageFrame, TabHit, BAR_INSET, HEADER_H,
 };
 use crate::keys::{
@@ -321,6 +321,10 @@ pub struct Pane {
     /// When a key last went to the program, so the cursor glides after it.
     keyed: Cell<Option<Instant>>,
     /// On a browser pane's start page: the page listed under the mouse,
+    /// The button or tab of a browser pane under the mouse, and whether
+    /// the mouse's button went down on one.
+    hot: Cell<Option<Hot>>,
+    pressed: Cell<bool>,
     /// and the one the arrow keys are on.
     start_hover: Cell<Option<usize>>,
     start_pick: Cell<Option<usize>>,
@@ -416,6 +420,8 @@ impl Pane {
             typed: RefCell::new(String::new()),
             resizing: Cell::new(None),
             tab_carry: Cell::new(None),
+            hot: Cell::new(None),
+            pressed: Cell::new(false),
             sky_ticking: Cell::new(false),
             glass_fx: RefCell::new(Glass::default()),
             fx_beat: Cell::new(None),
@@ -1221,6 +1227,8 @@ impl Pane {
             .console
             .web
             .as_deref()
+                hot: self.hot.get(),
+                pressed: self.pressed.get(),
             .map(web::icons)
             .unwrap_or_default();
         let forge_shown = self
@@ -2421,6 +2429,34 @@ impl Pane {
     fn forge_at(&self, lparam: LPARAM) -> Option<Option<crate::forge::bar::Button>> {
         let key = self.console.web.as_deref()?;
         if self.bar_at(lparam) != Some(BarHit::Field) || self.address.borrow().is_some() {
+    /// The button or tab of a browser pane's bar and strip under a client
+    /// point. The address field is no button.
+    fn chrome_at(&self, lparam: LPARAM) -> Option<Hot> {
+        self.console.web.as_ref()?;
+        if let Some(hit) = self.forge_at(lparam) {
+            return hit.map(Hot::Forge);
+        }
+        match self.bar_at(lparam) {
+            Some(BarHit::Field) => None,
+            Some(hit) => Some(Hot::Bar(hit)),
+            None => self.tab_at(lparam).map(Hot::Tab),
+        }
+    }
+
+    /// Lights what of the bar and the strip the mouse is over, or nothing
+    /// once it has left. `down` is whether its left button is held.
+    fn chrome_hover(&self, at: Option<LPARAM>, down: bool) {
+        let hot = at.and_then(|p| self.chrome_at(p));
+        if hot.is_some() {
+            self.track();
+        }
+        // A menu or a drag may have taken the release.
+        let pressed = self.pressed.get() && down && hot.is_some();
+        if self.hot.replace(hot) != hot || self.pressed.replace(pressed) != pressed {
+            self.invalidate();
+        }
+    }
+
             return None;
         }
         let shown = crate::forge::bar::shown(key)?;
@@ -3376,6 +3412,18 @@ impl Pane {
         }
     }
 
+        if self.console.web.is_some() {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    self.chrome_hover(Some(lparam), true);
+                    if self.hot.get().is_some() && !self.pressed.replace(true) {
+                        self.invalidate();
+                    }
+                }
+                WM_LBUTTONUP => self.chrome_hover(Some(lparam), false),
+                _ => {}
+            }
+        }
     /// Tells the console the pane gained or lost the keyboard, for programs
     /// that asked to hear it.
     fn set_focus(&self, focused: bool) {
@@ -3709,6 +3757,7 @@ impl Pane {
                 }
                 if self.on_tabs(lparam, false) {
                     return Some(LRESULT(0));
+                self.chrome_hover(None, false);
                 }
                 if self.on_start(lparam, msg == WM_LBUTTONDBLCLK) {
                     return Some(LRESULT(0));
@@ -3759,6 +3808,8 @@ impl Pane {
                     self.start_selection(lparam, SelectionType::Simple);
                 } else {
                     self.start_selection(lparam, SelectionType::Semantic);
+                // MK_LBUTTON, the low bit, says the left button is down.
+                self.chrome_hover(Some(lparam), wparam.0 & 1 != 0);
                 }
                 Some(LRESULT(0))
             }
