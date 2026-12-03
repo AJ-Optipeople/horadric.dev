@@ -437,6 +437,189 @@ watches, types into and answers it unchanged.
 - A PC before 0.39 serves no Folio: `watch` answers the "Open this
   session once on the PC" error, and `input` "not running on the PC".
 
+## Added in 0.45: a Folio as blocks
+
+A phone that knows Folios draws one as the desktop draws it, cards and
+all, instead of the screen of plain lines of 0.39, and answers its
+requests with the Folio's own controls rather than keys. The plan, its
+phases and its reasoning are in docs/plan/folio-portal.md.
+
+Both sides say they know it, and only then is it used:
+
+- Phone hello gains `"folio":1`, the newest block format the page
+  draws. PC hello answers `"folio":N`, the lower of the phone's and its
+  own (1 for now), or leaves it out. A PC before 0.45 leaves it out and
+  serves the 0.39 screen; a page before this sends none and is served
+  the 0.39 screen. Brothers draw raw streams and are never served blocks.
+- `sessions` and `projects` entries gain `"accent":"#rrggbb"`, the
+  project's colour on the PC, for every session and project (not only
+  Folios). The page sets `--hd-accent` from it and derives
+  `--hd-accent-dim` (alpha 0.5) and `--hd-accent-faint` (alpha 0.12) as
+  `horadric-core/src/forge/html.rs` does. A missing `accent` keeps the
+  page's default, `#a78bfa`.
+- With `folio` agreed, `watch` on a session whose entry says
+  `"folio":true` streams `folio` messages instead of `screen`. Terminal
+  sessions still stream `screen`. `ask` in `sessions` and the push stay
+  as they are, so the inbox and notifications answer with keys as before.
+
+### PC to phone
+
+```json
+{"t":"folio","id":"<session>","seq":7,"len":312,"first":180,
+ "blocks":[{"i":311,"type":"reply","md":"...","cut":false}],
+ "busy":true,"status":"requesting","model":"claude-opus-4-7","mode":"default",
+ "todos":[{"text":"Run the tests","active":"Running the tests","state":"doing"}],
+ "context":{"used":81234,"limit":200000},
+ "queued":[{"text":"and then the docs","images":0}]}
+```
+
+- `len` is how many blocks the conversation has now. `first` is the
+  lowest index this phone holds; blocks below it are not sent unless
+  asked for (`folio_more`). The phone keeps an array indexed by `i`,
+  cuts it to `len`, then sets each block in `blocks` at its `i`. Every
+  index from `first` to `len - 1` is either in this message or
+  unchanged since the last; one the phone has never had means it missed
+  something, and it sends `folio_sync`.
+- `blocks` holds only the blocks that changed since the last message to
+  this phone, in index order. The PC knows which by keeping, per phone
+  and watched Folio, a fingerprint of each block's JSON as last sent. A
+  block removed from the middle shifts the rest, which then differ and
+  are sent again; that is correct, only larger.
+- `seq` counts this phone's `folio` messages for this session from 1,
+  starting again at each `watch` and each `folio_sync`. A gap means a
+  lost message: the phone sends `folio_sync`.
+- The other fields are the Folio's state, sent whole in every message,
+  each small:
+  - `busy`: a turn runs. `status`: what the CLI says it does
+    (`requesting`, `compacting`) or `null`.
+  - `model`: the model in use or `null`. `mode`: the permission mode
+    (`default`, `acceptEdits`, `plan`, `bypassPermissions`).
+  - `todos`: the TodoWrite list, at most 50 items, `state` one of
+    `pending`, `doing`, `done`, texts cut to 200 characters.
+  - `context`: the window's `used` and `limit` tokens, or `null`.
+  - `queued`: prompts sent while busy and not yet taken up, oldest
+    first, at most 10, `text` cut to 200 characters, `images` a count.
+- Sent on `watch` and `folio_sync` (every block from `first`), then
+  whenever anything changed, at most 4 times a second, as `screen` is.
+  On the first message after a `watch` or `folio_sync`, `first` is the
+  lowest index whose blocks, newest first, fit in 256 KB of JSON and
+  number at most 200.
+
+Each block is an object with `i` and `type`. Strings are cut at a char
+boundary, at most the bytes named, and say `"cut":true` when they were
+(the field is left out otherwise). `state` of anything that asks is
+`waiting`, `allowed`, `denied` or `not_needed`.
+
+- `prompt`: `{"text"}` the human's words, cut to 16 KB.
+- `images`: `{"list":[{"media","w","h","thumb"}]}` the pictures sent
+  with the prompt before it. `w` and `h` are `null` where unknown.
+  `thumb` is a JPEG of at most 160 px on its longer side and 24 KB, in
+  standard base64, or `null`: a PC may send counts only, and the page
+  then draws a placeholder per picture.
+- `reply`: `{"md"}` Claude's markdown, the first 64 KB.
+- `thinking`: `{"line","text"}`. `line` is the folded line the desktop
+  shows (`thinking_line`), `text` the first 8 KB, shown when opened.
+- `tools`: a run of steps folded together.
+  `{"summary","state","failed","steps":[...],"more"}`. `summary` is the
+  run's line (`run_summary`), `state` `running`, `stopped` or `done`,
+  `failed` how many steps failed. `steps` are the last 50, `more` how
+  many earlier ones were left out (0 when none). A step is
+  `{"tool","tag","line","meta","pills":[{"text","error"}],"state","out","lane"}`:
+  - `tag`, `line`, `meta` and `pills` are `step_line`'s parts: the MCP
+    server or `null`, the words, the faint note at the right (may be
+    empty), and marks such as `exit 1` (`error` true) or `in background`.
+  - `state` is `running`, `done`, `failed` or `stopped`.
+  - `out` is the end of its output, at most 12 lines and 2 KB, sent only
+    for a failed step and a shell step that exited other than 0;
+    otherwise `null`. All of a step's output on demand is for later.
+  - `lane` is a subagent's run or `null`:
+    `{"agent","steps","working","progress"}`, its type, how many steps
+    it took, whether it still works, and the CLI's progress line.
+- `ask`: a permission request.
+  `{"req","tool","title","summary","shown","always","state"}`. `req` is
+  the request id the answer names. `title` is `ask_title` ("Run a
+  command?"), `summary` one line of what, `shown` what the desktop card
+  shows (the command, the edit, the address), the first 40 lines and
+  4 KB. `always` says an Always answer has rules to add.
+- `question`: AskUserQuestion.
+  `{"req","questions":[{"q","header","multi","options":[{"label","desc","preview"}]}],"answers","state"}`.
+  At most 8 questions of 12 options. `q` cut to 2 KB, `label` 200
+  bytes, `desc` 1 KB, `preview` 2 KB (monospace markdown, may be
+  empty). `answers` is one string a question once answered (several
+  picks joined by ", "), empty strings before. `req` is empty when the
+  CLI never asked, which cannot be answered.
+- `plan`: ExitPlanMode. `{"req","md","state","feedback"}`, the plan's
+  markdown the first 64 KB, `state` `allowed` for approved and `denied`
+  for sent back with `feedback` (cut to 2 KB).
+- `footer`: the end of a turn. `{"line","ending","ms","at"}`, `line`
+  being `footer_line`, `ending` `done`, `stopped` or `failed`, `ms` how
+  long it took, `at` when it ended in Unix milliseconds or `null`.
+- `aside`: a `/btw` question. `{"q","a","failed"}`, `a` `null` while
+  it is answered, each cut to 16 KB.
+- `shell`: a `!` command. `{"cmd","out","code","running"}`, `out` its
+  last 12 lines and 2 KB, `code` its exit code or `null`.
+- `notice`: `{"kind","line","text"}`. `kind` is `compacted`,
+  `retrying`, `output`, `info`, `refused`, `api_error` or `other`.
+  `line` is the one line the 0.39 screen shows for it (without its
+  `─ `), `text` more for `output` and `info` (cut to 8 KB) or `null`.
+  Signing in, MCP status and an MCP server's form are `other`, saying
+  they are on the PC.
+- `none`: a line the Folio did not understand. Draws nothing; it is
+  there so every index is a block.
+
+A page that meets a `type` it does not know draws it as a `notice` of
+`line` "Shown on the PC". The PC cuts any one block until its JSON is
+under 128 KB, and splits the changed blocks over several `folio`
+messages when together they pass 512 KB, each message whole in itself.
+So every sealed frame stays under the relay's 1 MB.
+
+### Phone to PC
+
+All of these name the session as `id`. Every one but `folio_sync` and
+`folio_more` needs control (`NEEDS_CONTROL`) and answers
+`{"t":"error","text":"view only","for":"<t>"}` on a link without it.
+
+- `{"t":"folio_sync","id"}`: send this Folio again from scratch, as on
+  `watch`. Sent on a `seq` gap, an index never had, or coming back to
+  the foreground.
+- `{"t":"folio_more","id","before":<index>}`: the older blocks below
+  `before`, newest first up to 256 KB and 200 blocks. The PC answers
+  with a `folio` whose `first` is lower and whose `blocks` are those,
+  and tracks this phone's changes from the new `first` on.
+- `{"t":"folio_answer","id","req","reply":"allow"|"always"|"deny","text"}`:
+  answers a permission. `text` is read only with `deny`: what Claude
+  should do instead, may be empty. `always` without rules to add counts
+  as `allow`.
+- `{"t":"folio_pick","id","req","answers":[["<label or own words>"]],"decline":false}`:
+  answers a question, one list a question in order, each the labels
+  picked or one string of the human's own words. `"decline":true`
+  turns the question down and ignores `answers`.
+- `{"t":"folio_plan","id","req","do":"approve"|"approve_edits"|"keep","text"}`:
+  approves a plan (`approve_edits` also leaves plan mode to
+  `acceptEdits`, as the desktop's second button does) or sends it back
+  with `text`, may be empty.
+- `{"t":"folio_send","id","text","images":[{"media","data"}]}`: a
+  prompt. It starts a turn when none runs, and is folded into the one
+  running otherwise (priority `next`), as the desktop composer does.
+  `images` may be left out. `media` is `image/png`, `image/jpeg`,
+  `image/gif` or `image/webp`, `data` the bytes in standard base64
+  (not b64url), going straight into the prompt as image blocks; no file
+  is written. The page shrinks each picture to a JPEG of at most 1568 px
+  on its longer side first, sends at most 4, and keeps `text` plus all
+  `data` under 700 KB. The PC drops an image whose first bytes are not
+  the type it says and answers `error`.
+- `{"t":"folio_stop","id"}`: stops the turn that runs, as Escape on
+  the desktop does. Not `stop`, which ends the session.
+
+The PC answers each of the five with `{"t":"folio_done","id","for":"<t>"}`
+once it went to the CLI, or `{"t":"error","id","for":"<t>","text"}`:
+"not waiting" (the `req` no longer waits, answered elsewhere or
+withdrawn), "not running" (no live CLI), "bad image", "too large" or
+"view only". What changed then arrives in `folio`.
+
+A PC before 0.45 ignores all seven; the page never sends them without
+`folio` agreed in hello.
+
 ## Protocol v3: raw streams
 
 For another PC of the same human (a brother, see
