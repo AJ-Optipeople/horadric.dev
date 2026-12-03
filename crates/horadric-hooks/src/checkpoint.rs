@@ -429,11 +429,12 @@ fn write_tree(top: &Path) -> Result<String, String> {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    if seed.is_file() {
-        let _ = horadric_core::handoff::copy_index(&seed, &temp);
+    let env = [("GIT_INDEX_FILE", temp.as_os_str().to_owned())];
+    if seed.is_file() && horadric_core::handoff::copy_index(&seed, &temp).is_ok() {
+        // Best effort: a snapshot holding too much still undoes rightly.
+        let _ = drop_ignored(top, &env);
     }
     let raw = raw(top)?;
-    let env = [("GIT_INDEX_FILE", temp.as_os_str().to_owned())];
     let mut add = Command::new("git");
     crate::no_window(&mut add)
         .arg("--no-optional-locks")
@@ -488,6 +489,21 @@ fn write_tree(top: &Path) -> Result<String, String> {
         let _ = fs::remove_file(&temp);
     }
     tree
+}
+
+/// Takes out of the index `env` names every file the repository ignores
+/// now. `git add -A` adds what is not ignored but never drops what the
+/// index already holds, so a folder ignored after its first snapshot (a
+/// `node_modules` installed before its `.gitignore` line) stayed in every
+/// later one, and each turn hashed and stored it again.
+fn drop_ignored(top: &Path, env: &[(&str, std::ffi::OsString)]) -> Result<(), String> {
+    let listed = ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"];
+    let ignored = git(top, &listed, env, None)?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let forget = ["update-index", "--force-remove", "-z", "--stdin"];
+    git(top, &forget, env, Some(&ignored)).map(drop)
 }
 
 /// Deletes the temporary indexes beside `seed` that a Horadric which
@@ -804,6 +820,30 @@ mod tests {
 
         forget(s, &cwd);
         assert!(list(&dir, s).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder ignored after a snapshot took it leaves the next one: left
+    /// in, a `node_modules` was stored again with every turn.
+    #[test]
+    fn what_is_ignored_later_leaves_the_next_snapshot() {
+        let dir = repo();
+        fs::create_dir_all(dir.join("junk")).unwrap();
+        fs::write(dir.join("junk/big.bin"), "x
+").unwrap();
+        fs::write(dir.join("kept.txt"), "one
+").unwrap();
+        let files = |tree: &str| {
+            let names = ["ls-tree", "-r", "--name-only", tree];
+            text(git(&dir, &names, &[], None).unwrap())
+        };
+        let before = write_tree(&dir).unwrap();
+        assert!(files(&before).contains("junk/big.bin"));
+        fs::write(dir.join(".gitignore"), "junk/
+").unwrap();
+        let after = write_tree(&dir).unwrap();
+        assert_eq!(files(&after), ".gitignore
+kept.txt");
         let _ = fs::remove_dir_all(&dir);
     }
 
