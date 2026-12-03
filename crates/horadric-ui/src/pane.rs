@@ -2640,6 +2640,10 @@ impl Pane {
             _ => return true,
         };
         web::tab(key, step);
+        if matches!(step, TabStep::Close(_)) {
+            // As for a cross let go: the tabs moved, the pointer did not.
+            self.chrome_hover(Some(lparam), false);
+        }
         if let (TabStep::Select(from), false) = (step, middle) {
             // Held, the tab may be carried: the pane keeps the keyboard
             // until it is let go so Esc can call the carry off.
@@ -2677,6 +2681,9 @@ impl Pane {
             if same && self.tab_at(lparam) == Some(TabHit::Close(i)) {
                 web::tab(key, TabStep::Close(Some(i)));
                 self.focus();
+                // The strip is laid out anew under a pointer that did not
+                // move: what was lit is the cross of a tab now gone.
+                self.chrome_hover(Some(lparam), false);
             }
         }
         self.invalidate();
@@ -4276,6 +4283,11 @@ impl Pane {
                     self.invalidate();
                 }
                 if self.cross_held.take().is_some() {
+                    self.invalidate();
+                }
+                // The button's release goes to whoever has the capture
+                // now, so nothing here would ever draw the button let go.
+                if lparam.0 != self.hwnd.0 as isize && self.pressed.replace(false) {
                     self.invalidate();
                 }
                 self.field_drag.set(None);
