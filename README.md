@@ -6,7 +6,7 @@
 
 <p align="center">
   Every Claude Code session you have running, as a tile on your Windows desktop.<br />
-  Grouped by project. Lit when it needs you. A full terminal when you click it.
+  Grouped by project. Lit when it needs you. The whole conversation when you click it.
 </p>
 
 <p align="center">
@@ -28,8 +28,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshot-terminal.png" alt="A Horadric terminal with the real CLI" /><br />
-  <em>Click a tile and the real CLI opens in a real terminal. No chat UI of its own.</em>
+  <img src="docs/assets/screenshot-terminal.png" alt="A terminal session on the Horadric stage" /><br />
+  <em>A terminal session, the fallback. Sessions open as Folios, a chat drawn by Horadric.</em>
 </p>
 
 <p align="center">
@@ -53,10 +53,13 @@ twenty minutes is always at the bottom.
 Horadric fixes that. Each session becomes a small tile on the edge of your
 screen, grouped by project, showing what it is doing and how long it has
 been doing it. A tile lights up amber the moment its agent needs you. Click
-it and the session opens in a real terminal, with the real CLI in it.
+it and the session opens as a Folio, the conversation drawn by Horadric.
 
-It works with **Claude Code**. It never puts a chat UI of its own in front
-of the agent. The terminal is the UI.
+It works with **Claude Code**. A Folio is a chat that drives the
+unmodified Claude Code CLI on your own login. A session can run in a
+terminal instead, as Claude Code's own terminal UI: that is the fallback,
+switched on in Settings. Plain terminals sit beside the agents for dev
+servers and logs.
 
 ## Features
 
@@ -73,8 +76,8 @@ of the agent. The terminal is the UI.
 
 **The stage**
 
-- One terminal window for every session. It shows one project at a time,
-  each session a pane in a grid. Click a tile to switch projects.
+- One window for every session. It shows one project at a time, each
+  session a pane in a grid: a Folio, or a terminal. Click a tile to switch projects.
 - Zoom a pane, swap panes by dragging, search 10,000 lines of history.
 - Plain terminals beside the agents, for a dev server, a log or a deploy.
 - A browser pane for `localhost:3000` or anything else, that your agents
@@ -263,7 +266,6 @@ known gaps.
 
 ## Not doing
 
-- A chat UI of its own.
 - Progress bars or time estimates.
 - An embedded editor or diff viewer. VS Code does that.
 - A Mac or Linux desktop version. Horadric is for Windows.

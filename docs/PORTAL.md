@@ -440,7 +440,7 @@ watches, types into and answers it unchanged.
 ## Protocol v3: raw streams
 
 For another PC of the same human (a brother, see
-`docs/plan/the-brotherhood.md`), which draws a session in a grid of its
+`docs/plan/brotherhood-ownership.md`), which draws a session in a grid of its
 own rather than reading a phone's screen text. A v2 phone is served
 exactly as before.
 

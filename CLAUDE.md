@@ -25,10 +25,14 @@ Do not reopen these without asking. They were argued through and chosen.
   the lore has why; files allowed 2026-10-30).
 - **One window per project cluster, not per tile.** Tiles are drawn inside
   the cluster window. Forty tiles must not mean forty windows.
-- **One terminal window for all sessions, the stage.** It shows one
-  project at a time, each of its sessions a pane in a grid, and a tile
-  click switches the project. No session gets a window of its own. Ten
-  sessions must not mean ten terminals piled up.
+- **One window for all sessions, the stage.** It shows one project at a
+  time, each of its sessions a pane in a grid (a Folio, a terminal, the
+  browser), and a tile click switches the project. No session gets a
+  window of its own. Ten sessions must not mean ten windows piled up.
+- **A session is a Folio.** A chat drawn by Horadric that drives the
+  unmodified `claude` CLI headless. The terminal session stays as a bare
+  backup and is never deleted (decided 2026-10-24 and 2026-12-03, the
+  lore has why).
 - **State comes from hook events, never from parsing terminal output.**
   The one exception is OSC 7501, a status the program sends on purpose
   (decided 2026-10-11, the lore has why).
@@ -47,9 +51,8 @@ Do not reopen these without asking. They were argued through and chosen.
 - `horadric-pty`: the pseudo console and the session hosts.
 - `horadric-ui`: windows, tiles, the stage, the browser pane.
 
-Pointers, read when your work touches them: [the brotherhood](docs/plan/the-brotherhood.md),
-[its ownership](docs/plan/brotherhood-ownership.md), [one portal](docs/plan/one-portal.md),
-[memory](docs/plan/memory.md).
+Pointers, read when your work touches them:
+[the brotherhood's ownership](docs/plan/brotherhood-ownership.md), [one portal](docs/plan/one-portal.md).
 
 ## Conventions
 
