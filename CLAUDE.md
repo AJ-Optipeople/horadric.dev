@@ -1,7 +1,7 @@
 # Working on Horadric
 
 Horadric shows every Claude Code session you have running (Horadric is Claude only) as a tile on your
-desktop (Windows first, with a macOS port), grouped by project. Read
+desktop, grouped by project. It is for Windows. Read
 [README.md](README.md) for what it does and [docs/PLAN.md](docs/PLAN.md) for what comes next. Read the
 plan's index before starting anything, then only the parts in
 `docs/plan/` that your work touches. What was decided about anything
@@ -17,8 +17,7 @@ the reasoning. The plan supersedes it wherever the two disagree.
 Do not reopen these without asking. They were argued through and chosen.
 
 - **Pure Rust, no toolkit, no web view for Horadric's own UI.** Win32
-  through the `windows` crate, Direct2D and DirectWrite for drawing (on
-  macOS, AppKit through the `objc2` crates).
+  through the `windows` crate, Direct2D and DirectWrite for drawing.
   Performance is the reason and so is control: the window manager fight
   is the whole project, and a layer in between makes it unwinnable. The
   one web view is the browser pane, which shows web pages and the files
@@ -46,11 +45,11 @@ Do not reopen these without asking. They were argued through and chosen.
 - `horadric-link`: the relay and the crypto for linked machines.
 - `horadric-memory`: the embedding model that finds memory by meaning, and Whisper for dictation.
 - `horadric-pty`: the pseudo console and the session hosts.
-- `horadric-ui`: windows, tiles, the stage, the browser pane (`src/mac/` for macOS).
+- `horadric-ui`: windows, tiles, the stage, the browser pane.
 
 Pointers, read when your work touches them: [the brotherhood](docs/plan/the-brotherhood.md),
 [its ownership](docs/plan/brotherhood-ownership.md), [one portal](docs/plan/one-portal.md),
-[memory](docs/plan/memory.md), [macOS](docs/plan/macos.md).
+[memory](docs/plan/memory.md).
 
 ## Conventions
 
@@ -59,7 +58,7 @@ Pointers, read when your work touches them: [the brotherhood](docs/plan/the-brot
   rewrite the line.
 - Pure logic that is easy to get wrong gets a test. Run just that test
   (`cargo test -p <crate> <name>`) when it is quicker than trying it.
-- Anything touching Win32 or AppKit is looked at by the human, see below.
+- Anything touching Win32 is looked at by the human, see below.
 - The Rust version is pinned in `rust-toolchain.toml`, for this machine
   and CI alike. Moving it is a commit of its own, with whatever new
   clippy lints it brings fixed in the same commit.
@@ -88,7 +87,7 @@ minute to fix later; a 30 minute check run costs 30 minutes every time.
 4. Commit and say what changed.
 
 Not part of the loop: `cargo fmt`, `cargo clippy`, `cargo test --workspace`,
-`horadric heavy`, building for Mac or Linux (no `--target` builds, no
+`horadric heavy`, building for Linux (no `--target` builds, no
 `cargo zigbuild`, no waiting on CI). Workspace fmt, clippy and tests run
 once, in CI, at ship public. Run more only when the human asks.
 
@@ -123,7 +122,7 @@ installed one except to ship, and only when the human says to ship, the
 
 Ship local runs no checks: `cargo build --release` is the check, then
 `reload`. Ship public pushes first so CI runs fmt, clippy and the tests
-on all three systems while the release builds; only a red test holds
+on Windows and Linux while the release builds; only a red test holds
 the publish. The steps (Warriv's switches, errands, the build, the Town
 Portal page, `reload`, the first install) are in
 [RELEASING.md](RELEASING.md), sections 2 and 7.

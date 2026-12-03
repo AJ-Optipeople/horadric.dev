@@ -1,21 +1,15 @@
 #!/bin/sh
-# Installs Horadric on a Mac, or a Horadric node on Linux, for this user,
-# with no admin rights:
+# Installs a Horadric node on Linux, for this user, with no admin rights:
 #
 #   curl -fsSL https://horadric.dev/install.sh | sh
 #
-# On a Mac: downloads the newest release, then lets Horadric install
-# itself: the app in ~/Applications, `horadric` linked into ~/.local/bin,
-# opening at login, and the Claude Code hooks. A download by curl is not
-# quarantined, so Gatekeeper does not stop an app that is not notarized.
-#
-# On Linux: puts `horadric` in ~/.local/bin and runs `horadric node
-# install`: a systemd user service, kept running logged out, and the
-# Claude Code hooks. Then, with a terminal to answer in, `horadric node
-# signin`: a code to confirm in any browser, and a brother of yours that
-# lets this node in, so it joins the brotherhood as a PC does. Without
-# one, run that later yourself. A Windows Horadric can also reach the
-# node over ssh.
+# Puts `horadric` in ~/.local/bin and runs `horadric node install`: a
+# systemd user service, kept running logged out, and the Claude Code
+# hooks. Then, with a terminal to answer in, `horadric node signin`: a
+# code to confirm in any browser, and a brother of yours that lets this
+# node in, so it joins the brotherhood as a PC does. Without one, run
+# that later yourself. A Windows Horadric can also reach the node over
+# ssh.
 set -eu
 
 releases="https://github.com/Mopra/horadric.dev/releases/latest/download"
@@ -56,26 +50,9 @@ linux() {
 }
 
 case "$(uname -s)" in
-Darwin) ;;
-Linux)
-	linux
-	exit 0
-	;;
+Linux) linux ;;
 *)
-	echo "This installer is for macOS and Linux. Horadric for Windows is at https://horadric.dev"
+	echo "Horadric is for Windows (https://horadric.dev), with this Linux node for linked machines. There is no build for this system."
 	exit 1
 	;;
 esac
-
-url="${HORADRIC_DOWNLOAD:-$releases/Horadric-macos.tar.gz}"
-
-echo "Downloading Horadric..."
-curl -fsSL "$url" -o "$tmp/Horadric-macos.tar.gz"
-tar -xzf "$tmp/Horadric-macos.tar.gz" -C "$tmp"
-
-if nc -z 127.0.0.1 43117 2>/dev/null; then
-	echo "Horadric is running. Quit it from its menu bar icon, keeping the sessions running, then run this again."
-	exit 1
-fi
-
-"$tmp/Horadric.app/Contents/MacOS/horadric" install

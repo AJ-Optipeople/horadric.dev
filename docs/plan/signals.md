@@ -13,5 +13,4 @@ given the status line. Decided then, and why, in the lore too: no
 
 ## What is left
 
-- **macOS.** The Mac tile and project menus have no cost lines yet, and
-  the Dock has no progress from OSC 9;4.
+Nothing.

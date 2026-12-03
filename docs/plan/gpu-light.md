@@ -6,8 +6,7 @@ called it much better), the light module every window can keep
 light (`render/shine.rs`) and its still light and shadow
 (`render/shade.rs`), and on 2026-11-08 steps 4 to 7: the rest of the
 cluster, the stage, the Folio, the Sanctuary and the small windows. The
-lore has how. What is left on Windows is the human's look and the
-measure; then the Mac (step 8).
+lore has how. What is left is the human's look and the measure.
 
 ## Why
 
@@ -86,7 +85,7 @@ burst is alive (`Burst::alive`).
 
 Counted on 2026-10-31: 37 fake light or soft edge calls in `render.rs`,
 5 in `render/stone.rs` and `render/questlog.rs`, 3 in `folio/view.rs`,
-the pane's own set in `glyphs.rs`, and 20 in the macOS port. Each step
+and the pane's own set in `glyphs.rs`. Each step
 below ends with a dev build the human looks at. Steps 2 to 4 are the
 cluster window, since that is where the human looks most.
 
@@ -139,7 +138,7 @@ only what is lit, but the lit area is most of the window.
 - The quest log's glow dots (`render/questlog.rs`): emitters.
 - Delete `glow_dot`, the ring loops, `BLUR_STEPS` and the theme tokens
   nothing uses any more. A grep for `glow_dot` and `BLUR_STEPS` finds
-  nothing outside `mac/`, which keeps its own until step 8.
+  nothing.
 
 ### Step 5: the stage
 
@@ -179,17 +178,6 @@ Toasts, menus, dialogs, Settings, the usage and Context windows, the
 caption: their keys and sunk fields take the shadow effect; any lit
 mark takes the bloom. Most have no light at all, so this is mostly
 shadows.
-
-### Step 8: macOS
-
-`mac/paint.rs` fakes the same things in Core Graphics (`glow_dot`,
-`cast`, `inner`, `hollow`), and `mac/look.rs` copies the tile's light
-call by call. The Mac equivalent of the light layer is a Core Image
-pipeline: emitters into a `CIImage`, `CIGaussianBlur` at the two
-sigmas, added with `CIAdditionCompositing`, and `CIShadow` style
-blurs for shadows; or a `CALayer` with `compositingFilter` set to
-addition. Its own step in [macOS](macos.md), after the Windows look is
-settled, so the Mac copies a finished design.
 
 ## Themes
 

@@ -1245,7 +1245,7 @@ access token's `org_id` claim and marks a machine signed in as another
 person of the same organization with `"kin":"team"`, in its `brothers`
 list entries and on the `join` and `link` frames. It does so only
 between machines that dial `/pc` with `team=1` (`relaying::knowing_teams`):
-a Horadric from before teams, and the Mac and the Linux node today, would
+a Horadric from before teams, and the Linux node today, would
 take a teammate's machine for the human's own, so the relay never lists
 one to them nor them to one. A fresh token whose organization changed
 moves the machine, and its channels to former teammates close. A machine keeps the ids it was told in `team.json` beside
