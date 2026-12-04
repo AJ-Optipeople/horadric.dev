@@ -9,8 +9,6 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
-// The frame crypto is Windows CNG, so the Mac build has no portal yet.
-#[cfg(windows)]
 use horadric_core::portal::{key32, Config};
 use horadric_core::tasks::{Mark, Mode, Ready, Task};
 use horadric_core::Session;
@@ -130,7 +128,6 @@ pub fn new_quest(title: &str, notes: &str) -> Result<String, &'static str> {
 }
 
 /// Whose key opened a phone's first frame on a channel.
-#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sender {
     /// A paired phone: its id and key.
@@ -144,7 +141,6 @@ pub enum Sender {
 /// each key derived for a phone another brother vouched for (`served`,
 /// id and key), then with the ticket's while it lasts. `None` when no key
 /// opens it, which is every frame from a phone that was forgotten.
-#[cfg(windows)]
 pub fn identify(
     config: &Config,
     served: &[(String, [u8; 32])],
@@ -605,7 +601,6 @@ mod tests {
         assert!(new_quest("ok", &"x".repeat(8001)).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_frame_is_known_by_the_key_that_opens_it() {
         let mut c = horadric_core::portal::Config::fresh(&[0; 32]);

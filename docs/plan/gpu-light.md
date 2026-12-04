@@ -6,8 +6,7 @@ called it much better), the light module every window can keep
 light (`render/shine.rs`) and its still light and shadow
 (`render/shade.rs`), and on 2026-11-08 steps 4 to 7: the rest of the
 cluster, the stage, the Folio, the Sanctuary and the small windows. The
-lore has how. What is left on Windows is the human's look and the
-measure; then the Mac (step 8).
+lore has how. What is left is the human's look and the measure.
 
 ## Why
 
@@ -86,7 +85,7 @@ burst is alive (`Burst::alive`).
 
 Counted on 2026-10-31: 37 fake light or soft edge calls in `render.rs`,
 5 in `render/stone.rs` and `render/questlog.rs`, 3 in `folio/view.rs`,
-the pane's own set in `glyphs.rs`, and 20 in the macOS port. Each step
+and the pane's own set in `glyphs.rs`. Each step
 below ends with a dev build the human looks at. Steps 2 to 4 are the
 cluster window, since that is where the human looks most.
 
@@ -117,16 +116,17 @@ baked once per shape; the lore has how.
 
 Built in one go; nothing was looked at on screen yet. What to look at:
 a running Runetome stone (gold rim and lit runes), the quest log's
-working and awake dots, the Settings portal's specks, a toast's lamp; a
-working pane's ring (hot runes, a spark burst at each tool), typing and
-deleting in a pane, a turn ending (the sweep, now a line without its
-stepped tail), a waiting pane's rim (one line, the bloom its glow), a
-browser tab's lamp, the Matrix rain's heads, the cube; the Folio's
-margins while Claude works and its composer's shadow; the Sanctuary's
-lit nodes and a recall's sparks. Bloom near text was not masked: the
-pane's bloom is the softer `Bloom::pane()` and only what is meant to
-sit on a letter (a typed one) lights the grid. If the ring's or the
-rim's glow blurs the edge columns, mask then.
+working and awake dots, the Settings portal's specks, a toast's lamp;
+typing and deleting in a pane, a browser tab's lamp, the Matrix rain's
+heads; the Folio's margins while Claude works and its composer's
+shadow; the Sanctuary's lit nodes and a recall's sparks. Bloom near
+text was not masked: the pane's bloom is the softer `Bloom::pane()` and
+only what is meant to sit on a letter (a typed one) lights the grid.
+
+The pane's rune ring and its flares, the sweep at a turn's end, the
+waiting rim and the start cube were built with these steps and removed
+on 2026-12-03, when the CLI session became a bare backup behind the
+Folio. Nothing here promises them any more.
 
 Cost to watch: a Matrix pane blooms its rain heads on every rain frame,
 and a working Folio blooms its margins 25 times a second. Both blur
@@ -139,7 +139,7 @@ only what is lit, but the lit area is most of the window.
 - The quest log's glow dots (`render/questlog.rs`): emitters.
 - Delete `glow_dot`, the ring loops, `BLUR_STEPS` and the theme tokens
   nothing uses any more. A grep for `glow_dot` and `BLUR_STEPS` finds
-  nothing outside `mac/`, which keeps its own until step 8.
+  nothing.
 
 ### Step 5: the stage
 
@@ -147,18 +147,14 @@ only what is lit, but the lit area is most of the window.
 inside a terminal's glass:
 
 - `tab_lamp`: the stacked dots become an emitter.
-- `orbit`: the runes cut round the rim, and the gold flare at every
-  tool: emitters, with the flare as a burst.
 - `gathering` and `ash`: a typed letter settling white hot, a deleted
   one crumbling: the hot slices are emitters with the heat ramp; ash is
   ember particles.
-- `sweep` and `rim`: a turn ending sweeps the glass and seals the ring:
-  emitters.
-- `raised_key`, `latched_key`, `sink`, `bezel`, `glass`: the shadow
-  effect, as the keys in step 3.
-- `summon` (the cube) and `rain` (the Matrix theme): their brightest
-  cells as emitters, so the cube and the rain's heads glow. Light on
-  text is the risk here; see open questions.
+- `raised_key`, `latched_key`, `bezel`, `glass`: the shadow effect, as
+  the keys in step 3.
+- `rain` (the Matrix theme): its brightest cells as emitters, so the
+  rain's heads glow. Light on text is the risk here; see open
+  questions.
 - The bloom for panes is softer than for tiles, since it sits beside
   text being read.
 
@@ -179,17 +175,6 @@ Toasts, menus, dialogs, Settings, the usage and Context windows, the
 caption: their keys and sunk fields take the shadow effect; any lit
 mark takes the bloom. Most have no light at all, so this is mostly
 shadows.
-
-### Step 8: macOS
-
-`mac/paint.rs` fakes the same things in Core Graphics (`glow_dot`,
-`cast`, `inner`, `hollow`), and `mac/look.rs` copies the tile's light
-call by call. The Mac equivalent of the light layer is a Core Image
-pipeline: emitters into a `CIImage`, `CIGaussianBlur` at the two
-sigmas, added with `CIAdditionCompositing`, and `CIShadow` style
-blurs for shadows; or a `CALayer` with `compositingFilter` set to
-addition. Its own step in [macOS](macos.md), after the Windows look is
-settled, so the Mac copies a finished design.
 
 ## Themes
 

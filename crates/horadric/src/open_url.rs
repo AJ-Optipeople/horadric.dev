@@ -59,12 +59,6 @@ fn system_open(url: &str) -> Result<(), String> {
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
-    };
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut c = Command::new("xdg-open");

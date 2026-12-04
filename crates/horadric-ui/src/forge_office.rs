@@ -17,10 +17,6 @@
 //! Office automation has no typelib here, so methods are called by name
 //! through `IDispatch` ([`Disp`] in the Windows part).
 
-// The cache and its names serve only the converters, which are Windows
-// only; elsewhere the module answers "no converter" and they sit unused.
-#![cfg_attr(not(windows), allow(dead_code))]
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -41,9 +37,6 @@ pub enum Converter {
 
 #[derive(Debug)]
 pub enum OfficeError {
-    /// Not Windows: the COM converters do not exist and LibreOffice is not
-    /// wired up there yet.
-    Unsupported,
     /// The file is not a deck or a document this module knows.
     NotOffice(PathBuf),
     /// Nothing installed can convert this kind of file.
@@ -63,9 +56,6 @@ pub enum OfficeError {
 impl fmt::Display for OfficeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OfficeError::Unsupported => {
-                write!(f, "Office files are only converted on Windows for now")
-            }
             OfficeError::NotOffice(p) => write!(f, "{} is not a .pptx or .docx", p.display()),
             OfficeError::NoConverter { deck: true } => write!(
                 f,
@@ -103,27 +93,12 @@ pub const SLIDE_WIDTH: u32 = 1920;
 
 /// The converters installed on this machine, best first.
 pub fn available() -> Vec<Converter> {
-    #[cfg(windows)]
-    {
-        win::available()
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    win::available()
 }
 
 /// Converts `src`, or returns the cached result for the same bytes.
 pub fn convert(src: &Path, cache_root: &Path) -> Result<Converted, OfficeError> {
-    #[cfg(windows)]
-    {
-        win::convert(src, cache_root)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (src, cache_root);
-        Err(OfficeError::Unsupported)
-    }
+    win::convert(src, cache_root)
 }
 
 /// [`convert`] on a thread of its own, calling `done` there when finished.
@@ -213,7 +188,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(windows)]
 mod win {
     use super::*;
     use std::mem::ManuallyDrop;

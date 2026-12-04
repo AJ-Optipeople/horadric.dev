@@ -16,14 +16,12 @@
 //! ([`Console::view`]). The pane draws it like any other grid, which is how
 //! it gets selection, scrolling and fallback fonts for nothing.
 
-#[cfg(windows)]
 use std::ffi::c_void;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-#[cfg(windows)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,37 +39,24 @@ use horadric_hooks::{OWNER_ENV, SESSION_ENV};
 use horadric_pty::host::{Attached, Incoming, Remote, Spec};
 use horadric_pty::wire::{self, Message};
 use horadric_pty::{find_program, Command, PROGRAM_EXTS};
-#[cfg(windows)]
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
-#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-#[cfg(windows)]
 use crate::app::{WM_HORADRIC_EXIT, WM_HORADRIC_OUTPUT};
-#[cfg(windows)]
 use crate::store;
 use crate::viewer::{self, Cell, Hit, Mark, Row, Span};
 use crate::{clipboard, highlight, palette, shell};
 
 /// Who hears that a console has output to show or has ended: the app's
-/// message window on Windows, the main queue on a Mac.
-#[cfg(windows)]
+/// message window.
 pub type Notify = HWND;
-#[cfg(target_os = "macos")]
-pub type Notify = crate::mac::Notify;
 
 /// [`Notify`] as a reader thread holds it.
 #[derive(Clone, Copy)]
-struct Waker(#[cfg(windows)] isize);
+struct Waker(isize);
 
-#[cfg(windows)]
 fn waker(notify: Notify) -> Waker {
     Waker(notify.0 as isize)
-}
-
-#[cfg(not(windows))]
-fn waker(_: Notify) -> Waker {
-    Waker()
 }
 
 /// What a console tells its [`Notify`].
@@ -322,27 +307,7 @@ pub fn is_claude(program: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("claude"))
 }
 
-/// The shell a plain terminal runs: `HORADRIC_SHELL`, the login shell
-/// `$SHELL` names, or zsh, the Mac's own.
-#[cfg(not(windows))]
-pub fn shell_program() -> Option<PathBuf> {
-    ["HORADRIC_SHELL", "SHELL"]
-        .into_iter()
-        .filter_map(|v| std::env::var(v).ok())
-        .map(PathBuf::from)
-        .chain([PathBuf::from("/bin/zsh"), PathBuf::from("/bin/sh")])
-        .find(|p| p.is_absolute() && p.is_file())
-}
-
-/// The `ssh` an SSH terminal runs.
-#[cfg(not(windows))]
-pub fn ssh_program() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    find_program("ssh", &path, PROGRAM_EXTS, Path::is_file)
-}
-
 /// The shell a plain terminal runs, see [`shell::program`].
-#[cfg(windows)]
 pub fn shell_program() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let chosen = std::env::var("HORADRIC_SHELL").ok();
@@ -353,7 +318,6 @@ pub fn shell_program() -> Option<PathBuf> {
 }
 
 /// The `ssh` an SSH terminal runs, see [`shell::ssh_program`].
-#[cfg(windows)]
 pub fn ssh_program() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let root = std::env::var("SystemRoot").ok();
@@ -374,35 +338,12 @@ pub fn claude_program() -> Option<PathBuf> {
 fn claude_search_path() -> std::ffi::OsString {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    #[cfg(windows)]
     let dirs = install_dirs(var("USERPROFILE"), var("APPDATA"), var("LOCALAPPDATA"));
-    #[cfg(not(windows))]
-    let dirs = unix_install_dirs(var("HOME"));
     std::env::join_paths(std::env::split_paths(&path).chain(dirs)).unwrap_or(path)
-}
-
-/// Where Claude Code's installers put it on a Mac: its native installer,
-/// npm's usual global prefixes, Homebrew on Apple Silicon and on Intel,
-/// and Bun.
-#[cfg(not(windows))]
-fn unix_install_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(h) = &home {
-        dirs.push(h.join(".local/bin"));
-        dirs.push(h.join(".npm-global/bin"));
-        dirs.push(h.join(".claude/local"));
-    }
-    dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    dirs.push(PathBuf::from("/usr/local/bin"));
-    if let Some(h) = home {
-        dirs.push(h.join(".bun/bin"));
-    }
-    dirs
 }
 
 /// The folders Claude Code's installers put it in: its native one, npm's
 /// global folder, winget's links and Scoop's shims.
-#[cfg(windows)]
 fn install_dirs(
     profile: Option<PathBuf>,
     appdata: Option<PathBuf>,
@@ -460,7 +401,6 @@ pub fn running_hosts() -> Vec<String> {
 /// build overwrites it. Copies no host runs from any more are deleted as
 /// a new one is made; one still running can not be, and stays. The
 /// pseudo console the hosts load sits beside them.
-#[cfg(windows)]
 pub fn host_program() -> PathBuf {
     static HOST: OnceLock<PathBuf> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -470,16 +410,6 @@ pub fn host_program() -> PathBuf {
     .clone()
 }
 
-/// The binary session hosts run from. A Mac lets a running binary be
-/// replaced under it, so hosts run this one as it is.
-#[cfg(not(windows))]
-pub fn host_program() -> PathBuf {
-    static HOST: OnceLock<PathBuf> = OnceLock::new();
-    HOST.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| "horadric".into()))
-        .clone()
-}
-
-#[cfg(windows)]
 fn copy_for_hosts(exe: &Path) -> Option<PathBuf> {
     let dir = store::local_dir()?.join("hosts");
     let meta = std::fs::metadata(exe).ok()?;
@@ -508,12 +438,10 @@ fn copy_for_hosts(exe: &Path) -> Option<PathBuf> {
     target.is_file().then_some(target)
 }
 
-#[cfg(windows)]
 const HOST_PREFIX: &str = "horadric-host-";
 
 /// A host binary's file name, the same for the same build and different
 /// for any other. Task Manager shows it, which tells a host from the UI.
-#[cfg(windows)]
 fn host_file_name(len: u64, modified: u64) -> String {
     format!("{HOST_PREFIX}{len}-{modified}.exe")
 }
@@ -524,7 +452,6 @@ fn host_file_name(len: u64, modified: u64) -> String {
 /// `BROWSER` names the host's copy of this binary: the terminal's own host
 /// runs from it, so it stays as long as the terminal does, and it is this
 /// instance's build, dev or installed.
-#[cfg(windows)]
 pub(crate) fn pane_env(id: &str) -> Vec<(String, String)> {
     use horadric_hooks::open_url::{self, Pane, PANE_ENV};
     let pane = Pane {
@@ -544,7 +471,6 @@ pub(crate) fn pane_env(id: &str) -> Vec<(String, String)> {
 
 /// `path`'s 8.3 name when it has a space, which gh would split `BROWSER`
 /// at. Where the volume keeps no short names it stays as it is.
-#[cfg(windows)]
 fn no_spaces(path: &Path) -> PathBuf {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
@@ -596,7 +522,6 @@ impl Console {
                 theirs,
             ));
         }
-        #[cfg(windows)]
         env_set.extend(pane_env(&launch.id));
         env_set.extend(launch.env);
         // The setup runs in the pane, where its output can be read, and
@@ -782,7 +707,6 @@ impl Console {
             if seq == Sequence::Query {
                 if let Some(remote) = &self.remote {
                     let reply = program_status::QUERY_REPLY;
-                    #[cfg(windows)]
                     let reply = &program_status::as_key_presses(reply);
                     remote.write(reply.to_vec());
                 }
@@ -886,10 +810,7 @@ impl Console {
     /// file view or a page. A Folio is one too, through its composer, but
     /// not a hireling's, which is read only.
     pub fn is_agent(&self) -> bool {
-        #[cfg(windows)]
         let folio = (self.folio.as_deref()).is_some_and(|k| !crate::folio::is_watch(k));
-        #[cfg(not(windows))]
-        let folio = false;
         (self.remote.is_some() && !self.shell) || folio
     }
 
@@ -1479,7 +1400,6 @@ impl Console {
 
     /// Whether a process is the agent or was started by it, however far
     /// down: a browser its tests opened, say.
-    #[cfg(windows)]
     pub fn contains(&self, process: HANDLE) -> bool {
         self.remote.as_ref().is_some_and(|r| r.contains(process))
     }
@@ -1572,7 +1492,6 @@ fn read_lines(path: &Path) -> Vec<String> {
     lines
 }
 
-#[cfg(windows)]
 fn post(notify: Waker, note: Note, serial: usize) {
     let msg = match note {
         Note::Output => WM_HORADRIC_OUTPUT,
@@ -1586,11 +1505,6 @@ fn post(notify: Waker, note: Note, serial: usize) {
             LPARAM(0),
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-fn post(_: Waker, note: Note, serial: usize) {
-    crate::mac::console_note(note, serial);
 }
 
 /// Requests the terminal makes of the outside world while parsing. Runs on
@@ -1657,7 +1571,6 @@ mod tests {
         assert_eq!(mine, PARENT_SESSION_ENV);
     }
 
-    #[cfg(windows)]
     #[test]
     fn agents_are_looked_for_where_their_installers_put_them() {
         let dirs = install_dirs(
@@ -1678,24 +1591,6 @@ mod tests {
         assert!(install_dirs(None, None, None).is_empty());
     }
 
-    #[cfg(not(windows))]
-    #[test]
-    fn claude_is_claude_on_a_mac_too() {
-        assert!(is_claude(Path::new("/Users/x/.local/bin/claude")));
-        assert!(!is_claude(Path::new("/bin/zsh")));
-        assert!(!is_claude(Path::new("/opt/homebrew/bin/claude-dev")));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn a_mac_looks_where_mac_installers_put_agents() {
-        let dirs = unix_install_dirs(Some(PathBuf::from("/Users/x")));
-        assert_eq!(dirs[0], PathBuf::from("/Users/x/.local/bin"));
-        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
-        assert!(!unix_install_dirs(None).is_empty());
-    }
-
-    #[cfg(windows)]
     #[test]
     fn claude_is_claude_however_it_is_installed() {
         assert!(is_claude(Path::new(r"C:\Users\x\.local\bin\claude.exe")));
@@ -1704,7 +1599,6 @@ mod tests {
         assert!(!is_claude(Path::new(r"C:\bin\claude-dev.exe")));
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_host_binary_is_named_for_its_build() {
         let a = host_file_name(12_345, 1_700_000_000);

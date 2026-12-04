@@ -1,10 +1,9 @@
-//! The quest log runner and Warriv, for both apps. The logic is
+//! The quest log runner and Warriv. The logic is
 //! [`runner::Runner`] and [`warriv::Warriv`], traits every [`Host`] has by
-//! a blanket impl, so the Windows app and the Mac app run one runner
-//! rather than two that drift apart. What each app gives them, its
-//! sessions, its notifications and the state it draws, is [`Host`].
+//! a blanket impl. What the app gives them, its sessions, its
+//! notifications and the state it draws, is [`Host`].
 //!
-//! The menus and dialogs that drive a quest log are each app's own.
+//! The menus and dialogs that drive a quest log are the app's own.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,8 +20,6 @@ pub(crate) mod runner;
 pub(crate) mod warriv;
 
 pub(crate) use runner::{Menu, Runner, State};
-// Only the Windows stones name it; the Mac's menu goes through `Menu`.
-#[cfg(windows)]
 pub(crate) use runner::Merge;
 pub(crate) use warriv::Warriv;
 
@@ -240,15 +237,9 @@ pub(crate) fn session_env(
     // A town with a login of its own runs every session there on it.
     set.extend(crate::town::session_env(cwd));
     // A worktree's identity is its main tree's; `of_project` maps it.
-    #[cfg(windows)]
-    let remove = {
-        let identity = crate::vault::identity::session_env(cwd);
-        set.extend(identity.set);
-        identity.remove
-    };
-    #[cfg(not(windows))]
-    let remove = Vec::new();
-    (set, remove)
+    let identity = crate::vault::identity::session_env(cwd);
+    set.extend(identity.set);
+    (set, identity.remove)
 }
 
 fn tree_env(id: &str, own_tree: Option<&Worktree>, cwd: &Path) -> Vec<(String, String)> {

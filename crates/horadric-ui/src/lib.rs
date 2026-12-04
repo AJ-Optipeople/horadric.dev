@@ -1,4 +1,5 @@
-//! The desktop face of Horadric.
+//! The desktop face of Horadric. Windows only: nothing builds this crate
+//! on another system, and the Linux node does without it.
 //!
 //! One frameless window per project cluster. Tiles are drawn
 //! inside it with Direct2D and DirectWrite. There is no toolkit and no web
@@ -34,7 +35,7 @@
 //! the list logic in `recent`.
 //! `update` is the updater's crypto through CNG, tested with keys made in
 //! the tests.
-//! The rest is Windows only and verified on screen.
+//! The rest is verified on screen.
 
 pub mod anim;
 pub mod art;
@@ -47,14 +48,12 @@ pub mod field;
 pub mod files;
 pub mod find;
 pub mod folio_look;
-pub mod folio_text;
 pub mod forge_office;
 pub mod frame;
 pub mod glide;
 pub mod highlight;
 pub mod history;
 pub mod hotkey;
-pub mod icns;
 pub mod icon;
 pub mod inbox;
 pub mod inventory;
@@ -64,14 +63,12 @@ pub mod keys;
 pub mod layout;
 pub mod links;
 pub mod loot;
-pub mod mac_keys;
 pub mod motion;
 pub mod palette;
 pub mod particles;
 pub mod paste;
 pub mod paths;
 pub mod pick;
-pub mod plist;
 pub mod portal;
 pub mod portal_key;
 pub mod rain;
@@ -84,18 +81,10 @@ pub mod sparks;
 pub mod spectator;
 pub mod turning;
 pub use horadric_core::standing;
-pub mod summon;
-pub mod symbols;
 pub mod theme;
 pub mod tilecube;
 pub mod viewer;
 pub mod viewport;
-
-#[cfg(target_os = "macos")]
-#[path = "mac/clipboard.rs"]
-mod clipboard;
-#[cfg(target_os = "macos")]
-pub mod mac;
 
 #[cfg(windows)]
 mod accounts;
@@ -123,9 +112,7 @@ mod clipboard;
 mod contextpanel;
 #[cfg(windows)]
 pub mod explorer;
-// The Mac has no file views or browser panes yet, which use the rest.
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod console;
 #[cfg(windows)]
 pub mod credential;
@@ -133,7 +120,7 @@ pub mod credential;
 mod dialog;
 #[cfg(windows)]
 mod dictate;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub mod discord;
 #[cfg(windows)]
 mod haiku;
@@ -143,6 +130,12 @@ mod titler;
 pub mod vault;
 #[cfg(windows)]
 pub use dialog::error_alone;
+/// The app's question window, for the elevated takeover helper, which
+/// asks with no app around it.
+#[cfg(windows)]
+pub mod question {
+    pub use crate::dialog::{ask_alone, Answer, Aside, Dialog, Tone};
+}
 /// For `horadric quest`, which writes the chronicle from a session's shell
 /// under the same project key the app uses.
 pub use {
@@ -162,6 +155,8 @@ mod far_phone;
 #[cfg(windows)]
 mod forge;
 #[cfg(windows)]
+mod gaps;
+#[cfg(windows)]
 mod glows;
 #[cfg(windows)]
 mod glyphs;
@@ -176,19 +171,15 @@ mod link_interop;
 pub use horadric_memory::service as memory;
 #[cfg(windows)]
 mod folio;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 mod folio_session;
-// Ungated: `folio_text` reads it, and builds everywhere.
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_cli;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_review;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_rewind;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod folio_slash;
 #[cfg(windows)]
 mod menu;
@@ -215,15 +206,13 @@ pub mod portal_push;
 mod project;
 #[cfg(windows)]
 mod questlog;
-// The quest log runner and Warriv, shared by both apps.
 #[cfg(windows)]
 pub mod desk;
 #[cfg(windows)]
 pub mod companion;
 #[cfg(windows)]
 mod light;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod quests;
 #[cfg(windows)]
 mod recent;
@@ -245,15 +234,14 @@ mod snapping;
 mod sound;
 #[cfg(windows)]
 mod start;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub mod town;
 #[cfg(windows)]
 mod town_settings;
-// The journal, the chronicle and the MCP config wait for the Mac's quest log
-// and browser pane.
 #[cfg(windows)]
 mod favicon;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
+mod finder;
 mod store;
 #[cfg(windows)]
 mod suggest;
@@ -279,15 +267,11 @@ mod vsync;
 mod watch;
 #[cfg(windows)]
 mod web;
-// WebKit's stand in for the DevTools protocol, pure and tested on Windows.
 #[cfg(windows)]
 mod web_window;
-#[cfg(any(test, target_os = "macos"))]
-mod webkit_devtools;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]
 pub mod workos;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod worktree;

@@ -26,8 +26,6 @@ and a tab for each was too much.
   and its rune is drawn by the page, but the host does not hold it:
   `forge_pins` does not list it, and the runes go when the page does.
   Keep them by address if sessions turn out to want them again.
-- **macOS.** WKWebView has the pieces (a custom scheme handler for the
-  virtual host, `createPDF`, snapshots). Goes in [macos.md](macos.md).
 
 Not planned: colleagues looking at a deck through the Town Portal or a
 link, and hand edits on `.pptx` ("open in PowerPoint" covers them).

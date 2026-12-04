@@ -1,5 +1,5 @@
 //! The handoffs one machine has under way, both ways, kept alike by a
-//! Windows PC, a Linux node and the Mac: the sessions going out and where
+//! Windows PC and a Linux node: the sessions going out and where
 //! each stands ([`Handoffs`]), what a receiver without the project said
 //! about where it goes ([`Places`]), and landing what arrived
 //! ([`arrive`]). The steps themselves are [`crate::handing`]'s; each
@@ -597,7 +597,7 @@ pub fn name_for(ask: &PlaceAsk) -> String {
         .unwrap_or_else(|| placing::folder_name(&ask.folder))
 }
 
-/// The question for a human on `here` ("PC", "Mac") about the project of
+/// The question for a human on `here` ("PC") about the project of
 /// a session brother `who` hands it as `ask` says, its checkouts standing
 /// in `parent`. `exists` says whether a folder is there.
 pub fn question(

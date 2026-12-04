@@ -15,7 +15,7 @@
 //! latched down.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, SystemTime};
 
@@ -64,9 +64,9 @@ use crate::board::{Ink, RowState};
 use crate::files::{Row, Tree};
 use crate::layout::{
     self, AskLayout, Button, CaptionHit, CaptionLayout, CatchupLayout, CatchupRow, ClusterLayout,
-    DialogHit, DialogLayout, DropdownLayout, FilesLayout, Hit, MenuLayout, Metrics, Rect,
-    SettingRow, SettingsHit, SettingsLayout, StartHit, StartLayout, SuggestLayout, TasksLayout,
-    ToastLayout, TomeLayout, UsageHit, UsageLayout, KNOB_R,
+    DialogHit, DialogLayout, DropdownLayout, FilesLayout, FinderLayout, Hit, MenuLayout, Metrics,
+    Rect, SettingRow, SettingsHit, SettingsLayout, StartHit, StartLayout, SuggestLayout,
+    TasksLayout, ToastLayout, TomeLayout, UsageHit, UsageLayout, FINDER_ROW_H, KNOB_R,
 };
 use crate::motion;
 use crate::portal_key::Look as PortalLook;
@@ -136,9 +136,6 @@ const RUNE_STROKE: f32 = 1.1;
 
 /// The Folio's button, a chat bubble.
 const FOLIO_ICON: char = '\u{E8F2}';
-/// The button that starts a Claude session as a terminal, code brackets,
-/// so it does not read as the shell's prompt beside it.
-const CLI_ICON: char = '\u{E943}';
 /// The globe on the bottom row's browser button.
 const WEB_ICON: char = '\u{E774}';
 /// A page on the bottom row's Forge button, for the files made there.
@@ -316,6 +313,12 @@ pub struct Scene<'a> {
     pub files: Option<FilesScene<'a>>,
     pub tasks: Option<TasksScene>,
     pub tome: Option<TomeScene<'a>>,
+    /// The quests, the Runetome and the files are hidden, so the divider's
+    /// chevron points down to bring them back.
+    pub lower_hidden: bool,
+    /// While they are hidden, a quest waits on the human: the divider
+    /// carries the quest giver's mark beside its chevron.
+    pub quests_call: bool,
     /// What the cursor is over and what the left button is held on, for
     /// the buttons to light up.
     pub hot: Hit,
@@ -493,16 +496,19 @@ pub struct UsageScene<'a> {
     pub usage: Option<&'a Usage>,
     /// Unix seconds.
     pub now: u64,
-    pub settings: Vec<SettingLook>,
+    pub settings: Vec<SettingLook<'a>>,
     pub hot: UsageHit,
     pub pressed: Option<UsageHit>,
     /// The setting whose list is dropped down.
     pub open: Option<usize>,
+    /// The search field at the bottom. None when its text could not be
+    /// laid out, which leaves the well blank.
+    pub search: Option<FieldLook<'a>>,
 }
 
 /// A setting as the usage window shows it.
-pub struct SettingLook {
-    pub label: &'static str,
+pub struct SettingLook<'a> {
+    pub label: &'a str,
     /// What it is set to, "Default" for nothing.
     pub value: String,
     /// For a scale, the stop it is at and how many there are.
@@ -525,26 +531,42 @@ pub struct SettingsScene<'a> {
     /// The search field has the keyboard.
     pub typing: bool,
     pub rows: &'a [SettingsLook],
-    /// The row the keyboard is on.
-    pub focus: Option<usize>,
+    /// The fields typed into in place, each by the row it stands in.
+    pub fields: Vec<(usize, FieldLook<'a>)>,
+    /// The row the keyboard is on, and which of its parts.
+    pub focus: Option<(usize, usize)>,
     pub hot: SettingsHit,
     pub pressed: Option<SettingsHit>,
 }
 
 /// A row of the Settings window as it is drawn.
 pub struct SettingsLook {
-    pub label: &'static str,
+    pub label: String,
     pub value: String,
     pub control: Control,
     /// What it does, drawn under its name.
     pub help: &'static str,
     /// Its list is dropped down.
     pub open: bool,
+    /// Its buttons' names.
+    pub parts: Vec<String>,
+    /// Inside an item opened above it.
+    pub nested: bool,
 }
 
 impl SettingsScene<'_> {
     fn button(&self, which: SettingsHit) -> Button {
         layout::button(which, self.hot, self.pressed)
+    }
+}
+
+impl SettingsLook {
+    /// Ringed by its parts, not as a whole.
+    fn control_in_parts(&self) -> bool {
+        matches!(
+            self.control,
+            Control::Input { .. } | Control::Buttons | Control::Segments(_) | Control::Removable
+        )
     }
 }
 
@@ -569,6 +591,33 @@ pub struct SuggestScene<'a> {
     /// The row the arrow keys are on.
     pub chosen: Option<usize>,
     pub hot: Option<usize>,
+}
+
+/// Everything one frame of the conversations the usage window's search
+/// found needs.
+pub struct FinderScene<'a> {
+    pub layout: &'a FinderLayout,
+    /// The rows shown, from the first one scrolled to.
+    pub rows: &'a [FoundLook],
+    /// The row the keys or the mouse are on, counted among those shown.
+    pub chosen: Option<usize>,
+    /// The first row shown and how many there are, for the thumb.
+    pub top: usize,
+    pub total: usize,
+    /// Said while there are no rows.
+    pub note: &'a str,
+}
+
+/// A conversation as the search's list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundLook {
+    pub title: String,
+    /// Its project and how long ago, right of the title.
+    pub meta: String,
+    /// The words it was found by, fainter on the line below.
+    pub snippet: String,
+    /// A tile holds it already, so a pick shows that tile.
+    pub held: bool,
 }
 
 /// Everything one frame of a menu needs.
@@ -693,6 +742,9 @@ pub struct DialogScene<'a> {
     pub pressed: Option<DialogHit>,
     /// The check's label and whether it is ticked, when it has one.
     pub check: Option<(&'a str, bool)>,
+    /// A line beside the buttons where the check would go, such as the
+    /// time left to answer.
+    pub note: Option<&'a str>,
 }
 
 /// Everything one frame of the input the app asks with needs.
@@ -729,6 +781,9 @@ pub struct FieldLook<'a> {
     /// While the field has the keyboard and the caret is lit.
     pub caret: Option<Rect>,
     pub focused: bool,
+    /// Room kept clear at the field's right end, for a key drawn there:
+    /// the text is cut off before it.
+    pub keep_right: f32,
 }
 
 impl UsageScene<'_> {
@@ -819,7 +874,24 @@ pub struct Target {
     kept_light: RefCell<Option<shine::Kept>>,
     /// The retinue's stones, made as its portraits first need them.
     stones: RefCell<Stones>,
+    /// Which titles the last frame cut short, for hovering them to read
+    /// the rest.
+    trimmed: RefCell<Trimmed>,
 }
+
+/// A title a cluster draws in a row of its own, by what the row shows
+/// rather than where: a scroll or a tile moving on before the next frame
+/// must not lend one row's cut to another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Titled {
+    /// A tile's session name, by the session's id.
+    Tile(String),
+    /// A quest's title in the log.
+    Quest(String),
+}
+
+/// Which of a cluster's titles were drawn cut short.
+type Trimmed = HashSet<Titled>;
 
 /// Gradient brushes by their stops. A gradient is a texture on the GPU, and
 /// making dozens a frame cost more than all the rest of the drawing. The
@@ -915,6 +987,7 @@ impl Target {
             still_light: crate::light::Light::default(),
             kept_light: RefCell::new(None),
             stones: RefCell::default(),
+            trimmed: RefCell::default(),
         })
     }
 
@@ -1020,6 +1093,16 @@ impl Target {
         unsafe {
             self.rt.BeginDraw();
             self.lit(|p| p.suggest(gpu, m, scene));
+            self.rt.EndDraw(None, None)
+        }
+    }
+
+    /// Draws the conversations a search found. `Err` means the target
+    /// must be recreated.
+    pub fn draw_finder(&self, gpu: &Gpu, m: &Metrics, scene: &FinderScene) -> Result<()> {
+        unsafe {
+            self.rt.BeginDraw();
+            self.lit(|p| p.finder(gpu, m, scene));
             self.rt.EndDraw(None, None)
         }
     }
@@ -1218,7 +1301,13 @@ impl Target {
             gradients: &self.gradients,
             shades: &self.shades,
             emit: None,
+            trimmed: Some(&self.trimmed),
         }
+    }
+
+    /// Whether the last frame drew `which` cut short.
+    pub fn trimmed(&self, which: &Titled) -> bool {
+        self.trimmed.borrow().contains(which)
     }
 }
 
@@ -1365,6 +1454,8 @@ struct Painter<'a> {
     /// Where light that holds still goes, while the kept layer is drawn:
     /// it is bloomed into the layer once the rest is.
     emit: Option<&'a RefCell<Vec<shine::Emitter>>>,
+    /// Where a window's painter notes the titles it cut short.
+    trimmed: Option<&'a RefCell<Trimmed>>,
 }
 
 impl Painter<'_> {
@@ -1378,6 +1469,10 @@ impl Painter<'_> {
 
     /// Everything that holds still between frames.
     unsafe fn still(&self, gpu: &Gpu, m: &Metrics, scene: &Scene) {
+        // The titles cut are this drawing's, not those of rows long gone.
+        if let Some(t) = self.trimmed {
+            t.borrow_mut().clear();
+        }
         self.plate(m, scene.layout.size);
         self.wash(scene);
         if scene.on_stage || scene.brother.is_some() {
@@ -1423,12 +1518,6 @@ impl Painter<'_> {
         for (i, (r, p)) in scene.layout.pages.iter().zip(scene.pages).enumerate() {
             self.page(gpu, m, scene, i, r, p);
         }
-        if let Some(add) = &scene.layout.add {
-            self.add(gpu, m, add, scene.bay(Hit::Add), CLI_ICON);
-        }
-        if let Some(shell) = &scene.layout.shell {
-            self.add(gpu, m, shell, scene.bay(Hit::Shell), theme::SHELL_ICON);
-        }
         if let Some(folio) = &scene.layout.folio {
             let b = scene.bay(Hit::Folio);
             self.add_labelled(gpu, m, folio, b, FOLIO_ICON, "New chat");
@@ -1438,6 +1527,9 @@ impl Painter<'_> {
         }
         if let Some(forge) = &scene.layout.forge {
             self.add(gpu, m, forge, scene.bay(Hit::Forge), FORGE_ICON);
+        }
+        if let Some(fold) = &scene.layout.fold {
+            self.fold(gpu, scene, fold);
         }
         if let (Some(l), Some(t)) = (&scene.layout.tasks, &scene.tasks) {
             self.tasks(gpu, m, scene, l, t);
@@ -1613,6 +1705,37 @@ impl Painter<'_> {
             let b = scene.button(UsageHit::Setting(i));
             self.setting(gpu, m, row, look, b, scene.open == Some(i));
         }
+        self.search_field(gpu, &l.search, scene);
+    }
+
+    /// The usage window's search: a well like the Settings window's, its
+    /// magnifier lit while it has the keyboard or the cursor.
+    unsafe fn search_field(&self, gpu: &Gpu, r: &Rect, scene: &UsageScene) {
+        let radius = 8.0;
+        self.sunk(gpu, r, radius, theme::well());
+        let focused = scene.search.as_ref().is_some_and(|f| f.focused);
+        if focused {
+            self.stroke_rounded(
+                &r.inset(0.5),
+                radius,
+                theme::working().with_alpha(0.55),
+                1.0,
+            );
+        }
+        let ink = if focused || scene.hot == UsageHit::Search {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        self.icon(
+            &gpu.icon_small,
+            ink,
+            '\u{E721}',
+            Rect::new(r.x + 9.0, r.y + 1.0, 16.0, r.h),
+        );
+        if let Some(f) = &scene.search {
+            self.field_text(gpu, f, &layout::search_inner(r));
+        }
     }
 
     /// A portal of `c` centred on `at` with radii `r`: an oval with light
@@ -1674,6 +1797,32 @@ impl Painter<'_> {
                     c: hot.fade(0.8 * bright),
                 });
             }
+        }
+    }
+
+    /// The divider that hides the tiles under the New chat row or brings
+    /// them back: a hairline either side of a chevron in its middle, lit
+    /// only under the cursor, so it reads as a seam and not a button.
+    /// Hidden with a quest waiting on the human, the quest giver's mark
+    /// stands beside the chevron.
+    unsafe fn fold(&self, gpu: &Gpu, scene: &Scene, r: &Rect) {
+        let (fill, ink) = theme::button_look(scene.button(Hit::Fold));
+        if let Some(fill) = fill {
+            self.fill_rounded(r, 5.0, fill);
+        }
+        let (glyph_w, call_w, apart) = (14.0, 14.0, 6.0);
+        let call = if scene.quests_call { call_w } else { 0.0 };
+        let left = r.x + (r.w - glyph_w - call) / 2.0;
+        let right = left + glyph_w + call;
+        let y = r.y + r.h / 2.0;
+        let line = theme::text_dim().with_alpha(0.25);
+        let (from, to) = (r.x + INNER_PAD, r.right() - INNER_PAD);
+        self.fill_rounded(&Rect::new(from, y - 0.5, left - apart - from, 1.0), 0.0, line);
+        self.fill_rounded(&Rect::new(right + apart, y - 0.5, to - right - apart, 1.0), 0.0, line);
+        let chevron = if scene.lower_hidden { '\u{E70D}' } else { '\u{E70E}' };
+        self.icon(&gpu.icon_small, ink, chevron, Rect::new(left, r.y, glyph_w, r.h));
+        if scene.quests_call {
+            self.quest_mark(gpu, &Rect::new(left + glyph_w, r.y, call_w, r.h));
         }
     }
 
@@ -1889,26 +2038,158 @@ impl Painter<'_> {
             &rect(&l.group.inset(1.0)),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
+        let none: Vec<Rect> = Vec::new();
         for (i, (row, look)) in l.rows.iter().zip(scene.rows).enumerate() {
-            if i > 0 {
+            let parts = l.parts.get(i).unwrap_or(&none);
+            // An opened item's rows stand on a shade of their own, with no
+            // groove between them.
+            let inside = i > 0 && look.nested && scene.rows[i - 1].nested;
+            if look.nested {
+                let r = &row.rect;
+                let shade = Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h);
+                self.fill_rounded(&shade, 4.0, theme::well().with_alpha(0.45));
+            }
+            if i > 0 && !inside {
                 let r = &row.rect;
                 self.groove(r.x + m.setting_pad, r.right() - m.setting_pad, r.y);
             }
-            if scene.focus == Some(i) {
-                self.stroke_rounded(&row.rect.inset(2.0), 8.0, theme::text_dim(), 1.5);
+            match scene.focus {
+                Some((f, p)) if f == i && look.control_in_parts() => {
+                    if let Some(r) = parts.get(p) {
+                        self.stroke_rounded(&r.inset(-2.0), 9.0, theme::text_dim(), 1.5);
+                    }
+                }
+                Some((f, _)) if f == i => {
+                    self.stroke_rounded(&row.rect.inset(2.0), 8.0, theme::text_dim(), 1.5);
+                }
+                _ => {}
             }
-            if look.control == Control::Note {
+            let indent = if look.nested {
+                layout::SETTINGS_INDENT
+            } else {
+                0.0
+            };
+            let text_r = {
                 let r = &row.line;
-                let inner = Rect::new(r.x + m.setting_pad, r.y, r.w - 2.0 * m.setting_pad, r.h);
-                self.text(&gpu.small, theme::legend(), &look.value, inner);
-                continue;
+                Rect::new(
+                    r.x + m.setting_pad + indent,
+                    r.y,
+                    r.w - 2.0 * m.setting_pad - indent,
+                    r.h,
+                )
+            };
+            match look.control {
+                Control::Note => {
+                    self.text(&gpu.small, theme::legend(), &look.value, text_r);
+                    continue;
+                }
+                Control::Error => {
+                    self.text(&gpu.small, theme::error(), &look.value, text_r);
+                    continue;
+                }
+                Control::Fold(open) | Control::Item(open) => {
+                    let fold = matches!(look.control, Control::Fold(_));
+                    let b = scene.button(SettingsHit::Row(i));
+                    if let (Some(fill), _) = theme::button_look(b) {
+                        self.fill_rounded(&row.rect.inset(3.0), 8.0, fill);
+                    }
+                    let chevron = 12.0;
+                    let glyph = match (fold, open) {
+                        (true, true) => '\u{E70D}',
+                        (true, false) => '\u{E76C}',
+                        (false, true) => '\u{E70E}',
+                        (false, false) => '\u{E70D}',
+                    };
+                    if fold {
+                        let at = Rect::new(text_r.x, text_r.y + 1.0, chevron, text_r.h);
+                        self.icon(&gpu.icon_small, theme::text_dim(), glyph, at);
+                        let name = Rect::new(
+                            text_r.x + chevron + 8.0,
+                            text_r.y,
+                            text_r.w - chevron - 8.0,
+                            text_r.h,
+                        );
+                        self.text(&gpu.small_bold, theme::text(), &look.label, name);
+                        self.text(&gpu.small_right, theme::legend(), &look.value, text_r);
+                    } else {
+                        let at =
+                            Rect::new(text_r.right() - chevron, text_r.y + 1.0, chevron, text_r.h);
+                        self.icon(&gpu.icon_small, theme::text_dim(), glyph, at);
+                        self.text(&gpu.small, theme::text(), &look.label, text_r);
+                        let value =
+                            Rect::new(text_r.x, text_r.y, text_r.w - chevron - 8.0, text_r.h);
+                        self.text(&gpu.small_right, theme::text_dim(), &look.value, value);
+                    }
+                    continue;
+                }
+                Control::Input { .. } => {
+                    // Level with the field, which stands in the middle of
+                    // the row. The field itself is drawn once every row
+                    // is, from the scene's fields, its show key after it.
+                    let r = &row.rect;
+                    let name = Rect::new(text_r.x, r.y, layout::SETTINGS_LABEL_W - 8.0, r.h);
+                    self.text(&gpu.small, theme::text_dim(), &look.label, name);
+                    continue;
+                }
+                Control::Buttons | Control::Segments(_) | Control::Removable => {
+                    let picked = match look.control {
+                        Control::Segments(at) => Some(at),
+                        _ => None,
+                    };
+                    let words = if look.label.is_empty() {
+                        &look.value
+                    } else {
+                        &look.label
+                    };
+                    if look.control == Control::Removable {
+                        let top = Rect::new(text_r.x, row.rect.y + 4.0, text_r.w - 96.0, 20.0);
+                        self.text(&gpu.small, theme::text(), &look.label, top);
+                        let under = Rect::new(text_r.x, top.bottom(), top.w, 18.0);
+                        self.text(&gpu.small, theme::legend(), &look.value, under);
+                    } else if !words.is_empty() {
+                        let ink = if look.label.is_empty() {
+                            theme::legend()
+                        } else {
+                            theme::text_dim()
+                        };
+                        let first = parts.first().map_or(text_r.right(), |r| r.x);
+                        let room =
+                            Rect::new(text_r.x, row.rect.y, first - text_r.x - 8.0, row.rect.h);
+                        self.text(&gpu.small, ink, words, room);
+                    }
+                    for (j, (r, name)) in parts.iter().zip(&look.parts).enumerate() {
+                        let b = scene.button(SettingsHit::Part(i, j));
+                        let lit = picked == Some(j);
+                        if lit {
+                            self.fill_rounded(r, 7.0, theme::hover_fill());
+                            self.latched(gpu, r, 7.0, 1.0);
+                        } else {
+                            let depth = match b {
+                                Button::Idle => 0.5,
+                                Button::Hover => 0.8,
+                                Button::Pressed => 0.2,
+                            };
+                            self.key(gpu, r, 7.0, theme::surface(), depth, 1.0);
+                        }
+                        let ink = if lit || b != Button::Idle {
+                            theme::text()
+                        } else {
+                            theme::text_dim()
+                        };
+                        let sink = if b == Button::Pressed { 1.0 } else { 0.0 };
+                        let at = Rect::new(r.x + 4.0, r.y + sink, r.w - 8.0, r.h);
+                        self.text(&gpu.small_centre, ink, name, at);
+                    }
+                    continue;
+                }
+                _ => {}
             }
             let b = match look.control {
                 Control::Fixed => Button::Idle,
                 _ => scene.button(SettingsHit::Row(i)),
             };
             let shown = SettingLook {
-                label: look.label,
+                label: &look.label,
                 value: look.value.clone(),
                 stop: None,
                 list: look.control == Control::List,
@@ -1935,6 +2216,36 @@ impl Painter<'_> {
                     self.fill_rounded(&dot, 2.5, theme::lamp_off().mix(theme::text_dim(), 0.3));
                 }
             }
+        }
+        for (i, f) in &scene.fields {
+            self.input(gpu, f);
+            let Some(look) = scene.rows.get(*i) else {
+                continue;
+            };
+            let (
+                Control::Input {
+                    secret: true,
+                    shown,
+                },
+                Some(eye),
+            ) = (look.control, l.parts.get(*i).and_then(|p| p.get(1)))
+            else {
+                continue;
+            };
+            let b = scene.button(SettingsHit::Part(*i, 1));
+            if let (Some(fill), _) = theme::button_look(b) {
+                self.fill_rounded(eye, 6.0, fill);
+            }
+            if scene.focus == Some((*i, 1)) {
+                self.stroke_rounded(&eye.inset(-1.0), 7.0, theme::text_dim(), 1.5);
+            }
+            let ink = if shown {
+                theme::text()
+            } else {
+                theme::text_dim()
+            };
+            let glyph = if shown { '\u{ED1A}' } else { '\u{E890}' };
+            self.icon(&gpu.icon_small, ink, glyph, *eye);
         }
         self.rt.PopAxisAlignedClip();
         // Rows that do not fit: a thin thumb says how far down they are.
@@ -2023,6 +2334,66 @@ impl Painter<'_> {
             let x = inner.x + w + 14.0;
             let rest = Rect::new(x, inner.y, inner.right() - x, inner.h);
             self.text(&gpu.small, theme::legend(), address, rest);
+        }
+    }
+
+    /// The conversations a search found, on a plate of their own like the
+    /// address field's suggestions: each one's title in bold with its
+    /// project and age to the right, the words it was found by under it,
+    /// and the one the keys or the mouse are on lit.
+    unsafe fn finder(&self, gpu: &Gpu, m: &Metrics, scene: &FinderScene) {
+        let l = scene.layout;
+        self.plate(m, l.size);
+        if scene.rows.is_empty() {
+            let n = l.note;
+            let at = Rect::new(n.x + 12.0, n.y, n.w - 24.0, n.h);
+            self.text(&gpu.small, theme::legend(), scene.note, at);
+            return;
+        }
+        let pad = 12.0;
+        for (i, (r, row)) in l.rows.iter().zip(scene.rows).enumerate() {
+            let lit = scene.chosen == Some(i);
+            if lit {
+                self.fill_rounded(&r.inset(1.0), 7.0, theme::hover_fill());
+            }
+            let ink = if lit {
+                theme::text()
+            } else {
+                theme::text_dim().mix(theme::text(), 0.5)
+            };
+            let inner = Rect::new(r.x + pad, r.y + 5.0, r.w - 2.0 * pad, r.h - 10.0);
+            let top = Rect::new(inner.x, inner.y, inner.w, 20.0);
+            let under = Rect::new(inner.x, top.bottom(), inner.w, inner.h - top.h);
+            let mut meta_w = self.measure(gpu, &gpu.small, &row.meta).min(inner.w * 0.45);
+            if row.held {
+                // A lamp, as a checked menu line has, says a tile holds it.
+                let cy = top.y + top.h / 2.0;
+                self.led(inner.right() - meta_w - 9.0, cy, theme::text());
+                meta_w += 16.0;
+            }
+            self.text(&gpu.small_right, theme::legend(), &row.meta, top);
+            let title = Rect::new(top.x, top.y, inner.w - meta_w - 14.0, top.h);
+            self.text(&gpu.small_bold, ink, &row.title, title);
+            self.text(
+                &gpu.small,
+                theme::text_dim().fade(0.85),
+                &row.snippet,
+                under,
+            );
+        }
+        // Where the view is in a list longer than the window.
+        let shown = l.rows.len();
+        if scene.total > shown {
+            let first = l.rows[0];
+            let track = shown as f32 * FINDER_ROW_H;
+            let total = scene.total as f32;
+            let thumb_h = (track * shown as f32 / total).max(12.0);
+            let thumb_y = first.y + (track - thumb_h) * scene.top as f32 / (total - shown as f32);
+            self.fill_rounded(
+                &Rect::new(first.right() - 1.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                theme::text_dim().with_alpha(0.5),
+            );
         }
     }
 
@@ -2452,6 +2823,9 @@ impl Painter<'_> {
             };
             self.text(&gpu.small, ink, label, at);
         }
+        if let (Some(note), Some(at)) = (scene.note, layout::dialog_note(l)) {
+            self.text(&gpu.small, theme::text_dim(), note, at);
+        }
     }
 
     /// The input: its title and what it asks on the plate, each field a
@@ -2518,7 +2892,15 @@ impl Painter<'_> {
                 1.0,
             );
         }
-        let inner = layout::ask_inner(&f.rect);
+        let mut inner = layout::ask_inner(&f.rect);
+        inner.w = (inner.w - f.keep_right).max(0.0);
+        self.field_text(gpu, f, &inner);
+    }
+
+    /// A field's text inside `inner`: the selection under it, the
+    /// placeholder while it is empty, and the caret.
+    unsafe fn field_text(&self, gpu: &Gpu, f: &FieldLook, inner: &Rect) {
+        let inner = *inner;
         self.rt.PushAxisAlignedClip(
             &rect(&Rect::new(inner.x - 2.0, inner.y, inner.w + 4.0, inner.h)),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -2538,7 +2920,8 @@ impl Painter<'_> {
             None => self.draw_layout(f.text, theme::text(), Rect::new(ox, oy, inner.w, inner.h)),
         }
         if let Some(c) = f.caret {
-            let r = Rect::new((ox + c.x).round() - 0.5, oy + c.y, 1.5, c.h);
+            let (left, right) = caret_edges(ox + c.x);
+            let r = Rect::new(left, oy + c.y, right - left, c.h);
             self.fill_rounded(&r, 0.0, theme::text());
         }
         self.rt.PopAxisAlignedClip();
@@ -3727,6 +4110,11 @@ impl Painter<'_> {
         };
         let ink = ink.fade(presence);
         self.text(&gpu.name, ink, s.label(), name_rect);
+        // One on its way out has no place of its own to hover.
+        if i != usize::MAX {
+            let full = self.measure(gpu, &gpu.name, s.label());
+            self.note_trim(Titled::Tile(s.id.clone()), full, name_rect.w);
+        }
         let age_c = match phase {
             Phase::Waiting(_) => c,
             _ => theme::text_dim(),
@@ -4251,8 +4639,10 @@ impl Painter<'_> {
             };
             let title_r = Rect::new(title_x, r.y, right - word_w - 8.0 - title_x, r.h);
             self.text(&gpu.body, ink.fade(shown), &row.title, title_r);
+            let full = self.measure(gpu, &gpu.body, &row.title);
+            self.note_trim(Titled::Quest(row.title.clone()), full, title_r.w);
             if strike > 0.0 {
-                let long = self.measure(gpu, &gpu.body, &row.title).min(title_r.w);
+                let long = full.min(title_r.w);
                 let y = (r.y + r.h / 2.0).round() + 0.5;
                 self.brush.SetColor(&color(theme::done().fade(0.9 * shown)));
                 self.rt.DrawLine(
@@ -4465,9 +4855,24 @@ impl Painter<'_> {
         );
     }
 
+    /// Notes whether title `which`, `full` DIPs wide and drawn in `room`,
+    /// was cut short.
+    fn note_trim(&self, which: Titled, full: f32, room: f32) {
+        if let Some(t) = self.trimmed.filter(|_| crate::tip::cut(full, room)) {
+            t.borrow_mut().insert(which);
+        }
+    }
+
     /// How wide a line of text is.
     unsafe fn measure(&self, gpu: &Gpu, fmt: &IDWriteTextFormat, s: &str) -> f32 {
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        line_width(gpu, fmt, s)
+    }
+}
+
+/// How wide a line of text is in `fmt`, uncut.
+pub fn line_width(gpu: &Gpu, fmt: &IDWriteTextFormat, s: &str) -> f32 {
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
         gpu.dw
             .CreateTextLayout(&wide, fmt, 10_000.0, 100.0)
             .and_then(|l| {
@@ -4583,6 +4988,18 @@ pub fn caret_at(l: &IDWriteTextLayout, at: u32) -> Rect {
     let mut hit = DWRITE_HIT_TEST_METRICS::default();
     let _ = unsafe { l.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit) };
     Rect::new(x, hit.top, 1.0, hit.height.max(FIELD_LINE_H - 2.0))
+}
+
+/// The left and right edge of the drawn caret for a caret at `x`. It
+/// starts a little right of `x`, because a line flush with (or centred on)
+/// the edge of the glyph before it reads as part of that glyph, and the
+/// last letter typed is the one people check. Mid-text the gap falls in
+/// the next glyph's side bearing, so it still reads as between the two.
+pub fn caret_edges(x: f32) -> (f32, f32) {
+    const GAP: f32 = 1.5;
+    const WIDTH: f32 = 1.5;
+    let left = x.round() + GAP;
+    (left, left + WIDTH)
 }
 
 /// The UTF-16 offset nearest a point.

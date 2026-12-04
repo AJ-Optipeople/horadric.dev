@@ -1,12 +1,11 @@
-//! The pure half of the `/` commands the Folio runs itself, shared by
-//! both faces: which files `/memory`, `/agents` and `/hooks` list, the
+//! The pure half of the `/` commands the Folio runs itself:
+//! which files `/memory`, `/agents` and `/hooks` list, the
 //! permission rules `/permissions` adds and takes out, `/export`'s
-//! markdown, and `/plugin`'s lists read from `claude plugin`'s JSON. Each
-//! face shows the rows its own way: Windows in a list under the header,
-//! the Mac in a menu.
+//! markdown, and `/plugin`'s lists read from `claude plugin`'s JSON. The
+//! Folio shows the rows in a list under the header.
 //!
 //! A row carries what picking it does in its value, as words split by
-//! tabs, which the face reads back.
+//! tabs, which the Folio reads back.
 
 use std::path::{Path, PathBuf};
 

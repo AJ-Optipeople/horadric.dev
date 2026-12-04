@@ -3,7 +3,7 @@
 //! installer.
 //!
 //! The download itself is passed in: WinHTTP lives in `horadric-ui` and
-//! curl on the Mac, and neither belongs in this crate.
+//! a node's HTTPS in `horadric-link`, and neither belongs in this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};

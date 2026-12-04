@@ -2,3 +2,5 @@
 *.log
 .env
 crates/horadric-memory/yardstick/private.txt
+__pycache__/
+*.pyc

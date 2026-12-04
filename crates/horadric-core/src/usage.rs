@@ -336,23 +336,6 @@ impl Status {
             format!("{model} ({})", how.join(", "))
         })
     }
-
-    /// What the status line prints in the terminal: the model with its
-    /// effort, the context and the five hour limit, which is the one that
-    /// runs out first.
-    pub fn line(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(m) = self.model_label() {
-            parts.push(m);
-        }
-        if let Some(c) = self.context {
-            parts.push(format!("context {}%", c.round()));
-        }
-        if let Some(l) = self.limits.five_hour {
-            parts.push(format!("session {}%", l.used.round()));
-        }
-        parts.join(" \u{00B7} ")
-    }
 }
 
 /// One API request of a session, from Claude Code's OpenTelemetry
@@ -807,7 +790,7 @@ mod tests {
         .unwrap();
         assert_eq!(s.context, None);
         assert!(s.limits.is_empty());
-        assert_eq!(s.line(), "Haiku");
+        assert_eq!(s.model_label().as_deref(), Some("Haiku"));
         assert_eq!(Status::from_json(b"not json"), None);
     }
 
@@ -826,7 +809,7 @@ mod tests {
         assert!(s.fast);
         assert_eq!(s.limits.five_hour, None);
         assert_eq!(s.limits.seven_day.map(|l| l.used), Some(62.8));
-        assert_eq!(s.line(), "Opus 5.5 (xhigh, fast)");
+        assert_eq!(s.model_label().as_deref(), Some("Opus 5.5 (xhigh, fast)"));
 
         // An API key on a model without effort sends none of them.
         let bare = Status::from_json(FULL).unwrap();
@@ -864,16 +847,6 @@ mod tests {
         assert_eq!(pretty_id("claude-fable-5-1"), "Fable 5.1");
         let efforts: Vec<&str> = Setting::Effort.choices().iter().map(|c| c.0).collect();
         assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
-    }
-
-    #[test]
-    fn the_line_says_model_context_and_session() {
-        let s = Status::from_json(FULL).unwrap();
-        assert_eq!(
-            s.line(),
-            "Opus 5.5 \u{00B7} context 23% \u{00B7} session 41%"
-        );
-        assert_eq!(Status::default().line(), "");
     }
 
     fn limit(used: f32, resets_at: u64) -> Option<Limit> {

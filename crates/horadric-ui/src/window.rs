@@ -60,7 +60,8 @@ use crate::layout::{self, ClusterLayout, Hit, Metrics};
 use crate::motion;
 pub use crate::project::{folder_key, project_key, project_name};
 use crate::render::{
-    FilesScene, Flight, Gpu, Scene, Target, TaskRow, TasksScene, TomeScene, TomeStone, TRACE_BARS,
+    FilesScene, Flight, Gpu, Scene, Target, TaskRow, TasksScene, Titled, TomeScene, TomeStone,
+    TRACE_BARS,
 };
 use crate::theme;
 use crate::tip;
@@ -148,6 +149,9 @@ pub struct Cluster {
     files: RefCell<Files>,
     tasks: RefCell<Tasks>,
     tome: RefCell<Tome>,
+    /// The quests, the Runetome and the files hidden together by the
+    /// divider under the New chat row.
+    lower_hidden: Cell<bool>,
     watcher: Option<Watcher>,
     shared: Rc<Shared>,
     target: RefCell<Option<Target>>,
@@ -388,6 +392,7 @@ impl Cluster {
             files: RefCell::new(Files::default()),
             tasks: RefCell::new(Tasks::default()),
             tome: RefCell::new(Tome::default()),
+            lower_hidden: Cell::new(false),
             watcher: None,
             shared,
             target: RefCell::new(None),
@@ -570,6 +575,65 @@ impl Cluster {
         }
     }
 
+    /// How the cluster and its tiles are folded, as saved.
+    pub fn place(&self) -> horadric_core::SavedCluster {
+        horadric_core::SavedCluster {
+            key: self.key.clone(),
+            collapsed: self.collapsed,
+            files_collapsed: self.files_collapsed(),
+            tasks_collapsed: self.tasks_collapsed(),
+            tome_collapsed: self.tome_collapsed(),
+            lower_hidden: self.lower_hidden(),
+        }
+    }
+
+    pub fn lower_hidden(&self) -> bool {
+        self.lower_hidden.get()
+    }
+
+    pub fn set_lower_hidden(&self, hidden: bool) {
+        self.lower_hidden.set(hidden);
+    }
+
+    /// Whether the project has any of the tiles the chevron hides: every
+    /// project with a folder has quests and a Runetome, and one in git
+    /// has files.
+    fn has_lower(&self) -> bool {
+        self.dir.is_some() || self.files.borrow().tree.is_some()
+    }
+
+    /// Lays the cluster out with `n` session tiles, the quests showing
+    /// rows for `items` and the files tile `files` tall below its header,
+    /// or none of the three while they are hidden.
+    fn shape(&self, n: usize, items: Option<&[Item]>, files: Option<f32>) -> ClusterLayout {
+        let hidden = self.lower_hidden.get();
+        let tasks = self.task_rows(items).filter(|_| !hidden);
+        let tome = self.stone_count(self.stones().as_deref()).filter(|_| !hidden);
+        layout::cluster_folding(
+            &self.shared.metrics,
+            n,
+            self.pages().len(),
+            self.collapsed,
+            self.has_lower(),
+            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
+            tome,
+            files.filter(|_| !hidden),
+        )
+    }
+
+    /// Whether a quest waits on the human: one to approve, one asking, or
+    /// one blocked or tangled that only a person can free. Shown on the
+    /// chevron while the quests are hidden, so hiding never hides it.
+    fn quests_call(items: &[Item]) -> bool {
+        items.iter().any(|i| {
+            i.finish.is_none()
+                && matches!(
+                    i.state,
+                    RowState::Review | RowState::Asks | RowState::Blocked | RowState::Tangled
+                )
+        })
+    }
+
     pub fn files_collapsed(&self) -> bool {
         self.files.borrow().collapsed
     }
@@ -750,20 +814,9 @@ impl Cluster {
     /// what it takes of its column before the files tiles share the rest.
     pub fn fixed_px(&self) -> i32 {
         let folded = self.files.borrow().tree.as_ref().map(|_| 0.0);
-        let n = self.sessions().len();
-        let tasks = self.task_rows(self.items().as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let h = layout::cluster(
-            &self.shared.metrics,
-            n,
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            folded,
-        )
-        .size
-        .1;
+        let h = (self.shape(self.sessions().len(), self.items().as_deref(), folded))
+            .size
+            .1;
         (h * self.scale()).round() as i32
     }
 
@@ -786,19 +839,10 @@ impl Cluster {
                 layout::min_files_body(m)
             }
         });
-        let tasks = self.task_rows(self.items().as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let h = layout::cluster(
-            m,
-            self.sessions().len(),
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            body,
-        )
-        .size
-        .1;
+        drop(f);
+        let h = (self.shape(self.sessions().len(), self.items().as_deref(), body))
+            .size
+            .1;
         (h * self.scale()).round() as i32
     }
 
@@ -806,7 +850,8 @@ impl Cluster {
     /// opened, which decides who folds first when there is not enough.
     pub fn files_claim(&self) -> Option<u64> {
         let f = self.files.borrow();
-        (f.tree.is_some() && !f.collapsed && !self.collapsed).then_some(f.opened)
+        (f.tree.is_some() && !f.collapsed && !self.collapsed && !self.lower_hidden.get())
+            .then_some(f.opened)
     }
 
     /// Gives the files tile the room its column has for it, in physical
@@ -924,17 +969,7 @@ impl Cluster {
             t.scroll = t.scroll.min(total.saturating_sub(m.task_rows));
         }
         let wanted = self.files.borrow().wanted();
-        let tasks = self.task_rows(items.as_deref());
-        let tome = self.stone_count(self.stones().as_deref());
-        let mut l = layout::cluster(
-            m,
-            n,
-            self.pages().len(),
-            self.collapsed,
-            tasks.as_deref().map(|a| (a, self.warriv_line().is_some())),
-            tome,
-            wanted,
-        );
+        let mut l = self.shape(n, items.as_deref(), wanted);
         let marked: Vec<bool> = {
             let browsing = self.shared.browsing.borrow();
             sessions.iter().map(|s| browsing.contains(&s.id)).collect()
@@ -1107,7 +1142,7 @@ impl Cluster {
         // Only the bays rise and sink; the other buttons are lit or not.
         let bay = matches!(
             hot,
-            Hit::Add | Hit::Shell | Hit::Folio | Hit::Web | Hit::Forge
+            Hit::Folio | Hit::Web | Hit::Forge
         ) && pressed.is_none();
         self.glow.borrow_mut().step(now, bay.then_some(hot));
         let glow = self.glow.borrow();
@@ -1223,6 +1258,9 @@ impl Cluster {
             }),
             tasks: tasks_scene,
             tome: tome_scene,
+            lower_hidden: self.lower_hidden.get(),
+            quests_call: self.lower_hidden.get()
+                && items.as_deref().is_some_and(Self::quests_call),
             hot: self.hot.get(),
             pressed: self.pressed.get(),
             glow: &glow,
@@ -1366,33 +1404,38 @@ impl Cluster {
                 };
                 if let Some(shown) = over_tasks {
                     let total = self.items().map_or(0, |i| i.len());
-                    let scroll = {
+                    let kept = {
                         let mut t = self.tasks.borrow_mut();
-                        let max = total.saturating_sub(shown) as i32;
-                        let scroll = (t.scroll as i32 - notches).clamp(0, max) as usize;
-                        std::mem::replace(&mut t.scroll, scroll) != scroll
+                        list_wheel(t.scroll, total, shown, notches)
+                            .map(|to| std::mem::replace(&mut t.scroll, to) != to)
                     };
-                    if scroll {
-                        self.fit();
-                    }
-                    return Some(LRESULT(0));
-                }
-                let shown = match &self.layout.borrow().files {
-                    Some(fl) if fl.body().contains(x, y) => fl.rows.len(),
-                    // Anywhere else scrolls the column, when it holds more
-                    // than fits.
-                    _ => {
-                        app::push(Input::Scroll(self.key.clone(), notches));
+                    if let Some(moved) = kept {
+                        if moved {
+                            self.fit();
+                        }
                         return Some(LRESULT(0));
                     }
-                };
-                let mut f = self.files.borrow_mut();
-                let max = f.rows.len().saturating_sub(shown) as i32;
-                let scroll = (f.scroll as i32 - notches * WHEEL_ROWS).clamp(0, max) as usize;
-                if scroll != f.scroll {
-                    f.scroll = scroll;
-                    self.invalidate();
                 }
+                let over_files = match &self.layout.borrow().files {
+                    Some(fl) if fl.body().contains(x, y) => Some(fl.rows.len()),
+                    _ => None,
+                };
+                if let Some(shown) = over_files {
+                    let mut f = self.files.borrow_mut();
+                    let to = list_wheel(f.scroll, f.rows.len(), shown, notches * WHEEL_ROWS);
+                    if let Some(to) = to {
+                        let moved = std::mem::replace(&mut f.scroll, to) != to;
+                        drop(f);
+                        if moved {
+                            self.invalidate();
+                        }
+                        return Some(LRESULT(0));
+                    }
+                }
+                // A list that fits whole, or anywhere else, scrolls the
+                // column: a short quest list under the cursor used to stop
+                // a scroll through the projects dead.
+                app::push(Input::Scroll(self.key.clone(), notches));
                 Some(LRESULT(0))
             }
             // The style alone does not stop a click from making the cluster
@@ -1573,8 +1616,6 @@ impl Cluster {
                         }
                     }
                     Hit::Header
-                    | Hit::Add
-                    | Hit::Shell
                     | Hit::Folio
                     | Hit::Web
                     | Hit::Forge
@@ -1671,29 +1712,51 @@ impl Cluster {
                 .stones()
                 .and_then(|s| s.into_iter().nth(i))
                 .map(|s| Cow::Owned(s.tip)),
-            Hit::Task(i) => self
-                .item_at(i)
-                .map(|item| Cow::Owned(tip::quest(&item.title, item.why.as_deref()))),
+            Hit::Task(i) => self.item_at(i).map(|item| {
+                let cut = self.trimmed(&Titled::Quest(item.title.clone()));
+                let title = cut.then_some(item.title.as_str());
+                Cow::Owned(tip::quest(title, item.why.as_deref()))
+            }),
             Hit::Tile(i) | Hit::Band(i) => {
                 let now = std::time::SystemTime::now();
-                let hirelings = self
-                    .sessions()
-                    .into_iter()
-                    .nth(i)
+                let session = self.sessions().into_iter().nth(i);
+                let hirelings = session
+                    .as_ref()
                     .map(|s| s.band.list(now))
                     .filter(|l| !l.is_empty());
-                match hirelings {
-                    Some(l) => tip::cluster(hot).map(|t| Cow::Owned(format!("{l}\n\n{t}"))),
-                    None => tip::cluster(hot).map(Cow::Borrowed),
-                }
+                // The name is told only on the tile itself: the band under
+                // it has a line of its own.
+                let name = session
+                    .as_ref()
+                    .filter(|s| hot == Hit::Tile(i) && self.trimmed(&Titled::Tile(s.id.clone())))
+                    .map(|s| s.label().to_string());
+                tip::cluster(hot).map(|t| match (&name, &hirelings) {
+                    (None, None) => Cow::Borrowed(t),
+                    _ => Cow::Owned(tip::headed(
+                        name.as_deref(),
+                        &tip::headed(hirelings.as_deref(), t),
+                    )),
+                })
             }
+            Hit::Header => tip::cluster(hot).map(|t| {
+                let place = crate::project::whereabouts(&self.key, self.dir.as_deref());
+                Cow::Owned(tip::headed(place.as_deref(), t))
+            }),
             _ => tip::cluster(hot).map(Cow::Borrowed),
         };
-        tip::over_line(&self.shared, self.hwnd, line);
+        tip::over_item(&self.shared, self.hwnd, tip::hash(hot), line);
         let old = self.hot.replace(hot);
         if old != hot && (old.lights() || hot.lights()) {
             self.invalidate();
         }
+    }
+
+    /// Whether the last frame drew `which` cut short.
+    fn trimmed(&self, which: &Titled) -> bool {
+        self.target
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| t.trimmed(which))
     }
 
     fn press(&self, pressed: Option<Hit>) {
@@ -1842,8 +1905,6 @@ impl Cluster {
     fn click(&self, lparam: LPARAM) {
         match self.hit(lparam) {
             Hit::New => app::push(Input::New(self.key.clone())),
-            Hit::Add => app::push(Input::Add(self.key.clone())),
-            Hit::Shell => app::push(Input::Shell(Some(self.key.clone()))),
             Hit::Folio => app::push(Input::Folio(self.key.clone())),
             Hit::Web => app::push(Input::Web(self.key.clone())),
             Hit::Forge => app::push(Input::Forge {
@@ -1864,18 +1925,22 @@ impl Cluster {
                         f.collapsed = true;
                     }
                 }
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
             }
             Hit::File(i) => self.file_clicked(i),
             Hit::TasksHeader => {
                 let collapsed = !self.tasks_collapsed();
                 self.set_tasks_collapsed(collapsed);
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
             }
             Hit::TomeHeader => {
                 let collapsed = !self.tome_collapsed();
                 self.set_tome_collapsed(collapsed);
-                app::push(Input::Arrange);
+                app::push(Input::Folded);
+            }
+            Hit::Fold => {
+                self.lower_hidden.set(!self.lower_hidden.get());
+                app::push(Input::Folded);
             }
             Hit::Stone(i) => {
                 if let Some(s) = self.stones().and_then(|s| s.into_iter().nth(i)) {
@@ -2061,10 +2126,36 @@ fn cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// Where a list of `total` rows, `shown` of them at a time and scrolled
+/// `scroll` rows down, goes when the wheel turns `rows` (up positive), or
+/// `None` when it all fits, so the wheel is left to the column. A long
+/// list at its end keeps the wheel and stays: handing it on there slid the
+/// column, and the tile with it, out from under the cursor mid gesture.
+fn list_wheel(scroll: usize, total: usize, shown: usize, rows: i32) -> Option<usize> {
+    let max = total.checked_sub(shown).filter(|&m| m > 0)? as i32;
+    Some((scroll as i32 - rows).clamp(0, max) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use horadric_core::session::ACTIVITY_SPAN;
+
+    #[test]
+    fn a_list_that_all_fits_leaves_the_wheel_to_the_column() {
+        assert_eq!(list_wheel(0, 4, 6, -1), None);
+        assert_eq!(list_wheel(0, 4, 6, 1), None);
+        assert_eq!(list_wheel(0, 4, 4, -1), None);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_and_stops_at_its_ends() {
+        assert_eq!(list_wheel(0, 10, 4, -1), Some(1));
+        assert_eq!(list_wheel(5, 10, 4, -3), Some(6));
+        assert_eq!(list_wheel(6, 10, 4, -1), Some(6));
+        assert_eq!(list_wheel(0, 10, 4, 1), Some(0));
+        assert_eq!(list_wheel(2, 10, 4, 3), Some(0));
+    }
 
     #[test]
     fn an_idle_tile_reads_the_same_until_its_age_moves() {

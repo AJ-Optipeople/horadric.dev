@@ -1232,8 +1232,8 @@ fn recall(stream: &TcpStream, body: &[u8], commands: &Sender<Command>) -> io::Re
         return respond(stream, "400 Bad Request");
     };
     let (reply, rx) = Reply::new();
-    // The flag, not the reply, is kept: an app that drops the call (the
-    // Mac has no memory yet) closes the reply, and the caller hears at once.
+    // The flag, not the reply, is kept: an app that drops the call
+    // closes the reply, and the caller hears at once.
     let gone = Arc::clone(&reply.gone);
     if commands
         .send(Command::Recall(RecallCall { body, reply }))

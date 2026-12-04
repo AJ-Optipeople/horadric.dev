@@ -606,6 +606,12 @@ pub(super) fn over_text(key: &str, x: f32, y: f32) -> bool {
     .unwrap_or(false)
 }
 
+/// The selection in session `key`'s conversation, if any, for a
+/// hand-off to another agent.
+pub fn selection(key: &str) -> Option<String> {
+    with(key, |c| selected(c)).flatten()
+}
+
 /// The selection as text, if any.
 fn selected(c: &Chat) -> Option<String> {
     let (a, b) = c.tr.state.sel?;

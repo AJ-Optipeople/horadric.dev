@@ -96,9 +96,8 @@ pub(crate) struct State {
     /// Menus and dialogs waiting for the app's window to show them.
     pub(crate) menu: Option<Menu>,
     /// What was typed for a new or edited quest before the input was
-    /// clicked away from, filled back in next time. Only Windows asks in
-    /// a window of its own that loses what was typed.
-    #[cfg(windows)]
+    /// clicked away from, filled back in next time: the window that asks
+    /// loses what was typed.
     pub(crate) drafts: HashMap<String, crate::ask::Draft>,
     /// Worktrees whose branch stayed when their session ended, with the
     /// session's project, back from the thread that removed them.
@@ -521,27 +520,21 @@ type Look = Box<dyn FnOnce() -> bool + Send>;
 
 /// Whether `program` run in `dir` with no window exits 0 within
 /// `CHECK_LONGEST`. `cmd.exe` takes its one argument as the command to run,
-/// as typed, since its quoting is not a C program's; a Mac's `sh -c` takes
-/// it as one argument anyway.
+/// as typed, since its quoting is not a C program's.
 pub(crate) fn exits_zero(program: &str, args: &[String], dir: &Path) -> bool {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if program == "cmd.exe" {
-            cmd.arg("/d").arg("/c");
-            for a in args {
-                cmd.raw_arg(a);
-            }
-        } else {
-            cmd.args(args);
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if program == "cmd.exe" {
+        cmd.arg("/d").arg("/c");
+        for a in args {
+            cmd.raw_arg(a);
         }
+    } else {
+        cmd.args(args);
     }
-    #[cfg(not(windows))]
-    cmd.args(args);
     let Ok(mut child) = cmd
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -599,7 +592,6 @@ pub fn ssh_prompt(dir: &Path) -> Option<String> {
 /// is and its logins, the names of the secrets and web logins it may use,
 /// and those the project's config asks for that are not kept yet. Never a
 /// value.
-#[cfg(windows)]
 pub fn vault_prompt(cwd: &Path) -> Vec<String> {
     use crate::vault::{identity, store};
     let mut lines = identity::prompt_lines(cwd);
@@ -1042,7 +1034,6 @@ pub(crate) trait Runner: Host {
         // The config may be kept out of git, so a worktree reads its
         // project's from the main tree.
         system.extend(ssh_prompt(Path::new(&folder_key(&cwd.to_string_lossy()))));
-        #[cfg(windows)]
         system.extend(vault_prompt(cwd));
         // Its list of tools takes every word up to the next flag.
         let mut out = allowed;
@@ -1265,15 +1256,11 @@ pub(crate) trait Runner: Host {
             ),
             // The command came with the quest log, which a clone brings.
             Wait::Cmd(c) if !file::approved(&dir, c) => return false,
-            #[cfg(windows)]
             Wait::Cmd(c) => run("cmd.exe", vec![c.clone()]),
-            #[cfg(not(windows))]
-            Wait::Cmd(c) => run("sh", vec!["-c".into(), c.clone()]),
             Wait::After | Wait::Quest(_) | Wait::Until(_) | Wait::Outside(_) => return false,
             // Kept is enough: whether it is allowed depends on the program
             // a `secret run` names, and the human answers that when it
             // runs. Both read identity files, so off the UI thread too.
-            #[cfg(windows)]
             Wait::Secret(name) => {
                 let (key, dir, name) = (key.to_string(), dir.clone(), name.clone());
                 Box::new(move || {
@@ -1282,13 +1269,10 @@ pub(crate) trait Runner: Host {
                     crate::vault::store::kept(&key, slug.as_deref(), &name)
                 })
             }
-            #[cfg(windows)]
             Wait::Login(tool) => {
                 let (dir, tool) = (dir.clone(), tool.clone());
                 Box::new(move || crate::vault::identity::project_has_login(&dir, &tool))
             }
-            #[cfg(not(windows))]
-            Wait::Secret(_) | Wait::Login(_) => return false,
         };
         let id = (key.to_string(), wait.spell());
         let Ok(mut checks) = self.tasks().checks.lock() else {

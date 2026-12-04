@@ -27,9 +27,28 @@ pub fn call(fun: &str, args: &[Value]) -> String {
     )
 }
 
+/// What every snapshot expression starts with, whatever the script after
+/// it says. A `horadric mcp` lives as long as its session, so the app it
+/// calls may be newer and hold another script text: the app must still
+/// know a snapshot for one, or it would note none and refuse every ref.
+pub const SNAPSHOT_MARK: &str = "/* horadric snapshot */";
+
 /// The expression that outlines the page.
 pub fn snapshot() -> String {
+    format!("{SNAPSHOT_MARK}({SNAPSHOT})()")
+}
+
+/// The snapshot as it was sent before it had a mark, which an mcp started
+/// before then still sends.
+fn unmarked_snapshot() -> String {
     format!("({SNAPSHOT})()")
+}
+
+/// Whether `expression` takes a snapshot, this build's or another's. Not
+/// a judgement of what it runs (that is [`known`]): only that the refs
+/// its session uses next come from it.
+pub fn is_snapshot(expression: &str) -> bool {
+    expression.starts_with(SNAPSHOT_MARK) || expression == unmarked_snapshot()
 }
 
 /// The expression that reads what the page logged, as the app's console
@@ -58,7 +77,12 @@ pub fn known(expression: &str) -> bool {
 }
 
 fn matches(expression: &str, refs_only: bool) -> bool {
-    if expression == snapshot() || expression == MIDDLE || expression == SCROLLED {
+    // Exactly, never by the mark: anything could follow the mark.
+    if expression == snapshot()
+        || expression == unmarked_snapshot()
+        || expression == MIDDLE
+        || expression == SCROLLED
+    {
         return true;
     }
     // The console may hold what the page logged of its own fields, so it
@@ -339,6 +363,23 @@ pub const SNAPSHOT: &str = r#"() => {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_snapshot_is_known_by_its_mark_whatever_the_script() {
+        assert!(is_snapshot(&snapshot()));
+        // Today's text, from an mcp started before the mark.
+        assert!(is_snapshot(&format!("({SNAPSHOT})()")));
+        // Another build's script, older or newer.
+        assert!(is_snapshot(&format!("{SNAPSHOT_MARK}(() => 'other')()")));
+        assert!(!is_snapshot("(() => 'other')()"));
+        assert!(!is_snapshot(&format!(" {SNAPSHOT_MARK}")));
+        assert!(!is_snapshot(&call(POINT, &[json!("e3"), Value::Null])));
+        // The mark makes nothing safe to run or known: only the exact texts are.
+        let other = format!("{SNAPSHOT_MARK}document.querySelector('input').value");
+        assert!(!safe_after_fill(&other));
+        assert!(!known(&other));
+        assert!(safe_after_fill(&format!("({SNAPSHOT})()")));
+    }
 
     #[test]
     fn only_the_known_scripts_run_after_a_fill() {

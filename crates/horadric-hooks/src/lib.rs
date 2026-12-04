@@ -20,6 +20,7 @@ pub mod lore;
 pub mod open_url;
 pub mod otel;
 pub mod pace;
+pub mod search;
 pub mod tasks;
 pub mod tend;
 pub mod towns;
@@ -81,8 +82,8 @@ pub const TASKS_PATH: &str = "/horadric/tasks";
 pub const BROWSER_PATH: &str = "/horadric/browser";
 
 /// Path Horadric's Claude mod posts to every few seconds: what Horadric
-/// knows about its session, for the band above the prompt. The reply
-/// carries it.
+/// knows about its session, for the shared file context the mod adds to
+/// each prompt. The reply carries it.
 pub const KNOW_PATH: &str = "/horadric/know";
 
 /// Path `horadric mcp` posts to after a lore tool answered: the notes and
@@ -182,15 +183,11 @@ pub fn forget_foreign_owner() {
 
 /// Where this Horadric keeps its state: `%APPDATA%\Horadric`, or
 /// `Horadric-dev` for a dev instance, which must never touch the real one.
-/// On a Mac the same names under `~/Library/Application Support`, on
-/// Linux under `$XDG_STATE_HOME` (`~/.local/state`).
+/// On Linux the same names under `$XDG_STATE_HOME` (`~/.local/state`).
 pub fn state_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join("Library/Application Support"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())

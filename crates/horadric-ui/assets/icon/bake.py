@@ -9,8 +9,7 @@ Writes, beside this file:
 
 - `layers.bin`: the small sizes as two layers, the stone and the light of its
   runes, so `icon.rs` can light them with any colour and the tray can breathe.
-- `gold-N.png` and `red-N.png`: the large sizes finished, for the executable,
-  the Mac icon and the Dock.
+- `gold-N.png` and `red-N.png`: the large sizes finished, for the executable.
 """
 
 import base64

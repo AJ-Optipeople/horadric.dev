@@ -1,8 +1,8 @@
-//! What the Folio runs beside its session, shared by both faces: `claude`
+//! What the Folio runs beside its session: `claude`
 //! hidden for a login or a plugin command, and a `!` command in the
 //! project's shell. Each runs on threads of its own and says it has
-//! something through `wake`, which the face turns into a message to its
-//! UI thread (a window message on Windows, the main queue on the Mac).
+//! something through `wake`, which the Folio turns into a window message to
+//! its UI thread.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,15 +40,11 @@ pub fn claude_command(args: &[&str]) -> Result<Command, String> {
     Ok(c)
 }
 
-#[cfg(windows)]
 fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     c.creation_flags(CREATE_NO_WINDOW);
 }
-
-#[cfg(not(windows))]
-fn no_window(_: &mut Command) {}
 
 /// The output of `claude auth status --json`, when it says.
 pub fn auth_status() -> Option<AuthStatus> {

@@ -79,8 +79,10 @@ pub type Line = Cow<'static, str>;
 /// on any one clock.
 #[derive(Debug, Default)]
 pub struct Tips {
-    /// The window the cursor is over, and what it says is under it.
+    /// The window the cursor is over, what is under it, and what that
+    /// says.
     owner: isize,
+    item: u64,
     text: Option<Line>,
     showing: bool,
     /// Clicked: nothing shows until the cursor is on something else.
@@ -90,12 +92,37 @@ pub struct Tips {
 }
 
 impl Tips {
-    /// The cursor moved over `owner`, and is on something that says `text`.
+    /// The cursor moved over `owner`, and is on something that says
+    /// `text`, named by its words alone.
+    #[cfg(test)]
     pub fn over(&mut self, owner: isize, text: Option<Line>, now: u64) -> Do {
-        if owner == self.owner && text == self.text {
+        let item = text.as_deref().map_or(0, hash);
+        self.over_item(owner, item, text, now)
+    }
+
+    /// The cursor moved over `owner`, and is on `item`, which says `text`.
+    /// An item whose line changes while the cursor stays on it (a tile's
+    /// name found cut, its hirelings' list) is the same item: a line
+    /// showing shows the new words, and one put away by a click stays
+    /// away.
+    pub fn over_item(&mut self, owner: isize, item: u64, text: Option<Line>, now: u64) -> Do {
+        // The item counts too: rows can share their words, and a tip
+        // clicked away on one must come back on the next.
+        if owner == self.owner && item == self.item && text == self.text {
             return Do::Nothing;
         }
+        if owner == self.owner && item == self.item && self.text.is_some() {
+            if let Some(t) = text.clone() {
+                self.text = text;
+                return if self.showing && !self.quiet {
+                    Do::Show(t)
+                } else {
+                    Do::Nothing
+                };
+            }
+        }
         self.owner = owner;
+        self.item = item;
         self.text = text.clone();
         self.quiet = false;
         let Some(text) = text else {
@@ -179,12 +206,11 @@ pub fn cluster(hit: Hit) -> Option<&'static str> {
         Hit::Browser(_) => "Show this session's browser (Ctrl+Shift+B on the stage)",
         Hit::Code(_) => "Open this session's worktree in VS Code",
         Hit::Page(_) => "Show this tab on the stage",
-        Hit::Add => "Start a Claude Code session in a terminal in this project",
-        Hit::Shell => "Open a terminal in this project (Ctrl+Shift+T on the stage)",
         Hit::Band(_) => "Show this session on the stage",
         Hit::Folio => "Start a Claude session in this project as a chat. Right click the header for the CLI or a terminal",
         Hit::Web => "Open this project's browser on the stage (Ctrl+Shift+B)",
         Hit::Forge => "Open this project's Forge, its files to read and make (Ctrl+Shift+O)",
+        Hit::Fold => "Hide or show the quests, the Runetome and the files",
         Hit::FilesHeader => "Fold or unfold the changed files",
         Hit::File(_) => "Open on the stage, or with Ctrl in your editor. A folder opens or closes",
         Hit::TasksHeader => "Fold or unfold the quest log. Right click to pick how quests run",
@@ -203,15 +229,63 @@ pub fn cluster(hit: Hit) -> Option<&'static str> {
 const QUEST: &str =
     "Read this quest before taking it on, or show the session doing it. Right click for more";
 
-/// What hovering a quest says: its whole title first, since the row cuts
-/// a long one short, then for a blocked one what the human would do or
-/// why, which the row has no room for, then apart from it what a click
-/// does.
-pub fn quest(title: &str, why: Option<&str>) -> String {
-    match why.map(str::trim).filter(|w| !w.is_empty()) {
-        Some(w) => format!("{}\n{w}\n\n{QUEST}", title.trim()),
-        None => format!("{}\n\n{QUEST}", title.trim()),
+/// What hovering a quest says: its whole title first when the row cut it
+/// short (`title` is None when the row shows all of it), then for a
+/// blocked one what the human would do or why, which the row has no room
+/// for, then apart from it what a click does.
+pub fn quest(title: Option<&str>, why: Option<&str>) -> String {
+    let head = [title, why]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    headed(Some(&head), QUEST)
+}
+
+/// `head` set apart above `rest`, or `rest` alone when there is no head.
+pub fn headed(head: Option<&str>, rest: &str) -> String {
+    match head.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("{h}\n\n{rest}"),
+        None => rest.to_string(),
     }
+}
+
+/// Whether text `full` DIPs wide was cut short in `room` DIPs. Half a DIP
+/// of slack, so a title that only just fits is not told twice.
+pub fn cut(full: f32, room: f32) -> bool {
+    full > room + 0.5
+}
+
+/// The most of a path a line shows. Past it the middle goes, since the
+/// drive and the folder itself are what tell two projects apart.
+const PATH_MAX: usize = 180;
+
+/// Where a project is, for the line on its title: its folder on this PC,
+/// spelled as Windows spells it, or for one on a brother (`brother` is the
+/// brother's name and the project's) where it is, since this PC never
+/// learns the folder there. None when nothing is known.
+pub fn whereabouts(dir: Option<&str>, brother: Option<(&str, &str)>) -> Option<String> {
+    if let Some((name, project)) = brother {
+        return Some(format!("{project} on {name}, a linked PC"));
+    }
+    let dir = dir?.trim().trim_end_matches(['/', '\\']);
+    (!dir.is_empty()).then(|| middle(&dir.replace('/', "\\"), PATH_MAX))
+}
+
+/// `s` at most `max` characters, its middle given up for an ellipsis.
+fn middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let front = keep / 2;
+    let back = keep - front;
+    let head: String = s.chars().take(front).collect();
+    let tail: String = s.chars().skip(n - back).collect();
+    format!("{head}\u{2026}{tail}")
 }
 
 /// What a part of the start window does.
@@ -237,6 +311,7 @@ pub fn usage(hit: UsageHit, row: Option<Row>, locked: bool) -> Option<&'static s
         }
         (UsageHit::Setting(_), Some(Row::Account)) => "Switch to another account",
         (UsageHit::Setting(_), Some(Row::Version)) => "Read the release notes",
+        (UsageHit::Search, _) => "Find any conversation in any project, and carry it on",
         (UsageHit::Setting(_), None) | (UsageHit::Nothing, _) => return None,
     })
 }
@@ -312,6 +387,9 @@ pub fn bar(hit: BarHit, docked: Option<Side>) -> Option<&'static str> {
     })
 }
 
+/// What the reload button says while the page loads and it is a cross.
+pub const STOP_LOADING: &str = "Stop loading this page (Esc)";
+
 /// What a button of the address bar does while the browser stands in a
 /// window of its own: the pop and place buttons take it back to the stage.
 pub fn popped_bar(hit: BarHit) -> Option<&'static str> {
@@ -333,6 +411,22 @@ pub fn sky_place(side: Side, docked: Option<Side>) -> &'static str {
         Side::Top => "Stand the Arcane Sanctuary along the top of the stage",
         Side::Right => "Stand the Arcane Sanctuary on the right of the stage",
     }
+}
+
+/// What hovering a tab says: its page's name in whole, since its key cuts
+/// it short or shows none of it, and the site it is on (`address` is the
+/// page's without its scheme), then apart from them what a click does.
+pub fn tab_named(name: &str, address: &str) -> String {
+    let name = name.trim();
+    let site = address.split(['/', '?', '#']).next().unwrap_or_default();
+    // A page with no title is named by its address, which says the site.
+    let site = Some(site).filter(|s| !name.contains(s));
+    let head: Vec<&str> = [Some(name), site]
+        .into_iter()
+        .flatten()
+        .filter(|l| !l.is_empty())
+        .collect();
+    headed(Some(&head.join("\n")), tab(TabHit::Tab(0)))
 }
 
 /// What a part of the browser's tab strip does.
@@ -365,12 +459,22 @@ pub fn over(shared: &Rc<Shared>, owner: HWND, text: Option<&'static str>) {
 
 /// As [`over`], for a line made while the app runs.
 pub fn over_line(shared: &Rc<Shared>, owner: HWND, text: Option<Line>) {
+    let item = text.as_deref().map_or(0, hash);
+    over_item(shared, owner, item, text);
+}
+
+/// As [`over_line`], naming what is under the cursor by `item`, so its
+/// line can change without counting as a move onto something else.
+pub fn over_item(shared: &Rc<Shared>, owner: HWND, item: u64, text: Option<Line>) {
     SHARED.with(|s| {
         if s.borrow().is_none() {
             *s.borrow_mut() = Some(Rc::clone(shared));
         }
     });
-    let next = TIPS.with(|t| t.borrow_mut().over(owner.0 as isize, text, now()));
+    let next = TIPS.with(|t| {
+        t.borrow_mut()
+            .over_item(owner.0 as isize, item, text, now())
+    });
     act(next);
 }
 
@@ -382,6 +486,14 @@ pub fn away(owner: HWND) {
 /// A mouse button went down on `owner`.
 pub fn press(owner: HWND) {
     act(TIPS.with(|t| t.borrow_mut().press(owner.0 as isize)));
+}
+
+/// A name for anything hashable, to tell items apart by.
+pub fn hash(of: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
 }
 
 fn act(next: Do) {
@@ -626,15 +738,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_quest_says_its_whole_title_before_what_a_click_does() {
+    fn a_quest_cut_short_says_its_whole_title_before_what_a_click_does() {
         let title = "Recheck Google index status around 2026-10-15 (python tools/gsc.py inspect each sitemap URL)";
-        let tip = quest(&format!(" {title} "), None);
+        let padded = format!(" {title} ");
+        let tip = quest(Some(&padded), None);
         let lines: Vec<&str> = tip.lines().collect();
         assert_eq!(lines, [title, "", QUEST]);
-        let tip = quest(title, Some(" Pick a name "));
+        let tip = quest(Some(title), Some(" Pick a name "));
         let lines: Vec<&str> = tip.lines().collect();
         assert_eq!(lines, [title, "Pick a name", "", QUEST]);
-        assert_eq!(quest(title, Some(" ")), quest(title, None));
+        assert_eq!(quest(Some(title), Some(" ")), quest(Some(title), None));
+    }
+
+    #[test]
+    fn a_quest_shown_whole_says_only_what_a_click_does() {
+        assert_eq!(quest(None, None), QUEST);
+        let tip = quest(None, Some("Pick a name"));
+        let lines: Vec<&str> = tip.lines().collect();
+        assert_eq!(lines, ["Pick a name", "", QUEST]);
+    }
+
+    #[test]
+    fn a_head_stands_apart_above_the_rest() {
+        assert_eq!(headed(Some(" a "), "b"), "a\n\nb");
+        assert_eq!(headed(Some(" "), "b"), "b");
+        assert_eq!(headed(None, "b"), "b");
+    }
+
+    #[test]
+    fn only_text_wider_than_its_room_was_cut() {
+        assert!(cut(120.0, 100.0));
+        assert!(!cut(100.0, 100.0));
+        assert!(!cut(100.4, 100.0));
+        assert!(!cut(80.0, 100.0));
+    }
+
+    #[test]
+    fn a_local_project_is_where_its_folder_is() {
+        assert_eq!(
+            whereabouts(Some("C:/Code/Horadric/"), None).as_deref(),
+            Some(r"C:\Code\Horadric")
+        );
+        assert_eq!(
+            whereabouts(Some(r"C:\Users\Me\OneDrive - Work\horadric.dev"), None).as_deref(),
+            Some(r"C:\Users\Me\OneDrive - Work\horadric.dev")
+        );
+        assert_eq!(whereabouts(Some("  "), None), None);
+        assert_eq!(whereabouts(None, None), None);
+    }
+
+    #[test]
+    fn a_project_on_a_brother_says_which_brother() {
+        let line = whereabouts(Some("ignored"), Some(("Workshop", "horadric"))).unwrap();
+        assert_eq!(line, "horadric on Workshop, a linked PC");
+    }
+
+    #[test]
+    fn a_very_long_path_gives_up_its_middle() {
+        let long = format!(r"C:\{}\project", "deep\\".repeat(60));
+        let line = whereabouts(Some(&long), None).unwrap();
+        assert_eq!(line.chars().count(), PATH_MAX);
+        assert!(line.starts_with(r"C:\deep"));
+        assert!(line.ends_with(r"\project"));
+        assert!(line.contains('\u{2026}'));
+        let short = r"C:\Code\App";
+        assert_eq!(whereabouts(Some(short), None).as_deref(), Some(short));
     }
 
     #[test]
@@ -697,6 +865,43 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_changes_on_the_same_item_stays_away_after_a_click() {
+        let mut t = Tips::default();
+        t.over_item(1, 7, Some("a".into()), 0);
+        t.due();
+        assert_eq!(t.press(1), Do::Hide);
+        assert_eq!(t.over_item(1, 7, Some("a, cut".into()), 50), Do::Nothing);
+        assert_eq!(t.due(), Do::Nothing);
+        // Onto something else, it is told again after the wait.
+        assert_eq!(t.over_item(1, 8, Some("b".into()), 900), Do::Wait(DELAY));
+    }
+
+    #[test]
+    fn a_click_away_on_one_row_does_not_hide_the_next_with_the_same_words() {
+        let mut t = Tips::default();
+        t.over_item(1, 7, Some("a".into()), 0);
+        t.due();
+        assert_eq!(t.press(1), Do::Hide);
+        assert_eq!(t.over_item(1, 8, Some("a".into()), 900), Do::Wait(DELAY));
+    }
+
+    #[test]
+    fn a_line_showing_takes_the_new_words_of_its_item() {
+        let mut t = Tips::default();
+        t.over_item(1, 7, Some("a".into()), 0);
+        t.due();
+        assert_eq!(
+            t.over_item(1, 7, Some("a, cut".into()), 50),
+            Do::Show("a, cut".into())
+        );
+        // Still waiting, the wait shows the new words when it is over.
+        let mut t = Tips::default();
+        t.over_item(1, 7, Some("a".into()), 0);
+        assert_eq!(t.over_item(1, 7, Some("a2".into()), 100), Do::Nothing);
+        assert_eq!(t.due(), Do::Show("a2".into()));
+    }
+
+    #[test]
     fn a_late_leave_from_the_window_left_behind_changes_nothing() {
         let mut t = Tips::default();
         t.over(1, Some("a".into()), 0);
@@ -748,11 +953,10 @@ mod tests {
             Hit::Lamp(0),
             Hit::Browser(0),
             Hit::Code(0),
-            Hit::Add,
-            Hit::Shell,
             Hit::Folio,
             Hit::Web,
             Hit::Forge,
+            Hit::Fold,
             Hit::Band(0),
             Hit::FilesHeader,
             Hit::File(0),
@@ -825,6 +1029,22 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_says_its_name_and_site_before_what_a_click_does() {
+        let does = tab(TabHit::Tab(0));
+        assert_eq!(
+            tab_named(" Pull requests ", "github.com/acme/site/pulls?q=open"),
+            format!("Pull requests\ngithub.com\n\n{does}")
+        );
+        // A page named by its address does not say its site twice.
+        assert_eq!(
+            tab_named("localhost:3000/login", "localhost:3000/login"),
+            format!("localhost:3000/login\n\n{does}")
+        );
+        // A blank tab says only what a click does.
+        assert_eq!(tab_named("", ""), does);
+    }
+
+    #[test]
     fn no_line_uses_a_dash() {
         let mut lines: Vec<&str> = Vec::new();
         lines.extend(cluster(Hit::Tile(0)));
@@ -844,6 +1064,7 @@ mod tests {
         for h in [BarHit::Back, BarHit::Size, BarHit::Place(Side::Top)] {
             lines.extend(bar(h, None));
         }
+        lines.push(STOP_LOADING);
         for h in [TabHit::Tab(0), TabHit::Close(0), TabHit::New, TabHit::Forge] {
             lines.push(tab(h));
         }

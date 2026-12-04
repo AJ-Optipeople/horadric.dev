@@ -889,11 +889,11 @@ mod tests {
         g.step(now + BAY * 4, Some(Hit::Folio));
         assert!(!g.moving());
         // The cursor moves to the next button: one sinks as the other rises.
-        g.step(now + BAY * 5, Some(Hit::Add));
-        g.step(now + BAY * 5 + BAY / 2, Some(Hit::Add));
-        assert!(g.of(Hit::Folio) > 0.4 && g.of(Hit::Add) > 0.4);
+        g.step(now + BAY * 5, Some(Hit::Web));
+        g.step(now + BAY * 5 + BAY / 2, Some(Hit::Web));
+        assert!(g.of(Hit::Folio) > 0.4 && g.of(Hit::Web) > 0.4);
         g.step(now + BAY * 6, None);
-        assert_eq!((g.of(Hit::Folio), g.of(Hit::Add)), (0.0, 0.0));
+        assert_eq!((g.of(Hit::Folio), g.of(Hit::Web)), (0.0, 0.0));
         assert!(g.lit.is_empty());
     }
 

@@ -102,8 +102,7 @@ fn main() {
     windows_only::main()
 }
 
-/// Explorer's way in has no counterpart on a Mac, where `horadric` does
-/// all of it.
+/// Explorer's way in is Windows only: elsewhere `horadric` does all of it.
 #[cfg(not(windows))]
 fn main() {
     eprintln!("horadricw is for Windows; run horadric instead");

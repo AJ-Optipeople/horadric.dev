@@ -41,8 +41,8 @@ and only reloads this machine.
    it must go up each time or no one is offered the release.
 2. Run `cargo fmt --all` (seconds, no build) and commit what it changed
    with the version bump. No clippy or tests here: CI runs them.
-3. Tag and push, before building, so CI and the Mac and Linux release
-   builds run while this machine builds:
+3. Tag and push, before building, so CI and the Linux release build
+   run while this machine builds:
 
    ```sh
    git tag v0.2.0
@@ -86,30 +86,7 @@ and only reloads this machine.
    microsoft/winget-pkgs) needs the new version, URL and the zip's
    SHA-256: `(Get-FileHash target/release/horadric-x64.zip).Hash`.
 
-7. Sign the Mac build. CI builds `Horadric-macos.tar.gz` (the universal
-   `Horadric.app`, packed with tar) and attaches it to the draft. The
-   key stays here, so the Mac manifest is signed here too: download the
-   archive from the draft, sign it with the same build as above, and
-   upload the manifest to the draft.
-
-   ```sh
-   gh release download v0.2.0 --pattern Horadric-macos.tar.gz --dir target/mac
-   target/release/horadric.exe release sign-mac target/mac/Horadric-macos.tar.gz --notes "What changed"
-   gh release upload v0.2.0 target/mac/latest-macos.json
-   ```
-
-   This writes `latest-macos.json` beside the archive: the same format,
-   version and key as `latest.json`, with one file, the archive and its
-   SHA-256. A Mac checks
-   `https://github.com/Mopra/horadric.dev/releases/latest/download/latest-macos.json`,
-   downloads the archive into
-   `~/Library/Caches/Horadric/updates/<version>/`, checks its hash
-   against the signed manifest before unpacking it, and hands over to
-   the new `Horadric.app` the way `reload` does. A release published
-   without `latest-macos.json` offers Macs nothing; one with a manifest
-   but no archive offers an update that fails to download, so upload
-   both before publishing.
-8. Check the Linux node. The tag also runs `release-linux.yml`, which
+7. Check the Linux node. The tag also runs `release-linux.yml`, which
    builds `horadric node` as one static musl binary, checks that it
    links nothing shared and answers `--help`, packs it as
    `Horadric-linux-x86_64.tar.gz` and uploads that to the draft (it
@@ -122,22 +99,22 @@ and only reloads this machine.
    draft (`gh release view v0.2.0 --json assets --jq '.assets[].name'`).
    No ssh trial: CI's smoke run already starts the node.
 
-   Never build the node, or anything for Mac or Linux, on this machine.
-   CI does it on the tag.
-9. No dev instance trial: it puts windows over the human's work and
+   Never build the node, or anything for Linux, on this machine. CI
+   does it on the tag.
+8. No dev instance trial: it puts windows over the human's work and
    takes minutes. The guard is the rollback instead. This machine
    reloads the same build when the ship ends, and every install that
    updates goes back to its old build by itself if the new one does not
    come up in 20 seconds. Try a dev instance only when the release
    changes reloading or updating itself.
-10. Look at CI for the pushed commit (`gh run list --commit <sha>`). A red
-    test in the Windows `test` job holds the publish: fix it, bump the
-    patch and ship again. Red fmt or clippy, or a red Mac or Linux job,
-    does not hold it; fix those in the next commit. Do not wait for the
-    Mac and Linux CI jobs to finish, only for the Mac archive.
-11. Publish the draft (below).
-12. Bump the Chocolatey package (below).
-13. Deploy the Town Portal page (below).
+9. Look at CI for the pushed commit (`gh run list --commit <sha>`). A red
+   test in the Windows `test` job holds the publish: fix it, bump the
+   patch and ship again. Red fmt or clippy, or a red Linux job, does not
+   hold it; fix those in the next commit. Do not wait for the Linux CI
+   job to finish, only for the Linux archive.
+10. Publish the draft (below).
+11. Bump the Chocolatey package (below).
+12. Deploy the Town Portal page (below).
 
 ## 3. Publishing is shipping
 

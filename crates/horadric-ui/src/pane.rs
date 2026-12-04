@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -33,7 +33,6 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Rgb;
 use horadric_core::saved::Side as DockSide;
-use horadric_core::Phase;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::LOGFONTW;
@@ -50,7 +49,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
@@ -84,8 +84,8 @@ use crate::field::{self, Field};
 use crate::folio;
 use crate::frame::{Decoration, Stroke};
 use crate::glyphs::{
-    self, Bar, BarEdit, BarHit, BarLayout, Buttons, CellSize, FindBar, GridTarget, Header,
-    PageFrame, TabHit, BAR_INSET, HEADER_H,
+    self, Bar, BarEdit, BarHit, BarLayout, Buttons, CellSize, FindBar, GridTarget, Header, Hot,
+    PageFrame, TabHit, TabLayout, BAR_INSET, HEADER_H,
 };
 use crate::keys::{
     self, Button, CharAction, Chord, FontStep, Key, KeyEvent, Kitty, Mods, MouseEncoding,
@@ -120,8 +120,10 @@ const RAIN_TIMER: usize = 4;
 const SKY_TIMER: usize = 5;
 /// Asks for the next frame while something flies in the glass.
 const FX_TIMER: usize = 6;
-/// The same, at the slower beat of motes drifting or a rim breathing.
-const FX_SLOW_TIMER: usize = 7;
+/// Asks for the next frame while a browser tab's loading rune is cut.
+const LOAD_TIMER: usize = 8;
+/// How often a loading rune's cut moves on: it is small and slow.
+const LOAD_MS: u32 = 50;
 /// How often the rain moves on, about as often as it did on the film's
 /// monitors.
 const RAIN_MS: u32 = 80;
@@ -197,6 +199,16 @@ struct TabCarry {
     moved: bool,
 }
 
+/// Which of a browser pane's two address fields the mouse is selecting
+/// in, its button held since a press there.
+#[derive(Clone, Copy)]
+enum FieldDrag {
+    /// The one in the header.
+    Bar,
+    /// The one on the start page's glass.
+    Start,
+}
+
 #[derive(Clone, Copy)]
 struct Resize {
     grip: Grip,
@@ -229,13 +241,13 @@ pub struct Pane {
     pub hwnd: HWND,
     console: Arc<Console>,
     shared: Rc<Shared>,
-    /// A session's hirelings, a portrait each left of its grid.
+    /// A Folio session's hirelings, a portrait each down its left.
     retinue: RefCell<Option<Box<Retinue>>>,
-    /// How far right the grid starts for the retinue's column, in DIPs,
-    /// as last fitted, so drawing and the mouse agree with the grid's size.
-    inset: Cell<f32>,
     /// The session's name, for the header.
     name: RefCell<String>,
+    /// The name the header last showed, empty when an address bar stood
+    /// in its place: what hovering it reads in whole when it was cut.
+    shown_name: RefCell<String>,
     lifted: Cell<bool>,
     /// The grid keeps its size while the window's changes, until let go.
     held: Cell<bool>,
@@ -312,9 +324,9 @@ pub struct Pane {
     tracking: Cell<bool>,
     /// An Arcane Sanctuary's vsync clock runs.
     sky_ticking: Cell<bool>,
-    /// The light moving in the glass, and the beat its clock runs at.
+    /// The light moving in the glass, and whether its clock runs.
     glass_fx: RefCell<Glass>,
-    fx_beat: Cell<Option<Duration>>,
+    fx_ticking: Cell<bool>,
     /// When a key last went to the program, so the cursor glides after it.
     keyed: Cell<Option<Instant>>,
     /// On a browser pane's start page: the page listed under the mouse,
@@ -324,6 +336,25 @@ pub struct Pane {
     /// The address field is being edited in the header, where it was
     /// clicked, even on the start page, which otherwise holds it.
     address_up: Cell<bool>,
+    /// The button or tab of a browser pane under the mouse, and whether
+    /// the mouse's button went down on one.
+    hot: Cell<Option<Hot>>,
+    pressed: Cell<bool>,
+    /// How far a browser pane's tab strip is scrolled, in DIPs, and the
+    /// tabs, the shown one and the width it was last brought into view
+    /// for: the wheel may scroll the shown tab away until one changes.
+    tab_scroll: Cell<f32>,
+    tab_seen: Cell<(usize, usize, i32)>,
+    /// A tab's cross held down, and how many tabs there were: it closes
+    /// when the button comes up over it still.
+    cross_held: Cell<Option<(usize, usize)>>,
+    /// The mouse is selecting in the address field.
+    field_drag: Cell<Option<FieldDrag>>,
+    /// The address field's own menu is open, which takes the keyboard:
+    /// what is typed stays until it has closed.
+    field_menu: Cell<bool>,
+    /// The timer that turns a loading tab's rune runs.
+    load_ticking: Cell<bool>,
 }
 
 /// The keys that make no character, which `WM_CHAR` never carries.
@@ -376,8 +407,8 @@ impl Pane {
             console,
             shared,
             retinue: RefCell::new(None),
-            inset: Cell::new(0.0),
             name: RefCell::new(name),
+            shown_name: RefCell::new(String::new()),
             lifted: Cell::new(false),
             held: Cell::new(false),
             floating: Cell::new(None),
@@ -414,11 +445,19 @@ impl Pane {
             tab_carry: Cell::new(None),
             sky_ticking: Cell::new(false),
             glass_fx: RefCell::new(Glass::default()),
-            fx_beat: Cell::new(None),
+            fx_ticking: Cell::new(false),
             keyed: Cell::new(None),
             start_hover: Cell::new(None),
             start_pick: Cell::new(None),
             address_up: Cell::new(false),
+            hot: Cell::new(None),
+            pressed: Cell::new(false),
+            tab_scroll: Cell::new(0.0),
+            tab_seen: Cell::new((0, 0, 0)),
+            cross_held: Cell::new(None),
+            field_drag: Cell::new(None),
+            field_menu: Cell::new(false),
+            load_ticking: Cell::new(false),
         });
         // A browser pane's page is a window inside it, which its own
         // drawing must leave alone.
@@ -451,14 +490,14 @@ impl Pane {
         if let Some(key) = &pane.console.folio {
             folio::attach(key, &pane.shared, pane.hwnd);
         }
-        // A Folio session has hirelings as a terminal one does; a hireling's
-        // own conversation, watched read only, has none of its own.
+        // A hireling's own conversation, watched read only, has no
+        // hirelings of its own.
         let folio_session = pane
             .console
             .folio
             .as_deref()
             .is_some_and(|k| !folio::is_watch(k));
-        if pane.is_session() || folio_session {
+        if folio_session {
             match Retinue::create(Rc::clone(&pane.shared), &pane.console.id, pane.hwnd) {
                 Ok(r) => *pane.retinue.borrow_mut() = Some(r),
                 Err(e) => eprintln!("horadric: no retinue for a pane: {e}"),
@@ -733,6 +772,28 @@ impl Pane {
         }
     }
 
+    /// Which of a browser pane's tabs are loading, and the clock their
+    /// runes are cut by, whose timer runs only while one loads. No clock
+    /// while animations are off: the rune stands whole and still.
+    fn loading(&self) -> (Vec<bool>, Option<Duration>) {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let tabs = (self.console.web.as_deref())
+            .map(web::loadings)
+            .unwrap_or_default();
+        let turning = tabs.contains(&true) && crate::backdrop::animations_on();
+        if self.load_ticking.replace(turning) != turning {
+            unsafe {
+                if turning {
+                    SetTimer(Some(self.hwnd), LOAD_TIMER, LOAD_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), LOAD_TIMER);
+                }
+            }
+        }
+        let clock = turning.then(|| START.get_or_init(Instant::now).elapsed());
+        (tabs, clock)
+    }
+
     /// The project, while this browser pane shows its start page.
     fn start_key(&self) -> Option<&str> {
         self.console.web.as_deref().filter(|k| web::shows_start(k))
@@ -813,23 +874,59 @@ impl Pane {
             return true;
         }
         if new_tab::in_field(&l, x, y) && self.address.borrow().is_some() {
-            if let Some(f) = self.address.borrow_mut().as_mut() {
-                if self.address_up.replace(false) || double {
-                    f.select_all();
-                } else {
-                    let caret = field::utf16_at(&f.text, f.caret);
-                    let at = new_tab::offset_at(&self.shared.gpu, &l, &f.text, caret, x);
-                    f.set_caret(field::byte_at(&f.text, at), Self::mods().shift);
-                }
-            }
             unsafe {
                 let _ = SetFocus(Some(self.hwnd));
             }
-            self.invalidate();
+            if self.address_up.replace(false) || double {
+                if let Some(f) = self.address.borrow_mut().as_mut() {
+                    f.select_all();
+                }
+                self.invalidate();
+            } else {
+                self.place_start_caret(x, Self::mods().shift);
+                self.hold_field(FieldDrag::Start);
+            }
             return true;
         }
         self.focus();
         true
+    }
+
+    /// Puts the caret of the start page's field under `x`, DIPs from the
+    /// pane's left, the selection reaching to it when `extend`.
+    fn place_start_caret(&self, x: f32, extend: bool) {
+        let Some((l, _)) = self.start_page() else {
+            return;
+        };
+        if let Some(f) = self.address.borrow_mut().as_mut() {
+            let caret = field::utf16_at(&f.text, f.caret);
+            let at = new_tab::offset_at(&self.shared.gpu, &l, &f.text, caret, x);
+            f.set_caret(field::byte_at(&f.text, at), extend);
+        }
+        self.invalidate();
+    }
+
+    /// A press placed the caret in an address field: until the button
+    /// comes up the mouse selects from there, outside the pane too.
+    fn hold_field(&self, which: FieldDrag) {
+        self.field_drag.set(Some(which));
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    /// The mouse moved with its button held in an address field: the
+    /// selection reaches to where it is now.
+    fn drag_field(&self, lparam: LPARAM) {
+        let x = self.dip(lparam).0;
+        match self.field_drag.get() {
+            Some(FieldDrag::Bar) => {
+                let l = self.bar_layout();
+                self.place_caret(x - l.field.0 - BAR_INSET, false, true);
+            }
+            Some(FieldDrag::Start) => self.place_start_caret(x, true),
+            None => {}
+        }
     }
 
     /// The page listed under the mouse on the start page, lit.
@@ -1021,9 +1118,6 @@ impl Pane {
         let scale = self.dpi_now() as f32 / 96.0;
         let cell = self.cell();
         let (w, h) = glyphs::grid_room(r.right as f32 / scale, r.bottom as f32 / scale);
-        let inset = self.place_retinue();
-        self.inset.set(inset);
-        let w = w - inset;
         let cols = (w / cell.w).floor().max(2.0);
         let rows = (h / cell.h).floor().max(1.0);
         self.console.resize(GridSize {
@@ -1033,9 +1127,8 @@ impl Pane {
     }
 
     /// Lays the retinue down the glass's left, or over all of it while it
-    /// is the war table, and says how much of the grid's width it takes,
-    /// in DIPs. The war table lies over the grid without resizing it, so
-    /// the program never redraws for a look.
+    /// is the war table, and says how much of the Folio's width it takes,
+    /// in DIPs. Nothing for a pane without one, as a terminal is.
     fn place_retinue(&self) -> f32 {
         let slot = self.retinue.borrow();
         let Some(r) = slot.as_ref() else {
@@ -1179,16 +1272,6 @@ impl Pane {
         } else if let Some(said) = dictate::status(self.hwnd) {
             detail = said;
         }
-        let (session_phase, cast) = self
-            .shared
-            .registry
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(&self.console.id)
-                    .map(|s| (Some(s.phase.clone()), s.activity.last().copied()))
-            })
-            .unwrap_or_default();
         let edit = self.address.borrow().clone();
         // On the start page the field is on the glass, not in the header.
         let start_key = self.start_key().map(str::to_string);
@@ -1207,6 +1290,14 @@ impl Pane {
             .as_deref()
             .and_then(web::tabs)
             .unwrap_or_default();
+        // A tab shown, opened or closed, or a new width, brings the shown
+        // tab back into the strip's view.
+        let seen = (tab_names.len(), tab, r.right);
+        if self.tab_seen.replace(seen) != seen {
+            let width = r.right as f32 * 96.0 / dpi as f32;
+            let scroll = glyphs::tab_reveal(width, seen.0, tab, self.tab_scroll.get());
+            self.tab_scroll.set(scroll);
+        }
         let badges = self
             .console
             .web
@@ -1219,6 +1310,7 @@ impl Pane {
             .as_deref()
             .map(web::icons)
             .unwrap_or_default();
+        let (loading, clock) = self.loading();
         let forge_shown = self
             .console
             .web
@@ -1237,6 +1329,12 @@ impl Pane {
                     .get()
                     .filter(|c| c.moved)
                     .map(|c| (c.from, c.dx)),
+                hot: self.hot.get(),
+                pressed: self.pressed.get(),
+                tab_scroll: self.tab_scroll.get(),
+                loading: &loading,
+                stops: web::can_stop(key),
+                clock,
                 text: &shown,
                 edit: edit.as_ref().map(|f| {
                     let (a, b) = f.selection();
@@ -1291,6 +1389,11 @@ impl Pane {
                 label,
                 dragging: self.resizing.get().is_some(),
             });
+        *self.shown_name.borrow_mut() = if bar.is_none() {
+            name.clone()
+        } else {
+            String::new()
+        };
         let header = Header {
             name: &name,
             detail: &detail,
@@ -1299,7 +1402,6 @@ impl Pane {
             lifted: self.lifted.get(),
             close: true,
             zoom: self.zoom.get(),
-            inset: self.inset.get(),
             bar,
             places: self
                 .console
@@ -1362,16 +1464,13 @@ impl Pane {
         }
         if let (true, Some((row, col))) = (self.focused.get(), at) {
             let scale = dpi as f32 / 96.0;
-            let mut rect = glyphs::cell_rect(&cell, row, col, scale);
-            let shift = (self.inset.get() * scale).round() as i32;
-            rect[0] += shift;
-            rect[2] += shift;
+            let rect = glyphs::cell_rect(&cell, row, col, scale);
             if self.ime_at.replace(Some(rect)) != Some(rect) {
                 self.place_ime(rect);
             }
         }
         let rain = self.rain();
-        let fx = self.fx(&frame, at, &cell, session_phase, cast);
+        let fx = self.fx(&frame, at, &cell);
         // A browser pane's header has its tabs and address besides, and its
         // frame is empty and cheap, so it always draws, and so does a pane
         // the rain moves behind.
@@ -1439,21 +1538,14 @@ impl Pane {
     }
 
     /// Moves the light in the glass on to now, and keeps its clock running
-    /// at the beat it wants, or stopped once nothing moves.
+    /// while anything moves.
     fn fx(
         &self,
         frame: &frame::Frame,
         at: Option<(usize, usize)>,
         cell: &CellSize,
-        phase: Option<Phase>,
-        cast: Option<SystemTime>,
     ) -> Fx {
         let session = self.is_session() && self.console.exit_code().is_none();
-        // An agent not yet heard from is still being summoned.
-        let phase = match (session, self.console.shell, phase) {
-            (false, ..) | (_, true, _) => None,
-            (true, false, p) => Some(p.unwrap_or(Phase::Idle)),
-        };
         // Where the cursor is parked, drawn or not: agents hide it and draw
         // their own, and a blink would break the glide.
         let caret = at.filter(|_| self.focused.get() && session);
@@ -1464,43 +1556,27 @@ impl Pane {
             })
         });
         let seen = Seen {
-            phase: phase.as_ref(),
-            cast,
             caret,
             line,
             cell: (cell.w, cell.h),
             typed: self.keyed.get(),
-            empty: frame.runs.is_empty() && frame.loose.is_empty(),
             animate: crate::backdrop::animations_on(),
         };
-        let fx = self
-            .glass_fx
-            .borrow_mut()
-            .step(Instant::now(), self.serial() as u64, &seen);
-        let beat = fx.next_frame();
-        if self.fx_beat.get() != beat {
-            self.stop_fx_clock();
-            self.fx_beat.set(beat);
-            unsafe {
-                match beat {
-                    Some(d) if d <= motion::FRAME_FAST => crate::vsync::start(self.hwnd, FX_TIMER),
-                    Some(d) => {
-                        SetTimer(Some(self.hwnd), FX_SLOW_TIMER, d.as_millis() as u32, None);
-                    }
-                    None => {}
-                }
+        let fx = self.glass_fx.borrow_mut().step(Instant::now(), &seen);
+        let moving = fx.next_frame().is_some();
+        if self.fx_ticking.replace(moving) != moving {
+            if moving {
+                crate::vsync::start(self.hwnd, FX_TIMER);
+            } else {
+                crate::vsync::stop(self.hwnd, FX_TIMER);
             }
         }
         fx
     }
 
     fn stop_fx_clock(&self) {
-        match self.fx_beat.take() {
-            Some(d) if d <= motion::FRAME_FAST => crate::vsync::stop(self.hwnd, FX_TIMER),
-            Some(_) => unsafe {
-                let _ = KillTimer(Some(self.hwnd), FX_SLOW_TIMER);
-            },
-            None => {}
+        if self.fx_ticking.replace(false) {
+            crate::vsync::stop(self.hwnd, FX_TIMER);
         }
     }
 
@@ -1762,17 +1838,9 @@ impl Pane {
     }
 
     fn paste(&self) {
-        let source = paste::choose(
-            clipboard::get_text(),
-            clipboard::has_image(),
-            clipboard::has_files(),
-        );
+        let source = paste::choose(clipboard::get_text(), clipboard::has_files());
         let text = match source {
             Source::Text(text) => text,
-            Source::Image => match clipboard::save_image() {
-                Some(path) => paste::quote_paths(&[path.to_string_lossy()]),
-                None => return,
-            },
             Source::Files => paste::quote_paths(&clipboard::get_files()),
             Source::Nothing => return,
         };
@@ -2450,21 +2518,79 @@ impl Pane {
         true
     }
 
+    /// Where a browser pane's tabs are now, as its strip draws them.
+    fn tab_layout(&self) -> Option<TabLayout> {
+        let key = self.console.web.as_deref()?;
+        let (count, shown) = web::tabs(key).map_or((0, 0), |(t, shown)| (t.len(), shown));
+        let scroll = self.tab_scroll.get();
+        Some(glyphs::tab_layout(self.width_dip(), count, shown, scroll))
+    }
+
     /// What in a browser pane's tab strip is under a client point.
     fn tab_at(&self, lparam: LPARAM) -> Option<TabHit> {
-        let key = self.console.web.as_deref()?;
         let (x, y) = self.dip(lparam);
         let top = glyphs::SCREEN_TOP;
         if !(top..top + glyphs::TABS_H).contains(&y) {
             return None;
         }
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
+        glyphs::tab_hit(&self.tab_layout()?, x)
+    }
+
+    /// The wheel over a browser pane's tab strip scrolls it, once there
+    /// are more tabs than fit. `at` is the wheel's client point. False
+    /// anywhere else.
+    fn wheel_tabs(&self, at: LPARAM, raw: i32) -> bool {
+        if !self.in_tabs(at) {
+            return false;
         }
-        let width = r.right as f32 * 96.0 / self.dpi_now() as f32;
-        let count = web::tabs(key).map_or(0, |(t, _)| t.len());
-        glyphs::tab_hit(&glyphs::tab_layout(width, count), x)
+        let delta = raw + self.wheel.get();
+        self.wheel.set(delta % 120);
+        if let Some(l) = self.tab_layout().filter(|_| delta / 120 != 0) {
+            self.tab_scroll.set(glyphs::tab_wheel(&l, delta / 120));
+            // Another tab is under the mouse now.
+            self.chrome_hover(Some(at), false);
+            self.invalidate();
+        }
+        true
+    }
+
+    /// What hovering a tab says: its page's name in whole and its site,
+    /// which a narrow key has no room for, then what a click does.
+    fn tab_tip_at(&self, lparam: LPARAM) -> Option<String> {
+        let key = self.console.web.as_deref()?;
+        let Some(TabHit::Tab(i)) = self.tab_at(lparam) else {
+            return None;
+        };
+        let tab = web::tiles(key).into_iter().nth(i)?;
+        Some(tip::tab_named(&tab.name, &tab.address))
+    }
+
+    /// The button or tab of a browser pane's bar and strip under a client
+    /// point. The address field is no button.
+    fn chrome_at(&self, lparam: LPARAM) -> Option<Hot> {
+        self.console.web.as_ref()?;
+        if let Some(hit) = self.forge_at(lparam) {
+            return hit.map(Hot::Forge);
+        }
+        match self.bar_at(lparam) {
+            Some(BarHit::Field) => None,
+            Some(hit) => Some(Hot::Bar(hit)),
+            None => self.tab_at(lparam).map(Hot::Tab),
+        }
+    }
+
+    /// Lights what of the bar and the strip the mouse is over, or nothing
+    /// once it has left. `down` is whether its left button is held.
+    fn chrome_hover(&self, at: Option<LPARAM>, down: bool) {
+        let hot = at.and_then(|p| self.chrome_at(p));
+        if hot.is_some() {
+            self.track();
+        }
+        // A menu or a drag may have taken the release.
+        let pressed = self.pressed.get() && down && hot.is_some();
+        if self.hot.replace(hot) != hot || self.pressed.replace(pressed) != pressed {
+            self.invalidate();
+        }
     }
 
     /// Whether a client point is in a browser pane's tab strip, on a tab
@@ -2475,8 +2601,9 @@ impl Pane {
             && (glyphs::SCREEN_TOP..glyphs::SCREEN_TOP + glyphs::TABS_H).contains(&y)
     }
 
-    /// A press in a browser pane's tab strip: a tab shown, closed with its
-    /// cross or the middle button, or a new one. False anywhere else.
+    /// A press in a browser pane's tab strip: a tab shown, closed with the
+    /// middle button, its cross held to close it once let go, or a new
+    /// one. False anywhere else.
     fn on_tabs(&self, lparam: LPARAM, middle: bool) -> bool {
         let Some(key) = &self.console.web else {
             return false;
@@ -2491,7 +2618,16 @@ impl Pane {
         let step = match (self.tab_at(lparam), middle) {
             (Some(TabHit::Tab(i) | TabHit::Close(i)), true) => TabStep::Close(Some(i)),
             (Some(TabHit::Tab(i)), false) => TabStep::Select(i),
-            (Some(TabHit::Close(i)), false) => TabStep::Close(Some(i)),
+            (Some(TabHit::Close(i)), false) => {
+                // Closed on the way up, as any button: a press that
+                // slides off the cross closes nothing.
+                let count = web::tabs(key).map_or(0, |(t, _)| t.len());
+                self.cross_held.set(Some((i, count)));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                return true;
+            }
             (Some(TabHit::New), false) => TabStep::New,
             (Some(TabHit::Forge), false) => {
                 app::push(Input::Forge {
@@ -2504,6 +2640,10 @@ impl Pane {
             _ => return true,
         };
         web::tab(key, step);
+        if matches!(step, TabStep::Close(_)) {
+            // As for a cross let go: the tabs moved, the pointer did not.
+            self.chrome_hover(Some(lparam), false);
+        }
         if let (TabStep::Select(from), false) = (step, middle) {
             // Held, the tab may be carried: the pane keeps the keyboard
             // until it is let go so Esc can call the carry off.
@@ -2526,6 +2666,27 @@ impl Pane {
             self.focus();
         }
         true
+    }
+
+    /// The button came up after a press on a tab's cross: the tab closes
+    /// if the pointer is on that cross still and the tabs are the same.
+    fn let_go_cross(&self, lparam: LPARAM) {
+        // Taken first, so losing the capture finds nothing to call off.
+        let held = self.cross_held.take();
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let (Some((i, count)), Some(key)) = (held, &self.console.web) {
+            let same = web::tabs(key).map_or(0, |(t, _)| t.len()) == count;
+            if same && self.tab_at(lparam) == Some(TabHit::Close(i)) {
+                web::tab(key, TabStep::Close(Some(i)));
+                self.focus();
+                // The strip is laid out anew under a pointer that did not
+                // move: what was lit is the cross of a tab now gone.
+                self.chrome_hover(Some(lparam), false);
+            }
+        }
+        self.invalidate();
     }
 
     /// The pointer moved with a tab held: once past the drag threshold the
@@ -2557,10 +2718,9 @@ impl Pane {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if let (true, Some(key)) = (c.moved, &self.console.web) {
-            let count = web::tabs(key).map_or(0, |(t, _)| t.len());
-            let to = glyphs::tab_slot(&glyphs::tab_layout(self.width_dip(), count), c.from, c.dx);
-            if to != c.from && count == c.count {
+        if let (true, Some(key), Some(l)) = (c.moved, &self.console.web, self.tab_layout()) {
+            let to = glyphs::tab_slot(&l, c.from, c.dx);
+            if to != c.from && l.tabs.len() == c.count {
                 web::tab(key, TabStep::Move(c.from, to));
             }
         }
@@ -2597,7 +2757,12 @@ impl Pane {
                     self.edit_address();
                 } else if self.address.borrow().is_some() {
                     let l = self.bar_layout();
-                    self.place_caret(self.dip(lparam).0 - l.field.0 - BAR_INSET, double);
+                    let x = self.dip(lparam).0 - l.field.0 - BAR_INSET;
+                    self.place_caret(x, double, Self::mods().shift);
+                    // A double click took it all: nothing to drag out.
+                    if !double {
+                        self.hold_field(FieldDrag::Bar);
+                    }
                 } else {
                     self.edit_address();
                 }
@@ -2626,6 +2791,11 @@ impl Pane {
             }
             Some(BarHit::Back) => web::Step::Back,
             Some(BarHit::Forward) => web::Step::Forward,
+            // The button is a cross while there is a load to stop.
+            Some(BarHit::Reload) if web::can_stop(key) => {
+                web::stop(key);
+                return true;
+            }
             Some(BarHit::Reload) => web::Step::Reload,
         };
         // What was typed is for where the page was, not where it goes.
@@ -2794,9 +2964,10 @@ impl Pane {
     }
 
     /// A click in the field while it has the keyboard: the caret goes where
-    /// it landed, `x` DIPs into the text's view, or a double click takes it
-    /// all, as an address is copied whole.
-    fn place_caret(&self, x: f32, double: bool) {
+    /// it landed, `x` DIPs into the text's view, the selection reaching to
+    /// it when `extend`, or a double click takes it all, as an address is
+    /// copied whole.
+    fn place_caret(&self, x: f32, double: bool, extend: bool) {
         let mut slot = self.address.borrow_mut();
         let Some(f) = slot.as_mut() else {
             return;
@@ -2808,10 +2979,170 @@ impl Pane {
             let caret = crate::render::caret_at(&l, field::utf16_at(&f.text, f.caret));
             let scroll = glyphs::bar_scroll(caret.x, view);
             let at = crate::render::offset_at(&l, x + scroll, HEADER_H / 2.0);
-            f.set_caret(field::byte_at(&f.text, at), Self::mods().shift);
+            f.set_caret(field::byte_at(&f.text, at), extend);
         }
         drop(slot);
         self.invalidate();
+    }
+
+    /// A right click in an address field, the header's when `header` and
+    /// the start page's otherwise: what an edit menu offers, on what is
+    /// typed there. A field not yet typed in is taken up first, its
+    /// address selected.
+    fn field_menu(&self, header: bool) {
+        const CUT: usize = 1;
+        const COPY: usize = 2;
+        const PASTE: usize = 3;
+        const PASTE_GO: usize = 4;
+        const ALL: usize = 5;
+        if self.address.borrow().is_none() || self.address_up.get() != header {
+            self.address_up.set(header);
+            self.edit_address();
+        }
+        self.suggest.take();
+        let (selected, any) = match self.address.borrow().as_ref() {
+            Some(f) => (!f.selected().is_empty(), !f.text.is_empty()),
+            None => return,
+        };
+        let clip = clipboard::get_text().filter(|t| !t.trim().is_empty());
+        let line = |on: bool, id: usize, label: &str| {
+            if on {
+                crate::menu::Item::action(id, label)
+            } else {
+                crate::menu::Item::Disabled(label.to_string())
+            }
+        };
+        let items = [
+            line(selected, CUT, "Cut\tCtrl+X"),
+            line(selected, COPY, "Copy\tCtrl+C"),
+            line(clip.is_some(), PASTE, "Paste\tCtrl+V"),
+            line(clip.is_some(), PASTE_GO, "Paste and go"),
+            crate::menu::Item::Separator,
+            line(any, ALL, "Select all\tCtrl+A"),
+        ];
+        self.field_menu.set(true);
+        let picked = crate::menu::popup(&items);
+        self.field_menu.set(false);
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        let mut slot = self.address.borrow_mut();
+        let Some(f) = slot.as_mut() else {
+            return;
+        };
+        let mut edited = false;
+        match (picked, clip) {
+            (Some(CUT), _) => {
+                clipboard::set_text(&f.cut());
+                edited = true;
+            }
+            (Some(COPY), _) => clipboard::set_text(f.selected()),
+            (Some(PASTE), Some(t)) => {
+                f.insert(&t);
+                edited = true;
+            }
+            (Some(PASTE_GO), Some(t)) => {
+                *f = Field::new(t.trim(), false, MAX_ADDRESS);
+                drop(slot);
+                self.end_edit(true);
+                return;
+            }
+            (Some(ALL), _) => f.select_all(),
+            _ => {}
+        }
+        let text = f.text.clone();
+        drop(slot);
+        if edited {
+            self.suggest_for(&text);
+        }
+        self.invalidate();
+    }
+
+    /// What a right click in a browser pane is for: the address field
+    /// under it has its own menu, a tab the menu for that tab, and
+    /// anywhere else the browser's.
+    fn web_menu_at(&self, lparam: LPARAM) {
+        let Some(key) = &self.console.web else {
+            return;
+        };
+        let (x, y) = self.dip(lparam);
+        let header = self.bar_at(lparam) == Some(BarHit::Field) && self.forge_at(lparam).is_none();
+        let start = (self.start_page()).is_some_and(|(l, _)| new_tab::in_field(&l, x, y));
+        if header || start {
+            return self.field_menu(header);
+        }
+        // By its id: the menu comes up later, off the app's queue, and
+        // stays up while agents open and close tabs.
+        let tab = match self.tab_at(lparam) {
+            Some(TabHit::Tab(i) | TabHit::Close(i)) => web::tab_ids(key).get(i).copied(),
+            _ => None,
+        };
+        app::push(Input::WebAsk(key.clone(), app::WebAsk::Menu(tab)));
+    }
+
+    /// The browser's own keys while its address field has the keyboard,
+    /// which would otherwise be lost or go to the stage: reload, back and
+    /// forward, find and the downloads, and the address field's own keys.
+    /// The zoom keys zoom the page, not the stage, where they would size
+    /// every terminal's font. False for any other key.
+    fn page_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
+        let Some(key) = &self.console.web else {
+            return false;
+        };
+        let Mods { shift, ctrl, alt } = mods;
+        // Esc stops a page that is loading, as in any browser, once the
+        // suggestions it closes first are gone. Only a load that can be
+        // stopped takes the key: with a tab still being made Esc leaves
+        // the address field as ever.
+        let esc = vk == VK_ESCAPE && !shift && !ctrl && !alt;
+        if esc && self.suggest.borrow().is_none() && web::can_stop(key) {
+            self.drop_char();
+            web::stop(key);
+            return true;
+        }
+        if self.address.borrow().is_none() {
+            return false;
+        }
+        let letter = |c: u8| vk.0 == c as u16;
+        let (plain, only_ctrl, only_alt) = (
+            !ctrl && !alt && !shift,
+            ctrl && !alt && !shift,
+            alt && !ctrl && !shift,
+        );
+        let step = if (vk == VK_F5 && !alt && !shift) || (only_ctrl && letter(b'R')) {
+            Some(web::Step::Reload)
+        } else if only_alt && vk == VK_LEFT {
+            Some(web::Step::Back)
+        } else if only_alt && vk == VK_RIGHT {
+            Some(web::Step::Forward)
+        } else {
+            None
+        };
+        // The start page is no page: nothing to reload, leave or search.
+        let page = self.start_key().is_none();
+        if let Some(step) = step.filter(|_| page) {
+            self.drop_char();
+            self.end_edit(false);
+            web::go(key, step);
+        } else if only_ctrl && letter(b'F') && page {
+            self.drop_char();
+            self.end_edit(false);
+            app::push(Input::WebAsk(key.clone(), app::WebAsk::Find));
+        } else if only_ctrl && letter(b'J') {
+            self.drop_char();
+            web::downloads(key);
+        } else if (plain && vk == VK_F6) || (only_alt && letter(b'D')) {
+            self.drop_char();
+            self.edit_address();
+        } else if let Some(Chord::Font(step)) = keys::chord(vk.0, mods) {
+            self.drop_char();
+            if page {
+                web::zoom(key, step);
+            }
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Enter goes to what was typed and Esc leaves the page where it is.
@@ -2847,6 +3178,9 @@ impl Pane {
     /// A key while the address field has the keyboard. False for what it
     /// leaves to the pane: Alt, and the chords with Ctrl it has no use for.
     fn bar_key(&self, vk: VIRTUAL_KEY, mods: Mods) -> bool {
+        if self.page_key(vk, mods) {
+            return true;
+        }
         if mods.alt {
             return false;
         }
@@ -2926,8 +3260,11 @@ impl Pane {
                     }
                     edited = true;
                 }
+                b'Z' => edited = f.undo(),
+                b'Y' => edited = f.redo(),
                 _ => return false,
             },
+            _ if mods.ctrl && vk.0 == b'Z' as u16 => edited = f.redo(),
             _ if mods.ctrl => return false,
             // A character comes as WM_CHAR.
             _ => return true,
@@ -2960,13 +3297,11 @@ impl Pane {
             f.insert(c.encode_utf8(&mut [0; 4]));
             let typed = f.text.clone();
             // An address gone to before is finished inline, the rest of it
-            // selected so the next letter types over it.
+            // selected so the next letter types over it. An offer, not an
+            // edit: Ctrl+Z undoes what was typed, not each completion.
             if f.caret == f.text.len() {
                 if let Some(rest) = web::completion(&f.text) {
-                    let end = f.text.len();
-                    f.insert(&rest);
-                    f.anchor = f.text.len();
-                    f.caret = end;
+                    f.complete(&rest);
                 }
             }
             typed
@@ -3005,7 +3340,6 @@ impl Pane {
         let cell = self.cell();
         let size = self.console.size();
         let (ox, oy) = glyphs::grid_origin();
-        let ox = ox + self.inset.get();
         let colf = ((x - ox) / cell.w).max(0.0);
         let col = (colf as usize).min(size.cols as usize - 1);
         let side = if colf.fract() < 0.5 && (colf as usize) < size.cols as usize {
@@ -3096,11 +3430,49 @@ impl Pane {
 
     /// The line for what in the header or the tab strip is under a client
     /// point, in the order a press there is taken.
-    fn tip_at(&self, lparam: LPARAM) -> Option<&'static str> {
+    fn tip_at(&self, lparam: LPARAM) -> Option<tip::Line> {
+        if let Some(line) = self.tab_tip_at(lparam) {
+            return Some(tip::Line::Owned(line));
+        }
+        self.tip_here(lparam)
+            .map(tip::Line::Borrowed)
+            .or_else(|| self.cut_name_at(lparam).map(tip::Line::Owned))
+    }
+
+    /// The header's name in whole, when it was drawn cut short and the
+    /// client point `lparam` is on it.
+    fn cut_name_at(&self, lparam: LPARAM) -> Option<String> {
+        if !self.in_header(lparam) {
+            return None;
+        }
+        let name = self.shown_name.borrow();
+        if name.is_empty() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut r);
+        }
+        let width = r.right as f32 * 96.0 / self.dpi_now() as f32;
+        let zoom = self.zoom.get().is_some();
+        let right = glyphs::name_right(width, zoom, true, self.console.sky.is_some());
+        let room = right - glyphs::NAME_LEFT;
+        let full = glyphs::name_width(&self.shared.gpu, &name, 100_000.0);
+        let x = self.dip(lparam).0;
+        (tip::cut(full, room) && x >= glyphs::NAME_LEFT && x < right).then(|| name.clone())
+    }
+
+    /// The fixed line for what in the header or the tab strip is under a
+    /// client point.
+    fn tip_here(&self, lparam: LPARAM) -> Option<&'static str> {
         if let Some(hit) = self.forge_at(lparam) {
             return hit.map(crate::forge::bar::tip);
         }
         if let Some(hit) = self.bar_at(lparam) {
+            let key = self.console.web.as_deref();
+            if hit == BarHit::Reload && key.is_some_and(web::can_stop) {
+                return Some(tip::STOP_LOADING);
+            }
             if self.console.web.as_deref().is_some_and(web::is_popped) {
                 return tip::popped_bar(hit);
             }
@@ -3266,6 +3638,20 @@ impl Pane {
             self.invalidate();
             return;
         }
+        if self.console.web.is_some() {
+            // The wheel's point is on the screen, the strip's in the pane.
+            let mut p = POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(self.hwnd, &mut p);
+            }
+            let at = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
+            if self.wheel_tabs(at, raw) {
+                return;
+            }
+        }
         if self.console.is_view() && Self::mods().shift {
             // Down goes right, as Shift and the wheel do in an editor.
             self.sideways(-raw);
@@ -3392,6 +3778,18 @@ impl Pane {
         ) {
             tip::press(self.hwnd);
         }
+        if self.console.web.is_some() {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    self.chrome_hover(Some(lparam), true);
+                    if self.hot.get().is_some() && !self.pressed.replace(true) {
+                        self.invalidate();
+                    }
+                }
+                WM_LBUTTONUP => self.chrome_hover(Some(lparam), false),
+                _ => {}
+            }
+        }
         match msg {
             WM_PAINT => {
                 self.paint();
@@ -3433,10 +3831,8 @@ impl Pane {
                 self.invalidate();
                 Some(LRESULT(0))
             }
-            WM_TIMER if wparam.0 == FX_TIMER || wparam.0 == FX_SLOW_TIMER => {
-                if wparam.0 == FX_TIMER {
-                    crate::vsync::took(self.hwnd, FX_TIMER);
-                }
+            WM_TIMER if wparam.0 == FX_TIMER => {
+                crate::vsync::took(self.hwnd, FX_TIMER);
                 if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                     self.invalidate();
                 } else {
@@ -3483,6 +3879,20 @@ impl Pane {
                 self.invalidate();
                 Some(LRESULT(0))
             }
+            WM_TIMER if wparam.0 == LOAD_TIMER => {
+                if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    self.invalidate();
+                } else {
+                    // A hidden pane gets no paint to stop the timer by.
+                    // The next paint starts it again if a tab still loads.
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), LOAD_TIMER);
+                    }
+                    self.load_ticking.set(false);
+                    self.stale.set(true);
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == RAIN_TIMER => {
                 if theme::rains() && crate::backdrop::animations_on() {
                     if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
@@ -3521,10 +3931,10 @@ impl Pane {
                             LPARAM(0),
                         );
                     }
-                } else if self.address.take().is_some() {
+                } else if !self.field_menu.get() && self.address.take().is_some() {
                     // Anywhere else, a click in the page, a menu, another
                     // window, leaves the address as it was, as a browser
-                    // does.
+                    // does. The field's own menu is for what is typed.
                     self.invalidate();
                 }
                 if let Some(r) = self.retinue.borrow().as_ref() {
@@ -3727,6 +4137,7 @@ impl Pane {
                 tip::away(self.hwnd);
                 self.hover(None);
                 self.start_hover_at(None);
+                self.chrome_hover(None, false);
                 if let Some(key) = &self.console.sky {
                     if sanctuary::hover(key, None) {
                         self.invalidate();
@@ -3736,7 +4147,7 @@ impl Pane {
             }
             WM_MOUSEMOVE if self.console.sky.is_some() => {
                 let line = self.tip_at(lparam);
-                tip::over(&self.shared, self.hwnd, line);
+                tip::over_line(&self.shared, self.hwnd, line);
                 self.track();
                 if let Some(key) = &self.console.sky {
                     let at = self.dip(lparam);
@@ -3767,8 +4178,24 @@ impl Pane {
                 self.carry_tab(lparam);
                 Some(LRESULT(0))
             }
+            WM_LBUTTONUP if self.cross_held.get().is_some() => {
+                self.let_go_cross(lparam);
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP if self.tab_carry.get().is_some() => {
                 self.drop_tab();
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE if self.field_drag.get().is_some() => {
+                self.drag_field(lparam);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if self.field_drag.get().is_some() => {
+                // Taken first, so losing the capture finds nothing to end.
+                self.field_drag.set(None);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE if self.resizing.get().is_some() => {
@@ -3777,13 +4204,15 @@ impl Pane {
             }
             WM_MOUSEMOVE => {
                 self.start_hover_at(Some(lparam));
+                // MK_LBUTTON, the low bit, says the left button is down.
+                self.chrome_hover(Some(lparam), wparam.0 & 1 != 0);
                 let line = (!self.selecting.get())
                     .then(|| self.tip_at(lparam))
                     .flatten();
                 if line.is_some() {
                     self.track();
                 }
-                tip::over(&self.shared, self.hwnd, line);
+                tip::over_line(&self.shared, self.hwnd, line);
                 if !self.selecting.get() {
                     self.hover(Some(lparam));
                 }
@@ -3853,6 +4282,15 @@ impl Pane {
                 if self.tab_carry.take().is_some() {
                     self.invalidate();
                 }
+                if self.cross_held.take().is_some() {
+                    self.invalidate();
+                }
+                // The button's release goes to whoever has the capture
+                // now, so nothing here would ever draw the button let go.
+                if lparam.0 != self.hwnd.0 as isize && self.pressed.replace(false) {
+                    self.invalidate();
+                }
+                self.field_drag.set(None);
                 if self.resizing.take().is_some() {
                     self.invalidate();
                 }
@@ -3868,9 +4306,7 @@ impl Pane {
                 None
             }
             WM_RBUTTONUP if self.console.web.is_some() => {
-                if let Some(key) = &self.console.web {
-                    app::push(Input::WebAsk(key.clone(), app::WebAsk::Menu));
-                }
+                self.web_menu_at(lparam);
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if self.in_header(lparam) && !self.console.is_view() => {

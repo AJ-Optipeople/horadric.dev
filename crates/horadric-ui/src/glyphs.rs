@@ -43,9 +43,9 @@ use crate::light::{Bloom, Light};
 use crate::particles::{self, Burst};
 use crate::render::{self, hwnd_target, Gpu};
 use crate::sky::SkyFrame;
-use crate::sparks::{self, Ash, Burn, Fx, Ink, Lit, Orbit, Ring};
+use crate::sparks::{self, Ash, Burn, Fx, Ink};
 use crate::theme::{self, Color};
-use crate::{rain, summon, viewport};
+use crate::{rain, viewport};
 use horadric_core::sanctuary::Kind;
 use horadric_core::saved::Side;
 
@@ -135,9 +135,6 @@ pub struct Header<'a> {
     /// Has the button that zooms it, a square left of the cross, and
     /// whether it is zoomed now.
     pub zoom: Option<bool>,
-    /// How far right of [`grid_origin`] the grid starts, in DIPs: the
-    /// width of the hirelings' column at the glass's left.
-    pub inset: f32,
     /// A browser pane's back, forward and reload and its address, in
     /// place of the name.
     pub bar: Option<Bar<'a>>,
@@ -174,10 +171,38 @@ pub struct Bar<'a> {
     pub icons: &'a [Option<Rc<Favicon>>],
     /// The tab being carried to a new place and how far, in DIPs.
     pub carried: Option<(usize, f32)>,
+    /// How far the strip is scrolled, in DIPs, once its tabs no longer
+    /// fit at their narrowest.
+    pub tab_scroll: f32,
+    /// Which tabs are loading a page: each cuts a rune where its lamp is.
+    pub loading: &'a [bool],
+    /// The shown tab is loading, so the reload button stops it instead.
+    pub stops: bool,
+    /// The clock the loading runes are cut by. None while animations are
+    /// off, which leaves them whole and still.
+    pub clock: Option<std::time::Duration>,
     /// The file the shown tab shows, its name and the Forge's buttons,
     /// which put the Forge's bar where the address would be. None for a
     /// web page.
     pub forge: Option<&'a crate::forge::bar::Shown>,
+    /// What the mouse is over, drawn a little brighter.
+    pub hot: Option<Hot>,
+    /// The mouse's button is down on what it is over.
+    pub pressed: bool,
+}
+
+/// A part of a browser pane's bar or tab strip that answers a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hot {
+    Bar(BarHit),
+    Tab(TabHit),
+    /// A button of the Forge's bar, in the address field's place.
+    Forge(crate::forge::bar::Button),
+}
+
+/// A button's ink under the mouse: most of the way to the text's.
+fn hot_ink(ink: Color) -> Color {
+    ink.mix(theme::text(), 0.7)
 }
 
 /// The mark on a tab an agent works in: its session's initial on a disc
@@ -209,6 +234,20 @@ const ICON: f32 = 16.0;
 pub const TABS_H: f32 = HEADER_H + 4.0;
 /// A tab's widest. Past that many tabs share the strip.
 const TAB_MAX: f32 = 220.0;
+/// A tab's narrowest with its gap: a key with room for its site's picture
+/// and nothing else. More tabs than fit at that scroll.
+const TAB_MIN: f32 = 28.0 + TAB_GAP;
+/// The shown tab's narrowest with its gap, which keeps its cross.
+const TAB_SHOWN_MIN: f32 = 3.0 * TAB_CROSS + TAB_GAP;
+/// A key narrower than this has no room for a name: it shows its site's
+/// picture alone, in its middle.
+const TAB_NAMED: f32 = 48.0;
+/// A loading tab cutting its rune and holding it, over and over, at the
+/// pace a working hireling cuts its own.
+const TAB_CARVE: std::time::Duration = std::time::Duration::from_millis(1800);
+/// A loading tab's rune, in DIPs tall, and how wide it is cut.
+const TAB_RUNE_H: f32 = 11.0;
+const TAB_RUNE_STROKE: f32 = 1.1;
 /// The new tab button's width, after the last tab.
 const TAB_NEW: f32 = HEADER_H;
 /// A tab's cross, at its right end.
@@ -234,6 +273,13 @@ pub struct TabLayout {
     pub new: f32,
     /// Where the Forge's button starts, after the new tab button.
     pub forge: f32,
+    /// The part of the strip the tabs have, left and right. A tab
+    /// scrolled past either end is cut off there.
+    pub view: (f32, f32),
+    /// How far the tabs are scrolled left, and the furthest they can be:
+    /// both nothing while they all fit.
+    pub scroll: f32,
+    pub reach: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,34 +291,80 @@ pub enum TabHit {
     Forge,
 }
 
-/// `count` tabs in a pane `width` DIPs wide: as wide as [`TAB_MAX`] while
-/// they fit, sharing the strip when they do not, then the new tab button
+/// `count` tabs in a pane `width` DIPs wide, the tab `shown` the one on
+/// the glass, scrolled `scroll` DIPs: as wide as [`TAB_MAX`] while they
+/// fit and sharing the strip when they do not, then the new tab button
 /// and the Forge's.
-pub fn tab_layout(width: f32, count: usize) -> TabLayout {
+///
+/// Sharing stops where it would cost the shown tab its cross: from there
+/// it keeps [`TAB_SHOWN_MIN`] and the rest share what is left, down to
+/// [`TAB_MIN`] each. More tabs than that scroll, the two buttons staying
+/// at the strip's end.
+pub fn tab_layout(width: f32, count: usize, shown: usize, scroll: f32) -> TabLayout {
     let left = BEZEL + TAB_INSET;
     let room = (width - BEZEL - TAB_INSET - left - 2.0 * TAB_NEW).max(0.0);
-    let each = if count == 0 {
+    let even = if count == 0 {
         0.0
     } else {
         (room / count as f32).min(TAB_MAX)
     };
+    // The shown tab's step and every other's.
+    let (wide, each) = if even >= TAB_SHOWN_MIN || count < 2 || shown >= count {
+        (even, even)
+    } else {
+        let rest = (room - TAB_SHOWN_MIN) / (count - 1) as f32;
+        (TAB_SHOWN_MIN, rest.max(TAB_MIN))
+    };
+    let step = |i: usize| if i == shown { wide } else { each };
+    let total: f32 = (0..count).map(step).sum();
+    // Shares that add up to the room can miss it by a hair.
+    let reach = Some(total - room).filter(|over| *over > 0.01).unwrap_or(0.0);
+    let scroll = scroll.clamp(0.0, reach);
+    let mut at = left - scroll;
     let tabs: Vec<(f32, f32)> = (0..count)
         .map(|i| {
-            let l = left + i as f32 * each;
-            (l, (l + each - TAB_GAP).max(l))
+            let l = at;
+            at += step(i);
+            (l, (at - TAB_GAP).max(l))
         })
         .collect();
+    // A hair of slack, since a scrolled key's width is not exact.
     let crosses = tabs
         .iter()
-        .map(|&(l, r)| (r - l >= 3.0 * TAB_CROSS).then_some(r - TAB_CROSS))
+        .map(|&(l, r)| (r - l >= 3.0 * TAB_CROSS - 0.01).then_some(r - TAB_CROSS))
         .collect();
-    let new = left + count as f32 * each;
+    let new = left + total.min(room);
     TabLayout {
         tabs,
         crosses,
         new,
         forge: new + TAB_NEW,
+        view: (left, new),
+        scroll,
+        reach,
     }
+}
+
+/// How far the strip has to be scrolled for the tab `shown` to be in
+/// view whole, starting from `scroll`: no further than it takes, so the
+/// strip stays where it was when the tab already shows.
+pub fn tab_reveal(width: f32, count: usize, shown: usize, scroll: f32) -> f32 {
+    let l = tab_layout(width, count, shown, scroll);
+    let Some(&(a, b)) = l.tabs.get(shown) else {
+        return l.scroll;
+    };
+    let by = if a < l.view.0 {
+        a - l.view.0
+    } else {
+        (b + TAB_GAP - l.view.1).max(0.0)
+    };
+    (l.scroll + by).clamp(0.0, l.reach)
+}
+
+/// The strip's scroll after the wheel turned `notches` over it, towards
+/// the user for the tabs further right, two narrow tabs a notch.
+pub fn tab_wheel(l: &TabLayout, notches: i32) -> f32 {
+    (l.scroll - notches as f32 * 2.0 * TAB_MIN).clamp(0.0, l.reach)
 }
 
 /// What in the tab strip is under `x`, a point in it.
@@ -283,6 +375,9 @@ pub fn tab_hit(l: &TabLayout, x: f32) -> Option<TabHit> {
     if x >= l.forge && x < l.forge + TAB_NEW {
         return Some(TabHit::Forge);
     }
+    if x < l.view.0 || x >= l.view.1 {
+        return None;
+    }
     let i = l.tabs.iter().position(|&(a, b)| x >= a && x < b)?;
     match l.crosses[i] {
         Some(c) if x >= c => Some(TabHit::Close(i)),
@@ -290,19 +385,31 @@ pub fn tab_hit(l: &TabLayout, x: f32) -> Option<TabHit> {
     }
 }
 
-/// How far apart two tabs' places are. Every tab is as wide, so this is
-/// one step along the strip.
-fn tab_step(l: &TabLayout) -> f32 {
-    match l.tabs.first() {
-        Some(&(first, _)) => (l.new - first) / l.tabs.len() as f32,
-        None => 0.0,
+/// How far the tab at `i` is from the next one's place: its key and the
+/// gap after it.
+fn tab_step(l: &TabLayout, i: usize) -> f32 {
+    l.tabs.get(i).map_or(0.0, |&(a, b)| b - a + TAB_GAP)
+}
+
+/// One step along the strip for the tab `from` while it is carried: the
+/// width of the tabs it passes. The shown tab may be wider than the
+/// rest, and it is the one carried, so this is the narrowest other.
+fn tab_pass(l: &TabLayout, from: usize) -> f32 {
+    let pass = (0..l.tabs.len())
+        .filter(|&i| i != from)
+        .map(|i| tab_step(l, i))
+        .fold(f32::INFINITY, f32::min);
+    if pass.is_finite() {
+        pass
+    } else {
+        0.0
     }
 }
 
 /// The place the tab `from` drops into, carried `dx` DIPs along the strip:
 /// the one its middle is nearest, never past either end.
 pub fn tab_slot(l: &TabLayout, from: usize, dx: f32) -> usize {
-    let step = tab_step(l);
+    let step = tab_pass(l, from);
     let last = l.tabs.len().saturating_sub(1);
     if step <= 0.0 || from > last {
         return from.min(last);
@@ -312,23 +419,23 @@ pub fn tab_slot(l: &TabLayout, from: usize, dx: f32) -> usize {
 
 /// How far each tab is drawn from its place while the tab `from` is
 /// carried `dx` DIPs: it under the pointer, kept to the strip, and the
-/// ones between its place and where it would drop a step over to open
-/// the gap for it.
+/// ones between its place and where it would drop moved over by its
+/// width to open the gap for it.
 pub fn tab_offsets(l: &TabLayout, from: usize, dx: f32) -> Vec<f32> {
-    let step = tab_step(l);
     let count = l.tabs.len();
     if from >= count {
         return vec![0.0; count];
     }
+    let (own, pass) = (tab_step(l, from), tab_pass(l, from));
     let to = tab_slot(l, from, dx);
     (0..count)
         .map(|i| {
             if i == from {
-                dx.clamp(-(from as f32) * step, (count - 1 - from) as f32 * step)
+                dx.clamp(-(from as f32) * pass, (count - 1 - from) as f32 * pass)
             } else if from < i && i <= to {
-                -step
+                -own
             } else if to <= i && i < from {
-                step
+                own
             } else {
                 0.0
             }
@@ -493,6 +600,21 @@ impl Buttons {
     /// is none: what the name or the address runs up to.
     pub fn start(&self, width: f32) -> f32 {
         self.zoom.or(self.close).unwrap_or(width - BEZEL)
+    }
+}
+
+/// Where a header's name has to stop in a pane `width` DIPs wide: at its
+/// buttons, or at the sanctuary's place buttons before them when it has
+/// them (`places`).
+pub fn name_right(width: f32, zoom: bool, close: bool, places: bool) -> f32 {
+    if places {
+        return header_places(width, zoom, close)[0].1 - 4.0;
+    }
+    let at = header_buttons(width, zoom, close);
+    if at == Buttons::default() {
+        width - 8.0
+    } else {
+        at.start(width)
     }
 }
 
@@ -992,7 +1114,6 @@ impl GridTarget {
         fx: &Fx,
     ) -> Result<()> {
         let (ox, oy) = grid_origin();
-        let ox = ox + header.inset;
         let x = |col: usize| ox + col as f32 * cell.w;
         let y = |row: usize| oy + row as f32 * cell.h;
         let rect = |row: usize, col: usize, cells: usize| D2D_RECT_F {
@@ -1030,9 +1151,6 @@ impl GridTarget {
 
             if let Some((seed, t)) = rain {
                 self.rain(&self.rt, font, cell, &inner, seed, t, false);
-            }
-            if let Some((t, strength)) = fx.summon {
-                self.summon(&self.rt, font, cell, &inner, t, strength, false);
             }
 
             for f in &frame.fills {
@@ -1176,9 +1294,6 @@ impl GridTarget {
             for a in &fx.ashes {
                 self.ash(font, cell, a, x(a.col), y(a.row));
             }
-            if let Some((at, light)) = fx.sweep {
-                self.sweep(&self.rt, &inner, at, light);
-            }
             self.rt.PopAxisAlignedClip();
             self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1196,12 +1311,6 @@ impl GridTarget {
                 self.rt.PopAxisAlignedClip();
             }
             self.glass(&screen, header);
-            if let Some(o) = &fx.orbit {
-                self.orbit(&self.rt, &screen, o, false);
-            }
-            if let Some((ink, breath)) = fx.rim {
-                self.rim(&self.rt, &screen, ink, breath);
-            }
             if let Some(bar) = &header.bar {
                 self.tab_strip(gpu, bar, size.width, header.accent);
             }
@@ -1448,7 +1557,7 @@ impl GridTarget {
     /// as on a tape deck: the one shown latched down with its lamp lit in
     /// the project's colour, the rest standing up, then the new tab key.
     unsafe fn tab_strip(&self, gpu: &Gpu, bar: &Bar, width: f32, accent: Color) {
-        let l = tab_layout(width, bar.tabs.len());
+        let l = tab_layout(width, bar.tabs.len(), bar.tab, bar.tab_scroll);
         let top = SCREEN_TOP + TAB_KEY_TOP;
         let bottom = top + TAB_KEY_H;
         let glyph = |g: &str, left: f32, right: f32, ink: Color| {
@@ -1480,12 +1589,28 @@ impl GridTarget {
         let order = (0..l.tabs.len())
             .filter(|&i| Some(i) != carried)
             .chain(carried);
+        // Scrolled, the tabs past either end stop at the strip's edge and
+        // at the new tab key, shadows and all.
+        let cut = l.reach > 0.0;
+        if cut {
+            self.rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: l.view.0,
+                    top: SCREEN_TOP,
+                    right: l.view.1,
+                    bottom: SCREEN_TOP + TABS_H + 8.0,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
         for i in order {
             let Some(name) = bar.tabs.get(i) else {
                 continue;
             };
             let (left, right) = (l.tabs[i].0 + offsets[i], l.tabs[i].1 + offsets[i]);
             let shown = i == bar.tab;
+            let over_cross = bar.hot == Some(Hot::Tab(TabHit::Close(i)));
+            let over = over_cross || bar.hot == Some(Hot::Tab(TabHit::Tab(i)));
             let key = D2D_RECT_F {
                 left,
                 top,
@@ -1497,33 +1622,69 @@ impl GridTarget {
             } else {
                 self.raised_key(gpu, &key, TAB_RADIUS);
             }
-            let wide = right - left >= 2.0 * TAB_CROSS;
-            if wide {
+            let named = right - left >= TAB_NAMED;
+            let mid = (top + bottom) / 2.0;
+            let loading = bar.loading.get(i).copied().unwrap_or(false);
+            // A loading tab cuts a rune where its lamp is, each tab its
+            // own and a little after the one before it.
+            let carve = |x: f32| {
+                let drawn = bar.clock.map_or(1.0, |t| {
+                    let t = t + std::time::Duration::from_millis(i as u64 * 300);
+                    (crate::motion::cycle(t, TAB_CARVE) * 1.6).min(1.0)
+                });
+                let ink = accent.mix(Color::rgb(0xFFFFFF), 0.3);
+                self.rune(i, (x, mid), TAB_RUNE_H, ink, drawn);
+            };
+            if named && loading {
+                carve(left + 10.0);
+            } else if named {
                 let lit = shown.then_some(accent);
-                self.tab_lamp(left + 10.0, (top + bottom) / 2.0, lit);
+                self.tab_lamp(left + 10.0, mid, lit);
             }
             let cross = l.crosses[i].map(|c| c + offsets[i]);
-            let mut text_left = left + if wide { 19.0 } else { 6.0 };
-            if let Some(b) = bar.badges.get(i).copied().flatten().filter(|_| wide) {
-                self.tab_badge(gpu, b, text_left + BADGE_R, (top + bottom) / 2.0);
+            let mut text_left = left + if named { 19.0 } else { 6.0 };
+            // A narrow key shows who works in it or its site's picture
+            // alone, in its middle, and its name only when it has neither.
+            let mut alone = false;
+            if loading && !named {
+                carve((left + right) / 2.0);
+                alone = true;
+            } else if let Some(b) = bar.badges.get(i).copied().flatten() {
+                let x = if named {
+                    text_left + BADGE_R
+                } else {
+                    (left + right) / 2.0
+                };
+                self.tab_badge(gpu, b, x, mid);
                 text_left += 2.0 * BADGE_R + 5.0;
-            } else if let Some(icon) = bar.icons.get(i).and_then(Option::as_ref).filter(|_| wide) {
-                let y = (top + bottom) / 2.0 - ICON / 2.0;
+                alone = !named;
+            } else if let Some(icon) = bar.icons.get(i).and_then(Option::as_ref) {
+                let x = if named {
+                    text_left
+                } else {
+                    (left + right - ICON) / 2.0
+                };
+                let y = mid - ICON / 2.0;
                 let at = D2D_RECT_F {
-                    left: text_left,
+                    left: x,
                     top: y,
-                    right: text_left + ICON,
+                    right: x + ICON,
                     bottom: y + ICON,
                 };
                 favicon::draw(&self.rt, icon, at);
                 text_left += ICON + 5.0;
+                alone = !named;
             }
-            let text_right = cross.unwrap_or(right - 4.0);
-            let name: Vec<u16> = name.encode_utf16().collect();
-            self.brush.SetColor(&render::color(if shown {
-                theme::text()
+            let text_right = if alone {
+                text_left
             } else {
-                theme::text_dim()
+                cross.unwrap_or(right - 4.0)
+            };
+            let name: Vec<u16> = name.encode_utf16().collect();
+            self.brush.SetColor(&render::color(match (shown, over) {
+                (true, _) => theme::text(),
+                (false, true) => hot_ink(theme::text_dim()),
+                (false, false) => theme::text_dim(),
             }));
             self.rt.DrawText(
                 &name,
@@ -1539,7 +1700,25 @@ impl GridTarget {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
             if let Some(c) = cross {
-                let ink = if shown {
+                let ink = if over_cross {
+                    // On a small disc, so it reads as a button of its own
+                    // on the tab's key.
+                    let strength = if bar.pressed { 0.24 } else { 0.13 };
+                    self.brush
+                        .SetColor(&render::color(theme::text().with_alpha(strength)));
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: c + TAB_CROSS / 2.0,
+                                Y: (top + bottom) / 2.0,
+                            },
+                            radiusX: 7.5,
+                            radiusY: 7.5,
+                        },
+                        &self.brush,
+                    );
+                    theme::text()
+                } else if shown {
                     theme::text_dim()
                 } else {
                     theme::text_dim().with_alpha(0.6)
@@ -1547,6 +1726,25 @@ impl GridTarget {
                 glyph("\u{E711}", c, c + TAB_CROSS, ink);
             }
         }
+        if cut {
+            self.rt.PopAxisAlignedClip();
+        }
+        // Under the mouse a round key's sign brightens, and pressed it
+        // sits level with the plate as a latched tab does.
+        let round = |hit: TabHit, r: &D2D_RECT_F, sign: &str| {
+            let over = bar.hot == Some(Hot::Tab(hit));
+            if over && bar.pressed {
+                self.latched_key(gpu, r, (r.right - r.left) / 2.0);
+            } else {
+                self.raised_key(gpu, r, (r.right - r.left) / 2.0);
+            }
+            let ink = if over {
+                hot_ink(theme::text_dim())
+            } else {
+                theme::text_dim()
+            };
+            glyph(sign, r.left, r.right, ink);
+        };
         // A round key, as the new session key on a cluster.
         let d = TAB_KEY_H - 1.0;
         let cx = l.new + TAB_NEW / 2.0;
@@ -1556,17 +1754,15 @@ impl GridTarget {
             right: cx + d / 2.0,
             bottom: top + d,
         };
-        self.raised_key(gpu, &new, d / 2.0);
-        glyph("\u{E710}", new.left, new.right, theme::text_dim());
+        round(TabHit::New, &new, "\u{E710}");
         let cx = l.forge + TAB_NEW / 2.0;
         let forge = D2D_RECT_F {
             left: cx - d / 2.0,
             right: cx + d / 2.0,
             ..new
         };
-        self.raised_key(gpu, &forge, d / 2.0);
         let files = crate::forge::bar::glyph(crate::forge::bar::Button::Files);
-        glyph(files, forge.left, forge.right, theme::text_dim());
+        round(TabHit::Forge, &forge, files);
     }
 
     /// A key standing off the plate: its shadow on the plate, its side
@@ -1638,6 +1834,39 @@ impl GridTarget {
         self.brush.SetColor(&render::color(theme::engrave_dark()));
         self.rt
             .DrawRoundedRectangle(&rounded(&edge, radius - 0.5), &self.brush, 1.0, None);
+    }
+
+    /// One of the twelve runes of [`sparks::RUNES`], `h` tall and centred
+    /// on `at`, `drawn` of its strokes cut so far in the order a hand
+    /// would cut them.
+    unsafe fn rune(&self, rune: usize, at: (f32, f32), h: f32, ink: Color, drawn: f32) {
+        let strokes = sparks::RUNES[rune % sparks::RUNES.len()];
+        let place = |(u, v): (f32, f32)| Vector2 {
+            X: at.0 + u * h,
+            Y: at.1 + (v - 0.5) * h,
+        };
+        let len = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+        let total: f32 = strokes
+            .iter()
+            .flat_map(|s| s.windows(2))
+            .map(|w| len(w[0], w[1]))
+            .sum();
+        let mut left = total * drawn.clamp(0.0, 1.0);
+        self.brush.SetColor(&render::color(ink));
+        for seg in strokes.iter().flat_map(|s| s.windows(2)) {
+            if left <= 0.0 {
+                break;
+            }
+            let l = len(seg[0], seg[1]);
+            let f = (left / l).min(1.0);
+            let end = (
+                seg[0].0 + (seg[1].0 - seg[0].0) * f,
+                seg[0].1 + (seg[1].1 - seg[0].1) * f,
+            );
+            self.rt
+                .DrawLine(place(seg[0]), place(end), &self.brush, TAB_RUNE_STROKE, None);
+            left -= l;
+        }
     }
 
     /// A tab's lamp at `(x, y)`: burning in `lit`, or dark glass in its
@@ -1931,95 +2160,6 @@ impl GridTarget {
         }
     }
 
-    /// The ring of a working pane: runes cut just inside the glass's rim,
-    /// lighting one after another as the work goes round. As `light`, the
-    /// hot runes again and each tool's flare, into the light layer `to`.
-    unsafe fn orbit(&self, to: &ID2D1RenderTarget, screen: &D2D_RECT_F, o: &Orbit, light: bool) {
-        const CUT: f32 = PAD / 2.0;
-        const RUNE_H: f32 = 11.0;
-        let inset = |by: f32| {
-            Ring::new(
-                screen.left + by,
-                screen.top + by,
-                screen.right - by,
-                screen.bottom - by,
-                (SCREEN_RADIUS - by).max(2.0),
-            )
-        };
-        let cut = inset(CUT);
-        let cuts = cut.runes(o.seed);
-        let ring = o.light(&cut, &cuts);
-        let p = theme::palette();
-        let tint = |lit: Lit| match lit {
-            Lit::Work => p.working,
-            Lit::Cast => p.unique,
-            Lit::Seal => p.done,
-        };
-        // Faint, so the runes read as carved into the glass rather than
-        // lit on top of it; only the hot ones give off light.
-        const STRENGTH: f32 = 0.45;
-        let line = |a: (f32, f32), b: (f32, f32), c: Color, w: f32| {
-            self.brush.SetColor(&render::color(c));
-            to.DrawLine(
-                Vector2 { X: a.0, Y: a.1 },
-                Vector2 { X: b.0, Y: b.1 },
-                &self.brush,
-                w,
-                None,
-            );
-        };
-
-        let least = if light { 0.15 } else { 0.01 };
-        for &(c, heat, lit) in &ring.runes {
-            if heat <= least {
-                continue;
-            }
-            let ((cx, cy), (nx, ny)) = cut.at(c.d);
-            // Upright on the top side, and so on round: each rune stands
-            // with its head to the rim.
-            let (tx, ty) = (-ny, nx);
-            let place = |(u, v): (f32, f32)| {
-                let up = (0.5 - v) * RUNE_H;
-                let across = u * RUNE_H;
-                (cx + nx * up + tx * across, cy + ny * up + ty * across)
-            };
-            let (ink, w) = if light {
-                let hot = particles::heat_color(tint(lit), heat);
-                (hot.with_alpha(0.55 * heat * heat), 0.9)
-            } else {
-                (tint(lit).with_alpha(STRENGTH * heat), 1.2)
-            };
-            for stroke in sparks::RUNES[c.rune] {
-                for seg in stroke.windows(2) {
-                    line(place(seg[0]), place(seg[1]), ink, w);
-                }
-            }
-        }
-        if !light {
-            return;
-        }
-        // A tool cast is a flare: sparks thrown off the rim where the head
-        // was, and a hot front racing round as it dies.
-        let gold = p.unique;
-        for (n, f) in o.flares(&cut).iter().enumerate() {
-            let k = f.age / sparks::CAST.as_secs_f32();
-            if k >= 1.0 {
-                continue;
-            }
-            let ((x, y), _) = cut.at(f.front);
-            let front = particles::heat_color(gold, 1.3).fade(o.strength * (1.0 - k));
-            self.point(to, x, y, 1.4, front);
-            let burst = Burst::new(o.seed ^ ((n as u64 + 1) << 8), 8, particles::Kind::Spark);
-            let ((bx, by), _) = cut.at(f.from);
-            for i in 0..burst.count {
-                if let Some(s) = burst.particle(i, f.age) {
-                    let ink = particles::heat_color(gold, s.heat).fade(s.alpha * o.strength);
-                    self.point(to, bx + s.x, by + s.y, s.size, ink);
-                }
-            }
-        }
-    }
-
     /// A sharp round point of `c` on `to`; in the light layer the bloom
     /// gives it its glow.
     unsafe fn point(&self, to: &ID2D1RenderTarget, x: f32, y: f32, radius: f32, c: Color) {
@@ -2037,69 +2177,14 @@ impl GridTarget {
         );
     }
 
-    /// The line of light running down the glass as a turn ends, in the
-    /// colour of a finished turn. Drawn again into the light layer, its
-    /// bloom is the glow round it.
-    unsafe fn sweep(&self, to: &ID2D1RenderTarget, inner: &D2D_RECT_F, at: f32, light: f32) {
-        let ink = theme::palette().done;
-        let y = inner.top + (inner.bottom - inner.top) * at;
-        // Aliased, a line this thin would flip between one pixel and two
-        // as it moves.
-        to.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        // The line burns hottest in the middle and thins out to the
-        // edges, as light off a blade.
-        const PIECES: usize = 32;
-        let w = (inner.right - inner.left) / PIECES as f32;
-        for i in 0..PIECES {
-            let across = (i as f32 + 0.5) / PIECES as f32;
-            let heat = (std::f32::consts::PI * across).sin().powf(1.5);
-            self.brush
-                .SetColor(&render::color(ink.with_alpha(0.9 * light * heat)));
-            to.FillRectangle(
-                &D2D_RECT_F {
-                    left: inner.left + i as f32 * w,
-                    top: y - 1.0,
-                    right: inner.left + (i + 1) as f32 * w,
-                    bottom: y + 0.5,
-                },
-                &self.brush,
-            );
-        }
-        to.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    }
-
-    /// The glass lit round its edge, `breath` from rest to full: one line,
-    /// which drawn again into the light layer spills inward as a glow.
-    unsafe fn rim(&self, to: &ID2D1RenderTarget, screen: &D2D_RECT_F, ink: Color, breath: f32) {
-        let inset = 1.5;
-        let edge = D2D_RECT_F {
-            left: screen.left + inset,
-            top: screen.top + inset,
-            right: screen.right - inset,
-            bottom: screen.bottom - inset,
-        };
-        self.brush
-            .SetColor(&render::color(ink.with_alpha(0.25 + 0.45 * breath)));
-        to.DrawRoundedRectangle(
-            &rounded(&edge, (SCREEN_RADIUS - inset).max(1.0)),
-            &self.brush,
-            2.0,
-            None,
-        );
-    }
-
     /// What gives off light this frame, sharp into the pane's light layer,
     /// bloomed over the pane. Nothing when nothing shines, so a quiet pane
     /// costs no blur.
     unsafe fn shine(&self, g: &Glass, fx: &Fx) -> Result<()> {
         let lamps = std::mem::take(&mut *self.lamps.borrow_mut());
         let quiet = lamps.is_empty()
-            && fx.orbit.is_none()
-            && fx.rim.is_none()
-            && fx.sweep.is_none()
             && fx.burns.is_empty()
             && fx.ashes.is_empty()
-            && fx.summon.is_none()
             && g.rain.is_none()
             && g.sky
                 .is_none_or(|s| s.sparks.is_empty() && s.dots.iter().all(|d| d.glow.is_none()));
@@ -2112,14 +2197,6 @@ impl GridTarget {
         for &(x, y, c) in &lamps {
             self.point(to, x, y, 2.5, c.fade(0.6));
             self.light.lit(Rect::new(x - 3.0, y - 3.0, 6.0, 6.0));
-        }
-        if let Some(o) = &fx.orbit {
-            self.orbit(to, g.screen, o, true);
-            self.light.lit(box_of(g.screen));
-        }
-        if let Some((ink, breath)) = fx.rim {
-            self.rim(to, g.screen, ink.fade(0.8), breath);
-            self.light.lit(box_of(g.screen));
         }
         if let Some(sky) = g.sky {
             to.PushAxisAlignedClip(g.screen, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2137,10 +2214,6 @@ impl GridTarget {
         let at = |row: usize, col: usize| (ox + col as f32 * cw, oy + row as f32 * ch);
         if let Some((seed, t)) = g.rain {
             self.rain(to, g.font, g.cell, g.inner, seed, t, true);
-            self.light.lit(box_of(g.inner));
-        }
-        if let Some((t, strength)) = fx.summon {
-            self.summon(to, g.font, g.cell, g.inner, t, strength, true);
             self.light.lit(box_of(g.inner));
         }
         for b in &fx.burns {
@@ -2172,83 +2245,8 @@ impl GridTarget {
             }
             self.light.lit(Rect::new(cx - 16.0, cy - 24.0, 32.0, 32.0));
         }
-        if let Some((at, light)) = fx.sweep {
-            self.sweep(to, g.inner, at, light);
-            self.light.lit(box_of(g.inner));
-        }
         to.PopAxisAlignedClip();
         self.light.present(&self.rt, &Bloom::pane())
-    }
-
-    /// The Horadric cube turning in the middle of the glass, drawn in the
-    /// grid's own font, in the gold of a unique item.
-    /// As `light`, only its brightest cells, into the light layer `to`, so
-    /// the cube glows where it is lit most.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn summon(
-        &self,
-        to: &ID2D1RenderTarget,
-        font: &Font,
-        cell: &CellSize,
-        inner: &D2D_RECT_F,
-        t: f32,
-        strength: f32,
-        light: bool,
-    ) {
-        const STEPS: usize = 5;
-        let (ox, oy) = grid_origin();
-        let cols = ((inner.right - ox) / cell.w).floor().max(0.0) as usize;
-        let rows = ((inner.bottom - oy) / cell.h).floor().max(0.0) as usize;
-        let mut steps: [(Vec<u16>, Vec<DWRITE_GLYPH_OFFSET>); STEPS] = Default::default();
-        for m in summon::frame(t, cols, rows, cell.h / cell.w) {
-            let glyph = font.glyph(m.ch, 0);
-            if glyph == 0 {
-                continue;
-            }
-            let step = ((m.light * STEPS as f32).ceil() as usize).clamp(1, STEPS) - 1;
-            steps[step].0.push(glyph);
-            steps[step].1.push(DWRITE_GLYPH_OFFSET {
-                advanceOffset: m.col as f32 * cell.w,
-                ascenderOffset: -(m.row as f32 * cell.h),
-            });
-        }
-        let ink = theme::palette().unique;
-        let face = font.faces.borrow().faces[0].clone();
-        for (i, (indices, offsets)) in steps.iter().enumerate() {
-            if indices.is_empty() || light && i + 1 < STEPS {
-                continue;
-            }
-            let level = (i + 1) as f32 / STEPS as f32;
-            let advances = vec![0.0f32; indices.len()];
-            let run = DWRITE_GLYPH_RUN {
-                fontFace: ManuallyDrop::new(Some(face.clone())),
-                fontEmSize: font.size.get(),
-                glyphCount: indices.len() as u32,
-                glyphIndices: indices.as_ptr(),
-                glyphAdvances: advances.as_ptr(),
-                glyphOffsets: offsets.as_ptr(),
-                isSideways: false.into(),
-                bidiLevel: 0,
-            };
-            let ink = if light {
-                ink.mix(Color::rgb(0xFFFFFF), 0.3)
-                    .with_alpha(0.5 * strength)
-            } else {
-                ink.with_alpha((0.15 + 0.85 * level) * strength)
-            };
-            self.brush.SetColor(&render::color(ink));
-            to.DrawGlyphRun(
-                Vector2 {
-                    X: ox,
-                    Y: oy + cell.baseline,
-                },
-                &run,
-                &self.brush,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            let mut run = run;
-            ManuallyDrop::drop(&mut run.fontFace);
-        }
     }
 
     /// The plate round the glass and the glass itself, with the plate's lit
@@ -2416,11 +2414,7 @@ impl GridTarget {
         }
         let left = NAME_LEFT;
         let at = header_buttons(width, h.zoom.is_some(), h.close);
-        let mut right = if at == Buttons::default() {
-            width - 8.0
-        } else {
-            at.start(width)
-        };
+        let right = name_right(width, h.zoom.is_some(), h.close, h.places.is_some());
         let button = |glyph: &str, at: f32| {
             let glyph: Vec<u16> = glyph.encode_utf16().collect();
             self.brush.SetColor(&render::color(theme::text_dim()));
@@ -2456,7 +2450,6 @@ impl GridTarget {
                 };
                 self.place_icon(side, at, ink, on);
             }
-            right = places[0].1 - 4.0;
         }
         if let Some(bar) = &h.bar {
             self.bar(
@@ -2529,41 +2522,40 @@ impl GridTarget {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         };
-        let dim = |on: bool| {
-            if on {
-                theme::text_dim()
-            } else {
-                theme::text_dim().with_alpha(0.35)
-            }
+        // A button that can do nothing now does not answer the mouse.
+        let dim = |hit: BarHit, on: bool| match (on, bar.hot == Some(Hot::Bar(hit))) {
+            (true, true) if bar.pressed => theme::text(),
+            (true, true) => hot_ink(theme::text_dim()),
+            (true, false) => theme::text_dim(),
+            (false, _) => theme::text_dim().with_alpha(0.35),
         };
-        button("\u{E72B}", l.back, dim(bar.back));
-        button("\u{E72A}", l.forward, dim(bar.forward));
-        button("\u{E72C}", l.reload, dim(true));
+        // One already lit in the project's colour goes on to the text's.
+        let lit = |hit: BarHit, on: bool| match (on, bar.hot == Some(Hot::Bar(hit))) {
+            (true, false) => accent.mix(theme::text(), 0.35),
+            (true, true) => accent.mix(theme::text(), 0.7),
+            (false, _) => dim(hit, true),
+        };
+        button("\u{E72B}", l.back, dim(BarHit::Back, bar.back));
+        button("\u{E72A}", l.forward, dim(BarHit::Forward, bar.forward));
+        // A cross while the page loads: the button stops it.
+        let reload = if bar.stops { "\u{E711}" } else { "\u{E72C}" };
+        button(reload, l.reload, dim(BarHit::Reload, true));
         // A phone for a page at a size of its own, a screen for one that
         // fills the pane.
-        let (glyph, ink) = if bar.sized {
-            ("\u{E8EA}", accent.mix(theme::text(), 0.35))
-        } else {
-            ("\u{E7F4}", theme::text_dim())
-        };
-        button(glyph, l.size, ink);
+        let glyph = if bar.sized { "\u{E8EA}" } else { "\u{E7F4}" };
+        button(glyph, l.size, lit(BarHit::Size, bar.sized));
         for &(side, at) in &l.places {
-            let ink = if bar.dock == Some(side) {
-                accent.mix(theme::text(), 0.35)
-            } else {
-                theme::text_dim()
-            };
-            self.place_icon(side, at, ink, bar.dock == Some(side));
+            let on = bar.dock == Some(side);
+            self.place_icon(side, at, lit(BarHit::Place(side), on), on);
         }
-        let ink = if bar.popped {
-            accent.mix(theme::text(), 0.35)
-        } else {
-            theme::text_dim()
-        };
-        self.pop_icon(l.pop, ink, bar.popped);
+        self.pop_icon(l.pop, lit(BarHit::Pop, bar.popped), bar.popped);
         // Ctrl+L still types an address over a file's tab.
         if let (Some(shown), None) = (bar.forge, bar.edit) {
-            self.forge_bar(gpu, shown, l);
+            let hot = match bar.hot {
+                Some(Hot::Forge(b)) => Some(b),
+                _ => None,
+            };
+            self.forge_bar(gpu, shown, l, hot);
             return;
         }
 
@@ -2673,12 +2665,13 @@ impl GridTarget {
                 _ => None,
             };
             if let Some(cx) = caret {
+                let (left, right) = render::caret_edges(cx);
                 self.brush.SetColor(&render::color(theme::text()));
                 self.rt.FillRectangle(
                     &D2D_RECT_F {
-                        left: cx.round() - 0.5,
+                        left,
                         top: field.top + 4.0,
-                        right: cx.round() + 1.0,
+                        right,
                         bottom: field.bottom - 4.0,
                     },
                     &self.brush,
@@ -2690,7 +2683,13 @@ impl GridTarget {
 
     /// The Forge's bar in the address field's place: the file's name, then
     /// the Forge's buttons (`crate::forge::bar`).
-    unsafe fn forge_bar(&self, gpu: &Gpu, shown: &crate::forge::bar::Shown, l: &BarLayout) {
+    unsafe fn forge_bar(
+        &self,
+        gpu: &Gpu,
+        shown: &crate::forge::bar::Shown,
+        l: &BarLayout,
+        hot: Option<crate::forge::bar::Button>,
+    ) {
         let name = shown.name.as_str();
         let f = crate::forge::bar::layout(l.field, HEADER_H, &shown.buttons);
         let left = f.name.0 + BAR_INSET;
@@ -2716,10 +2715,11 @@ impl GridTarget {
             }
         }
         for &(b, at) in &f.buttons {
-            let ink = if shown.lit.contains(&b) {
-                theme::working()
-            } else {
-                theme::text_dim()
+            let ink = match (shown.lit.contains(&b), hot == Some(b)) {
+                (true, false) => theme::working(),
+                (true, true) => theme::working().mix(theme::text(), 0.4),
+                (false, true) => hot_ink(theme::text_dim()),
+                (false, false) => theme::text_dim(),
             };
             self.brush.SetColor(&render::color(ink));
             let glyph: Vec<u16> = crate::forge::bar::glyph(b).encode_utf16().collect();
@@ -2891,6 +2891,17 @@ mod tests {
     }
 
     #[test]
+    fn a_header_name_stops_at_the_first_button_before_it() {
+        let w = 400.0;
+        assert_eq!(name_right(w, false, false, false), w - 8.0);
+        assert_eq!(name_right(w, true, true, false), w - 2.0 * HEADER_H);
+        assert_eq!(name_right(w, false, true, false), w - HEADER_H);
+        let places = name_right(w, true, true, true);
+        assert_eq!(places, header_places(w, true, true)[0].1 - 4.0);
+        assert!(places < name_right(w, true, true, false));
+    }
+
+    #[test]
     fn header_buttons_sit_at_the_end_zoom_then_cross() {
         let end = 400.0 - BEZEL;
         let none = header_buttons(400.0, false, false);
@@ -3002,27 +3013,146 @@ mod tests {
 
     #[test]
     fn tabs_share_the_strip_once_they_no_longer_fit() {
-        let wide = tab_layout(1000.0, 2);
+        let wide = tab_layout(1000.0, 2, 0, 0.0);
         assert_eq!(wide.tabs[0].0, BEZEL + TAB_INSET);
         assert_eq!(wide.tabs[0].1 - wide.tabs[0].0, TAB_MAX - TAB_GAP);
         assert_eq!(wide.new, BEZEL + TAB_INSET + 2.0 * TAB_MAX);
         assert!(wide.crosses.iter().all(Option::is_some));
+        assert_eq!(wide.reach, 0.0);
 
-        let many = tab_layout(400.0, 10);
-        let each = many.tabs[1].0 - many.tabs[0].0;
+        // Still room for every cross: they share evenly.
+        let some = tab_layout(1000.0, 8, 3, 0.0);
+        let each = some.tabs[1].0 - some.tabs[0].0;
         assert!(each < TAB_MAX);
-        assert!(many.forge + TAB_NEW <= 400.0 - BEZEL - TAB_INSET + 0.01);
-        // Too narrow for a cross: a middle click or Ctrl+W closes it.
-        assert!(many.crosses.iter().all(Option::is_none));
+        assert!(some.tabs.iter().all(|&(a, b)| (b - a + TAB_GAP - each).abs() < 0.01));
+        assert!(some.crosses.iter().all(Option::is_some));
+        assert!(some.forge + TAB_NEW <= 1000.0 - BEZEL - TAB_INSET + 0.01);
 
-        let none = tab_layout(400.0, 0);
+        let none = tab_layout(400.0, 0, 0, 0.0);
         assert!(none.tabs.is_empty());
         assert_eq!(none.new, BEZEL + TAB_INSET);
+        assert_eq!(none.reach, 0.0);
+    }
+
+    #[test]
+    fn the_shown_tab_keeps_its_cross_when_the_rest_grow_narrow() {
+        let width = 600.0;
+        for shown in [0, 4, 9] {
+            let l = tab_layout(width, 10, shown, 0.0);
+            assert_eq!(l.reach, 0.0, "ten tabs still fit");
+            for (i, &(a, b)) in l.tabs.iter().enumerate() {
+                assert_eq!(l.crosses[i].is_some(), i == shown, "tab {i}");
+                if i == shown {
+                    assert!((b - a - (TAB_SHOWN_MIN - TAB_GAP)).abs() < 0.01);
+                } else {
+                    assert!(b - a + TAB_GAP >= TAB_MIN - 0.01);
+                    assert!(b - a < TAB_SHOWN_MIN - TAB_GAP);
+                }
+            }
+            // No gap and no overlap, and the buttons right after the last.
+            for pair in l.tabs.windows(2) {
+                assert!((pair[1].0 - pair[0].1 - TAB_GAP).abs() < 0.01);
+            }
+            assert!((l.new - l.tabs[9].1 - TAB_GAP).abs() < 0.01);
+            assert!(l.forge + TAB_NEW <= width + 0.01);
+        }
+        // A shown tab that is not there leaves every tab alike.
+        let stale = tab_layout(width, 10, 10, 0.0);
+        assert!(stale.crosses.iter().all(Option::is_none));
+        // One tab alone has the strip, however little of it there is.
+        let one = tab_layout(80.0, 1, 0, 0.0);
+        assert_eq!(one.reach, 0.0);
+        assert!(one.tabs[0].1 <= one.new);
+    }
+
+    #[test]
+    fn more_tabs_than_fit_at_their_narrowest_scroll() {
+        let width = 400.0;
+        let room = width - 2.0 * (BEZEL + TAB_INSET) - 2.0 * TAB_NEW;
+        let l = tab_layout(width, 20, 0, 0.0);
+        let total = TAB_SHOWN_MIN + 19.0 * TAB_MIN;
+        assert!((l.reach - (total - room)).abs() < 0.01);
+        assert_eq!(l.scroll, 0.0);
+        // No tab is ever narrower than the floor.
+        assert!(l.tabs[1..].iter().all(|&(a, b)| (b - a + TAB_GAP - TAB_MIN).abs() < 0.01));
+        // The buttons stay at the strip's end, where the tabs are cut off.
+        assert!((l.new - (BEZEL + TAB_INSET + room)).abs() < 0.01);
+        assert_eq!(l.view, (BEZEL + TAB_INSET, l.new));
+        assert!(l.tabs[19].0 > l.view.1, "the last tab is out of view");
+
+        // Scrolled, every tab is that much further left, and no further
+        // than the last tab at the strip's end.
+        let far = tab_layout(width, 20, 0, 10_000.0);
+        assert_eq!(far.scroll, far.reach);
+        assert!((far.tabs[0].0 - (l.tabs[0].0 - far.reach)).abs() < 0.01);
+        assert!((far.tabs[19].1 + TAB_GAP - far.view.1).abs() < 0.01);
+        assert_eq!(tab_layout(width, 20, 0, -50.0).scroll, 0.0);
+
+        // A tab cut off by the new tab key is not clicked through it.
+        let cut = l.tabs.iter().position(|&(a, b)| a < l.view.1 && b > l.view.1);
+        let cut = cut.expect("a tab straddles the end of the view");
+        assert_eq!(tab_hit(&l, l.view.1 + 1.0), Some(TabHit::New));
+        assert_eq!(tab_hit(&l, l.view.1 - 1.0), Some(TabHit::Tab(cut)));
+        assert_eq!(tab_hit(&far, far.view.0 - 1.0), None);
+    }
+
+    #[test]
+    fn the_shown_tab_is_scrolled_into_view_and_no_further() {
+        let width = 400.0;
+        // Already in view: the strip stays where it is.
+        assert_eq!(tab_reveal(width, 20, 0, 0.0), 0.0);
+        assert_eq!(tab_reveal(width, 20, 2, 0.0), 0.0);
+        // Past the end: its right edge comes to the end of the view.
+        let s = tab_reveal(width, 20, 15, 0.0);
+        let l = tab_layout(width, 20, 15, s);
+        assert!(s > 0.0);
+        assert!((l.tabs[15].1 + TAB_GAP - l.view.1).abs() < 0.01);
+        // Before the start: its left edge comes to the start.
+        let back = tab_reveal(width, 20, 3, l.reach);
+        let l = tab_layout(width, 20, 3, back);
+        assert!((l.tabs[3].0 - l.view.0).abs() < 0.01);
+        // The last tab shown is the furthest the strip goes.
+        let end = tab_reveal(width, 20, 19, 0.0);
+        assert!((end - tab_layout(width, 20, 19, 0.0).reach).abs() < 0.01);
+        // Nothing to scroll while they fit, whatever it was before.
+        assert_eq!(tab_reveal(1000.0, 3, 2, 80.0), 0.0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_strip_between_its_ends() {
+        let l = tab_layout(400.0, 20, 0, 0.0);
+        assert_eq!(tab_wheel(&l, 1), 0.0, "already at the start");
+        let down = tab_wheel(&l, -1);
+        assert_eq!(down, 2.0 * TAB_MIN);
+        assert_eq!(tab_wheel(&l, -100), l.reach);
+        let l = tab_layout(400.0, 20, 0, down);
+        assert_eq!(tab_wheel(&l, 1), 0.0);
+        // Tabs that fit do not scroll.
+        assert_eq!(tab_wheel(&tab_layout(1000.0, 3, 0, 0.0), -3), 0.0);
+    }
+
+    #[test]
+    fn a_wider_shown_tab_is_carried_past_the_narrow_ones() {
+        let l = tab_layout(600.0, 10, 2, 0.0);
+        let own = l.tabs[2].1 - l.tabs[2].0 + TAB_GAP;
+        let pass = l.tabs[1].0 - l.tabs[0].0;
+        assert!(own > pass);
+        // It drops a place on for each narrow tab its middle passes.
+        assert_eq!(tab_slot(&l, 2, pass * 0.4), 2);
+        assert_eq!(tab_slot(&l, 2, pass * 1.6), 4);
+        assert_eq!(tab_slot(&l, 2, -pass * 5.0), 0);
+        // The ones it passed move over by its own width, and it stops at
+        // the last place.
+        let off = tab_offsets(&l, 2, pass * 1.6);
+        assert!((off[3] + own).abs() < 0.01 && (off[4] + own).abs() < 0.01);
+        assert_eq!((off[1], off[5]), (0.0, 0.0));
+        let held = tab_offsets(&l, 2, 5000.0);
+        assert!((held[2] - 7.0 * pass).abs() < 0.01);
     }
 
     #[test]
     fn a_click_in_the_strip_finds_its_tab() {
-        let l = tab_layout(1000.0, 3);
+        let l = tab_layout(1000.0, 3, 0, 0.0);
         assert_eq!(tab_hit(&l, l.tabs[1].0 + 1.0), Some(TabHit::Tab(1)));
         let cross = l.crosses[2].unwrap();
         assert_eq!(tab_hit(&l, cross + 1.0), Some(TabHit::Close(2)));
@@ -3034,7 +3164,7 @@ mod tests {
 
     #[test]
     fn a_carried_tab_drops_where_its_middle_is() {
-        let l = tab_layout(1000.0, 4);
+        let l = tab_layout(1000.0, 4, 1, 0.0);
         let step = l.tabs[1].0 - l.tabs[0].0;
         assert_eq!(tab_slot(&l, 1, 0.0), 1);
         assert_eq!(tab_slot(&l, 1, step * 0.4), 1);
@@ -3042,13 +3172,13 @@ mod tests {
         assert_eq!(tab_slot(&l, 1, -step * 0.6), 0);
         assert_eq!(tab_slot(&l, 1, step * 10.0), 3);
         assert_eq!(tab_slot(&l, 1, -step * 10.0), 0);
-        assert_eq!(tab_slot(&tab_layout(1000.0, 1), 0, 500.0), 0);
-        assert_eq!(tab_slot(&tab_layout(1000.0, 0), 0, 500.0), 0);
+        assert_eq!(tab_slot(&tab_layout(1000.0, 1, 0, 0.0), 0, 500.0), 0);
+        assert_eq!(tab_slot(&tab_layout(1000.0, 0, 0, 0.0), 0, 500.0), 0);
     }
 
     #[test]
     fn the_tabs_between_make_way_for_the_carried_one() {
-        let l = tab_layout(1000.0, 4);
+        let l = tab_layout(1000.0, 4, 0, 0.0);
         let step = l.tabs[1].0 - l.tabs[0].0;
         // Tab 0 carried past tabs 1 and 2: they each move a step left.
         assert_eq!(

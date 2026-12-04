@@ -33,7 +33,7 @@ mod banish;
 mod cards;
 mod code;
 mod composer;
-// The review model is shared with the Mac's Folio.
+// The review model lives outside this folder.
 use crate::folio_review as comments;
 mod controls;
 mod diff;
@@ -81,7 +81,7 @@ use crate::folio_session::{catch_up, history_file, start_failure};
 pub use crate::folio_session::{State, Tag};
 
 pub use composer::{before_caret, dictated, dictation, handed, holds_pin, open_history, pinned};
-pub use select::find;
+pub use select::{find, selection};
 pub use view::{
     attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, summon,
     wheel,

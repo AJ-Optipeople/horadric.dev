@@ -25,15 +25,61 @@ pub fn program(
         .or_else(|| comspec.map(PathBuf::from))
 }
 
+/// Told every session given the Horadric tools, after the Forge's part.
+pub const PROMPT: &str = "When the user asks for a terminal, or for something to run where they can watch it (a dev server, a watcher, a log), open it with terminal_open: a terminal on the Horadric stage beside this session, with a tile of its own. Never start a separate window for it (Start-Process, start, wt, cmd /c start, Windows Terminal), and do not leave a dev server in a background shell of your own when the user asked to see it. Read what it printed with terminal_read.";
+
+/// What the id of a terminal an agent opened starts with. Only those are
+/// read back to an agent: one the human opened may hold what they typed.
+pub const AGENT_ID: &str = "agent-terminal";
+
+/// The most of a command a tile is named after.
+const LABEL: usize = 28;
+
+/// The kind of shell `program` is: its file name without `.exe`.
+fn kind(program: &Path) -> String {
+    // Split by hand on both separators: a shell can be named the POSIX
+    // way, as Git Bash names its own.
+    let path = program.to_string_lossy().to_lowercase();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    file.strip_suffix(".exe").unwrap_or(file).to_string()
+}
+
+/// What to type into a shell to run `command`, a line at a time. Typed
+/// rather than given as the shell's arguments: arguments are saved with
+/// the session, so a start after a crash would run a deploy or a database
+/// reset again with nobody asking, and each shell quotes them its own way.
+pub fn typed(command: &str) -> Vec<u8> {
+    let mut keys: Vec<u8> = Vec::new();
+    for line in command.lines().filter(|l| !l.trim().is_empty()) {
+        keys.extend_from_slice(line.as_bytes());
+        keys.push(b'\r');
+    }
+    keys
+}
+
+/// What the tile of a terminal an agent opened is called: the name it
+/// gave, else the command it runs, cut short, else as [`name`] counts.
+pub fn label(given: Option<&str>, command: Option<&str>, n: usize) -> String {
+    let Some(text) = [given, command]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+    else {
+        return name(n);
+    };
+    let line = text.lines().next().unwrap_or(text);
+    if line.chars().count() <= LABEL {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(LABEL - 1).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
 /// The arguments that make the shell `program` run `command` once and
 /// exit, by what kind of shell it is.
 pub fn run_args(program: &Path, command: &str) -> Vec<String> {
-    // Split by hand: a Windows path read on a Mac or Linux has no
-    // separators `Path` knows, and a node can be told one.
-    let path = program.to_string_lossy().to_lowercase();
-    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let stem = file.strip_suffix(".exe").unwrap_or(file);
-    let mut args: Vec<String> = match stem {
+    let mut args: Vec<String> = match kind(program).as_str() {
         "pwsh" | "powershell" => vec![
             "-NoProfile".into(),
             "-NonInteractive".into(),
@@ -111,6 +157,21 @@ mod tests {
     }
 
     #[test]
+    fn a_command_is_typed_a_line_at_a_time() {
+        assert_eq!(typed("npm run dev"), b"npm run dev\r");
+        assert_eq!(typed("cd web\r\n\nnpm run dev\n"), b"cd web\rnpm run dev\r");
+    }
+
+    #[test]
+    fn an_agents_terminal_is_named_after_its_command() {
+        assert_eq!(label(Some(" Dev "), Some("npm run dev"), 0), "Dev");
+        assert_eq!(label(None, Some("npm run dev"), 0), "npm run dev");
+        assert_eq!(label(None, None, 1), "Terminal 2");
+        let long = label(None, Some("cargo run --release -p horadric -- app"), 0);
+        assert_eq!(long, "cargo run --release -p hora\u{2026}");
+    }
+
+    #[test]
     fn prefers_powershell_7_then_windows_powershell_then_comspec() {
         let cmd = Some("C:\\Windows\\System32\\cmd.exe");
         assert_eq!(
@@ -125,8 +186,6 @@ mod tests {
         assert_eq!(program(None, None, on_path(&[])), None);
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn horadric_shell_wins_by_path_or_by_name() {
         let find = on_path(&["pwsh", "nu"]);
@@ -146,8 +205,6 @@ mod tests {
         );
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn the_windows_ssh_comes_before_any_on_path() {
         let windows = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");

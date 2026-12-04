@@ -101,7 +101,7 @@ pub mod worktree;
 pub use agent::Agent;
 pub use event::{HookEvent, ModAgent};
 pub use registry::{Registry, Route};
-pub use saved::{Carry, SavedCluster, SavedPanel, SavedSession, SavedState};
+pub use saved::{folds_kept, Carry, SavedCluster, SavedPanel, SavedSession, SavedState};
 pub use session::{format_age, session_id, Phase, Session, WaitReason};
 pub use title::Title;
 pub use usage::{Defaults, Limit, Limits, Setting, Status, Usage};

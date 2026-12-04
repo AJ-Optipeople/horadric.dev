@@ -154,22 +154,19 @@ pub struct ClusterLayout {
     /// One rect per browser tab shown as a tile, below the sessions' tiles.
     /// Only Tristram has them. Empty when collapsed.
     pub pages: Vec<Rect>,
-    /// The small button that starts another Claude session in this project
-    /// as a terminal. On macOS, which has no Folio yet, it is the wide one.
-    /// None when collapsed.
-    pub add: Option<Rect>,
-    /// The small button at the right that opens a plain terminal in the
-    /// project. None when collapsed.
-    pub shell: Option<Rect>,
     /// The wide button below the last tile that opens a new Folio, a chat,
     /// the way most sessions start. None when collapsed.
     pub folio: Option<Rect>,
     /// The small button right of the Folio's that opens the project's
-    /// browser pane. None when collapsed and on macOS.
+    /// browser pane. None when collapsed.
     pub web: Option<Rect>,
     /// The small button at the row's right end that opens the project's
     /// Forge home. None where `web` is.
     pub forge: Option<Rect>,
+    /// The thin divider under the New chat row, its chevron hiding or
+    /// showing the quests, the Runetome and the files together. Only where
+    /// the project has any of them, and still there while they are hidden.
+    pub fold: Option<Rect>,
     /// The tasks tile, between the plus and the files. None when the
     /// cluster is collapsed or its project has no folder.
     pub tasks: Option<TasksLayout>,
@@ -268,6 +265,29 @@ pub fn cluster(
     tome: Option<usize>,
     files: Option<f32>,
 ) -> ClusterLayout {
+    cluster_folding(m, n, pages, collapsed, false, tasks, tome, files)
+}
+
+/// How tall the divider that hides the lower tiles is. It reaches up into
+/// the gap under the New chat row, so it adds only a little height.
+const FOLD_H: f32 = 16.0;
+/// The room left between the divider and the quests under it.
+const FOLD_UNDER: f32 = 4.0;
+
+/// As [`cluster`], with the divider that hides the lower tiles under the
+/// New chat row where `fold` says so. Given none of `tasks`, `tome` and
+/// `files`, the divider ends the cluster: the tiles are hidden.
+#[allow(clippy::too_many_arguments)]
+pub fn cluster_folding(
+    m: &Metrics,
+    n: usize,
+    pages: usize,
+    collapsed: bool,
+    fold: bool,
+    tasks: Option<(&[bool], bool)>,
+    tome: Option<usize>,
+    files: Option<f32>,
+) -> ClusterLayout {
     let header = Rect::new(m.pad, m.pad, m.width - 2.0 * m.pad, m.header_h);
     let new = Rect::new(
         header.right() - m.header_h,
@@ -278,14 +298,13 @@ pub fn cluster(
     let full = m.width - 2.0 * m.pad;
     let mut tiles = Vec::new();
     let mut page_rects = Vec::new();
-    let mut add = None;
-    let mut shell = None;
     let mut folio = None;
     let mut web = None;
     let mut forge = None;
     let mut tasks_layout = None;
     let mut tome_layout = None;
     let mut files_layout = None;
+    let mut fold_rect = None;
     let mut y = header.bottom() + m.gap;
     if !collapsed {
         for _ in 0..n {
@@ -296,21 +315,20 @@ pub fn cluster(
             page_rects.push(Rect::new(m.pad, y, full, m.tile_h));
             y += m.tile_h + m.gap;
         }
-        if cfg!(target_os = "macos") {
-            let wide = full - 2.0 * (m.shell_w + m.gap);
-            add = Some(Rect::new(m.pad, y, wide, m.add_h));
-            folio = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
-            shell = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
-        } else {
-            // The chat is the way in, so it is the wide button. The CLI
-            // and a terminal are in the project menu; the browser and the
-            // Forge are a click away beside it, as they are per project too.
-            let wide = full - 2.0 * (m.shell_w + m.gap);
-            folio = Some(Rect::new(m.pad, y, wide, m.add_h));
-            web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
-            forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
-        }
+        // The chat is the way in, so it is the wide button. The CLI
+        // and a terminal are in the project menu; the browser and the
+        // Forge are a click away beside it, as they are per project too.
+        let wide = full - 2.0 * (m.shell_w + m.gap);
+        folio = Some(Rect::new(m.pad, y, wide, m.add_h));
+        web = Some(Rect::new(m.pad + wide + m.gap, y, m.shell_w, m.add_h));
+        forge = Some(Rect::new(m.pad + full - m.shell_w, y, m.shell_w, m.add_h));
         y += m.add_h + m.gap;
+        if fold {
+            let r = Rect::new(m.pad, y - m.gap / 2.0, full, FOLD_H);
+            let shown = tasks.is_some() || tome.is_some() || files.is_some();
+            y = r.bottom() + if shown { FOLD_UNDER } else { m.gap };
+            fold_rect = Some(r);
+        }
         if let Some((approve, warriv)) = tasks {
             let l = tasks_tile(m, y, approve, warriv);
             y = l.rect.bottom() + m.gap;
@@ -360,11 +378,10 @@ pub fn cluster(
         codes: vec![None; tiles.len()],
         tiles,
         pages: page_rects,
-        add,
-        shell,
         folio,
         web,
         forge,
+        fold: fold_rect,
         tasks: tasks_layout,
         tome: tome_layout,
         files: files_layout,
@@ -529,7 +546,7 @@ pub fn min_files_body(m: &Metrics) -> f32 {
 }
 
 /// Which part of the cluster a point is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hit {
     New,
     Header,
@@ -542,15 +559,14 @@ pub enum Hit {
     Code(usize),
     /// A browser tab's tile.
     Page(usize),
-    Add,
-    /// The terminal button beside the bottom plus.
-    Shell,
-    /// The Folio button between them.
+    /// The wide Folio button below the tiles.
     Folio,
     /// The browser button right of the Folio's.
     Web,
     /// The Forge button at the row's right end.
     Forge,
+    /// The chevron past it that hides or shows the lower tiles.
+    Fold,
     /// A tile's second line while it counts the session's hirelings,
     /// which opens the war table. [`hit`] says `Tile`; the window, which
     /// knows what the line says, tells this one from it.
@@ -588,11 +604,10 @@ impl Hit {
                 | Hit::Browser(_)
                 | Hit::Code(_)
                 | Hit::Page(_)
-                | Hit::Add
-                | Hit::Shell
                 | Hit::Folio
                 | Hit::Web
                 | Hit::Forge
+                | Hit::Fold
                 | Hit::Band(_)
                 | Hit::TasksMode
                 | Hit::TasksAdd
@@ -680,11 +695,8 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
             return Hit::Page(i);
         }
     }
-    if layout.add.is_some_and(|a| a.contains(x, y)) {
-        return Hit::Add;
-    }
-    if layout.shell.is_some_and(|a| a.contains(x, y)) {
-        return Hit::Shell;
+    if layout.fold.is_some_and(|a| a.contains(x, y)) {
+        return Hit::Fold;
     }
     if layout.folio.is_some_and(|a| a.contains(x, y)) {
         return Hit::Folio;
@@ -756,6 +768,9 @@ pub struct UsageLayout {
     /// The section round the settings. None when folded.
     pub settings_box: Option<Rect>,
     pub settings: Vec<SettingRow>,
+    /// The field that searches every conversation, at the bottom. It stays
+    /// when folded: finding an old conversation is no less wanted then.
+    pub search: Rect,
 }
 
 /// One setting: a list opens from its row, a scale has a slider under its
@@ -790,6 +805,7 @@ pub fn usage(m: &Metrics, limits: usize, scales: &[bool], collapsed: bool) -> Us
         lock: Rect::default(),
         settings_box: None,
         settings: Vec::new(),
+        search: Rect::default(),
     };
     for _ in 0..rows {
         l.limits.push(Rect::new(m.pad, y, full, m.limit_row_h));
@@ -825,8 +841,22 @@ pub fn usage(m: &Metrics, limits: usize, scales: &[bool], collapsed: bool) -> Us
         y += inner;
         l.settings_box = Some(Rect::new(m.pad, top, full, y - top));
     }
+    y += m.gap;
+    l.search = Rect::new(m.pad, y, full, m.setting_row_h);
+    y += m.setting_row_h;
     l.size.1 = y + m.pad;
     l
+}
+
+/// Where the text goes in the usage window's search field, after the
+/// magnifier.
+pub fn search_inner(field: &Rect) -> Rect {
+    Rect::new(
+        field.x + 30.0,
+        field.y + 6.0,
+        field.w - 40.0,
+        field.h - 12.0,
+    )
 }
 
 /// Where stop `i` of `n` sits along a slider's track.
@@ -855,12 +885,17 @@ pub enum UsageHit {
     /// The padlock, which pins and unpins the window.
     Lock,
     Setting(usize),
+    /// The field that searches every conversation.
+    Search,
     Nothing,
 }
 
 pub fn usage_hit(l: &UsageLayout, x: f32, y: f32) -> UsageHit {
     if l.lock.contains(x, y) {
         return UsageHit::Lock;
+    }
+    if l.search.contains(x, y) {
+        return UsageHit::Search;
     }
     if l.limits_box.contains(x, y) {
         return UsageHit::Limits;
@@ -938,6 +973,46 @@ pub fn suggest_hit(l: &SuggestLayout, x: f32, y: f32) -> Option<usize> {
     l.rows.iter().position(|r| r.contains(x, y))
 }
 
+/// A conversation in the search's list: its title and where and when on
+/// one line, the words it was found by on the next.
+pub const FINDER_ROW_H: f32 = 48.0;
+
+/// The geometry of the conversations the usage window's search found:
+/// one row per conversation shown, or a line saying why there are none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinderLayout {
+    pub size: (f32, f32),
+    pub rows: Vec<Rect>,
+    /// Where "Searching" or "No conversations found" goes while there
+    /// are no rows.
+    pub note: Rect,
+}
+
+/// Lays out `rows` conversations `width` wide, or the note when none.
+pub fn finder(m: &Metrics, width: f32, rows: usize) -> FinderLayout {
+    let pad = m.menu_pad;
+    let full = width - 2.0 * pad;
+    let rows: Vec<Rect> = (0..rows)
+        .map(|i| Rect::new(pad, pad + i as f32 * FINDER_ROW_H, full, FINDER_ROW_H))
+        .collect();
+    let note = Rect::new(pad, pad, full, m.menu_row_h + 8.0);
+    let bottom = rows.last().map_or(note.bottom(), |r| r.bottom());
+    FinderLayout {
+        size: (width, bottom + pad),
+        rows,
+        note,
+    }
+}
+
+pub fn finder_hit(l: &FinderLayout, x: f32, y: f32) -> Option<usize> {
+    l.rows.iter().position(|r| r.contains(x, y))
+}
+
+/// How many rows of the search's list fit in `room` DIPs, at least one.
+pub fn finder_fits(m: &Metrics, room: f32) -> usize {
+    (((room - 2.0 * m.menu_pad) / FINDER_ROW_H).floor() as usize).max(1)
+}
+
 /// The geometry of the Settings window: a title bar with its cross, the
 /// search field and the sections down the left, and the rows of the one
 /// picked on the right, drawn as the usage window draws its settings. The
@@ -957,8 +1032,146 @@ pub struct SettingsLayout {
     /// The box round the rows, which they are clipped to.
     pub group: Rect,
     pub rows: Vec<SettingRow>,
+    /// Each row's parts, as its [`RowShape`] asks: a field and the key
+    /// that shows it, or buttons side by side. Empty for a plain row.
+    pub parts: Vec<Vec<Rect>>,
     /// How far the rows can scroll: their height past the box's.
     pub overflow: f32,
+}
+
+/// What a row of the Settings window holds besides its line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RowKind {
+    /// A name and a value, the row itself the one thing to click.
+    Plain,
+    /// A text field after the name, with a key at its end to show a
+    /// secret it hides.
+    Field { eye: bool },
+    /// `n` buttons, after the row's words when it has `text`. Joined, they
+    /// stand edge to edge as one picker and share all the room.
+    Buttons { n: usize, text: bool, joined: bool },
+    /// One button at the end of a line of words.
+    Trailing,
+}
+
+/// One row of the Settings window as far as laying it out goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowShape {
+    pub h: f32,
+    pub kind: RowKind,
+    /// Set in under the item it belongs to.
+    pub indent: bool,
+}
+
+impl RowShape {
+    pub fn plain(h: f32) -> Self {
+        RowShape {
+            h,
+            kind: RowKind::Plain,
+            indent: false,
+        }
+    }
+}
+
+/// How far a row inside an opened item is set in.
+pub const SETTINGS_INDENT: f32 = 14.0;
+/// The room a text field's name takes before the field.
+pub const SETTINGS_LABEL_W: f32 = 104.0;
+const SETTINGS_BUTTON_H: f32 = 28.0;
+const SETTINGS_BUTTON_MAX: f32 = 150.0;
+/// Buttons after words stand narrower, to leave the words room.
+const SETTINGS_BUTTON_MAX_AFTER: f32 = 110.0;
+const SETTINGS_TRAILING_W: f32 = 84.0;
+const SETTINGS_EYE_W: f32 = 30.0;
+
+/// The parts of a row at `rect` shaped `shape`.
+fn row_parts(m: &Metrics, rect: Rect, shape: &RowShape) -> Vec<Rect> {
+    let indent = if shape.indent { SETTINGS_INDENT } else { 0.0 };
+    let left = rect.x + m.setting_pad + indent;
+    let right = rect.right() - m.setting_pad;
+    let mid = |h: f32| rect.y + (rect.h - h) / 2.0;
+    match shape.kind {
+        RowKind::Plain => Vec::new(),
+        RowKind::Field { eye } => {
+            let h = (rect.h - 10.0).max(0.0);
+            let x = left + SETTINGS_LABEL_W;
+            let field = Rect::new(x, mid(h), (right - x).max(0.0), h);
+            let mut parts = vec![field];
+            if eye {
+                let e = Rect::new(
+                    field.right() - SETTINGS_EYE_W - 3.0,
+                    field.y + 3.0,
+                    SETTINGS_EYE_W,
+                    h - 6.0,
+                );
+                parts.push(e);
+            }
+            parts
+        }
+        RowKind::Buttons { n, text, joined } => {
+            if n == 0 {
+                return Vec::new();
+            }
+            let gap = if joined { 0.0 } else { 8.0 };
+            // Joined, they are a picker named by the row's label. Apart after
+            // words, they leave the words the room they do not need.
+            let from = if text && joined {
+                left + SETTINGS_LABEL_W
+            } else {
+                left
+            };
+            let most = if text && !joined {
+                SETTINGS_BUTTON_MAX_AFTER
+            } else {
+                SETTINGS_BUTTON_MAX
+            };
+            let room = (right - from - gap * (n - 1) as f32).max(0.0);
+            let w = if joined {
+                room / n as f32
+            } else {
+                (room / n as f32).min(most)
+            };
+            // Words before them: the buttons stand at the right. None: they
+            // start at the left, where a reader starts.
+            let start = if text {
+                right - w * n as f32 - gap * (n - 1) as f32
+            } else {
+                from
+            };
+            (0..n)
+                .map(|i| {
+                    Rect::new(
+                        start + i as f32 * (w + gap),
+                        mid(SETTINGS_BUTTON_H),
+                        w,
+                        SETTINGS_BUTTON_H,
+                    )
+                })
+                .collect()
+        }
+        RowKind::Trailing => vec![Rect::new(
+            right - SETTINGS_TRAILING_W,
+            mid(SETTINGS_BUTTON_H),
+            SETTINGS_TRAILING_W,
+            SETTINGS_BUTTON_H,
+        )],
+    }
+}
+
+/// Where the text of a field part stands, clear of its show key.
+pub fn settings_field_inner(field: &Rect, eye: bool) -> Rect {
+    let mut inner = ask_inner(field);
+    inner.w = (inner.w - settings_key_room(eye)).max(0.0);
+    inner
+}
+
+/// The room a field's show key takes from its text.
+pub fn settings_key_room(eye: bool) -> f32 {
+    if eye {
+        SETTINGS_EYE_W + 4.0
+    } else {
+        0.0
+    }
 }
 
 const SETTINGS_TITLE_H: f32 = 40.0;
@@ -1008,6 +1221,18 @@ pub fn settings(
     size: (f32, f32),
     scroll: f32,
 ) -> SettingsLayout {
+    let shapes: Vec<RowShape> = heights.iter().map(|h| RowShape::plain(*h)).collect();
+    settings_shaped(m, sections, &shapes, size, scroll)
+}
+
+/// [`settings`] with rows that hold more than a name and a value.
+pub fn settings_shaped(
+    m: &Metrics,
+    sections: usize,
+    shapes: &[RowShape],
+    size: (f32, f32),
+    scroll: f32,
+) -> SettingsLayout {
     let width = size.0;
     let title = Rect::new(0.0, 0.0, width, SETTINGS_TITLE_H);
     let close = Rect::new(width - m.pad - 32.0, 6.0, 32.0, SETTINGS_TITLE_H - 12.0);
@@ -1029,12 +1254,13 @@ pub fn settings(
         pane_w,
         (size.1 - m.pad - group_top).max(m.setting_row_h),
     );
-    let content: f32 = heights.iter().sum::<f32>() + 2.0 * SETTINGS_INNER;
+    let content: f32 = shapes.iter().map(|s| s.h).sum::<f32>() + 2.0 * SETTINGS_INNER;
     let overflow = (content - group.h).max(0.0);
     let mut y = group_top + SETTINGS_INNER - scroll.clamp(0.0, overflow);
-    let rows = heights
+    let rows: Vec<SettingRow> = shapes
         .iter()
-        .map(|h| {
+        .map(|s| {
+            let h = &s.h;
             let rect = Rect::new(x, y, pane_w, *h);
             y += h;
             let line = if *h > m.setting_row_h + 8.0 {
@@ -1049,6 +1275,11 @@ pub fn settings(
             }
         })
         .collect();
+    let parts = rows
+        .iter()
+        .zip(shapes)
+        .map(|(r, s)| row_parts(m, r.rect, s))
+        .collect();
     SettingsLayout {
         size,
         title,
@@ -1058,6 +1289,7 @@ pub fn settings(
         heading,
         group,
         rows,
+        parts,
         overflow,
     }
 }
@@ -1071,6 +1303,9 @@ pub enum SettingsHit {
     Search,
     Section(usize),
     Row(usize),
+    /// A part of a row: its field, the key showing it, or one of its
+    /// buttons.
+    Part(usize, usize),
     Nothing,
 }
 
@@ -1091,9 +1326,14 @@ pub fn settings_hit(l: &SettingsLayout, x: f32, y: f32) -> SettingsHit {
     if !l.group.contains(x, y) {
         return SettingsHit::Nothing;
     }
-    match l.rows.iter().position(|r| r.rect.contains(x, y)) {
-        Some(i) => SettingsHit::Row(i),
-        None => SettingsHit::Nothing,
+    let Some(i) = l.rows.iter().position(|r| r.rect.contains(x, y)) else {
+        return SettingsHit::Nothing;
+    };
+    // Last first: a field's show key lies inside the field.
+    let parts = l.parts.get(i).map_or(&[][..], Vec::as_slice);
+    match parts.iter().rposition(|p| p.contains(x, y)) {
+        Some(j) => SettingsHit::Part(i, j),
+        None => SettingsHit::Row(i),
     }
 }
 
@@ -1467,6 +1707,14 @@ pub fn dialog_wide(width: f32, text_h: f32, labels: &[f32], check: Option<f32>) 
     }
 }
 
+/// Where a line beside a dialog's buttons goes, such as the time left to
+/// answer: where the check would be, so none when it has one.
+pub fn dialog_note(l: &DialogLayout) -> Option<Rect> {
+    let first = l.buttons.first().filter(|_| l.check.is_none())?;
+    let w = first.x - DIALOG_BUTTON_GAP - DIALOG_PAD;
+    Some(Rect::new(DIALOG_PAD, first.y, w.max(0.0), first.h))
+}
+
 pub fn dialog_hit(l: &DialogLayout, x: f32, y: f32) -> Option<DialogHit> {
     if let Some(i) = l.buttons.iter().position(|r| r.contains(x, y)) {
         return Some(DialogHit::Button(i));
@@ -1591,6 +1839,14 @@ pub fn caption_hit(l: &CaptionLayout, x: f32, y: f32) -> Option<CaptionHit> {
     } else {
         CaptionHit::Bar
     })
+}
+
+/// Whether a point in a caption is on the project's name, drawn from the
+/// title's left `name_w` wide and cut at the title's end.
+pub fn on_caption_name(l: &CaptionLayout, name_w: f32, x: f32, y: f32) -> bool {
+    let t = &l.title;
+    let right = t.x + name_w.min(t.w);
+    (0.0..CAPTION_H).contains(&y) && x >= t.x && x < right
 }
 
 /// The geometry of a notification: a lamp and a title, the text under
@@ -2530,6 +2786,18 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_note_sits_where_a_check_would_and_never_beside_one() {
+        let l = dialog(40.0, &[40.0, 40.0], None);
+        let note = dialog_note(&l).unwrap();
+        let first = l.buttons[0];
+        assert_eq!(note.x, DIALOG_PAD);
+        assert_eq!((note.y, note.h), (first.y, first.h));
+        assert_eq!(note.right() + DIALOG_BUTTON_GAP, first.x);
+        assert!(dialog_note(&dialog(40.0, &[40.0], Some(80.0))).is_none());
+        assert!(dialog_note(&dialog(40.0, &[], None)).is_none());
+    }
+
+    #[test]
     fn a_dialog_check_sits_left_of_the_buttons_and_never_under_them() {
         let l = dialog(40.0, &[40.0, 40.0], Some(110.0));
         let (boxed, label) = l.check.unwrap();
@@ -2599,6 +2867,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_name_in_the_caption_is_the_name() {
+        let l = caption(800.0);
+        let x = l.title.x;
+        assert!(on_caption_name(&l, 80.0, x + 1.0, 10.0));
+        assert!(!on_caption_name(&l, 80.0, x + 81.0, 10.0));
+        assert!(!on_caption_name(&l, 80.0, x - 1.0, 10.0));
+        assert!(!on_caption_name(&l, 80.0, x + 1.0, CAPTION_H + 1.0));
+        // A name wider than the title is cut where the title ends.
+        assert!(!on_caption_name(&l, 10_000.0, l.title.right() + 1.0, 10.0));
+    }
+
+    #[test]
     fn a_toast_grows_with_its_text_up_to_a_point() {
         let bare = toast(0.0);
         assert_eq!(bare.size.1, bare.title.bottom() + 16.0);
@@ -2640,7 +2920,7 @@ mod tests {
             .limits
             .iter()
             .all(|r| r.y >= limits.y && r.bottom() <= limits.bottom()));
-        assert_eq!(l.size.1, settings.bottom() + m.pad);
+        assert_eq!(l.search.y, settings.bottom() + m.gap);
         for pair in l.settings.windows(2) {
             assert_eq!(pair[0].rect.bottom(), pair[1].rect.y);
         }
@@ -2653,6 +2933,45 @@ mod tests {
         let r = l.limits[1];
         assert_eq!(usage_hit(&l, r.x + 5.0, r.y + 5.0), UsageHit::Limits);
         assert_eq!(usage_hit(&l, 1.0, 1.0), UsageHit::Nothing);
+    }
+
+    #[test]
+    fn the_search_field_ends_the_usage_window_folded_or_not() {
+        let m = Metrics::default();
+        for collapsed in [false, true] {
+            let l = usage(&m, 2, &SCALES, collapsed);
+            let above = l.settings_box.unwrap_or(l.limits_box);
+            assert_eq!(l.search.y, above.bottom() + m.gap);
+            assert_eq!(l.size.1, l.search.bottom() + m.pad);
+            let (x, y) = (l.search.x + 40.0, l.search.y + 10.0);
+            assert_eq!(usage_hit(&l, x, y), UsageHit::Search);
+            let inner = search_inner(&l.search);
+            assert!(inner.x > l.search.x && inner.right() < l.search.right());
+            assert!(inner.y > l.search.y && inner.bottom() < l.search.bottom());
+        }
+    }
+
+    #[test]
+    fn the_search_list_stacks_its_rows_or_holds_a_note() {
+        let m = Metrics::default();
+        let l = finder(&m, 500.0, 3);
+        assert_eq!(l.rows.len(), 3);
+        assert_eq!(l.rows[1].y, l.rows[0].bottom());
+        assert_eq!(l.size, (500.0, l.rows[2].bottom() + m.menu_pad));
+        let r = l.rows[2];
+        assert_eq!(finder_hit(&l, r.x + 5.0, r.y + 5.0), Some(2));
+        assert_eq!(finder_hit(&l, 1.0, 1.0), None);
+        let empty = finder(&m, 500.0, 0);
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.size.1, empty.note.bottom() + m.menu_pad);
+    }
+
+    #[test]
+    fn as_many_search_rows_fit_as_the_room_takes_and_never_none() {
+        let m = Metrics::default();
+        let room = 2.0 * m.menu_pad + 4.5 * FINDER_ROW_H;
+        assert_eq!(finder_fits(&m, room), 4);
+        assert_eq!(finder_fits(&m, 3.0), 1);
     }
 
     #[test]
@@ -2690,7 +3009,7 @@ mod tests {
         let folded = usage(&m, 3, &SCALES, true);
         assert_eq!(folded.limits.len(), 1);
         assert!(folded.settings.is_empty() && folded.settings_box.is_none());
-        assert_eq!(folded.size.1, folded.limits_box.bottom() + m.pad);
+        assert_eq!(folded.search.y, folded.limits_box.bottom() + m.gap);
         assert!(folded.size.1 < usage(&m, 3, &SCALES, false).size.1);
     }
 
@@ -2843,8 +3162,6 @@ mod tests {
         let m = Metrics::default();
         let l = cluster(&m, 5, 0, true, None, None, Some(100.0));
         assert!(l.tiles.is_empty());
-        assert!(l.add.is_none());
-        assert!(l.shell.is_none());
         assert_eq!(l.size.1, m.pad + m.header_h + m.pad);
         assert!(l.files.is_none());
     }
@@ -3006,6 +3323,28 @@ mod tests {
     }
 
     #[test]
+    fn the_divider_sits_under_the_new_chat_row_and_ends_a_hidden_cluster() {
+        let m = Metrics::default();
+        let tasks: Option<(&[bool], bool)> = Some((&[], false));
+        let open = cluster_folding(&m, 1, 0, false, true, tasks, Some(0), None);
+        let (folio, fold) = (open.folio.unwrap(), open.fold.unwrap());
+        let t = open.tasks.clone().unwrap();
+        assert!(folio.bottom() < fold.y && fold.bottom() < t.header.y);
+        assert_eq!(hit(&open, fold.x + 2.0, fold.y + 2.0), Hit::Fold);
+        assert_eq!(hit(&open, folio.x + 2.0, folio.bottom() - 1.0), Hit::Folio);
+
+        let hidden = cluster_folding(&m, 1, 0, false, true, None, None, None);
+        let fold = hidden.fold.unwrap();
+        assert!(hidden.tasks.is_none() && hidden.tome.is_none() && hidden.files.is_none());
+        assert_eq!(hidden.size.1, fold.bottom() + m.pad);
+        assert!(hidden.size.1 < open.size.1);
+        // Collapsed, there is nothing to put it under.
+        assert!(cluster_folding(&m, 1, 0, true, true, tasks, None, None)
+            .fold
+            .is_none());
+    }
+
+    #[test]
     fn an_empty_or_folded_tasks_tile_is_its_header() {
         let m = Metrics::default();
         let l = cluster(&m, 1, 0, false, Some((&[], false)), None, None);
@@ -3025,32 +3364,17 @@ mod tests {
         assert_eq!(l.tiles.len(), 3);
         assert_eq!(l.tiles[1].y - l.tiles[0].bottom(), m.gap);
         let folio = l.folio.unwrap();
-        if cfg!(target_os = "macos") {
-            let (add, shell) = (l.add.unwrap(), l.shell.unwrap());
-            assert_eq!(add.y - l.tiles[2].bottom(), m.gap);
-            // Side by side, together as wide as a tile, the chat between.
-            assert_eq!(shell.y, add.y);
-            assert_eq!(folio.y, add.y);
-            assert_eq!(folio.x - add.right(), m.gap);
-            assert_eq!(shell.x - folio.right(), m.gap);
-            assert_eq!(shell.right(), l.tiles[2].right());
-            assert_eq!(add.x, l.tiles[2].x);
-            assert_eq!(hit(&l, add.x + 2.0, add.y + 1.0), Hit::Add);
-            assert_eq!(hit(&l, shell.x + 2.0, shell.y + 1.0), Hit::Shell);
-        } else {
-            // The wide chat, then the browser and the Forge, together as
-            // wide as a tile.
-            assert!(l.add.is_none() && l.shell.is_none());
-            let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
-            assert_eq!(folio.x, l.tiles[2].x);
-            assert_eq!(web.x - folio.right(), m.gap);
-            assert_eq!(forge.x - web.right(), m.gap);
-            assert_eq!(forge.right(), l.tiles[2].right());
-            assert_eq!((web.y, forge.y), (folio.y, folio.y));
-            assert_eq!(hit(&l, folio.right() - 2.0, folio.y + 1.0), Hit::Folio);
-            assert_eq!(hit(&l, web.x + 2.0, web.y + 1.0), Hit::Web);
-            assert_eq!(hit(&l, forge.right() - 2.0, forge.y + 1.0), Hit::Forge);
-        }
+        // The wide chat, then the browser and the Forge, together as
+        // wide as a tile.
+        let (web, forge) = (l.web.unwrap(), l.forge.unwrap());
+        assert_eq!(folio.x, l.tiles[2].x);
+        assert_eq!(web.x - folio.right(), m.gap);
+        assert_eq!(forge.x - web.right(), m.gap);
+        assert_eq!(forge.right(), l.tiles[2].right());
+        assert_eq!((web.y, forge.y), (folio.y, folio.y));
+        assert_eq!(hit(&l, folio.right() - 2.0, folio.y + 1.0), Hit::Folio);
+        assert_eq!(hit(&l, web.x + 2.0, web.y + 1.0), Hit::Web);
+        assert_eq!(hit(&l, forge.right() - 2.0, forge.y + 1.0), Hit::Forge);
         assert_eq!(folio.y - l.tiles[2].bottom(), m.gap);
         assert_eq!(l.size.1, folio.bottom() + m.pad);
         assert_eq!(hit(&l, 70.0, l.tiles[2].y + 1.0), Hit::Tile(2));
@@ -3078,22 +3402,23 @@ mod tests {
 
     #[test]
     fn a_button_lights_under_the_cursor_and_presses_only_where_it_went_down() {
-        assert_eq!(button(Hit::Add, Hit::Nothing, None), Button::Idle);
-        assert_eq!(button(Hit::Add, Hit::Add, None), Button::Hover);
-        assert_eq!(button(Hit::Add, Hit::New, None), Button::Idle);
-        assert_eq!(button(Hit::Add, Hit::Add, Some(Hit::Add)), Button::Pressed);
+        let f = Hit::Folio;
+        assert_eq!(button(f, Hit::Nothing, None), Button::Idle);
+        assert_eq!(button(f, f, None), Button::Hover);
+        assert_eq!(button(f, Hit::New, None), Button::Idle);
+        assert_eq!(button(f, f, Some(f)), Button::Pressed);
         // Held down on it, then slid off.
-        assert_eq!(button(Hit::Add, Hit::Tile(0), Some(Hit::Add)), Button::Idle);
+        assert_eq!(button(f, Hit::Tile(0), Some(f)), Button::Idle);
         // Held down on the header, then slid over it.
-        assert_eq!(button(Hit::Add, Hit::Add, Some(Hit::Header)), Button::Idle);
+        assert_eq!(button(f, f, Some(Hit::Header)), Button::Idle);
         // Each tile is its own button.
         assert_eq!(button(Hit::Tile(1), Hit::Tile(0), None), Button::Idle);
         assert_eq!(button(Hit::Tile(1), Hit::Tile(1), None), Button::Hover);
     }
 
     #[test]
-    fn the_header_its_plus_tiles_and_the_bottom_plus_light_up() {
-        for h in [Hit::New, Hit::Header, Hit::Tile(3), Hit::Add, Hit::Shell] {
+    fn the_header_its_plus_tiles_and_the_bottom_buttons_light_up() {
+        for h in [Hit::New, Hit::Header, Hit::Tile(3), Hit::Folio, Hit::Web] {
             assert!(h.lights(), "{h:?}");
         }
         for h in [Hit::FilesHeader, Hit::File(0), Hit::Nothing] {
@@ -3976,6 +4301,96 @@ mod tests {
         );
         let wide = settings(&m, 8, &heights, (size.0 + 200.0, size.1), 0.0);
         assert_eq!(wide.group.w, l.group.w + 200.0);
+    }
+
+    #[test]
+    fn a_row_with_parts_lays_them_out_in_its_room() {
+        let m = Metrics::default();
+        let shape = |kind, indent| RowShape {
+            h: 44.0,
+            kind,
+            indent,
+        };
+        let shapes = [
+            shape(RowKind::Field { eye: true }, false),
+            shape(
+                RowKind::Buttons {
+                    n: 2,
+                    text: false,
+                    joined: false,
+                },
+                true,
+            ),
+            shape(
+                RowKind::Buttons {
+                    n: 2,
+                    text: true,
+                    joined: false,
+                },
+                false,
+            ),
+            shape(
+                RowKind::Buttons {
+                    n: 3,
+                    text: true,
+                    joined: true,
+                },
+                false,
+            ),
+            shape(RowKind::Trailing, false),
+            RowShape::plain(38.0),
+        ];
+        let l = settings_shaped(&m, 4, &shapes, (700.0, 600.0), 0.0);
+        let row = |i: usize| l.rows[i].rect;
+        let inside = |r: &Rect, i: usize| {
+            r.x >= row(i).x
+                && r.right() <= row(i).right()
+                && r.y >= row(i).y
+                && r.bottom() <= row(i).bottom()
+        };
+        for (i, parts) in l.parts.iter().enumerate() {
+            assert!(parts.iter().all(|p| inside(p, i)), "row {i}");
+        }
+        // A field after its name, its show key inside it at its end.
+        let (field, eye) = (l.parts[0][0], l.parts[0][1]);
+        assert_eq!(field.x, row(0).x + m.setting_pad + SETTINGS_LABEL_W);
+        assert!(eye.x > field.x && eye.right() < field.right());
+        assert!(settings_field_inner(&field, true).right() < eye.x);
+        // Buttons alone start at the left, set in when nested, no wider
+        // than a button needs.
+        let b = &l.parts[1];
+        assert_eq!(b[0].x, row(1).x + m.setting_pad + SETTINGS_INDENT);
+        assert!(b[0].w <= SETTINGS_BUTTON_MAX && b[1].x > b[0].right());
+        // After words they stand at the right.
+        let b = &l.parts[2];
+        assert!((b[1].right() - (row(2).right() - m.setting_pad)).abs() < 0.01);
+        // Joined, they meet edge to edge.
+        let j = &l.parts[3];
+        assert!((j[0].right() - j[1].x).abs() < 0.01 && (j[1].right() - j[2].x).abs() < 0.01);
+        assert_eq!(l.parts[4].len(), 1);
+        assert!(l.parts[5].is_empty());
+        // A part is hit before its row, the show key before its field.
+        let at = |r: Rect| settings_hit(&l, r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(at(eye), SettingsHit::Part(0, 1));
+        assert_eq!(
+            settings_hit(&l, field.x + 3.0, field.y + 3.0),
+            SettingsHit::Part(0, 0)
+        );
+        assert_eq!(at(l.parts[3][2]), SettingsHit::Part(3, 2));
+        assert_eq!(at(l.parts[4][0]), SettingsHit::Part(4, 0));
+        assert_eq!(
+            settings_hit(&l, row(4).x + 20.0, row(4).y + 5.0),
+            SettingsHit::Row(4)
+        );
+        // Plain rows are laid out as they always were.
+        let plain = settings(
+            &m,
+            4,
+            &[44.0, 44.0, 44.0, 44.0, 44.0, 38.0],
+            (700.0, 600.0),
+            0.0,
+        );
+        assert_eq!(plain.rows, l.rows);
     }
 
     #[test]

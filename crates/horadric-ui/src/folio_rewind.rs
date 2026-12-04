@@ -1,7 +1,7 @@
-//! Where a Folio's conversation is rewound to, shared by both faces: the
+//! Where a Folio's conversation is rewound to: the
 //! turn an undo drops, read from the end of its transcript, and the flags
-//! that start claude again there. Windows keeps the rest in
-//! `app::folio_tile`, the Mac in `mac::folio`.
+//! that start claude again there. The rest is in
+//! `app::folio_tile`.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

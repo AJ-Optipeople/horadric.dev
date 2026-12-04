@@ -67,7 +67,8 @@ pub fn lines(f: &Folio, draft: &str) -> Vec<String> {
     out
 }
 
-fn block(b: &Block, out: &mut Vec<String>) {
+/// What the screen shows of one block, its lines added to `out`.
+pub(super) fn block(b: &Block, out: &mut Vec<String>) {
     match b {
         Block::Prompt(text) => out.extend(prefixed("> ", text)),
         Block::Images(list) => out.push(format!(

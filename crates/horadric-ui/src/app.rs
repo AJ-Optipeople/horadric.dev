@@ -111,6 +111,7 @@ use crate::console::{self, Console, Launch};
 use crate::contextpanel::{self, ContextPanel};
 use crate::dialog::{self, Dialog, Tone};
 use crate::dropdown::{self, Dropdown, Whose};
+use crate::gaps;
 use crate::glide::Glides;
 use crate::glyphs::{self, Font};
 use crate::hotkey::{self, Action, Chord, Press};
@@ -149,6 +150,9 @@ mod drive;
 
 #[path = "forge_tools.rs"]
 mod forge_tools;
+
+#[path = "shell_tools.rs"]
+mod shell_tools;
 
 #[path = "takeover.rs"]
 mod takeover;
@@ -353,14 +357,17 @@ pub enum PaneAsk {
 pub enum WebAsk {
     /// Where to go.
     Address,
-    /// The header's menu.
-    Menu,
+    /// The browser's menu, or with the id of the tab right clicked,
+    /// that tab's.
+    Menu(Option<u64>),
     /// The size the page lays out at.
     Size,
     /// The list of downloads.
     Downloads,
     /// Pin mode on or off in the shown tab.
     Pin,
+    /// What to find in the page.
+    Find,
 }
 
 const APP_CLASS: PCWSTR = w!("HoradricApp");
@@ -431,6 +438,9 @@ pub(crate) enum Input {
     /// The wheel turned this many notches over the window with this key,
     /// outside anything that scrolls by itself: its column scrolls.
     Scroll(String, i32),
+    /// The wheel turned this many notches over a gap between the windows
+    /// in the columns, at this x on screen: the column there scrolls.
+    ScrollAt(i32, i32),
     /// Tile clicked: show this session's terminal, resume it, or collapse it.
     Expand(String),
     /// A tile's lamp clicked: park this session's pane off the stage, or
@@ -553,8 +563,14 @@ pub(crate) enum Input {
     /// A browser tab's tile clicked: show that tab of the project's
     /// browser on the stage.
     Page(String, usize),
-    /// A tab key in a browser pane's page, or its page closing itself.
+    /// A tab key in a browser pane's page.
     WebTab(String, web::TabStep),
+    /// A browser page closing itself: the project and the tab's id.
+    WebClose(String, u64),
+    /// A browser page's renderer died (the project and the tab's id), or
+    /// with None the whole browser process: mended from the queue, not
+    /// from inside the dying page's own call.
+    WebCrashed(Option<(String, u64)>),
     /// Something picked on the stage, as its reference: paste it into the
     /// prompt of the session with this id.
     Hand(String, String),
@@ -574,6 +590,9 @@ pub(crate) enum Input {
     /// the usage window was folded, or a window moved to a screen of
     /// another scale: lay the columns out again.
     Arrange,
+    /// A cluster's files, quests or Runetome folded or opened by a click:
+    /// lay out again and save, so it starts that way next time too.
+    Folded,
     /// Another pane on the stage has the keyboard: its tile latches down.
     Spotlight,
     /// A list setting in the usage window clicked: drop its list under its
@@ -773,8 +792,10 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     }
     window::register_class()?;
     usage::register_class()?;
+    gaps::register_class()?;
     dropdown::register_class()?;
     crate::suggest::register_class()?;
+    crate::finder::register_class()?;
     settings::register_class()?;
     ask::register_class()?;
     menu::register_class()?;
@@ -1056,6 +1077,10 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.dictation_model.as_deref(),
         saved.dictation_language.as_deref(),
     ));
+    // Made before every tile, so each one comes above it.
+    let gaps = gaps::create()
+        .inspect_err(|e| eprintln!("horadric: cannot create the gaps window: {e}"))
+        .ok();
     let usage_window = match UsageWindow::create(
         Rc::clone(&shared),
         saved.usage_window.as_ref().is_some_and(|p| p.collapsed),
@@ -1110,7 +1135,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             skies: HashMap::new(),
             watches: HashMap::new(),
             folios: HashMap::new(),
-            to_folio: HashSet::new(),
             folio_args: HashMap::new(),
             resync: HashSet::new(),
             glow_stamp: 0,
@@ -1142,6 +1166,8 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             glides: RefCell::default(),
             glided: Cell::new(None),
             column_bounds: HashMap::new(),
+            gaps,
+            gap_bands: Vec::new(),
             clipped: RefCell::default(),
             arranged: false,
             carried: None,
@@ -1151,11 +1177,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
                 .iter()
                 .map(|s| (s.id.clone(), s.clone()))
                 .collect(),
-            cluster_places: saved
-                .clusters
-                .iter()
-                .map(|c| (c.key.clone(), c.clone()))
-                .collect(),
+            cluster_places: saved.places(),
             open: saved.clusters.iter().map(|c| c.key.clone()).collect(),
             closed: saved.closed.iter().cloned().collect(),
             far_hidden: saved.far_hidden.clone(),
@@ -1206,7 +1228,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             swept_heads: Arc::new(Mutex::new(HashMap::new())),
             update: None,
             update_click: false,
-            stop_agents: HashMap::new(),
             last_check: None,
             checking: false,
             looked: Arc::new(Mutex::new(None)),
@@ -1517,10 +1538,11 @@ unsafe extern "system" fn app_proc(
             if let Some((key, what)) = with_app(|app| app.web_ask.take()).flatten() {
                 match what {
                     WebAsk::Address => go_to(&key),
-                    WebAsk::Menu => web_menu(&key),
+                    WebAsk::Menu(tab) => web_menu(&key, tab),
                     WebAsk::Size => size_menu(&key),
                     WebAsk::Downloads => web::downloads(&key),
                     WebAsk::Pin => crate::forge::page_pins::toggle(&key),
+                    WebAsk::Find => ask_find(&key),
                 }
             }
             return LRESULT(0);
@@ -1997,7 +2019,6 @@ fn tile_menu(id: &str) {
     const FOUND: usize = 7;
     const TAKE_OVER: usize = 8;
     const TERMINAL: usize = 9;
-    const AS_CHAT: usize = 10;
     const HISTORY_LIST: usize = 4;
     const UNDO: usize = 50;
     /// The opening group for a session of this `kind`, a plain terminal
@@ -2010,14 +2031,10 @@ fn tile_menu(id: &str) {
     ) -> (Vec<Item>, Option<Item>) {
         let end = |label: &str| Some(Item::action(END, label));
         match (kind, shell) {
-            (TileKind::Live, false) => {
-                let mut open = vec![Item::action(OPEN, "Show terminal").default()];
-                if with_app(|app| app.is_claude_terminal(id)) == Some(true) {
-                    open.push(Item::action(AS_CHAT, "Open as chat"));
-                }
-                open.push(rename);
-                (open, end("End session"))
-            }
+            (TileKind::Live, false) => (
+                vec![Item::action(OPEN, "Show terminal").default(), rename],
+                end("End session"),
+            ),
             (TileKind::Live, true) => (
                 vec![Item::action(OPEN, "Show terminal").default(), rename],
                 end("Close terminal"),
@@ -2195,9 +2212,6 @@ fn tile_menu(id: &str) {
         }
         Some(UNDO) => {
             with_app(|app| app.undo_turn(id));
-        }
-        Some(AS_CHAT) => {
-            with_app(|app| app.terminal_to_folio(id));
         }
         Some(TERMINAL) => {
             with_app(|app| app.folio_to_terminal(id));
@@ -2404,7 +2418,11 @@ fn hand_menu(id: &str) {
     let mut items = vec![Item::action(COPY, "Copy"), Item::Separator];
     items.extend(hand_items(&agents, "Hand to", HAND));
     let picked = menu::popup(&items);
-    let text = console.selection_text().unwrap_or_default();
+    let text = match &console.folio {
+        Some(key) => crate::folio::selection(key),
+        None => console.selection_text(),
+    }
+    .unwrap_or_default();
     match picked {
         Some(COPY) if !text.is_empty() => crate::clipboard::set_text(&text),
         Some(n) if n >= HAND && !text.is_empty() => {
@@ -2799,8 +2817,67 @@ fn ask_size(key: &str) {
     }
 }
 
-/// What can be done with the project's browser pane.
-fn web_menu(key: &str) {
+/// What can be done with the tab `id` of the project's browser, the one
+/// right clicked, which need not be the one shown. By id: the menu stays
+/// up while agents open, close and move tabs, and a place in the strip
+/// would be another tab's by the time something is picked.
+fn tab_menu(key: &str, id: u64) {
+    const NEW: usize = 1;
+    const DUPLICATE: usize = 2;
+    const CLOSE: usize = 3;
+    const OTHERS: usize = 4;
+    let Some((_, tabs, _)) = web::place_of(key, id) else {
+        return;
+    };
+    let others = "Close other tabs";
+    let items = [
+        Item::action(NEW, "New tab\tCtrl+T"),
+        Item::action(DUPLICATE, "Duplicate tab"),
+        Item::Separator,
+        Item::action(CLOSE, "Close tab"),
+        if tabs > 1 {
+            Item::action(OTHERS, others)
+        } else {
+            Item::Disabled(others.into())
+        },
+    ];
+    let picked = menu::popup(&items);
+    // Closed while the menu was up: nothing is left to act on.
+    let Some((at, _, _)) = web::place_of(key, id) else {
+        return;
+    };
+    match picked {
+        Some(NEW) => web::tab(key, web::TabStep::New),
+        Some(CLOSE) => {
+            web::close_tab(key, id);
+        }
+        // The ones there are now, which may not be the ones there were.
+        Some(OTHERS) => {
+            for other in web::tab_ids(key).into_iter().filter(|other| *other != id) {
+                web::close_tab(key, other);
+            }
+        }
+        // Shown first: the shown tab is the one whose address can be read.
+        Some(DUPLICATE) => {
+            web::tab(key, web::TabStep::Select(at));
+            let url = web::label(key)
+                .map(|(_, url)| url)
+                .filter(|u| !u.is_empty() && u != "about:blank");
+            match url {
+                Some(url) => web::open_tab(key, Some(&url)),
+                None => web::tab(key, web::TabStep::New),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What can be done with the project's browser pane, or with the tab
+/// `tab` when that is what was right clicked.
+fn web_menu(key: &str, tab: Option<u64>) {
+    if let Some(id) = tab {
+        return tab_menu(key, id);
+    }
     const ADDRESS: usize = 1;
     const BACK: usize = 2;
     const FORWARD: usize = 3;
@@ -4012,9 +4089,6 @@ struct App {
     /// session with a tile like a terminal one, its pane's console with no
     /// program. The session behind each is `folio`'s.
     folios: HashMap<String, Arc<Console>>,
-    /// Claude terminals ending so their session goes on in a Folio, which
-    /// starts once the terminal has exited.
-    to_folio: HashSet<String>,
     /// The arguments each Folio was started with, its own and not the
     /// defaults, kept for it to resume with.
     folio_args: HashMap<String, Vec<String>>,
@@ -4085,6 +4159,10 @@ struct App {
     /// handle, as last arranged: the column's, or for the windows below a
     /// pinned one, from the pin's bottom down.
     column_bounds: HashMap<isize, (i32, i32)>,
+    /// The window that catches the cursor between the windows in the
+    /// columns, and the bands on screen it covers as last arranged.
+    gaps: Option<HWND>,
+    gap_bands: Vec<RECT>,
     /// The cut each window in the columns has now, by its handle, with the
     /// width it was made for, so a frame that changes neither sets none.
     clipped: RefCell<Clipped>,
@@ -4227,9 +4305,6 @@ struct App {
     /// The last notification said a release is out, so a click on it
     /// shows that release's notes.
     update_click: bool,
-    /// Subagents the human asked to stop, by session id, until that
-    /// session's mod next asks what Horadric knows and is told to.
-    stop_agents: HashMap<String, Vec<String>>,
     /// When the last update check started. The first tick checks.
     last_check: Option<Instant>,
     /// An update check is on its thread.
@@ -4813,41 +4888,6 @@ impl App {
             return;
         };
         self.show_progress();
-        if self.to_folio.remove(&console.id) {
-            let id = console.id.clone();
-            let conversation = (self.shared.registry.lock().ok())
-                .and_then(|r| r.get(&id)?.claude_session_id.clone());
-            self.consoles.remove(&id);
-            let started = match (conversation, self.dir_of(&id)) {
-                (Some(conversation), Some(dir)) => (self.start_folio(
-                    Some(id.clone()),
-                    dir,
-                    Some(conversation),
-                    &console.args,
-                    true,
-                ))
-                .map(|_| ()),
-                _ => Err("it has no conversation to carry on".to_string()),
-            };
-            // The tile stays, paused as the terminal it was, for a click to
-            // resume it.
-            if let Err(e) = started {
-                eprintln!("horadric: cannot open {id} as a chat: {e}");
-                if let Ok(mut r) = self.shared.registry.lock() {
-                    if let Some(s) = r.get(&id) {
-                        let saved = SavedSession::from_session(s, console.args.clone(), false);
-                        self.paused.insert(id.clone(), saved);
-                        r.apply(
-                            &id,
-                            &HookEvent::synthetic(HookEvent::PAUSE),
-                            SystemTime::now(),
-                        );
-                    }
-                }
-                self.reconcile(true);
-            }
-            return;
-        }
         // Detaching closes the pane and nothing more: the daemon runs the
         // session on. Unless it was the session that ended.
         if let Some((short, _, _)) = self.background_of(&console.id) {
@@ -5466,25 +5506,43 @@ impl App {
     /// Opens a plain terminal in the project with this key, on the stage
     /// beside its sessions, with the keyboard.
     fn open_shell(&mut self, key: &str) {
-        let Some(dir) = self.project_dir(key) else {
-            return;
+        let id = match self.start_shell(key, "terminal", None, None) {
+            Ok(id) => id,
+            Err(e) => return eprintln!("horadric: cannot open a terminal: {e}"),
         };
+        if self.fill_stage(key) {
+            if let Some(stage) = &self.stage {
+                stage.focus_session(&id);
+            }
+        }
+    }
+
+    /// Starts a plain terminal in the project with this key and answers
+    /// its id, made from `base`. A `command` is typed into the shell, which
+    /// stays open after it; `name` is the tile's, the command's without
+    /// one. The stage is left as it is.
+    fn start_shell(
+        &mut self,
+        key: &str,
+        base: &str,
+        name: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<String, String> {
+        let dir = (self.project_dir(key)).ok_or("this project has no folder")?;
         let n = self
             .shared
             .registry
             .lock()
             .map(|r| r.all().filter(|s| s.shell && project_key(s) == key).count())
             .unwrap_or(0);
-        let id = self.unique_id("terminal");
-        if let Err(e) = self.launch(&id, &shell::name(n), dir, Vec::new(), Run::Shell, false) {
-            eprintln!("horadric: cannot open a terminal: {e}");
-            return;
+        let id = self.unique_id(base);
+        let name = shell::label(name, command, n);
+        self.launch(&id, &name, dir, Vec::new(), Run::Shell, false)?;
+        // The console keeps what is typed until the shell reads it.
+        if let (Some(command), Some(console)) = (command, self.consoles.get(&id)) {
+            console.write(shell::typed(command));
         }
-        if self.fill_stage(key) {
-            if let Some(stage) = &self.stage {
-                stage.focus_session(&id);
-            }
-        }
+        Ok(id)
     }
 
     /// Opens an SSH terminal on `host` in the project with this key, the
@@ -7649,9 +7707,7 @@ impl App {
             crate::folio::close(id);
         }
         self.folio_args.remove(id);
-        self.to_folio.remove(id);
         self.paused.remove(id);
-        self.stop_agents.remove(id);
         self.browsers.retain(|&hwnd, b| {
             let keep = b.session != id;
             if !keep {
@@ -7951,6 +8007,7 @@ impl App {
         self.stage_follows(self.tiles_edge);
         if let Some(stage) = &self.stage {
             stage.show(key, &project_name(key), sessions);
+            stage.set_dir(self.project_dir(key));
         }
         self.badge();
         self.portal_show();
@@ -8239,19 +8296,11 @@ impl App {
         );
     }
 
-    /// Answers Horadric's Claude mod: the quest its session holds and the
-    /// files it shares with other sessions, those named as their tiles are.
+    /// Answers Horadric's Claude mod: the files its session shares with
+    /// other sessions, those named as their tiles are.
     fn know_call(&mut self, call: KnowCall) {
-        let quest = self.held_quest(&call.session);
         let shared = self.shared_names(&call.overlaps);
-        // A mod that gave up waiting never hears this answer, so its stops
-        // wait for the next ask rather than being lost.
-        let stop = if call.reply.wanted() {
-            self.stop_agents.remove(&call.session).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        call.reply.send(known(quest.as_deref(), &shared, &stop));
+        call.reply.send(known(&shared));
     }
 
     /// Each shared file with the labels of the other sessions that changed
@@ -8279,9 +8328,8 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The band above each Folio's composer, what the mod shows above a
-    /// terminal's prompt. The mod's `ui.render` never runs headless, so
-    /// the app tells the Folio what it would have answered the mod.
+    /// The band above each Folio's composer: the quest it holds and the
+    /// files it shares with other sessions.
     fn folio_bands_tick(&mut self) {
         for id in self.folios.keys() {
             let overlaps = listener::shared_files(id);
@@ -8291,46 +8339,20 @@ impl App {
         }
     }
 
-    /// Asks the session's mod to stop one of its subagents, the next time
-    /// it asks what Horadric knows (every few seconds).
+    /// Stops one of a Folio's subagents, by a control request to its CLI.
+    /// A terminal session has no such way in.
     fn stop_subagent(&mut self, id: &str, agent: &str) {
-        // A Folio's CLI is told at once by a control request, sooner than
-        // the mod's next ask (the mod runs headless too).
         if self.folios.contains_key(id) {
             crate::folio::stop_task(id, agent);
-            return;
-        }
-        let wanted = self.stop_agents.entry(id.to_string()).or_default();
-        if !wanted.iter().any(|a| a == agent) {
-            wanted.push(agent.to_string());
         }
     }
 
-    /// The subagents a tile's menu can stop, with their labels.
+    /// The subagents a tile's menu can stop, with their labels: a Folio's.
     fn stoppable_subagents(&self, id: &str) -> Vec<(String, String)> {
         if self.folios.contains_key(id) {
             return crate::folio::agents(id);
         }
-        let now = SystemTime::now();
-        self.shared
-            .registry
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(id).map(|s| {
-                    // Only a mod that stamps start times knows how to stop
-                    // one; an older mod still running would drop the stop.
-                    s.running_subagents()
-                        .into_iter()
-                        .filter(|a| a.started_ms.is_some())
-                        .map(|a| {
-                            let label = horadric_core::session::subagent_label(a, now);
-                            (a.agent_id.clone(), label)
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// The notification was clicked: show the session it was about, or,
@@ -9147,49 +9169,6 @@ impl App {
         }
     }
 
-    /// A Claude terminal's "Open as chat": it ends between turns, and the
-    /// Folio starts in the same tile once its process has exited.
-    fn terminal_to_folio(&mut self, id: &str) {
-        let between = self.shared.registry.lock().is_ok_and(|r| {
-            r.get(id).is_some_and(|s| {
-                !s.shell
-                    && s.claude_session_id.is_some()
-                    && matches!(s.phase, Phase::Idle | Phase::Done)
-            })
-        });
-        let Some(console) = self.consoles.get(id).filter(|_| between) else {
-            eprintln!(
-                "horadric: {id} is mid turn or no Claude terminal; it opens as a chat once idle"
-            );
-            return;
-        };
-        // Known before the terminal goes, so one that cannot become a chat
-        // is left running.
-        if horadric_pty::headless::claude_exe().is_none() {
-            self.start_failed =
-                Some("claude.exe was not found, so it cannot open as a chat".into());
-            post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
-            return;
-        }
-        if !self.dir_of(id).is_some_and(|d| d.is_dir()) {
-            eprintln!("horadric: {id} has no folder to open a chat in");
-            return;
-        }
-        self.to_folio.insert(id.to_string());
-        console.kill();
-    }
-
-    /// Whether session `id` is Claude Code in a terminal, which can go on
-    /// as a chat.
-    fn is_claude_terminal(&self, id: &str) -> bool {
-        self.consoles.get(id).is_some_and(|c| c.claude)
-            && self
-                .shared
-                .registry
-                .lock()
-                .is_ok_and(|r| r.get(id).is_some_and(|s| !s.shell && s.ssh.is_none()))
-    }
-
     /// Where a session works, from its tile.
     fn dir_of(&self, id: &str) -> Option<PathBuf> {
         let r = self.shared.registry.lock().ok()?;
@@ -9463,6 +9442,9 @@ impl App {
         for c in &self.clusters {
             c.set_shown(shown);
         }
+        if let Some(g) = self.gaps {
+            gaps::cover(g, &self.gap_bands, shown);
+        }
     }
 
     fn fit_stage(&mut self) {
@@ -9594,26 +9576,20 @@ impl App {
                 }
             }
         }
-        let clusters = self
-            .clusters
-            .iter()
-            .map(|c| SavedCluster {
-                key: c.key.clone(),
-                collapsed: c.collapsed,
-                files_collapsed: c.files_collapsed(),
-                tasks_collapsed: c.tasks_collapsed(),
-                tome_collapsed: c.tome_collapsed(),
-            })
-            .collect();
+        let clusters: Vec<SavedCluster> = self.clusters.iter().map(|c| c.place()).collect();
         // A project closed for good does not keep a place forever: only
         // one still in the recent list does.
         let mut columns = self.columns.clone();
         let recent: HashSet<String> = self.recent.iter().map(|p| folder_key(p)).collect();
+        let folds = horadric_core::folds_kept(&clusters, self.cluster_places.values(), |k| {
+            recent.contains(k)
+        });
         columns.forget(|k| {
             k == columns::USAGE || recent.contains(k) || self.clusters.iter().any(|c| c.key == k)
         });
         SavedState {
             clusters,
+            folds,
             columns: columns.keys(),
             recent: self.recent.clone(),
             closed: {
@@ -9860,6 +9836,8 @@ impl App {
                 i += 1;
             } else {
                 let c = self.clusters.remove(i);
+                // Opened again later, it comes back folded as it was left.
+                self.cluster_places.insert(c.key.clone(), c.place());
                 self.glides.borrow_mut().forget(c.hwnd.0 as isize);
                 c.destroy();
             }
@@ -9883,12 +9861,13 @@ impl App {
                 -10_000,
             ) {
                 Ok(mut c) => {
-                    if let Some(place) = self.cluster_places.get(key) {
-                        c.collapsed = place.collapsed;
-                        c.set_files_collapsed(place.files_collapsed);
-                        c.set_tasks_collapsed(place.tasks_collapsed);
-                        c.set_tome_collapsed(place.tome_collapsed);
-                    }
+                    let place = (self.cluster_places.get(key).cloned())
+                        .unwrap_or_else(|| SavedCluster::fresh(key));
+                    c.collapsed = place.collapsed;
+                    c.set_files_collapsed(place.files_collapsed);
+                    c.set_tasks_collapsed(place.tasks_collapsed);
+                    c.set_tome_collapsed(place.tome_collapsed);
+                    c.set_lower_hidden(place.lower_hidden);
                     if self.tiles_away {
                         c.set_shown(false);
                     }
@@ -10227,6 +10206,7 @@ impl App {
         self.companion_start();
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         let mut relayout = false;
+        let mut folded = false;
         for input in inputs {
             match input {
                 Input::Toggle(hwnd) => {
@@ -10236,6 +10216,7 @@ impl App {
                         c.collapsed = !c.collapsed;
                         c.fit();
                         relayout = true;
+                        folded = true;
                     }
                 }
                 Input::Drop(key, x, y) => {
@@ -10251,6 +10232,11 @@ impl App {
                 }
                 Input::Scroll(key, notches) => {
                     if self.scroll_column(&key, notches) {
+                        relayout = true;
+                    }
+                }
+                Input::ScrollAt(x, notches) => {
+                    if self.scroll_column_at(x, notches) {
                         relayout = true;
                     }
                 }
@@ -10421,6 +10407,11 @@ impl App {
                     self.carry_on_conversation(dir, past.id, None, Some(past.title), true);
                 }
                 Input::WebTab(key, step) => web::tab(&key, step),
+                Input::WebClose(key, id) => {
+                    web::close_tab(&key, id);
+                }
+                Input::WebCrashed(Some((key, id))) => web::reload_crashed(&key, id),
+                Input::WebCrashed(None) => web::rebuild(),
                 Input::WebAsk(key, what) => {
                     self.web_ask = Some((key, what));
                     post(self.notify.0 as isize, WM_HORADRIC_WEB, 0);
@@ -10428,6 +10419,10 @@ impl App {
                 Input::Font(step) => self.set_font(step),
                 Input::FilesChanged(key) => self.files_changed(&key),
                 Input::Arrange => relayout = true,
+                Input::Folded => {
+                    relayout = true;
+                    folded = true;
+                }
                 Input::Spotlight => {
                     self.identify();
                     for c in &self.clusters {
@@ -10530,6 +10525,9 @@ impl App {
         if relayout {
             self.arrange();
         }
+        if folded {
+            self.save();
+        }
     }
 
     /// Shows the start window while no project is open, and only then.
@@ -10601,6 +10599,9 @@ impl App {
 
     /// Brings every tile window above the other windows.
     fn raise(&mut self) {
+        if let Some(g) = self.gaps {
+            gaps::raise(g);
+        }
         if let Some(u) = &self.usage_window {
             u.raise();
         }
@@ -10742,6 +10743,10 @@ impl App {
         let shown = self.columns.shown(g.fits, is_present);
         let bottom = g.top + g.height;
         let mut bounds = HashMap::new();
+        let mut bands = Vec::new();
+        // The column before, by its right edge and span, for the strip to
+        // the next one once that one's span is known too.
+        let mut left_of: Option<(i32, Option<(i32, i32)>)> = None;
         let mut scrolls = Vec::new();
         let mut seen = HashSet::new();
         for (i, (model, keys)) in shown.iter().enumerate() {
@@ -10758,6 +10763,7 @@ impl App {
             let (filled, room, below) =
                 columns::fill_pinned(&items, g.top, g.height, g.gap, g.min_files, scroll, pinned);
             scrolls.push((*model, scroll.clamp(0, room)));
+            let mut stood = Vec::with_capacity(tiles.len());
             for (n, (t, f)) in tiles.iter().zip(filled).enumerate() {
                 let id = t.hwnd().0 as isize;
                 seen.insert(id);
@@ -10765,15 +10771,24 @@ impl App {
                 // The one being dragged is where the cursor holds it, whole.
                 if t.key().is_some() && t.key() == self.carried.as_deref() {
                     clip_window(&mut self.clipped.borrow_mut(), t.hwnd(), None);
+                    stood.push((f.y, f.y + t.height()));
                     continue;
                 }
                 t.place(x, f, &mut self.glides.borrow_mut(), animate, self.arranged);
+                // After placing, which sizes a cluster's files tile.
+                stood.push((f.y, f.y + t.height()));
                 clip_window(
                     &mut self.clipped.borrow_mut(),
                     t.hwnd(),
                     bounds.get(&id).copied(),
                 );
             }
+            let (inside, span) = gap_bands(&stood, pinned, &g, x, below);
+            bands.extend(inside);
+            if let Some((right, was)) = left_of.take() {
+                bands.extend(gap_strip(right, x, was, span));
+            }
+            left_of = Some((x + g.width, span));
         }
         if shown.is_empty() {
             if let Some(s) = self.start_window.as_deref() {
@@ -10793,6 +10808,13 @@ impl App {
             self.columns.cols[model].scroll = scroll;
         }
         self.column_bounds = bounds;
+        // Reshaping on every arrange, drags included, costs a region per
+        // band each time for nothing. Showing and hiding goes through
+        // `set_tiles_shown`, which covers again on its own.
+        if let Some(gw) = self.gaps.filter(|_| bands != self.gap_bands) {
+            gaps::cover(gw, &bands, !self.tiles_away);
+        }
+        self.gap_bands = bands;
         // A handle Windows gives a new window must not inherit a cut.
         self.clipped.borrow_mut().retain(|id, _| seen.contains(id));
         crate::render::retain_cuts(|id| seen.contains(&id));
@@ -10942,6 +10964,26 @@ impl App {
         let Some(&(model, _)) = shown.iter().find(|(_, keys)| keys.iter().any(|k| k == key)) else {
             return false;
         };
+        self.scroll_model(&g, model, notches)
+    }
+
+    /// Scrolls the column nearest this x on screen by the wheel's notches.
+    /// False when that changed nothing.
+    fn scroll_column_at(&mut self, x: i32, notches: i32) -> bool {
+        let Some(g) = self.grid() else {
+            return false;
+        };
+        let present = self.present();
+        let shown = self.columns.shown(g.fits, |k| present.contains(k));
+        if shown.is_empty() {
+            return false;
+        }
+        let lefts: Vec<i32> = (0..shown.len()).map(|i| g.x(i)).collect();
+        let col = columns::drop_column(&lefts, g.width, g.gap, x, false);
+        self.scroll_model(&g, shown[col].0, notches)
+    }
+
+    fn scroll_model(&mut self, g: &Grid, model: usize, notches: i32) -> bool {
         let c = &mut self.columns.cols[model];
         let was = c.scroll;
         c.scroll = (c.scroll - notches * g.step).max(0);
@@ -11120,6 +11162,58 @@ impl Tile<'_> {
     }
 }
 
+/// The bands on screen between the windows of the column at `x`, given top
+/// to bottom as (top, bottom) with the first `pinned` held at the top and
+/// the rest scrolling from `below` down, and the span the column's windows
+/// take, for [`gap_strip`] to the next column.
+fn gap_bands(
+    stood: &[(i32, i32)],
+    pinned: usize,
+    g: &Grid,
+    x: i32,
+    below: i32,
+) -> (Vec<RECT>, Option<(i32, i32)>) {
+    let bottom = g.top + g.height;
+    let (held, rest) = stood.split_at(pinned.min(stood.len()));
+    // The scrolling part counts as one window under the pinned ones, so
+    // the gap between them is caught but no scrolled window above `below`
+    // makes a band over a pinned one.
+    let mut outline = held.to_vec();
+    outline.extend(columns::span(rest, below, bottom));
+    let mut ys = columns::gaps(&outline, g.top, bottom);
+    ys.extend(columns::gaps(rest, below, bottom));
+    let band = |left: i32, right: i32, (top, bottom): (i32, i32)| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let right = x + g.width;
+    let out = ys.into_iter().map(|y| band(x, right, y)).collect();
+    (out, columns::span(&outline, g.top, bottom))
+}
+
+/// The strip between a column ending at `right` and the next starting at
+/// `next`, as tall as both their spans together: beside a taller right
+/// column a strip cut to the left one left the wheel falling through below.
+fn gap_strip(
+    right: i32,
+    next: i32,
+    left: Option<(i32, i32)>,
+    beside: Option<(i32, i32)>,
+) -> Option<RECT> {
+    let (top, bottom) = match (left, beside) {
+        (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+        (a, b) => a.or(b)?,
+    };
+    (next > right).then_some(RECT {
+        left: right,
+        top,
+        right: next,
+        bottom,
+    })
+}
+
 /// The cut of each window in the columns by its handle, with the width it
 /// was made for.
 type Clipped = HashMap<isize, (i32, Option<(i32, i32)>)>;
@@ -11284,22 +11378,10 @@ pub(crate) fn work_area(chosen: Option<&str>) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
 }
 
-/// What the mod is told: `quest` when there is one, and each file shared
-/// with sessions still in Horadric, by its name alone since the band is
-/// narrow, and `stop` with the subagents the human asked to stop. Empty when
-/// there is nothing to say.
-fn known(
-    quest: Option<&str>,
-    shared: &[(String, Vec<String>)],
-    stop: &[String],
-) -> serde_json::Value {
+/// What the mod is told: each file shared with sessions still in Horadric,
+/// by its path and its name alone. Empty when there is nothing to say.
+fn known(shared: &[(String, Vec<String>)]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    if let Some(q) = quest {
-        out.insert("quest".into(), q.into());
-    }
-    if !stop.is_empty() {
-        out.insert("stop".into(), stop.into());
-    }
     let files: Vec<serde_json::Value> = shared
         .iter()
         .filter(|(_, others)| !others.is_empty())
@@ -11365,6 +11447,57 @@ fn spelled_as(key: &str, canonical: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn grid() -> Grid {
+        Grid {
+            left: 12,
+            right: 1000,
+            top: 12,
+            height: 588,
+            width: 300,
+            gap: 12,
+            min_files: 100,
+            fits: 3,
+            step: 40,
+        }
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn the_gaps_of_a_column_are_caught_and_the_strip_to_the_next() {
+        let g = grid();
+        let stood = [(12, 100), (112, 300)];
+        let (inside, span) = gap_bands(&stood, 0, &g, 12, 12);
+        assert_eq!(inside, vec![rect(12, 100, 312, 112)]);
+        assert_eq!(span, Some((12, 300)));
+        assert_eq!(gap_strip(312, 324, span, None), Some(rect(312, 12, 324, 300)));
+        // Beside a taller column the strip reaches down as far as it does.
+        assert_eq!(
+            gap_strip(312, 324, span, Some((12, 500))),
+            Some(rect(312, 12, 324, 500))
+        );
+        assert_eq!(gap_strip(312, 312, span, span), None);
+    }
+
+    #[test]
+    fn no_gap_is_caught_over_a_pinned_window() {
+        let g = grid();
+        // Pinned 12 to 100, the rest scrolled up under it from 112, one
+        // window wholly above that and its gap with it.
+        let stood = [(12, 100), (-50, 60), (72, 200), (212, 400)];
+        assert_eq!(
+            gap_bands(&stood, 1, &g, 12, 112).0,
+            vec![rect(12, 100, 312, 112), rect(12, 200, 312, 212)]
+        );
+    }
+
     #[test]
     fn a_folder_on_disk_keeps_its_case_and_only_for_its_own_key() {
         assert_eq!(
@@ -11400,12 +11533,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mod_is_told_the_quest_and_files_shared_with_live_sessions() {
-        assert_eq!(known(None, &[], &[]), serde_json::json!({}));
-        assert_eq!(
-            known(None, &[], &["a1".to_string()]),
-            serde_json::json!({ "stop": ["a1"] })
-        );
+    fn the_mod_is_told_the_files_shared_with_live_sessions() {
+        assert_eq!(known(&[]), serde_json::json!({}));
         let shared = [
             (
                 r"C:\app\src\overlap.rs".to_string(),
@@ -11414,9 +11543,8 @@ mod tests {
             ("C:/app/gone.rs".to_string(), Vec::new()),
         ];
         assert_eq!(
-            known(Some("Serve the API"), &shared, &[]),
+            known(&shared),
             serde_json::json!({
-                "quest": "Serve the API",
                 "overlaps": [{
                     "file": "overlap.rs",
                     "path": r"C:\app\src\overlap.rs",

@@ -3,7 +3,7 @@
 //! `/pc` endpoint, secret and id, signed in with its WorkOS access token,
 //! so a PC cannot tell it from another PC but by what its hello says. The
 //! link, its threads and the ping, silence, backoff and refresh rules are
-//! `horadric_link::relay`, which the Mac runs too; this is what a node
+//! `horadric_link::relay`; this is what a node
 //! hands it: its sign in, its human and the phones it serves.
 //!
 //! What linked channels carry goes to the serving thread: a brother's asks

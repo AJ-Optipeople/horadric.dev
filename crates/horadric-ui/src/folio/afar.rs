@@ -1,14 +1,18 @@
 //! A Folio as the Town Portal serves it, to a phone or a linked brother:
 //! a screen of text lines, a raw stream that paints those lines, and
-//! their typing taken in. The rules are `horadric_core::folio::afar`'s;
-//! here is what each session keeps between their messages, and the CLI.
+//! their typing taken in; or, to a phone that draws Folios, its blocks
+//! and its commands. The rules are `horadric_core::folio::afar`'s and
+//! `wire`'s; here is what each session keeps between their messages, and
+//! the CLI.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::ask::Ask;
 use horadric_core::folio::afar::{self as rules, Typed};
+use horadric_core::folio::wire::{self, Act, Made, View};
 
 use super::{composer, redraw, select, with};
 
@@ -33,6 +37,11 @@ struct Afar {
     paint: (u64, u64),
     /// The fingerprint of the last paint.
     painted: u64,
+    /// The blocks last made and when, shared by every phone watching.
+    view: Option<(Instant, Arc<View>)>,
+    /// Each block's JSON as last made, so a new view makes only the
+    /// blocks that changed.
+    made: Made,
 }
 
 thread_local! {
@@ -47,41 +56,103 @@ fn afar<T>(id: &str, f: impl FnOnce(&mut Afar) -> T) -> T {
 pub fn typed(id: &str, data: &str) {
     let mut draft = afar(id, |a| std::mem::take(&mut a.draft));
     with(id, |c| {
-        if c.ended || c.to_terminal || c.hosted.is_none() || c.loading.is_some() {
+        if !live(c) {
             return;
         }
-        for act in rules::typed(&mut c.folio, &mut draft, data) {
-            let Some(h) = &c.hosted else {
-                return;
-            };
-            match act {
-                Typed::Write(line) => {
-                    if let Err(e) = h.send_line(&line) {
-                        c.error = Some(format!("That did not go through: {e}"));
-                    }
-                }
-                Typed::Start(line) => {
-                    if let Err(e) = h.send_line(&line) {
-                        c.error = Some(format!("That did not go through: {e}"));
-                        // No turn started, so none will end with a result.
-                        c.folio.end();
-                    }
-                    c.follow = true;
-                }
-                Typed::Interrupt => {
-                    let _ = h.interrupt();
-                    composer::hold(c);
-                }
-            }
-        }
-        select::release_lapsed(c);
-        c.note_busy();
+        let acts = rules::typed(&mut c.folio, &mut draft, data);
+        carry_out(c, acts);
     });
     afar(id, |a| {
         a.draft = draft;
         a.shown = None;
+        a.view = None;
     });
     redraw(id);
+}
+
+/// Whether the Folio has a CLI to send to now.
+fn live(c: &super::Chat) -> bool {
+    !(c.ended || c.to_terminal || c.hosted.is_none() || c.loading.is_some())
+}
+
+/// Sends what typing or a command from afar asks of the CLI, as the
+/// composer and the cards would. Answers whether all of it went.
+fn carry_out(c: &mut super::Chat, acts: Vec<Typed>) -> bool {
+    let mut went = true;
+    for act in acts {
+        let Some(h) = &c.hosted else {
+            return false;
+        };
+        match act {
+            Typed::Write(line) => {
+                if let Err(e) = h.send_line(&line) {
+                    c.error = Some(format!("That did not go through: {e}"));
+                    went = false;
+                }
+            }
+            Typed::Start(line) => {
+                if let Err(e) = h.send_line(&line) {
+                    c.error = Some(format!("That did not go through: {e}"));
+                    // No turn started, so none will end with a result.
+                    c.folio.end();
+                    went = false;
+                }
+                c.follow = true;
+            }
+            Typed::Interrupt => {
+                let _ = h.interrupt();
+                composer::hold(c);
+            }
+        }
+    }
+    select::release_lapsed(c);
+    c.note_busy();
+    went
+}
+
+/// A phone's command on session `id`: an answer, a pick, a plan's fate, a
+/// prompt with its pictures, or the turn stopped, each as the Folio's own
+/// controls do it rather than as keys.
+pub fn act(id: &str, act: &Act) -> Result<(), String> {
+    let done = with(id, |c| {
+        if !live(c) {
+            return Err(wire::NOT_RUNNING.to_string());
+        }
+        let acts = wire::apply(&mut c.folio, act)?;
+        if carry_out(c, acts) {
+            Ok(())
+        } else {
+            Err(wire::NOT_RUNNING.to_string())
+        }
+    })
+    .unwrap_or_else(|| Err(wire::NOT_RUNNING.to_string()));
+    afar(id, |a| {
+        a.shown = None;
+        a.view = None;
+    });
+    redraw(id);
+    done
+}
+
+/// The conversation as blocks for a phone that draws Folios.
+pub fn view(id: &str) -> Option<Arc<View>> {
+    if let Some(v) = afar(id, |a| {
+        a.view
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < FRESH_FOR)
+            .map(|(_, v)| v.clone())
+    }) {
+        return Some(v);
+    }
+    let mut made = afar(id, |a| std::mem::take(&mut a.made));
+    let v = with(id, |c| wire::view_with(&c.folio, &mut made)).map(Arc::new);
+    afar(id, |a| {
+        a.made = made;
+        if let Some(v) = &v {
+            a.view = Some((Instant::now(), v.clone()));
+        }
+    });
+    v
 }
 
 /// The conversation as screen lines, with what was typed from afar.

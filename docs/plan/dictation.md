@@ -46,6 +46,3 @@ loaded.
   names, at 1.4 times the wait.
 - **Quicker large models.** The encoder is the time. Ways left: a
   shorter window still (it is the speech plus two seconds), or the GPU.
-- **macOS.** The microphone is written (`mac/microphone.rs`, not yet
-  built on a Mac); the stage still needs the key, the draft and the
-  ticks, and the tidy needs `claude` found the Mac's way.

@@ -11,7 +11,8 @@
 //! Each session's agent keeps to a tab of its own, so the user showing
 //! another tab, or another session opening one, never moves it.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use horadric_core::vault::identity::Resolved;
 use horadric_core::Phase;
@@ -20,7 +21,7 @@ use horadric_hooks::open_url;
 use serde_json::{json, Value};
 
 use super::{folder_key, App, Kind, WEB};
-use crate::browse::{self, closed, error, Call};
+use crate::browse::{self, closed, error, Aim, Call, Seen};
 use crate::companion::link;
 use crate::companion::takeover::{self, Asker};
 use crate::console::Console;
@@ -29,6 +30,30 @@ use crate::quests::{Runner as _, SessionSpec, Workplace};
 use crate::vault::{fill, identity, run};
 use crate::web;
 use crate::window::project_name;
+
+thread_local! {
+    /// The page each session last took a snapshot of, by session id, which
+    /// its refs are held to: `horadric mcp` sends a ref as a bare number,
+    /// so which page it is of is kept here. Lost with the app, as the
+    /// pages are.
+    static SNAPSHOTS: RefCell<HashMap<String, Seen>> = RefCell::new(HashMap::new());
+}
+
+/// Whether `session` may make a call with this `aim` on the tab `id` as
+/// it is now, or what its agent is told (see `browse::same_page`). A
+/// snapshot is noted as the one its refs are of.
+fn on_its_page(key: &str, id: u64, session: &str, aim: &Aim) -> Result<(), String> {
+    let Some(now) = web::seen(key, id, *aim == Aim::Snapshot) else {
+        // Gone: the call itself says so.
+        return Ok(());
+    };
+    if *aim == Aim::Snapshot {
+        SNAPSHOTS.with(|s| s.borrow_mut().insert(session.to_string(), now));
+        return Ok(());
+    }
+    let seen = SNAPSHOTS.with(|s| s.borrow().get(session).copied());
+    browse::same_page(aim, seen, now, web::drives(key, id, session))
+}
 
 impl App {
     /// Whether a call comes from a session the app started itself (a
@@ -118,6 +143,9 @@ impl App {
         let Some(reply) = self.forge_call(&key, &call.body, reply) else {
             return;
         };
+        let Some(reply) = self.terminal_call(&key, &call.body, reply) else {
+            return;
+        };
         // After the key check, so only a session Horadric runs can put the
         // remote desktop question to the human.
         let Some(reply) = crate::remote_gate::call(&key, &call.session, &call.body, reply) else {
@@ -190,9 +218,15 @@ impl App {
                     project: key.clone(),
                     identity: self.identity_of(&key),
                 };
+                let (aim, session) = (browse::aim(&method, &params), session.to_string());
                 web::with_view(&key, id, move |_| {
                     if !reply.wanted() {
                         return;
+                    }
+                    // Looked at only now, when the call goes to the page:
+                    // the tab may have been made and loaded meanwhile.
+                    if let Err(e) = on_its_page(&who.project, id, &session, &aim) {
+                        return reply.send(error(&e));
                     }
                     fill::devtools(who, id, method, params, reply);
                 });
@@ -218,9 +252,14 @@ impl App {
                     code,
                 };
                 web::with_view(&key, id, move |_| {
-                    if reply.wanted() {
-                        fill::fill(req, id, reply);
+                    if !reply.wanted() {
+                        return;
                     }
+                    // Its fields are named by ref, as a click's element is.
+                    if let Err(e) = on_its_page(&req.project, id, &req.session, &Aim::Ref) {
+                        return reply.send(error(&e));
+                    }
+                    fill::fill(req, id, reply);
                 });
             }
         }

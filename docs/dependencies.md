@@ -19,11 +19,10 @@ own at low priority instead of a thread per core (decided 2026-10-30):
 Hugging Face's pure Rust ML crates, no DLL to ship and no service that
 must be running, and the tokenizer is the one the models were trained
 with (writing either is not the project), and in `horadric-link`, for
-a Linux node and the Mac on the relay, `ring`, `p256`, `rustls`, `webpki-roots`
+a Linux node on the relay, `ring`, `p256`, `rustls`, `webpki-roots`
 and `tungstenite`: the AES-GCM, ECDH, TLS and WebSocket that Windows
 has built in and Linux does not (writing crypto is not the project
-either; the Mac has CommonCrypto but no ECDH a stored key loads into, and
-one crate for both unix machines beats two, decided 2026-11-01).
+either, decided 2026-11-01).
 `serde_json` is a plain dependency there since its relay link reads the
 relay's frames. Windows keeps CNG and WinHTTP; the crate is used there only
 by a test that holds the two to the same bytes. `p256` has its `ecdsa`
@@ -51,7 +50,7 @@ the screens (`Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D11`,
 once and moved by the compositor, so it costs the UI thread nothing per
 frame.
 
-On macOS (`horadric-ui/src/mac/`) the UI uses `objc2` with `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics` and `objc2-core-text`, the Objective-C and AppKit bindings that stand in for the `windows` crate, and `objc2-web-kit` for the browser pane, WKWebView as `webview2-com` is WebView2 (the Mac side of the one web view decided 2026-09-29, no new decision; it brings `objc2-javascript-core` and `objc2-security`, WebKit's own bindings). `libc` is used in `horadric`, `horadric-pty` and `horadric-ui` for the Unix side of the pty and process code.
+`libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 
 ## The Forge's artefact runtime
 

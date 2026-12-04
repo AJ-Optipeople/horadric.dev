@@ -4,7 +4,9 @@
 //! [`utf16_at`] and [`byte_at`] turn one into the other.
 
 /// One field's text, with the caret and the other end of the selection.
-#[derive(Debug, Clone, PartialEq)]
+/// Its Debug says how long the text is, never what it is: a field may
+/// hold a secret being typed.
+#[derive(Clone, PartialEq)]
 pub struct Field {
     pub text: String,
     pub caret: usize,
@@ -20,6 +22,13 @@ pub struct Field {
     /// file's text to change: see [`Field::verbatim`].
     pub verbatim: Option<Verbatim>,
     history: History,
+    changes: u64,
+}
+
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Field({} characters)", self.text.chars().count())
+    }
 }
 
 /// What a verbatim field was given, so [`Field::value`] can hand an
@@ -33,13 +42,13 @@ pub struct Verbatim {
 /// Each change to the text, for Ctrl+Z and Ctrl+Y. A change is kept as what
 /// it took out and put in, not a copy of the text, since a field can hold a
 /// whole file.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 struct History {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Edit {
     at: usize,
     removed: String,
@@ -47,41 +56,72 @@ struct Edit {
     /// The caret and anchor before it, where an undo puts them back.
     caret: usize,
     anchor: usize,
+    offer: Offer,
+}
+
+/// Whether a change was an offer put after what was typed
+/// ([`Field::complete`]) rather than the human's own.
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    No,
+    /// Not taken yet: no step of theirs, so no step to undo.
+    Made,
+    /// Kept by going on after it: a step of its own, which what is typed
+    /// next does not run into.
+    Kept,
 }
 
 const UNDO_DEPTH: usize = 500;
 
 impl History {
-    fn record(&mut self, e: Edit) {
-        self.redo.clear();
+    fn record(&mut self, mut e: Edit) {
+        for mut dropped in self.redo.drain(..) {
+            dropped.wipe();
+        }
         if let Some(last) = self.undo.last_mut() {
             // Typing a run, or holding Backspace or Delete, undoes as one.
             let typed = |x: &Edit| x.removed.is_empty() && x.inserted.chars().count() == 1;
             let erased = |x: &Edit| x.inserted.is_empty() && !x.removed.is_empty();
-            if typed(&e)
+            let merged = if typed(&e)
+                && last.offer == Offer::No
                 && !last.inserted.is_empty()
                 && last.removed.is_empty()
                 && e.at == last.at + last.inserted.len()
                 && e.inserted != "\n"
                 && !last.inserted.ends_with('\n')
             {
+                reserve_zeroed(&mut last.inserted, e.inserted.len());
                 last.inserted.push_str(&e.inserted);
-                return;
-            }
-            if erased(&e) && erased(last) && e.at + e.removed.len() == last.at {
+                true
+            } else if erased(&e) && erased(last) && e.at + e.removed.len() == last.at {
+                reserve_zeroed(&mut last.removed, e.removed.len());
                 last.removed.insert_str(0, &e.removed);
                 last.at = e.at;
-                return;
-            }
-            if erased(&e) && erased(last) && e.at == last.at {
+                true
+            } else if erased(&e) && erased(last) && e.at == last.at {
+                reserve_zeroed(&mut last.removed, e.removed.len());
                 last.removed.push_str(&e.removed);
+                true
+            } else {
+                false
+            };
+            if merged {
+                // What a secret field merged is still a piece of the secret.
+                e.wipe();
                 return;
             }
         }
         if self.undo.len() == UNDO_DEPTH {
-            self.undo.remove(0);
+            self.undo.remove(0).wipe();
         }
         self.undo.push(e);
+    }
+}
+
+impl Edit {
+    fn wipe(&mut self) {
+        zero(&mut self.removed);
+        zero(&mut self.inserted);
     }
 }
 
@@ -97,6 +137,7 @@ impl Field {
             max,
             verbatim: None,
             history: History::default(),
+            changes: 0,
         };
         f.insert(text);
         f.anchor = 0;
@@ -126,6 +167,7 @@ impl Field {
                 crlf,
             }),
             history: History::default(),
+            changes: 0,
         };
         f.insert(text);
         f.set_caret(0, false);
@@ -147,6 +189,24 @@ impl Field {
         } else {
             self.text.clone()
         }
+    }
+
+    /// Empties the field and writes zeros over what it held and every
+    /// undo step, for a secret the human typed and then saved or dropped:
+    /// the field is the one place outside the sealed file a value lives.
+    /// Copies a reallocation left behind are out of reach; this is the
+    /// best a String allows.
+    pub fn wipe(&mut self) {
+        zero(&mut self.text);
+        for e in self.history.undo.iter_mut().chain(&mut self.history.redo) {
+            e.wipe();
+        }
+        self.history = History::default();
+        if let Some(v) = &mut self.verbatim {
+            zero(&mut v.original);
+        }
+        self.caret = 0;
+        self.anchor = 0;
     }
 
     /// The selection, start first.
@@ -181,35 +241,115 @@ impl Field {
 
     /// Types or pastes `s` over the selection, fitted to the field. A
     /// verbatim field takes all of it or, when it would not fit, none.
+    /// What is pasted may be a secret, so it is cleaned into one buffer
+    /// that never grows and then moves into the history, which
+    /// [`Field::wipe`] reaches: no other copy is left behind.
     pub fn insert(&mut self, s: &str) {
+        self.settle_offer();
         let (a, b) = self.selection();
         let room = self.room();
-        let s: String = if self.verbatim.is_some() {
-            let s = clean_verbatim(s);
+        let s = if self.verbatim.is_some() {
+            let mut s = clean_verbatim(s);
             if s.chars().count() > room {
+                zero(&mut s);
                 return;
             }
             s
         } else {
-            clean(s, self.multiline).chars().take(room).collect()
+            clean(s, self.multiline, room)
         };
         if a == b && s.is_empty() {
             return;
         }
+        let removed = self.text[a..b].to_string();
+        reserve_zeroed(&mut self.text, s.len());
+        self.text.replace_range(a..b, &s);
+        let end = a + s.len();
         self.history.record(Edit {
             at: a,
-            removed: self.text[a..b].to_string(),
-            inserted: s.clone(),
+            removed,
+            inserted: s,
             caret: self.caret,
             anchor: self.anchor,
+            offer: Offer::No,
         });
-        self.text.replace_range(a..b, &s);
-        self.caret = a + s.len();
-        self.anchor = self.caret;
+        self.caret = end;
+        self.anchor = end;
+        self.changes += 1;
+    }
+
+    /// Puts `rest` after the text as an offer to finish what is being
+    /// typed, selected so the next letter types over it. Only with the
+    /// caret at the end and nothing selected. It is no edit of the
+    /// human's: typing or erasing over it takes it out again without a
+    /// trace, so Ctrl+Z steps through what was typed, not through every
+    /// offer made on the way.
+    pub fn complete(&mut self, rest: &str) {
+        let at = self.text.len();
+        if self.verbatim.is_some() || self.caret != at || self.anchor != at {
+            return;
+        }
+        let rest = clean(rest, self.multiline, self.room());
+        if rest.is_empty() {
+            return;
+        }
+        for mut dropped in self.history.redo.drain(..) {
+            dropped.wipe();
+        }
+        reserve_zeroed(&mut self.text, rest.len());
+        self.text.push_str(&rest);
+        self.history.undo.push(Edit {
+            at,
+            removed: String::new(),
+            inserted: rest,
+            caret: at,
+            anchor: at,
+            offer: Offer::Made,
+        });
+        self.anchor = self.text.len();
+        self.changes += 1;
+    }
+
+    /// Whether the last change is an offer still standing as it was made:
+    /// at the end of the text and selected.
+    fn offer_stands(&self) -> bool {
+        self.history.undo.last().is_some_and(|e| {
+            e.offer == Offer::Made
+                && self.selection() == (e.at, self.text.len())
+                && self.text.get(e.at..) == Some(e.inserted.as_str())
+        })
+    }
+
+    /// Before a change: an offer about to be typed or erased over goes as
+    /// if it had never been made, and one the human kept (the caret moved
+    /// off it) is theirs from here on, a step like any other.
+    fn settle_offer(&mut self) {
+        if self.offer_stands() {
+            if let Some(mut e) = self.history.undo.pop() {
+                self.text.truncate(e.at);
+                self.caret = e.at;
+                self.anchor = e.at;
+                self.changes += 1;
+                e.wipe();
+            }
+        } else if let Some(e) = self.history.undo.last_mut() {
+            if e.offer == Offer::Made {
+                e.offer = Offer::Kept;
+            }
+        }
+    }
+
+    /// Counts the changes to the text made through the field, so a caller
+    /// can tell an edit from a caret move without keeping a copy of what
+    /// may be a secret.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Ctrl+Z. False when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
+        // An offer still standing goes with the typing that brought it.
+        self.settle_offer();
         let Some(e) = self.history.undo.pop() else {
             return false;
         };
@@ -219,15 +359,18 @@ impl Field {
             self.history = History::default();
             return false;
         }
+        reserve_zeroed(&mut self.text, e.removed.len());
         self.text.replace_range(e.at..end, &e.removed);
         self.caret = e.caret;
         self.anchor = e.anchor;
         self.history.redo.push(e);
+        self.changes += 1;
         true
     }
 
     /// Ctrl+Y. False when there is nothing to redo.
     pub fn redo(&mut self) -> bool {
+        self.settle_offer();
         let Some(e) = self.history.redo.pop() else {
             return false;
         };
@@ -236,10 +379,12 @@ impl Field {
             self.history = History::default();
             return false;
         }
+        reserve_zeroed(&mut self.text, e.inserted.len());
         self.text.replace_range(e.at..end, &e.inserted);
         self.caret = e.at + e.inserted.len();
         self.anchor = self.caret;
         self.history.undo.push(e);
+        self.changes += 1;
         true
     }
 
@@ -367,25 +512,59 @@ impl Field {
     }
 }
 
-/// `s` as a field takes it: Windows line breaks made one, tabs made a
-/// space, and in a single line field every line break a space too. Other
-/// control characters are dropped.
-fn clean(s: &str, multiline: bool) -> String {
-    let s = s.replace("\r\n", "\n").replace('\r', "\n");
-    s.chars()
-        .filter_map(|c| match c {
-            '\n' if multiline => Some('\n'),
-            '\n' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+/// `s` as a field takes it, at most `room` characters: Windows line
+/// breaks made one, tabs made a space, and in a single line field every
+/// line break a space too. Other control characters are dropped.
+fn clean(s: &str, multiline: bool, room: usize) -> String {
+    cleaned(s, room, |c| match c {
+        '\n' if multiline => Some('\n'),
+        '\n' | '\t' => Some(' '),
+        c if c.is_control() => None,
+        c => Some(c),
+    })
 }
 
 /// `s` as a verbatim field takes it: only the line breaks made one, so the
 /// caret never stands inside a CR LF. [`Field::value`] puts them back.
 fn clean_verbatim(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
+    cleaned(s, usize::MAX, Some)
+}
+
+/// `s` with CR LF and a lone CR made LF and each character put through
+/// `keep`, in one pass into one buffer. It is sized to `s` up front and
+/// nothing `keep` gives is longer than what it took, so the buffer never
+/// moves and leaves no copy of a pasted secret behind.
+fn cleaned(s: &str, room: usize, keep: impl Fn(char) -> Option<char>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut taken = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = if c == '\r' {
+            chars.next_if_eq(&'\n');
+            '\n'
+        } else {
+            c
+        };
+        let Some(c) = keep(c) else { continue };
+        if taken == room {
+            break;
+        }
+        out.push(c);
+        taken += 1;
+    }
+    out
+}
+
+/// Makes room in `s` for `extra` more bytes itself, writing zeros over the
+/// old buffer, where the String's own growth would leave it as it was.
+fn reserve_zeroed(s: &mut String, extra: usize) {
+    if s.capacity() - s.len() >= extra {
+        return;
+    }
+    let mut grown = String::with_capacity((s.len() + extra).max(s.capacity() * 2));
+    grown.push_str(s);
+    zero(s);
+    *s = grown;
 }
 
 fn floor_boundary(s: &str, mut at: usize) -> usize {
@@ -424,6 +603,13 @@ fn word_after(s: &str, at: usize) -> usize {
     at + word + space
 }
 
+/// Writes zeros over `s` and empties it.
+pub fn zero(s: &mut String) {
+    // Zero bytes are valid UTF-8, so the String stays well formed.
+    unsafe { s.as_bytes_mut() }.fill(0);
+    s.clear();
+}
+
 /// The UTF-16 offset of byte offset `at`.
 pub fn utf16_at(s: &str, at: usize) -> u32 {
     s[..floor_boundary(s, at)].encode_utf16().count() as u32
@@ -459,6 +645,20 @@ pub fn follow(scroll: f32, at: f32, extent: f32, view: f32, content: f32) -> f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wiped_field_keeps_nothing_to_undo() {
+        let mut f = Field::new("", false, 100);
+        f.insert("hunter2");
+        f.backspace(false);
+        f.wipe();
+        assert_eq!(f.text, "");
+        assert_eq!((f.caret, f.anchor), (0, 0));
+        assert!(!f.undo());
+        let mut s = String::from("token");
+        zero(&mut s);
+        assert!(s.is_empty());
+    }
 
     fn field(text: &str) -> Field {
         let mut f = Field::new(text, false, 200);
@@ -645,6 +845,51 @@ mod tests {
         f.text = String::from("other");
         assert!(!f.undo());
         assert_eq!(f.text, "other");
+    }
+
+    #[test]
+    fn an_offer_to_finish_is_no_step_to_undo() {
+        let mut f = Field::new("", false, 100);
+        // Each letter typed brings an offer, as the address field does.
+        for (c, rest) in [("g", "ithub.com"), ("i", "thub.com"), ("t", "hub.com")] {
+            f.insert(c);
+            f.complete(rest);
+            assert_eq!(f.text, "github.com");
+            assert_eq!(f.selected(), rest);
+        }
+        // The offer goes with the run of typing, in one step.
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+        assert!(!f.undo());
+        assert!(f.redo());
+        assert_eq!(f.text, "git");
+        assert_eq!(f.selection(), (3, 3));
+
+        // Erasing over an offer takes only the offer, and leaves no step.
+        f.complete("hub.com");
+        f.backspace(false);
+        assert_eq!(f.text, "git");
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+
+        // An offer kept is a step of its own from then on.
+        let mut f = Field::new("", false, 100);
+        f.insert("g");
+        f.complete("ithub.com");
+        f.end(false, false);
+        f.insert("/");
+        assert_eq!(f.text, "github.com/");
+        assert!(f.undo());
+        assert_eq!(f.text, "github.com");
+        assert!(f.undo());
+        assert_eq!(f.text, "g");
+        assert!(f.undo());
+        assert_eq!(f.text, "");
+
+        // Only at the end with nothing selected is there an offer.
+        let mut f = Field::new("abc", false, 100);
+        f.complete("def");
+        assert_eq!(f.text, "abc");
     }
 
     #[test]

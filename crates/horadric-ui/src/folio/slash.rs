@@ -3,8 +3,8 @@
 //! terminal they draw a screen of their own; here they open a file in the
 //! viewer, a list under the header, or run `claude` hidden and show what
 //! it said. `/login` and `/logout` are in [`super::sign_in`]. What the
-//! lists hold and what picking a row changes is shared with the Mac, in
-//! [`crate::folio_slash`]; this is how Windows shows them.
+//! lists hold and what picking a row changes is the pure half, in
+//! [`crate::folio_slash`]; this is how they are shown.
 //!
 //! A list's rows carry what picking them does in their value, as words
 //! split by tabs, read back by [`act`].

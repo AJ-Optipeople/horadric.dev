@@ -5,8 +5,8 @@
 <h1 align="center">Horadric</h1>
 
 <p align="center">
-  Every Claude Code session you have running, as a tile on your desktop, on Windows and macOS.<br />
-  Grouped by project. Lit when it needs you. A full terminal when you click it.
+  Every Claude Code session you have running, as a tile on your Windows desktop.<br />
+  Grouped by project. Lit when it needs you. The whole conversation when you click it.
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://github.com/Mopra/horadric.dev/releases/latest"><img src="https://img.shields.io/github/v/release/Mopra/horadric.dev?style=flat-square" alt="Latest release" /></a>
   <a href="https://github.com/Mopra/horadric.dev/releases"><img src="https://img.shields.io/github/downloads/Mopra/horadric.dev/total?style=flat-square" alt="Downloads" /></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%2B%20%7C%20macOS%2011%2B-blue?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square" alt="Platform" />
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Mopra/horadric.dev?style=flat-square" alt="License" /></a>
 </p>
 
@@ -28,8 +28,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshot-terminal.png" alt="A Horadric terminal with the real CLI" /><br />
-  <em>Click a tile and the real CLI opens in a real terminal. No chat UI of its own.</em>
+  <img src="docs/assets/screenshot-terminal.png" alt="A terminal session on the Horadric stage" /><br />
+  <em>A terminal session, the fallback. Sessions open as Folios, a chat drawn by Horadric.</em>
 </p>
 
 <p align="center">
@@ -53,10 +53,13 @@ twenty minutes is always at the bottom.
 Horadric fixes that. Each session becomes a small tile on the edge of your
 screen, grouped by project, showing what it is doing and how long it has
 been doing it. A tile lights up amber the moment its agent needs you. Click
-it and the session opens in a real terminal, with the real CLI in it.
+it and the session opens as a Folio, the conversation drawn by Horadric.
 
-It works with **Claude Code**. It never puts a chat UI of its own in front
-of the agent. The terminal is the UI.
+It works with **Claude Code**. A Folio is a chat that drives the
+unmodified Claude Code CLI on your own login. A session can run in a
+terminal instead, as Claude Code's own terminal UI: that is the fallback,
+switched on in Settings. Plain terminals sit beside the agents for dev
+servers and logs.
 
 ## Features
 
@@ -73,8 +76,8 @@ of the agent. The terminal is the UI.
 
 **The stage**
 
-- One terminal window for every session. It shows one project at a time,
-  each session a pane in a grid. Click a tile to switch projects.
+- One window for every session. It shows one project at a time, each
+  session a pane in a grid: a Folio, or a terminal. Click a tile to switch projects.
 - Zoom a pane, swap panes by dragging, search 10,000 lines of history.
 - Plain terminals beside the agents, for a dev server, a log or a deploy.
 - A browser pane for `localhost:3000` or anything else, that your agents
@@ -140,48 +143,6 @@ of the agent. The terminal is the UI.
 - Updates itself, with every build signed.
 - Optional Discord status: "Playing Horadric: 2 agents working, 1 waits for
   you".
-
-## Install on macOS
-
-You need macOS 11 or later, on Apple Silicon or Intel, and
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code). In a
-terminal:
-
-```
-curl -fsSL https://horadric.dev/install.sh | sh
-```
-
-No admin rights needed. Horadric is now in `~/Applications` (Launchpad and
-Spotlight find it), opens at login, answers to `horadric` in a terminal
-(linked from `~/.local/bin`, where Claude Code's installer puts `claude`),
-and has its hooks in Claude Code's settings. Its icon is in the menu bar.
-
-The Mac app is not notarized yet. The install script never meets
-Gatekeeper, because a download by `curl` is not quarantined. If you
-download `Horadric-macos.tar.gz` from the releases page with a browser
-instead, clear the quarantine once before opening it:
-
-```
-xattr -dr com.apple.quarantine Horadric.app
-```
-
-The first Mac release has the tiles, the stage with real terminals,
-sessions that outlive the app, plain terminals, the menu bar menu and
-the updater. The browser pane, the quest log and Warriv, the files tile,
-the usage window and Discord status are Windows only for now.
-
-| Key on a Mac | Does |
-|---|---|
-| Cmd+N | New session in a folder |
-| Cmd+J | Show the session that has waited longest, then the next |
-| Cmd+T | New plain terminal in this project |
-| Cmd+Shift+Return | Zoom the pane in or out |
-| Cmd+Option+Arrow | Move to the pane beside |
-| Cmd+C, Cmd+V | Copy the selection, paste |
-| Cmd+Plus, Cmd+Minus, Cmd+0 | Font size |
-
-The Dock icon counts the sessions waiting for you, and bounces when one
-starts waiting while you are in another app.
 
 ## Install on Windows
 
@@ -281,12 +242,9 @@ if you switch it on. [docs/PRIVACY.md](docs/PRIVACY.md) has the full audit.
 horadric uninstall
 ```
 
-On Windows this removes Horadric from PATH, the Start menu, Explorer and
+This removes Horadric from PATH, the Start menu, Explorer and
 startup, and takes out only its own hooks. Your agent settings stay as
 they were. Saved sessions stay in `%APPDATA%\Horadric`.
-
-On a Mac it removes the app, the `horadric` link, opening at login and its
-hooks. Saved sessions stay in `~/Library/Application Support/Horadric`.
 
 ## Build from source
 
@@ -294,8 +252,7 @@ Rust stable (the exact version is pinned in `rust-toolchain.toml`).
 
 ```
 cargo build --release
-target\release\horadric.exe install     # Windows
-target/release/horadric install          # macOS
+target\release\horadric.exe install
 ```
 
 `HORADRIC_AGENT=cmd.exe` runs a shell instead of an agent in the terminals,
@@ -309,10 +266,9 @@ known gaps.
 
 ## Not doing
 
-- A chat UI of its own.
 - Progress bars or time estimates.
 - An embedded editor or diff viewer. VS Code does that.
-- Mac or Linux, for now.
+- A Mac or Linux desktop version. Horadric is for Windows.
 
 ## License
 

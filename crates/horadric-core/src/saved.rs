@@ -6,7 +6,7 @@
 //! resume one by id. A saved session comes back as a paused tile, and
 //! clicking it runs `claude --resume <id>` in the same folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,11 @@ pub struct SavedState {
     pub stash: Vec<SavedSession>,
     #[serde(default)]
     pub clusters: Vec<SavedCluster>,
+    /// How the tiles were folded in recent projects whose cluster is not
+    /// up, so a project opened again comes back as it was left. Apart
+    /// from `clusters`, since a cluster saved there stays up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folds: Vec<SavedCluster>,
     /// The columns the tiles stand in, left to right, each a list of keys
     /// top to bottom: project keys, and the usage window's own. An order,
     /// never pixels, so it fits whatever screen comes next.
@@ -396,6 +401,14 @@ impl SavedState {
         crate::towns::migrate(self.town_list.clone(), self.town_hidden)
     }
 
+    /// Every project's tiles as last left, by key: the open clusters over
+    /// the closed ones.
+    pub fn places(&self) -> HashMap<String, SavedCluster> {
+        (self.folds.iter().chain(&self.clusters))
+            .map(|c| (c.key.clone(), c.clone()))
+            .collect()
+    }
+
     pub fn to_json(&self) -> String {
         let mut s = self.clone();
         s.version = VERSION;
@@ -615,6 +628,47 @@ pub struct SavedCluster {
     /// The Runetome folded down to its header.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tome_collapsed: bool,
+    /// The quests, the Runetome and the files hidden together, the cluster
+    /// ending at its New chat row. Shown unless a click hid them, so a file
+    /// from before reads as it looked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lower_hidden: bool,
+}
+
+impl SavedCluster {
+    /// A project never seen before: the cluster open, its files, quests
+    /// and Runetome folded, so a new tile is small until asked for more.
+    /// A file without `tome_collapsed` still reads it open, since that is
+    /// how an open tome was written.
+    pub fn fresh(key: &str) -> SavedCluster {
+        SavedCluster {
+            key: key.to_string(),
+            collapsed: false,
+            files_collapsed: true,
+            tasks_collapsed: true,
+            tome_collapsed: true,
+            lower_hidden: false,
+        }
+    }
+}
+
+/// The folds to keep for projects whose cluster is not up: those in
+/// `places` not among `clusters`, still wanted by `keep`, and not left as
+/// a fresh one would be, by key so the file does not churn.
+pub fn folds_kept<'a>(
+    clusters: &[SavedCluster],
+    places: impl IntoIterator<Item = &'a SavedCluster>,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<SavedCluster> {
+    let mut kept: Vec<SavedCluster> = places
+        .into_iter()
+        .filter(|p| !clusters.iter().any(|c| c.key == p.key))
+        .filter(|p| keep(&p.key) && **p != SavedCluster::fresh(&p.key))
+        .cloned()
+        .collect();
+    kept.sort_by(|a, b| a.key.cmp(&b.key));
+    kept.dedup_by(|a, b| a.key == b.key);
+    kept
 }
 
 /// A window that is not a project's: whether it was folded, and whether
@@ -887,6 +941,53 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_project_keeps_its_folds_while_recent_and_not_fresh() {
+        let opened = |key: &str| SavedCluster {
+            files_collapsed: false,
+            ..SavedCluster::fresh(key)
+        };
+        let live = vec![opened("c:/up")];
+        let places = [
+            opened("c:/up"),
+            opened("c:/b"),
+            SavedCluster::fresh("c:/plain"),
+            opened("c:/old"),
+            opened("c:/a"),
+        ];
+        let kept = folds_kept(&live, &places, |k| k != "c:/old");
+        let keys: Vec<&str> = kept.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["c:/a", "c:/b"]);
+
+        let state = SavedState {
+            clusters: live,
+            folds: kept,
+            ..Default::default()
+        };
+        let back = SavedState::from_json(state.to_json().as_bytes()).places();
+        assert!(!back["c:/b"].files_collapsed && back["c:/b"].tome_collapsed);
+        assert!(back.contains_key("c:/up") && !back.contains_key("c:/plain"));
+    }
+
+    #[test]
+    fn hidden_lower_tiles_are_kept_and_an_old_file_shows_them() {
+        let old = br#"{"clusters":[{"key":"c:/app","files_collapsed":true}]}"#;
+        assert!(!SavedState::from_json(old).clusters[0].lower_hidden);
+
+        let hidden = SavedCluster {
+            lower_hidden: true,
+            ..SavedCluster::fresh("c:/shut")
+        };
+        // Closed, a project that hid them is not left as a fresh one is.
+        let kept = folds_kept(&[], [&hidden], |_| true);
+        let state = SavedState {
+            folds: kept,
+            ..Default::default()
+        };
+        let back = SavedState::from_json(state.to_json().as_bytes()).places();
+        assert!(back["c:/shut"].lower_hidden);
+    }
+
+    #[test]
     fn round_trips_and_comes_back_paused() {
         let state = SavedState {
             sessions: vec![saved(&[], true)],
@@ -896,6 +997,7 @@ mod tests {
                 files_collapsed: true,
                 tasks_collapsed: true,
                 tome_collapsed: true,
+                lower_hidden: false,
             }],
             columns: vec![vec!["horadric:usage".into()], vec!["c:/app".into()]],
             recent: vec!["C:/app".into()],

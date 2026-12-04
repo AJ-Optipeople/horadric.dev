@@ -1043,8 +1043,8 @@ fn start(cwd: &Path) -> Result<(), String> {
             chars(&horadric_core::heavy::system_prompt(horadric)),
         ),
     ];
-    // The browser pane and the MCP server exist on Windows and the Mac.
-    #[cfg(any(windows, target_os = "macos"))]
+    // The browser pane and the MCP server's tools need the app.
+    #[cfg(windows)]
     pieces.extend([
         (
             "Horadric's browser pane prompt".into(),

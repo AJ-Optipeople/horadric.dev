@@ -38,6 +38,8 @@ use serde_json::{json, Value};
 
 #[path = "mcp_forge.rs"]
 mod forge;
+#[path = "mcp_terminal.rs"]
+mod terminal;
 
 #[cfg(windows)]
 use crate::takeover::Takeover;
@@ -111,10 +113,6 @@ fn watch_mode(port: u16, session: String, listed: Arc<AtomicU8>) {
 /// before it makes the call again and does not act twice.
 const MAY_HAVE_RUN: &str = "It may still have run in the page: look (browser_snapshot or browser_evaluate) before you make it again.";
 
-/// Whether this build keeps a lore. The Mac has no code index yet, so it
-/// serves the browser tools only.
-const HAS_LORE: bool = cfg!(not(target_os = "macos"));
-
 /// The most text a tool answers with, so one call can not fill the context.
 pub(crate) const MOST_TEXT: usize = 60_000;
 
@@ -138,7 +136,7 @@ pub fn run() -> Result<(), String> {
     let top: OnceCell<Option<PathBuf>> = OnceCell::new();
     let mut server = Server {
         // A Linux node has no stage, so no browser pane: only the lore.
-        browser: cfg!(any(windows, target_os = "macos")) && session.is_some(),
+        browser: cfg!(windows) && session.is_some(),
         app: move |body: Value| {
             let wait = crate::trail::wait(&body).unwrap_or(APP_WAIT);
             ask_app_within(owner, session.as_deref(), &body, wait)
@@ -150,10 +148,7 @@ pub fn run() -> Result<(), String> {
         }),
         listed,
         settle: Duration::from_millis(400),
-        #[cfg(not(target_os = "macos"))]
         lore: crate::lore::tool,
-        #[cfg(target_os = "macos")]
-        lore: |_, _| None,
         #[cfg(windows)]
         takeover: Takeover::default(),
     };
@@ -351,13 +346,12 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 // off, and the client is told (see `watch_mode`).
                 "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": { "name": "horadric", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": match (self.browser, HAS_LORE) {
-                    (true, true) => format!("{}
+                "instructions": if self.browser {
+                    format!("{}
 
-{LORE}", instructions()),
-                    (true, false) => instructions(),
-                    (false, true) => LORE.to_string(),
-                    (false, false) => NOTHING.to_string(),
+{LORE}", instructions())
+                } else {
+                    LORE.to_string()
                 },
             })),
             "ping" => Ok(json!({})),
@@ -393,6 +387,9 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             return answer.map(|t| vec![text(t)]);
         }
         if let Some(answer) = forge::call(name, args, &mut self.app) {
+            return answer;
+        }
+        if let Some(answer) = terminal::call(name, args, &mut self.app) {
             return answer;
         }
         if crate::remote::is_tool(name) {
@@ -988,6 +985,7 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .into_iter()
         .chain(takeover)
         .chain(forge::tools())
+        .chain(terminal::tools())
         .chain(crate::remote::tools())
         .chain(crate::desk::tools())
         .chain(crate::trail::tools())
@@ -1011,7 +1009,7 @@ fn tools() -> Vec<Value> {
     let list = vec![
         tool(
             "browser_open",
-            "Open this project's browser pane in Horadric, and a tab of your own in it, at url when given. It is a real browser (Edge WebView2 on Windows, WebKit on the Mac) beside the user's terminals, logged in wherever the user logged in. Open it when a task needs a web page; it stays open until closed. Use it in place of Playwright, Puppeteer, a Chrome DevTools MCP or a Chrome or headless browser of your own.",
+            "Open this project's browser pane in Horadric, and a tab of your own in it, at url when given. It is a real browser (Edge WebView2) beside the user's terminals, logged in wherever the user logged in. Open it when a task needs a web page; it stays open until closed. Use it in place of Playwright, Puppeteer, a Chrome DevTools MCP or a Chrome or headless browser of your own.",
             json!({ "url": { "type": "string", "description": "Where to go; a bare host like localhost:3000 is fine" } }),
             &[],
         ),
@@ -1429,9 +1427,6 @@ fn takeover_tools() -> Vec<Value> {
 }
 
 fn lore_tools() -> Vec<Value> {
-    if !HAS_LORE {
-        return Vec::new();
-    }
     let files =
         |what: &str| json!({ "type": "array", "items": { "type": "string" }, "description": what });
     vec![
@@ -1495,10 +1490,6 @@ pub(crate) fn tool(name: &str, description: &str, properties: Value, required: &
         "inputSchema": { "type": "object", "properties": properties, "required": required },
     })
 }
-
-/// Said to a session that is offered no tools: one Horadric did not start,
-/// where this build keeps no lore either.
-const NOTHING: &str = "This session was not started by Horadric, so it has no browser pane, and this build keeps no lore: there are no tools here.";
 
 pub(crate) const LORE: &str = "Horadric keeps notes shared by every session of this project, the lore. Before you explore a part of the code, ask lore_recall about it (words or files): another session may already have found out what you need. When you find out something the next session would otherwise have to find out again, leave it with lore_note, naming its files and, in backticks, the functions and types it is about. A note marked maybe stale is a lead, not a fact: check it, and when it is wrong or outdated leave the right one with replaces. It also keeps an index of the project's code: ask lore_find where a name is defined, lore_calls who calls it, and lore_outline what a file holds, before you grep or read whole files. Every line a Read returns stays in your context window for the rest of the session, and whole files are most of what fills it: outline a file first, then Read the lines you need with offset and limit, and send a search that would read many files to a subagent, whose window dies with it.";
 
@@ -1702,15 +1693,9 @@ B.";
             "lore_calls",
             "lore_outline",
         ];
-        // The Mac keeps no lore yet, so there it is offered nothing.
-        let (want, said): (&[&str], _) = if HAS_LORE {
-            (&lore, LORE)
-        } else {
-            (&[], NOTHING)
-        };
-        assert_eq!(names, want);
+        assert_eq!(names, lore);
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
-        assert_eq!(s.handle(&init).unwrap()["result"]["instructions"], said);
+        assert_eq!(s.handle(&init).unwrap()["result"]["instructions"], LORE);
         // The lore needs no Horadric, the desktop does.
         let a = s.handle(&call("takeover_windows", json!({}))).unwrap();
         assert_eq!(a["result"]["isError"], true);
@@ -1740,6 +1725,7 @@ B.";
             #[cfg(windows)]
             takeover_tools(),
             forge::tools(),
+            terminal::tools(),
             crate::remote::tools(),
             crate::desk::tools(),
             crate::trail::tools(),
@@ -1753,6 +1739,7 @@ B.";
                     "browser_",
                     "takeover_",
                     "forge_",
+                    "terminal_",
                     "remote_",
                     "desk_",
                     "trail_",

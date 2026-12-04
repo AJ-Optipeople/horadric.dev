@@ -1,7 +1,6 @@
 //! A machine's link to the relay as a brother, for a machine whose
-//! platform has no link of its own: the Mac and a Linux node run the same
-//! threads, each handing in its sign in, its human, its listener and, for a
-//! node, the phones it serves. The joining, the handshake
+//! platform has no link of its own: a Linux node, which hands in its sign
+//! in, its human, its listener and the phones it serves. The joining, the handshake
 //! and the sealed frames are `horadric_core::brothers`; the backoff, ping,
 //! silence and token refresh rules are `horadric_core::relaying`. What a
 //! linked channel carries goes to the [`Listener`] the caller gave, which

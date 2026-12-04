@@ -244,12 +244,8 @@ pub fn resolve(raw: &str, base: &Base) -> Option<PathBuf> {
 /// (`\\?\`, `\\.\`) go the same way, since they can name a share too.
 pub fn probe_safe(path: &Path) -> bool {
     let s = path.as_os_str().to_string_lossy();
-    if cfg!(windows) {
-        let b = s.as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
-    } else {
-        !s.starts_with("//")
-    }
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 /// The probe the pane uses: what is on disk at a path, never asking a
@@ -262,7 +258,6 @@ pub fn disk(path: &Path) -> Option<bool> {
     std::fs::metadata(path).ok().map(|m| m.is_dir())
 }
 
-#[cfg(windows)]
 fn remote_drive(path: &Path) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -273,11 +268,6 @@ fn remote_drive(path: &Path) -> bool {
     };
     let root = HSTRING::from(format!("{letter}:\\"));
     unsafe { GetDriveTypeW(&root) == DRIVE_REMOTE }
-}
-
-#[cfg(not(windows))]
-fn remote_drive(_: &Path) -> bool {
-    false
 }
 
 /// The path of a `file:` URI, percent escapes decoded.
@@ -544,8 +534,6 @@ mod tests {
         );
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn relative_paths_resolve_against_the_session_folder() {
         assert_eq!(
@@ -568,8 +556,6 @@ mod tests {
         );
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn absolute_home_and_quoted_paths() {
         assert_eq!(
@@ -629,8 +615,6 @@ mod tests {
         assert_eq!(file_uri("file:///C:/%zz"), None);
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn osc_8_links_never_run_a_program() {
         assert_eq!(
@@ -663,8 +647,6 @@ mod tests {
         assert!(!is_program(Path::new("notes.txt.")));
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn only_drive_paths_are_looked_up() {
         assert!(probe_safe(Path::new(r"C:\repo\a.rs")));
@@ -677,8 +659,6 @@ mod tests {
         assert!(!probe_safe(Path::new("C:")));
     }
 
-    // Windows paths, which only Windows reads as absolute.
-    #[cfg(windows)]
     #[test]
     fn shares_are_never_asked_about() {
         let asked = std::cell::Cell::new(false);

@@ -39,8 +39,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2_15,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Profile8,
@@ -49,22 +52,25 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler,
     SourceChangedEventHandler, WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use webview2_com::{
     FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
-    TrySuspendCompletedHandler,
+    ProcessFailedEventHandler, TrySuspendCompletedHandler,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F6, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetParent, PostMessageW, GA_ROOT,
@@ -76,8 +82,9 @@ use crate::app::{self, Input, WebAsk};
 pub use crate::browse::{
     address, after_close, after_move, cycled, pick_tab, tab_name, Pick, Step, AGENT_PROMPT,
 };
-use crate::browse::{is_blank, KEEP_CONSOLE};
+use crate::browse::{is_blank, Seen, KEEP_CONSOLE};
 use crate::favicon::{self, Favicon};
+use crate::keys::FontStep;
 use crate::store;
 use crate::terminal::WM_STAGE_LAYOUT;
 use crate::viewport;
@@ -128,10 +135,30 @@ struct Tab {
     waiting: Vec<Box<dyn FnOnce(Option<ICoreWebView2>)>>,
     /// Agents waiting for the page to finish loading, told whether it did.
     loading: Vec<Box<dyn FnOnce(bool)>>,
+    /// The navigation under way, by WebView2's id for it, for the bar to
+    /// show a page loading and offer to stop it. By id, since a navigation
+    /// cut short by the next one is told as ended after that one began.
+    busy: Option<u64>,
+    /// When its renderer last died and the page was loaded again, so a
+    /// page that kills its renderer every time is not loaded for ever.
+    crashed: Option<Instant>,
+    /// Which document it shows, counted from its first: an agent's refs
+    /// are of one document and mean something else in the next.
+    doc: u64,
+    /// The navigation whose document `doc` last counted, since WebView2
+    /// tells of one document twice (see [`another_document`]).
+    counted: Option<u64>,
+    /// How many snapshots agents took of it, since each numbers the
+    /// page's refs anew.
+    snap: u64,
     /// Agents' DevTools calls still unanswered. A hidden page draws
     /// nothing, and a screenshot or a click waits for it to draw, so a
     /// page off the stage is shown on the app's hidden window meanwhile.
     driven: u32,
+    /// The DevTools calls sent to it and not yet answered, so they can be
+    /// failed when it goes: WebView2 need not answer a call whose page or
+    /// process is gone, and its agent would wait out its whole call.
+    calls: Vec<Answer>,
     /// The session whose agent works in this tab, so its calls stay here
     /// when the user shows another tab.
     driver: Option<String>,
@@ -143,12 +170,54 @@ struct Tab {
     from: Option<u64>,
 }
 
+/// Who waits for a DevTools call's answer. Taken out by whichever comes
+/// first, the answer, the refusal to send it or the end of its tab, so it
+/// is told once and never twice.
+type Answer = Rc<Cell<Option<Box<dyn FnOnce(Result<String, String>)>>>>;
+
+/// Tells whoever still waits on `calls` that no answer comes, and `why`.
+fn fail(calls: Vec<Answer>, why: &str) {
+    for call in calls {
+        if let Some(done) = call.take() {
+            done(Err(why.to_string()));
+        }
+    }
+}
+
+/// Whether a new document told of during navigation `nav` is one more,
+/// given the navigation last `counted`, which it then becomes. WebView2
+/// tells of a document twice, as SourceChanged and then ContentLoading,
+/// and of some only once (one out of the back and forward cache has no
+/// content to load; a reload changes no source), so both are heard and
+/// the first to come counts. The second must not count again: an agent's
+/// snapshot can land between the two, and its refs, which are of the new
+/// document already, would be refused for a navigation that never was.
+/// One that cannot say which navigation it is of always counts, since a
+/// count too many only costs a snapshot and one too few lets a ref name
+/// something on another page.
+fn another_document(counted: &mut Option<u64>, nav: Option<u64>) -> bool {
+    if nav.is_some() && *counted == nav {
+        return false;
+    }
+    *counted = nav;
+    true
+}
+
 /// How soon after an agent's call a popup from its tab is the agent's.
 const POPUP_AFTER_CALL: Duration = Duration::from_secs(3);
 
 /// How soon after an agent's call a page asking "Leave site?" is asking
 /// the agent, who has no way to answer it.
 const LEAVE_AFTER_CALL: Duration = Duration::from_secs(5);
+
+/// A renderer that dies again this soon after its page was loaded again
+/// would die the next time too.
+const CRASH_LOOP: Duration = Duration::from_secs(10);
+
+/// A browser process that dies a third time within this long of being
+/// started again twice would die the next time too.
+const REBUILD_SPAN: Duration = Duration::from_secs(60);
+const REBUILDS: usize = 2;
 
 /// The size a page that was never on the stage lays out at while an agent
 /// drives it, in CSS pixels: a laptop's.
@@ -174,7 +243,13 @@ impl Tab {
             forward: false,
             waiting: Vec::new(),
             loading: Vec::new(),
+            busy: None,
+            crashed: None,
+            doc: 0,
+            counted: None,
+            snap: 0,
             driven: 0,
+            calls: Vec::new(),
             driver: None,
             called: None,
             from: None,
@@ -261,7 +336,6 @@ enum Env {
     /// Asked for; these tabs wait on it.
     Starting(Vec<(String, u64)>),
     Ready(ICoreWebView2Environment),
-    Failed,
 }
 
 thread_local! {
@@ -282,6 +356,8 @@ thread_local! {
     static PARK: Cell<isize> = const { Cell::new(0) };
     /// The pages the user went to, read from its file when first needed.
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
+    /// When the browser process was last started again after it died.
+    static REBUILT: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the history, saving it when `f` says it changed it.
@@ -375,6 +451,56 @@ pub fn shows_start(key: &str) -> bool {
 
 fn starts(t: &Tab) -> bool {
     t.driver.is_none() && t.opener.is_none() && is_blank(&t.url, t.pending.as_deref())
+}
+
+/// Whether each of the project's tabs is loading, in the strip's order,
+/// for the strip's loading runes. The pane is told to draw again (as for
+/// a title) whenever one of them changes.
+pub fn loadings(key: &str) -> Vec<bool> {
+    WEBS.with(|w| {
+        w.borrow()
+            .get(key)
+            .map(|web| web.tabs.iter().map(loads).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether the shown tab has a load that stopping would end, for the
+/// bar's reload button to turn into a stop button: a tab still
+/// being made is loading too, but has no page yet to tell so, and a stop
+/// offered there would take the click or the key and do nothing.
+pub fn can_stop(key: &str) -> bool {
+    read_tab(key, None, stoppable).unwrap_or(false)
+}
+
+fn stoppable(t: &Tab) -> bool {
+    t.busy.is_some() && t.webview.is_some()
+}
+
+/// Stops the shown page loading, as Escape or the stop button does.
+pub fn stop(key: &str) {
+    go(key, Step::Stop);
+}
+
+/// A tab still being made with somewhere to go is loading too: its page
+/// is on its way, WebView2 has only not said so yet.
+fn loads(t: &Tab) -> bool {
+    t.busy.is_some() || (t.webview.is_none() && !is_blank("", t.pending.as_deref()))
+}
+
+/// Sets which navigation the tab `id` is in, None when it ended, and has
+/// the bar drawn again when that starts or ends its loading.
+fn set_busy(key: &str, id: u64, set: impl FnOnce(&mut Option<u64>)) {
+    let flipped = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        let was = loads(tab);
+        set(&mut tab.busy);
+        Some(loads(tab) != was)
+    });
+    if flipped == Some(true) {
+        changed(key, Some(id), |_| {});
+    }
 }
 
 /// Where a page not on the stage waits: the app's hidden window.
@@ -566,7 +692,11 @@ pub fn agent_tab(key: &str, session: &str, live: impl Fn(&str) -> bool, make: bo
             .tabs
             .get(web.active)
             .is_some_and(|t| is_blank(&t.url, t.pending.as_deref()));
-        match pick_tab(&drivers, web.active, shown_blank, session, make) {
+        // The pane draws a blank tab's page itself and its address field
+        // takes the keys, so the pane having the keyboard is the user
+        // typing there.
+        let typing = web.pane.is_some_and(|p| unsafe { GetFocus() } == p);
+        match pick_tab(&drivers, web.active, shown_blank, typing, session, make) {
             Pick::At(i) => Ok(Some((web.tabs[i].id, false))),
             Pick::Claim(i) => {
                 web.tabs[i].driver = Some(session.to_string());
@@ -619,6 +749,41 @@ pub fn close_tab(key: &str, id: u64) -> bool {
         tab(key, TabStep::Close(Some(at)));
     }
     at.is_some()
+}
+
+/// Which document the tab `id` shows now, for an agent's refs to be held
+/// to (see `browse::same_page`). With `snapshot` it is being taken a
+/// snapshot of, which is counted first.
+pub fn seen(key: &str, id: u64, snapshot: bool) -> Option<Seen> {
+    WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        if snapshot {
+            tab.snap += 1;
+        }
+        Some(Seen {
+            tab: id,
+            doc: tab.doc,
+            snap: tab.snap,
+        })
+    })
+}
+
+/// Whether `session`'s agent works in the tab `id`, rather than being
+/// lent it while it is shown.
+pub fn drives(key: &str, id: u64, session: &str) -> bool {
+    read_tab(key, Some(id), |t| t.driver.as_deref() == Some(session)).unwrap_or(false)
+}
+
+/// The ids of the project's tabs, in the strip's order: a place in the
+/// strip is another tab's as soon as one closes or moves, an id never.
+pub fn tab_ids(key: &str) -> Vec<u64> {
+    WEBS.with(|w| {
+        w.borrow()
+            .get(key)
+            .map(|web| web.tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// Where the tab `id` is among its browser's, how many there are, and
@@ -682,6 +847,7 @@ fn end(tab: Tab) {
         let _ = unsafe { c.Close() };
     }
     CONTEXTS.with(|c| c.borrow_mut().remove(&tab.id));
+    fail(tab.calls, "the tab closed before the call was answered");
     settle(tab.waiting, tab.loading);
 }
 
@@ -837,14 +1003,26 @@ pub fn devtools(
             return done(Err("the browser is not open".into()));
         };
         let id = wake(&owned, &view);
+        let key = owned.clone();
         let done = move |r| {
             if let Some(id) = id {
                 rest(&owned, id);
             }
             done(r);
         };
-        // Whichever comes first, the answer or the refusal to send it, has it.
-        let once = Rc::new(Cell::new(Some(done)));
+        let once: Answer = Rc::new(Cell::new(Some(Box::new(done))));
+        // Kept with its tab until it is answered, for `end` to fail.
+        WEBS.with(|w| {
+            if let Some(t) = w.borrow_mut().get_mut(&key).and_then(|w| w.by_id(tab)) {
+                t.calls.retain(|call| {
+                    let waiting = call.take();
+                    let open = waiting.is_some();
+                    call.set(waiting);
+                    open
+                });
+                t.calls.push(Rc::clone(&once));
+            }
+        });
         let answer = Rc::clone(&once);
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
@@ -1255,27 +1433,125 @@ pub fn pages() -> std::collections::BTreeMap<String, SavedPages> {
 /// filled) is lost, which is the price of not being on the wrong account.
 pub fn reprofile(key: &str) {
     let now = crate::town::profile_for(key);
-    let mut left = None;
-    let moved = WEBS.with(|w| {
+    let left = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key).filter(|web| web.profile != now)?;
         web.split = now.as_ref().and_then(|_| crate::town::split_for(key));
-        left = std::mem::replace(&mut web.profile, now);
+        Some(std::mem::replace(&mut web.profile, now))
+    });
+    let Some(left) = left else { return };
+    let Some(saved) = retab(key) else { return };
+    if let Some(left) = left {
+        drop_helper(&left);
+    }
+    reopen(key, saved);
+}
+
+/// Ends every tab of the project's browser, which stays, and says what to
+/// open again in it. Its cookie copying starts over with the new tabs.
+fn retab(key: &str) -> Option<Option<SavedPages>> {
+    let (tabs, saved) = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
         web.sync = Sync::Before;
         web.queued = None;
         let saved = saved_of(web);
         web.active = 0;
         Some((std::mem::take(&mut web.tabs), saved))
-    });
-    let Some((tabs, saved)) = moved else { return };
+    })?;
     for tab in tabs {
         end(tab);
     }
-    if let Some(left) = left {
-        drop_helper(&left);
+    Some(saved)
+}
+
+/// Opens what [`retab`] took. Tabs that were all blank leave nothing to
+/// open, and a browser with no tab at all is a pane with nothing in it
+/// that no key closes, so it gets one blank tab.
+fn reopen(key: &str, saved: Option<SavedPages>) {
+    match saved {
+        Some(saved) => restore(key, &saved),
+        None => add_tab(key, Tab::new(None), true),
     }
-    if let Some(saved) = saved {
-        restore(key, &saved);
+}
+
+/// The browser process went, and every page and the environment with it:
+/// each project's tabs are made again at their addresses in a new one, in
+/// the panes they were in. `ENV` was let go when the first page said so.
+/// A browser that keeps dying is not started for ever: its pages close,
+/// as when it cannot start at all (`env_failed`), so the agents waiting on
+/// them hear at once and the next page opened tries again.
+pub fn rebuild() {
+    // The cookie helpers were pages of that browser too.
+    let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for helper in helpers.into_values() {
+        match helper {
+            Helper::Making(waiting) => waiting.into_iter().for_each(|f| f(None)),
+            Helper::Ready(c) => {
+                let _ = unsafe { c.Close() };
+            }
+        }
+    }
+    let again = REBUILT.with(|r| may_rebuild(&mut r.borrow_mut(), Instant::now()));
+    let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
+    if !again {
+        eprintln!("horadric: the browser process keeps dying, its pages are closed");
+        for key in keys {
+            app::push(Input::CloseWeb(key));
+        }
+        return;
+    }
+    for key in keys {
+        if let Some(saved) = retab(&key) {
+            reopen(&key, saved);
+        }
+    }
+}
+
+/// Whether a browser process that died at `now` is started again, given
+/// when it `recent`ly was: not a third time within [`REBUILD_SPAN`]. A
+/// start it allows is noted.
+fn may_rebuild(recent: &mut Vec<Instant>, now: Instant) -> bool {
+    recent.retain(|at| now.duration_since(*at) < REBUILD_SPAN);
+    if recent.len() >= REBUILDS {
+        return false;
+    }
+    recent.push(now);
+    true
+}
+
+/// The tab `id`'s renderer died, which leaves its page blank: it is loaded
+/// again, once. A page that kills it again right away stays as it is, for
+/// the user to load, and whoever waits on it hears it did not load.
+pub fn reload_crashed(key: &str, id: u64) {
+    let state = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        let again = tab.crashed.is_none_or(|at| at.elapsed() > CRASH_LOOP);
+        tab.crashed = Some(Instant::now());
+        let view = again.then(|| tab.webview.clone()).flatten();
+        Some((view, std::mem::take(&mut tab.calls)))
+    });
+    // What the dead renderer was asked, it never answers.
+    let view = state.map(|(view, calls)| {
+        fail(calls, "the page's process died before the call was answered");
+        view
+    });
+    match view {
+        Some(Some(view)) => {
+            let _ = unsafe { view.Reload() };
+        }
+        Some(None) => {
+            // What it showed is gone, and with it what refs named.
+            set_busy(key, id, |busy| *busy = None);
+            WEBS.with(|w| {
+                if let Some(tab) = w.borrow_mut().get_mut(key).and_then(|w| w.by_id(id)) {
+                    tab.doc += 1;
+                }
+            });
+            loaded(key, id, false);
+        }
+        None => {}
     }
 }
 
@@ -1702,6 +1978,60 @@ fn percent(factor: f64) -> Option<u32> {
     (p != 100).then_some(p)
 }
 
+/// The zoom factors a step goes through, the ones Chromium has for its
+/// own keys, so a zoom from the address field lands where one from the
+/// page would.
+const ZOOM_STEPS: [f64; 17] = [
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    0.75,
+    0.8,
+    0.9,
+    1.0,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
+];
+
+/// The zoom factor a step from `now` gives. It stays at either end.
+fn zoom_step(now: f64, step: FontStep) -> f64 {
+    let mut steps = ZOOM_STEPS.iter().copied();
+    let next = match step {
+        FontStep::Bigger => steps.find(|z| *z > now + 1e-3),
+        FontStep::Smaller => steps.rev().find(|z| *z < now - 1e-3),
+        FontStep::Reset => Some(1.0),
+    };
+    next.unwrap_or(now)
+}
+
+/// Zooms the shown page a step in or out, or back to 100, for the zoom
+/// keys while the address field has the keyboard. It is set as the user's
+/// own, not Horadric's, so `zooms` hears it and keeps it for the site as
+/// it does a zoom made in the page. A sized page keeps its zoom, as it
+/// does from the page's own keys.
+pub fn zoom(key: &str, step: FontStep) {
+    if size(key).is_some() {
+        return;
+    }
+    let Some(c) = read_tab(key, None, |t| t.controller.clone()).flatten() else {
+        return;
+    };
+    let mut now = 1.0;
+    unsafe {
+        if c.ZoomFactor(&mut now).is_ok() {
+            let _ = c.SetZoomFactor(zoom_step(now, step));
+        }
+    }
+}
+
 /// Whether the shown page has somewhere to go back and forward to.
 pub fn history(key: &str) -> (bool, bool) {
     history_of(key, None)
@@ -1730,12 +2060,13 @@ pub fn edit(key: &str) -> bool {
     })
 }
 
-/// Back, forward or reload, from the header's buttons or the keys.
+/// Back, forward, reload or stop, from the header's buttons or the keys.
 pub fn go(key: &str, step: Step) {
     go_in(key, None, step);
 }
 
-/// Back, forward or reload in the tab `id`, its agent's, or the shown one.
+/// Back, forward, reload or stop in the tab `id`, its agent's, or the shown
+/// one.
 pub fn go_in(key: &str, id: Option<u64>, step: Step) {
     let Some(view) = read_tab(key, id, |t| t.webview.clone()).flatten() else {
         return;
@@ -1752,6 +2083,7 @@ pub fn go_in(key: &str, id: Option<u64>, step: Step) {
             Step::Back => view.GoBack(),
             Step::Forward => view.GoForward(),
             Step::Reload => view.Reload(),
+            Step::Stop => view.Stop(),
         }
     };
 }
@@ -1803,7 +2135,6 @@ fn make(key: &str, id: u64) {
                 waiting.push((key.to_string(), id));
                 None
             }
-            Env::Failed => None,
             Env::None => {
                 *e = Env::Starting(vec![(key.to_string(), id)]);
                 drop(e);
@@ -1817,46 +2148,58 @@ fn make(key: &str, id: u64) {
     }
 }
 
+/// The browser could not start. The tabs waiting on it go, so their panes
+/// close and their agents hear at once rather than wait out their call,
+/// and the next page opened tries again: what stopped it (another program
+/// holding the profile, a policy) may be gone by then.
+fn env_failed(why: &str) {
+    eprintln!("horadric: cannot start the browser: {why}");
+    let waiting = ENV.with(|e| {
+        let mut e = e.borrow_mut();
+        match std::mem::replace(&mut *e, Env::None) {
+            Env::Starting(waiting) => waiting,
+            ready => {
+                *e = ready;
+                Vec::new()
+            }
+        }
+    });
+    for (key, id) in waiting {
+        lost(&key, id);
+    }
+}
+
 fn start_env() {
-    let fail = |why: String| {
-        eprintln!("horadric: cannot start the browser: {why}");
-        ENV.with(|e| *e.borrow_mut() = Env::Failed);
-    };
     let Some(folder) = profile() else {
-        return fail("no LOCALAPPDATA".into());
+        return env_failed("no LOCALAPPDATA");
     };
     if let Some(why) = outside_arguments() {
-        return fail(why);
+        return env_failed(&why);
     }
     // No additional arguments, ever: a DevTools port would let any local
     // program drive the tabs, a filled login's among them.
     let options = CoreWebView2EnvironmentOptions::default();
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, env| {
-        if let Err(e) = &result {
-            if other_arguments(e) {
-                eprintln!("horadric: cannot start the browser: {HELD}");
+        let env = match (result, env) {
+            (Ok(()), Some(env)) => env,
+            (Err(e), _) if other_arguments(&e) => {
+                env_failed(HELD);
+                return Ok(());
             }
-        }
+            (r, _) => {
+                env_failed(&format!("{r:?}"));
+                return Ok(());
+            }
+        };
         let waiting = ENV.with(|e| {
-            let mut e = e.borrow_mut();
-            let waiting = match &mut *e {
-                Env::Starting(w) => std::mem::take(w),
+            match std::mem::replace(&mut *e.borrow_mut(), Env::Ready(env.clone())) {
+                Env::Starting(waiting) => waiting,
                 _ => Vec::new(),
-            };
-            *e = match (&result, &env) {
-                (Ok(()), Some(env)) => Env::Ready(env.clone()),
-                _ => Env::Failed,
-            };
-            waiting
-        });
-        match (result, env) {
-            (Ok(()), Some(env)) => {
-                for (key, id) in waiting {
-                    make_controller(&env, &key, id);
-                }
             }
-            (r, _) => eprintln!("horadric: cannot start the browser: {r:?}"),
+        });
+        for (key, id) in waiting {
+            make_controller(&env, &key, id);
         }
         Ok(())
     }));
@@ -1869,8 +2212,8 @@ fn start_env() {
         )
     };
     match started {
-        Err(e) if other_arguments(&e) => fail(HELD.into()),
-        Err(e) => fail(e.to_string()),
+        Err(e) if other_arguments(&e) => env_failed(HELD),
+        Err(e) => env_failed(&e.to_string()),
         Ok(()) => {}
     }
 }
@@ -1978,7 +2321,7 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
         let _ = controller.SetIsVisible(false);
     }
     listen(key, id, &view);
-    keys(key, &controller);
+    keys(key, id, &controller);
     zooms(key, id, &controller);
     // Its folder, its scripts and its messages, before the first page.
     crate::forge::ready(key, id, &view);
@@ -2047,6 +2390,24 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
     }));
     let owned = key.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |view, args| {
+        // A move within the page, a fragment or a pushed state, has no
+        // load to wait for.
+        let mut new = BOOL(1);
+        if let Some(a) = args {
+            let _ = unsafe { a.IsNewDocument(&mut new) };
+        }
+        if new.as_bool() {
+            // Another document, for the refs an agent holds: counted
+            // here as well as in ContentLoading, which not every new
+            // document raises. Before anything else is told of it.
+            WEBS.with(|w| {
+                if let Some(tab) = w.borrow_mut().get_mut(&owned).and_then(|w| w.by_id(id)) {
+                    if another_document(&mut tab.counted, tab.busy) {
+                        tab.doc += 1;
+                    }
+                }
+            });
+        }
         if let Some(v) = view {
             let u = read(|p| unsafe { v.Source(p) });
             let was = read_tab(&owned, Some(id), starts);
@@ -2062,12 +2423,6 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
                 show(&owned);
             }
         }
-        // A move within the page, a fragment or a pushed state, has no
-        // load to wait for.
-        let mut new = BOOL(1);
-        if let Some(a) = args {
-            let _ = unsafe { a.IsNewDocument(&mut new) };
-        }
         if new.as_bool() {
             site_zoom_for(&owned, id);
         } else {
@@ -2076,12 +2431,51 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         }
         Ok(())
     }));
+    // Another document from here on, a reload's too, which changes no
+    // address: the refs an agent holds are of the one before.
+    let owned = key.to_string();
+    let content = ContentLoadingEventHandler::create(Box::new(move |_, args| {
+        let mut n = 0u64;
+        let nav = args.and_then(|a| unsafe { a.NavigationId(&mut n) }.ok().map(|()| n));
+        WEBS.with(|w| {
+            if let Some(tab) = w.borrow_mut().get_mut(&owned).and_then(|w| w.by_id(id)) {
+                // Only the page's own navigation, the one under way: were
+                // a frame's content ever told of here, every advert that
+                // loads would cost the agent its refs.
+                if (nav.is_none() || tab.busy == nav)
+                    && another_document(&mut tab.counted, nav)
+                {
+                    tab.doc += 1;
+                }
+            }
+        });
+        Ok(())
+    }));
+    let owned = key.to_string();
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let mut nav = 0u64;
+        if let Some(a) = args {
+            let _ = unsafe { a.NavigationId(&mut nav) };
+        }
+        set_busy(&owned, id, |busy| *busy = Some(nav));
+        Ok(())
+    }));
     let owned = key.to_string();
     let done = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
         let mut ok = BOOL(0);
+        let mut nav = None;
         if let Some(a) = args {
             let _ = unsafe { a.IsSuccess(&mut ok) };
+            let mut n = 0u64;
+            nav = unsafe { a.NavigationId(&mut n) }.ok().map(|()| n);
         }
+        // One that could not say which it was ends whatever is under way,
+        // so the bar never spins for good.
+        set_busy(&owned, id, |busy| {
+            if nav.is_none() || *busy == nav {
+                *busy = None;
+            }
+        });
         if ok.as_bool() {
             visited(&owned, id, false);
         }
@@ -2130,16 +2524,12 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         add_tab(&owned, tab, front.unwrap_or(true));
         Ok(())
     }));
-    // A page closing itself, a login popup done, closes its tab.
+    // A page closing itself, a login popup done, closes its tab. Named by
+    // its id, not its place: by the time the queue gets to it another tab
+    // may have closed or moved, and the place would be some other page's.
     let owned = key.to_string();
     let closing = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-        let at = WEBS.with(|w| {
-            let w = w.borrow();
-            w.get(&owned)?.tabs.iter().position(|t| t.id == id)
-        });
-        if let Some(at) = at {
-            app::push(Input::WebTab(owned.clone(), TabStep::Close(Some(at))));
-        }
+        app::push(Input::WebClose(owned.clone(), id));
         Ok(())
     }));
     // A page with unsaved changes asks before it is left, and nothing an
@@ -2170,6 +2560,34 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         }
         Ok(())
     }));
+    // A dead renderer leaves a blank page, and a dead browser process
+    // every page of every project. Both are mended from the app's queue,
+    // not from inside the dying page's own call.
+    let owned = key.to_string();
+    let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        unsafe { args.ProcessFailedKind(&mut kind)? };
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+            app::push(Input::WebCrashed(Some((owned.clone(), id))));
+        } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+            // Every page says so: the first lets the environment go, which
+            // is how the rest know it was heard.
+            let first = ENV.with(|e| {
+                let mut e = e.borrow_mut();
+                let ready = matches!(*e, Env::Ready(_));
+                if ready {
+                    *e = Env::None;
+                }
+                ready
+            });
+            if first {
+                eprintln!("horadric: the browser process went, opening its pages again");
+                app::push(Input::WebCrashed(None));
+            }
+        }
+        Ok(())
+    }));
     let owned = key.to_string();
     let icon = FaviconChangedEventHandler::create(Box::new(move |view, _| {
         if let Some(v) = view.and_then(|v| v.cast::<ICoreWebView2_15>().ok()) {
@@ -2185,9 +2603,12 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         let _ = view.add_DocumentTitleChanged(&title, &mut token);
         let _ = view.add_SourceChanged(&source, &mut token);
         let _ = view.add_HistoryChanged(&history, &mut token);
+        let _ = view.add_NavigationStarting(&starting, &mut token);
+        let _ = view.add_ContentLoading(&content, &mut token);
         let _ = view.add_NavigationCompleted(&done, &mut token);
         let _ = view.add_NewWindowRequested(&popup, &mut token);
         let _ = view.add_WindowCloseRequested(&closing, &mut token);
+        let _ = view.add_ProcessFailed(&failed, &mut token);
         let opening = HSTRING::from("Page.javascriptDialogOpening");
         if let Ok(r) = view.GetDevToolsProtocolEventReceiver(&opening) {
             let _ = r.add_DevToolsProtocolEventReceived(&dialog, &mut token);
@@ -2337,10 +2758,11 @@ fn loaded(key: &str, id: u64, ok: bool) {
 }
 
 /// The page has the keyboard, so the stage's own keys are caught before
-/// it sees them: Ctrl+L for the address and the tab keys, as in a browser,
-/// Ctrl+Shift+T for a terminal, as in any pane, and Ctrl+Shift+O for the
-/// Forge.
-fn keys(key: &str, controller: &ICoreWebView2Controller) {
+/// it sees them: Ctrl+L, Alt+D and F6 for the address and the tab keys, as
+/// in a browser, Ctrl+Shift+T for a terminal, as in any pane, and
+/// Ctrl+Shift+O for the Forge. Esc stops the tab's page when it is loading,
+/// and is the page's own key all the same.
+fn keys(key: &str, id: u64, controller: &ICoreWebView2Controller) {
     let owned = key.to_string();
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
@@ -2350,13 +2772,33 @@ fn keys(key: &str, controller: &ICoreWebView2Controller) {
             args.KeyEventKind(&mut kind)?;
             args.VirtualKey(&mut vk)?;
         }
-        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+        // A key with Alt comes as a system key. Only Alt+D is taken of
+        // those, so the rest stay the page's and the window's.
+        let system = kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && vk == b'D' as u32;
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && !system {
             return Ok(());
         }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+        let plain = !ctrl && !shift && !alt;
+        if plain && vk == VK_ESCAPE.0 as u32 {
+            // Esc belongs to the page, which closes its own dialogs and
+            // menus with it, so it is never marked handled: a page that
+            // loads for ever (a stream, a long poll) would lose the key
+            // for good. The tab that got the key, which is not always the
+            // one shown: an agent's page can hold the keyboard too.
+            let loading = read_tab(&owned, Some(id), |t| {
+                stoppable(t).then(|| t.webview.clone()).flatten()
+            });
+            if let Some(view) = loading.flatten() {
+                let _ = unsafe { view.Stop() };
+            }
+            return Ok(());
+        }
         let input = match (vk as u8, ctrl, shift, alt) {
             (b'L', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Address),
+            (b'D', false, false, true) => Input::WebAsk(owned.clone(), WebAsk::Address),
+            _ if plain && vk == VK_F6.0 as u32 => Input::WebAsk(owned.clone(), WebAsk::Address),
             (b'T', true, true, false) => Input::Shell(None),
             (b'J', true, false, false) => Input::WebAsk(owned.clone(), WebAsk::Downloads),
             (b'P', true, true, false) => Input::WebAsk(owned.clone(), WebAsk::Pin),
@@ -2999,6 +3441,59 @@ mod tests {
         assert_eq!(percent(1.0000001), None);
         assert_eq!(percent(1.25), Some(125));
         assert_eq!(percent(0.6667), Some(67));
+    }
+
+    #[test]
+    fn a_zoom_step_goes_to_the_next_stop_and_stays_at_the_ends() {
+        assert_eq!(zoom_step(1.0, FontStep::Bigger), 1.1);
+        assert_eq!(zoom_step(1.0, FontStep::Smaller), 0.9);
+        assert_eq!(zoom_step(1.1, FontStep::Smaller), 1.0);
+        // A zoom between two stops, as the wheel leaves it.
+        assert_eq!(zoom_step(1.2, FontStep::Bigger), 1.25);
+        assert_eq!(zoom_step(1.2, FontStep::Smaller), 1.1);
+        // What WebView2 hands back is not the stop to the last digit.
+        assert_eq!(zoom_step(1.2500001, FontStep::Bigger), 1.5);
+        assert_eq!(zoom_step(5.0, FontStep::Bigger), 5.0);
+        assert_eq!(zoom_step(0.25, FontStep::Smaller), 0.25);
+        assert_eq!(zoom_step(2.5, FontStep::Reset), 1.0);
+    }
+
+    #[test]
+    fn a_browser_that_keeps_dying_is_started_twice_a_minute_and_no_more() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut recent = Vec::new();
+        assert!(may_rebuild(&mut recent, at(0)));
+        assert!(may_rebuild(&mut recent, at(5)));
+        assert!(!may_rebuild(&mut recent, at(10)));
+        // Refused ones are not counted, so the wait is from the starts.
+        assert!(!may_rebuild(&mut recent, at(59)));
+        // The first start is a minute old: one more is allowed, not two.
+        assert!(may_rebuild(&mut recent, at(61)));
+        assert!(!may_rebuild(&mut recent, at(62)));
+        // Crashes far apart are each mended.
+        let mut recent = Vec::new();
+        for n in 0..5 {
+            assert!(may_rebuild(&mut recent, at(n * 40)));
+        }
+    }
+
+    #[test]
+    fn a_document_told_of_twice_counts_once() {
+        let mut counted = None;
+        // A navigation: its source changes, then its content loads.
+        assert!(another_document(&mut counted, Some(7)));
+        assert!(!another_document(&mut counted, Some(7)));
+        // A reload changes no source, and is told of by its content only.
+        assert!(another_document(&mut counted, Some(8)));
+        // Back to a kept page: a source and no content.
+        assert!(another_document(&mut counted, Some(9)));
+        assert!(another_document(&mut counted, Some(10)));
+        assert!(!another_document(&mut counted, Some(10)));
+        // One that names no navigation counts every time.
+        assert!(another_document(&mut counted, None));
+        assert!(another_document(&mut counted, None));
+        assert!(another_document(&mut counted, Some(10)));
     }
 
     #[test]
