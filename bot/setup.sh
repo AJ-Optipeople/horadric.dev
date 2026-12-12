@@ -476,6 +476,47 @@ else
   ok "git trusts no other user's folder for $NODE"
 fi
 
+# ------------------------------------------------------------ 11. cron, at
+step "11. No jobs of the bot's own"
+# A crontab or an at job of bot's would run outside every session's
+# scope, with no task and no policy, for ever. Only users named in an
+# allow file may have one: root, and whoever has a crontab already, so no
+# job of the machine's own is cut off. The bot is never listed.
+allow_file() { # file spool-dir
+  local f users u
+  users="root"
+  if [ -d "$2" ]; then
+    for u in $(ls "$2"); do
+      [ "$u" = "$BOT" ] && die "$BOT has a job in $2; look at it and remove it by hand"
+      id "$u" >/dev/null 2>&1 && users="$users $u"
+    done
+  fi
+  if [ -f "$1" ]; then
+    for u in $(grep -vE '^#|^$' "$1"); do
+      [ "$u" = "$BOT" ] || users="$users $u"
+    done
+  fi
+  f="$(mktemp)"
+  {
+    echo "# Written by the Horadric bot's setup.sh: only these users may have jobs."
+    echo "# $BOT is left out, so nothing of its own outlives a session."
+    tr ' ' '\n' <<<"$users" | sort -u
+  } >"$f"
+  if put "$f" "$1" 644 root; then
+    did "wrote $1: $(grep -vE '^#' "$1" | tr '\n' ' ')"
+  else
+    ok "$1 leaves $BOT out"
+  fi
+  rm -f "$f"
+}
+allow_file /etc/cron.allow /var/spool/cron/crontabs
+if command -v at >/dev/null; then
+  # at's spool names jobs, not users: who has one is for the human to add.
+  allow_file /etc/at.allow ""
+else
+  ok "at is not installed"
+fi
+
 # -------------------------------------------------------------- the proof
 step "Checks"
 check_slice() { # slice max high cpu-prefix tasks
@@ -587,6 +628,19 @@ if runuser -u "$BOT" -- ls "$NODE_HOME" >/dev/null 2>&1; then
   fail "$BOT can read $NODE_HOME"
 else
   pass "$BOT cannot read $NODE_HOME"
+fi
+# crontab fails either way, and pipefail would take that over grep's word.
+CRON_SAYS="$(runuser -u "$BOT" -- crontab -l 2>&1 || true)"
+if grep -q 'not allowed' <<<"$CRON_SAYS"; then
+  pass "$BOT may not have a crontab"
+else
+  fail "$BOT may use crontab"
+fi
+# With linger off it has no user manager, so no unit of its own either.
+if runuser -u "$BOT" -- env XDG_RUNTIME_DIR="/run/user/$BOT_UID" timeout 10 systemd-run --user --scope true >/dev/null 2>&1; then
+  fail "$BOT can start units of its own with systemd-run --user"
+else
+  pass "$BOT cannot start units of its own"
 fi
 if runuser -u "$BOT" -- cat "$ETC/vnc-password" >/dev/null 2>&1; then
   fail "$BOT can read the VNC password"

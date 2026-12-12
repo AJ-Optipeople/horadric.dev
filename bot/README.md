@@ -83,6 +83,11 @@ never touches a firewall table but its own.
 - **The VNC password** is root's, in `/etc/horadric-bot/vnc-password`
   (0600). The vnc unit copies it as root into its private /tmp, whose
   folder only root may enter, so x11vnc reads it and the bot cannot.
+- **No jobs of the bot's own.** `/etc/cron.allow` (and `/etc/at.allow`
+  when `at` is installed) names root and every user who already had a
+  crontab, never `bot`, so a session cannot leave a job that runs
+  outside its scope. With linger off, `bot` has no user manager either,
+  so `systemd-run --user` fails for it.
 - **TIOCSTI off.** `/etc/sysctl.d/60-horadric-bot.conf` keeps
   `dev.tty.legacy_tiocsti` at 0, so no process can push keys into a
   terminal. Kernels without that key (before 6.2) allow TIOCSTI; the
