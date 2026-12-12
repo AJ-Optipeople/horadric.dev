@@ -43,6 +43,7 @@ use horadric_core::{mesh, rostering, Phase};
 use serde_json::Value;
 
 use super::{lock, machine_name, relay, Machine};
+use crate::node_bot;
 
 /// Turns that ended, heard by the hook thread: the session and its
 /// transcript.
@@ -113,13 +114,22 @@ fn debug(what: &str) {
     }
 }
 
+/// Why this node keeps nothing and takes nothing over.
+const OFF: &str = "A bot whose sessions run as another user keeps no brother's sessions and \
+                   takes none over: that would run git in that user's checkouts as the node.";
+
+/// Whether keepers and takeover are off here, see [`node_bot::keeps`].
+fn off() -> bool {
+    !node_bot::keeps(super::RUN_AS.get())
+}
+
 fn root() -> Option<PathBuf> {
     horadric_hooks::state_dir().map(|d| keeping::root(&d))
 }
 
 /// The hook thread heard a Claude Code turn end in session `id`.
 pub(super) fn turn_ended(id: &str, transcript: &str) {
-    if !transcript.is_empty() {
+    if !transcript.is_empty() && !off() {
         TURNS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -153,6 +163,9 @@ static LANDED: Mutex<Vec<(String, u64, Vec<Word>)>> = Mutex::new(Vec::new());
 /// A session handed here runs now, under number `n`, on its sender's
 /// signed `words`.
 pub(super) fn landed(id: &str, n: u64, words: &[Word]) {
+    if off() {
+        return;
+    }
     LANDED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -162,6 +175,9 @@ pub(super) fn landed(id: &str, n: u64, words: &[Word]) {
 /// Has the serving thread make `change` to the book, and gives who keeps
 /// this node's sessions after it and whether the switch is on.
 pub(super) fn ask_keepers(change: Keepers) -> Result<KeptBy, String> {
+    if off() {
+        return Err(OFF.to_string());
+    }
     let (tx, rx) = mpsc::channel();
     ASKED
         .lock()
@@ -285,6 +301,9 @@ impl Machine {
 
     /// Called after every round of serving.
     pub(super) fn keeping_tick(&mut self) {
+        if off() {
+            return;
+        }
         if self.keep.started == 0 {
             self.keep.started = relay::now();
         }
@@ -455,6 +474,9 @@ impl Machine {
     /// who keeps it. When that is no longer this node first, what this
     /// node keeps of it goes.
     pub(super) fn keeping_roster(&mut self, who: &str, msg: &Value) {
+        if off() {
+            return;
+        }
         let Ok(roster) = serde_json::from_value::<Roster>(msg.clone()) else {
             return;
         };
@@ -491,6 +513,9 @@ impl Machine {
     pub(super) fn keeping_serve(&mut self, who: &str, msg: &Value) -> Option<Job> {
         // Only a brother of the roster keeps or takes over here, never a
         // viewer over `ssh`, which has no id the roster knows.
+        if off() {
+            return None;
+        }
         relay::store().get(who)?;
         if msg["t"] == "takeover" {
             self.keeping_owners(&words_of(msg));
@@ -550,6 +575,9 @@ impl Machine {
     /// branch. One being handed to that very brother is the handoff's own
     /// doing, which its `took` finishes.
     pub(super) fn keeping_moved(&mut self, moved: Vec<(String, Owner)>) {
+        if off() {
+            return;
+        }
         let (Some(me), Some(dir)) = (relay::me(), horadric_hooks::state_dir()) else {
             return;
         };
@@ -795,6 +823,9 @@ impl Machine {
     /// The brother whose session `session` this node keeps, if it keeps
     /// it.
     pub(super) fn keeping_holder(&self, session: &str) -> Option<String> {
+        if off() {
+            return None;
+        }
         let root = root()?;
         stores(&root)
             .into_iter()
@@ -806,6 +837,9 @@ impl Machine {
     /// node asked of a silent brother's session: what is kept lands on a
     /// thread, and is taken in at a later round.
     pub(super) fn keeping_take_over(&mut self, from: &str, session: &str) -> Result<(), String> {
+        if off() {
+            return Err(OFF.to_string());
+        }
         let heard = self.heard_of(from).ok_or("its brother was never heard")?;
         if !horadric_core::brotherhood::offers_takeover(heard.presence(relay::now())) {
             return Err(format!("{} is not silent", self.shown(from)));

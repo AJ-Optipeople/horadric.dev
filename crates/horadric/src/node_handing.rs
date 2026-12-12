@@ -414,8 +414,14 @@ pub(super) fn discard(w: &Worktree) {
     }
 }
 
-/// Runs git in `dir`, true when it succeeded.
+/// Runs git in `dir`, true when it succeeded. Never where the sessions
+/// run as another user, whose checkouts' config and hooks git would obey
+/// as the node: handoffs and takeover are off there, and this holds even
+/// if a path to it is left open.
 fn git(dir: &Path, args: &[&str]) -> bool {
+    if horadric_core::apart::on() {
+        return false;
+    }
     std::process::Command::new("git")
         .args(args)
         .current_dir(dir)

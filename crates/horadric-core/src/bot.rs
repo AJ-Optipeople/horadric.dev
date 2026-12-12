@@ -65,6 +65,12 @@ pub const MOST_QUEUED: usize = 8;
 /// the oldest is closed.
 pub const MOST_OPEN: usize = 6;
 
+/// How long a finished task's session is kept for a follow up by default,
+/// in seconds from the end of its last turn. Something its session left
+/// running in the background (a server, a watcher) runs in its scope until
+/// the session is closed, so it is not kept for ever.
+pub const IDLE_LIMIT: u64 = 30 * 60;
+
 /// How many tasks that are over the ledger keeps whole. One dropped
 /// beyond these is still remembered by its intent for [`GONE_FOR`].
 pub const KEPT: usize = 40;
@@ -701,7 +707,8 @@ impl Refused {
                     .into()
             }
             Refused::Closed => {
-                "The task's session is gone, so it hears no more. Send a new task.".into()
+                "This task's session was closed, so it hears no more. Give it as a new task."
+                    .into()
             }
             Refused::NoPlace => format!(
                 "{MOST_ACTIVE} tasks are at work. Say it again when one of them has ended."
@@ -793,8 +800,10 @@ pub enum Event {
     /// and works on `branch` instead, a free name [`branch`] would give.
     Renamed { intent: String, branch: String },
     /// The bot's clock, looked at now and then: a turn that has held its
-    /// place for longer than `limit` seconds is stopped and fails.
-    Clock { limit: u64 },
+    /// place for longer than `limit` seconds is stopped and fails, and the
+    /// session of a task whose turn ended more than `idle` seconds ago is
+    /// closed. An `idle` of 0 keeps them.
+    Clock { limit: u64, idle: u64 },
     LaunchFailed { intent: String, why: String },
     /// The session said something, any hook at all: it did start, see
     /// [`START_LIMIT`].
@@ -1073,7 +1082,8 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 }
             }
         }
-        Event::Clock { limit } => {
+        Event::Clock { limit, idle } => {
+            close_resting(&mut l, *idle, now, &mut out);
             for t in l.tasks.iter_mut().filter(|t| t.state.active()) {
                 let from = if t.began > 0 { t.began } else { t.at };
                 let silent = t.open && !t.heard && now.saturating_sub(from) > START_LIMIT;
@@ -1458,6 +1468,28 @@ fn close_idle(l: &mut Ledger, out: &mut Vec<Effect>) {
         }
         over -= 1;
         t.open = false;
+        out.push(Effect::Stop {
+            intent: t.intent.clone(),
+            session: t.session.clone(),
+        });
+    }
+}
+
+/// Closes the session of every task whose turn ended more than `idle`
+/// seconds ago with nothing said to it since. Its state and reply stay;
+/// only its session goes, and with it whatever that session left running.
+/// The end of a turn is when it last moved ([`Task::at`]): nothing moves a
+/// task whose turn ended but more words, which open a new turn.
+fn close_resting(l: &mut Ledger, idle: u64, now: u64, out: &mut Vec<Effect>) {
+    if idle == 0 {
+        return;
+    }
+    for t in l.tasks.iter_mut().filter(|t| t.says()) {
+        if now.saturating_sub(t.at) <= idle {
+            continue;
+        }
+        t.open = false;
+        out.push(Effect::Audit(audit_line(t, "closed, idle", now)));
         out.push(Effect::Stop {
             intent: t.intent.clone(),
             session: t.session.clone(),
@@ -2140,7 +2172,10 @@ mod tests {
             1000,
             true,
         );
-        let clock = Event::Clock { limit: WORK_LIMIT };
+        let clock = Event::Clock {
+            limit: WORK_LIMIT,
+            idle: IDLE_LIMIT,
+        };
         let (same, out) = step_with(l.clone(), &clock, 1000 + START_LIMIT, true);
         assert_eq!(state(&same, "i1"), State::Working);
         assert!(out.is_empty());
@@ -2504,10 +2539,18 @@ mod tests {
     #[test]
     fn a_turn_past_the_limit_is_stopped_and_fails() {
         let l = working(); // began at 200
-        let (same, out) = step_with(l.clone(), &Event::Clock { limit: 3600 }, 200 + 3600, true);
+        let tick = Event::Clock {
+            limit: 3600,
+            idle: IDLE_LIMIT,
+        };
+        let (same, out) = step_with(l.clone(), &tick, 200 + 3600, true);
         assert_eq!(state(&same, "i1"), State::Working);
         assert!(out.is_empty());
-        let (l, out) = step_with(l, &Event::Clock { limit: 3600 }, 200 + 3601, true);
+        let tick = Event::Clock {
+            limit: 3600,
+            idle: IDLE_LIMIT,
+        };
+        let (l, out) = step_with(l, &tick, 200 + 3601, true);
         let t = l.task("i1").unwrap();
         assert_eq!(t.state, State::Failed);
         assert!(!t.open);
@@ -2520,7 +2563,11 @@ mod tests {
         // A task still starting is held to it too: its late session is
         // then stopped when it is heard of.
         let (l, _) = taken(Ledger::default(), "i9", "Slow");
-        let (l, _) = step_with(l, &Event::Clock { limit: 60 }, 100 + 61, true);
+        let tick = Event::Clock {
+            limit: 60,
+            idle: IDLE_LIMIT,
+        };
+        let (l, _) = step_with(l, &tick, 100 + 61, true);
         assert_eq!(state(&l, "i9"), State::Failed);
         // Said again through `say`, a turn is measured from then.
         let l = stepped(working(), stop("s1", None)).0;
@@ -2530,7 +2577,11 @@ mod tests {
         };
         let (l, said, _) = say(l, &say_ask, "pc", 10_000);
         said.unwrap();
-        let (l, _) = step_with(l, &Event::Clock { limit: 3600 }, 10_000 + 3000, true);
+        let tick = Event::Clock {
+            limit: 3600,
+            idle: IDLE_LIMIT,
+        };
+        let (l, _) = step_with(l, &tick, 10_000 + 3000, true);
         assert_eq!(state(&l, "i1"), State::Working);
     }
 
@@ -3062,6 +3113,75 @@ mod tests {
         assert_eq!((e.state, e.turn, e.reply.as_str()), (State::Done, 2, "Logout too."));
         assert_eq!(notes(&out), [Note::Done]);
         assert_eq!(audits(&out)[0].head.as_deref(), Some("def456"));
+    }
+
+    #[test]
+    fn a_finished_tasks_session_is_closed_once_idle_and_a_follow_up_resets_it() {
+        let clock = |l: Ledger, idle: u64, at: u64| {
+            let tick = Event::Clock {
+                limit: WORK_LIMIT,
+                idle,
+            };
+            step_with(l, &tick, at, true)
+        };
+        // done() ended its turn at 200.
+        let (l, out) = clock(done(), IDLE_LIMIT, 200 + IDLE_LIMIT);
+        assert!(l.task("i1").unwrap().says());
+        assert!(out.is_empty());
+        // A follow up in time opens a new turn; idle counts from its end.
+        let (l, ok, _) = say(l, &said("i1", "More"), "pc", 200 + IDLE_LIMIT);
+        ok.unwrap();
+        let end = 200 + IDLE_LIMIT + 60;
+        let (l, _) = step_with(l, &stop("s1", None), end, true);
+        assert!(l.task("i1").unwrap().says());
+        let (l, out) = clock(l, IDLE_LIMIT, end + IDLE_LIMIT);
+        assert!(out.is_empty());
+        // An idle of 0 keeps it however long it rests.
+        let (kept, out) = clock(l.clone(), 0, end + 100 * IDLE_LIMIT);
+        assert!(kept.task("i1").unwrap().says());
+        assert!(out.is_empty());
+        let (l, out) = clock(l, IDLE_LIMIT, end + IDLE_LIMIT + 1);
+        let t = l.task("i1").unwrap();
+        assert_eq!((t.state, t.reply.as_str()), (State::Done, "I fixed it."));
+        assert!(t.entry().ended);
+        let stops: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Stop { session, .. } => Some(session.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stops, ["s1"]);
+        assert_eq!(audits(&out)[0].outcome, "closed, idle");
+        let again = say(l.clone(), &said("i1", "Again"), "pc", end + IDLE_LIMIT + 2).1;
+        assert_eq!(again, Err(Refused::Closed));
+        assert!(Refused::Closed.why().contains("Give it as a new task"));
+        // Its session's end, heard after, changes nothing more.
+        let (l, out) = stepped(
+            l,
+            Event::Ended {
+                session: "s1".into(),
+                asked: false,
+            },
+        );
+        assert_eq!(state(&l, "i1"), State::Done);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_failed_tasks_session_is_closed_once_idle_too() {
+        let failed = Event::Failed {
+            session: "s1".into(),
+            why: "boom".into(),
+        };
+        let (l, _) = stepped(working(), failed);
+        assert!(l.task("i1").unwrap().says());
+        let tick = Event::Clock {
+            limit: WORK_LIMIT,
+            idle: IDLE_LIMIT,
+        };
+        let (l, _) = step_with(l, &tick, 200 + IDLE_LIMIT + 1, true);
+        assert!(l.task("i1").unwrap().entry().ended);
     }
 
     #[test]

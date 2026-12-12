@@ -28,6 +28,11 @@ pub type PieceSource = fn(&str, &[u8]) -> Option<Vec<Piece>>;
 /// let go: enough for every code file of a project, a few versions each.
 const MOST_KEPT: usize = 4_096;
 
+/// The most of one file read, as much as is sent of a file to a page. A
+/// recall's folder can come from its asker, and a file bigger than this is
+/// no code worth its symbols.
+const READ_MOST: u64 = horadric_core::afar_files::READ_BYTES as u64;
+
 /// A day, which history is searched back from a note's time by, so a
 /// note taken just after a commit still finds the commit.
 const DAY: u64 = 24 * 60 * 60;
@@ -83,13 +88,31 @@ impl<'a> Tree<'a> {
         self.read
             .borrow_mut()
             .entry(path.to_string())
-            .or_insert_with(|| {
-                fs::read(self.top.join(path))
-                    .ok()
-                    .map(|b| (lore::text_hash(&b), Arc::new(b)))
-            })
+            .or_insert_with(|| read(self.top, path).map(|b| (lore::text_hash(&b), Arc::new(b))))
             .clone()
     }
+}
+
+/// The file `path` below `top`, None when it is no regular file or is
+/// bigger than [`READ_MOST`]. A fifo would hold the read for ever and a
+/// device never end it. On a node whose sessions run as another user it is
+/// read as that user, through `horadric_core::apart`: that user's links
+/// would lead a read as the node to the node's own secrets.
+fn read(top: &Path, path: &str) -> Option<Vec<u8>> {
+    let bytes = if horadric_core::apart::on() {
+        horadric_core::apart::read(top, path, READ_MOST + 1)?
+    } else {
+        let full = top.join(path);
+        if !fs::metadata(&full).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&full)
+            .and_then(|f| f.take(READ_MOST + 1).read_to_end(&mut bytes))
+            .ok()?;
+        bytes
+    };
+    (bytes.len() as u64 <= READ_MOST).then_some(bytes)
 }
 
 impl Now for Tree<'_> {
@@ -385,6 +408,21 @@ mod tests {
         assert_eq!(tree.pieces("a.rs").unwrap()[0].name, "one", "read once");
         assert_eq!(tree.hash("gone.rs"), None);
         assert!(Tree::new(&dir, None).pieces("a.rs").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_reads_no_file_too_big_and_nothing_but_a_file() {
+        let dir = std::env::temp_dir().join(format!("horadric-tree-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let most = READ_MOST as usize;
+        fs::write(dir.join("whole.rs"), vec![b'a'; most]).unwrap();
+        fs::write(dir.join("big.rs"), vec![b'a'; most + 1]).unwrap();
+        let tree = Tree::new(&dir, Some(lines));
+        assert!(tree.hash("whole.rs").is_some());
+        assert_eq!(tree.hash("big.rs"), None);
+        assert_eq!(tree.hash("sub"), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -108,6 +108,13 @@ stage, not from a later hardening.
   when the remote shows that head. This answers the false "done" that
   is the weak point of the vendors' agents.
 
+**A known limit, accepted for now** (third review, 2026-12-13). Every
+session runs as the one uid `bot`, so one session can read another's
+hook token and post hooks for it: a fake Stop pushes that task's own
+branch early, and a fake end ends it. Nothing more: `/horadric/new`
+still needs the node's token, which no session holds, and no path from
+a session reaches `botnode`.
+
 **Never without the human:** merge, the default branch, tags, releases,
 publishing, spending, deleting remote refs.
 

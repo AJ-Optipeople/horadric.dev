@@ -80,6 +80,9 @@ pub struct Switch {
     pub run_as: Option<RunAs>,
     /// How long a turn may hold a place, in seconds.
     pub limit: u64,
+    /// How long a finished task's session is kept for a follow up after
+    /// its last turn, in seconds.
+    pub idle: u64,
 }
 
 /// Sessions run as another user, see [`Switch::run_as`].
@@ -123,6 +126,15 @@ impl RunAs {
     }
 }
 
+/// Whether keepers and takeover run on a node whose sessions run as
+/// `run_as`. Never when that is another user, as handoffs never do there:
+/// a snapshot reads that user's transcripts, and a takeover's landing, its
+/// discard and an orphan's branch run git in a checkout as the node, where
+/// that user writes the config and hooks git obeys.
+pub fn keeps(run_as: Option<&RunAs>) -> bool {
+    run_as.is_none()
+}
+
 impl Switch {
     /// The switch as `v` says it, `fallback` the home when it names none.
     fn read(v: &Value, fallback: &str) -> Switch {
@@ -148,15 +160,24 @@ impl Switch {
             .as_u64()
             .filter(|m| *m > 0)
             .map_or(bot::WORK_LIMIT, |m| m * 60);
+        let idle = v["idle_minutes"]
+            .as_u64()
+            .filter(|m| *m > 0)
+            .map_or(bot::IDLE_LIMIT, |m| m * 60);
         Switch {
             home,
             run_as,
             limit,
+            idle,
         }
     }
 
     fn to_json(&self) -> Value {
-        let mut v = json!({ "home": self.home, "limit_minutes": self.limit / 60 });
+        let mut v = json!({
+            "home": self.home,
+            "limit_minutes": self.limit / 60,
+            "idle_minutes": self.idle / 60,
+        });
         if let Some(r) = &self.run_as {
             v["run_as"] = json!(r.user);
             v["launcher"] = json!(r.launcher);
@@ -203,6 +224,7 @@ pub struct OnArgs {
     pub work: Option<String>,
     pub mirrors: Option<String>,
     pub limit_minutes: Option<u64>,
+    pub idle_minutes: Option<u64>,
 }
 
 impl OnArgs {
@@ -224,6 +246,7 @@ impl OnArgs {
         let v = json!({
             "home": self.home, "run_as": self.run_as, "launcher": self.launcher,
             "work": self.work, "mirrors": self.mirrors, "limit_minutes": self.limit_minutes,
+            "idle_minutes": self.idle_minutes,
         });
         Ok(Switch::read(&v, fallback))
     }
@@ -254,7 +277,8 @@ pub struct TaskArgs {
 }
 
 pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
-     [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] | off | \
+     [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] \
+     [--idle-minutes <n>] | off | \
      task [--project <path>] [--intent <id>] [--model <name>] <what to do> | \
      project add <name> <url> | project list]";
 
@@ -271,6 +295,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 "--work",
                 "--mirrors",
                 "--limit-minutes",
+                "--idle-minutes",
             ];
             let (flags, words) = parse_flags(rest, &names)?;
             if !words.is_empty() {
@@ -282,15 +307,17 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                     .find(|(n, _)| n == name)
                     .map(|(_, v)| v.clone())
             };
-            let limit_minutes = match of("--limit-minutes") {
-                Some(m) => Some(
-                    m.parse::<u64>()
-                        .ok()
-                        .filter(|m| *m > 0)
-                        .ok_or_else(|| format!("--limit-minutes takes a number, not `{m}`"))?,
-                ),
-                None => None,
+            let minutes = |name: &str| match of(name) {
+                Some(m) => m
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|m| *m > 0)
+                    .map(Some)
+                    .ok_or_else(|| format!("{name} takes a number, not `{m}`")),
+                None => Ok(None),
             };
+            let limit_minutes = minutes("--limit-minutes")?;
+            let idle_minutes = minutes("--idle-minutes")?;
             let on = OnArgs {
                 home: of("--home"),
                 run_as: of("--run-as"),
@@ -298,6 +325,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 work: of("--work"),
                 mirrors: of("--mirrors"),
                 limit_minutes,
+                idle_minutes,
             };
             let others = [&on.launcher, &on.work, &on.mirrors];
             if on.run_as.is_none() && others.iter().any(|o| o.is_some()) {
@@ -1236,7 +1264,9 @@ enum Work {
     Outs,
 }
 
-/// How often the bot looks for a turn past its limit.
+/// How often the bot looks for a turn past its limit and a finished
+/// task's session kept past [`Switch::idle`]: its worker's wait for work,
+/// so no timer of its own.
 const CLOCK_EVERY: Duration = Duration::from_secs(60);
 
 /// A first copy of a whole remote.
@@ -1301,6 +1331,7 @@ impl Bot {
             home,
             run_as: None,
             limit: bot::WORK_LIMIT,
+            idle: bot::IDLE_LIMIT,
         };
         Bot::start_with(host, dir, switch)
     }
@@ -1597,6 +1628,7 @@ impl Bot {
                 looked = Instant::now();
                 self.feed(Event::Clock {
                     limit: self.0.switch.limit,
+                    idle: self.0.switch.idle,
                 });
             }
         }
@@ -2088,7 +2120,10 @@ mod tests {
         set_switch(&dir, Some(&on.switch("/x").unwrap())).unwrap();
         assert_eq!(home(&dir).as_deref(), Some("/srv/bot"));
         let read = switch(&dir, "/home/me/me").unwrap();
-        assert_eq!((read.run_as, read.limit), (None, bot::WORK_LIMIT));
+        assert_eq!(
+            (read.run_as, read.limit, read.idle),
+            (None, bot::WORK_LIMIT, bot::IDLE_LIMIT)
+        );
         // Written by hand with nothing in it, it still says on.
         fs::write(dir.join(SWITCH_FILE), "").unwrap();
         assert_eq!(home(&dir).as_deref(), Some("/home/me/me"));
@@ -2103,7 +2138,7 @@ mod tests {
         let dir = scratch("run-as");
         let said = command(&words(
             "on --run-as bot --launcher /usr/local/lib/horadric-bot/claude-as-bot \
-             --limit-minutes 90",
+             --limit-minutes 90 --idle-minutes 15",
         ))
         .unwrap();
         let Said::On(on) = said else {
@@ -2114,7 +2149,7 @@ mod tests {
         let read = switch(&dir, "/home/botnode/me").unwrap();
         assert_eq!(read, s);
         assert_eq!(read.home, "/home/bot/me");
-        assert_eq!(read.limit, 90 * 60);
+        assert_eq!((read.limit, read.idle), (90 * 60, 15 * 60));
         assert_eq!(
             read.run_as,
             Some(RunAs {
@@ -2133,6 +2168,7 @@ mod tests {
             "on --launcher /x",
             "on --limit-minutes 0",
             "on --limit-minutes soon",
+            "on --idle-minutes 0",
         ] {
             let said = command(&words(bad));
             let refused = match said {
@@ -2141,6 +2177,19 @@ mod tests {
             };
             assert!(refused, "{bad}");
         }
+    }
+
+    #[test]
+    fn keepers_and_takeover_are_off_where_sessions_run_as_another_user() {
+        let switch_of = |said: &str| {
+            let Ok(Said::On(on)) = command(&words(said)) else {
+                panic!("not on: {said}");
+            };
+            on.switch("/home/botnode/me").unwrap()
+        };
+        assert!(keeps(None), "a node that is no bot");
+        assert!(keeps(switch_of("on").run_as.as_ref()));
+        assert!(!keeps(switch_of("on --run-as bot").run_as.as_ref()));
     }
 
     #[test]
