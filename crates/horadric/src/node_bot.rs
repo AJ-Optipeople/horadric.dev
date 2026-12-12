@@ -140,11 +140,11 @@ pub fn command(args: &[String]) -> Result<Said, String> {
     }
 }
 
+/// Flags with their values, and the other words.
+type Parsed = (Vec<(String, String)>, Vec<String>);
+
 /// The `known` flags of `args` with their values, and the other words.
-fn parse_flags(
-    args: &[String],
-    known: &[&str],
-) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+fn parse_flags(args: &[String], known: &[&str]) -> Result<Parsed, String> {
     let (mut flags, mut words) = (Vec::new(), Vec::new());
     let mut args = args.iter();
     while let Some(a) = args.next() {
