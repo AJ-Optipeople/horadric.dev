@@ -11,6 +11,7 @@ pub mod afar_files;
 pub mod afar_tiles;
 pub mod agent;
 pub mod aim;
+pub mod apart;
 pub mod ask;
 pub mod asking;
 pub mod background;

@@ -183,7 +183,7 @@ fn versions(top: &Path, path: &str, since: u64, hashes: &[u64]) -> HashMap<u64, 
     if blobs.is_empty() {
         return out;
     }
-    let Ok(mut child) = no_window(Command::new("git").current_dir(top))
+    let Ok(mut child) = no_window(&mut horadric_core::apart::git(top))
         .args(["--no-optional-locks", "cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -252,7 +252,7 @@ fn blobs(raw: &str) -> Vec<String> {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = no_window(Command::new("git").current_dir(dir))
+    let out = no_window(&mut horadric_core::apart::git(dir))
         .arg("--no-optional-locks")
         .args(args)
         .stdin(Stdio::null())

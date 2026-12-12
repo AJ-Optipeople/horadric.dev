@@ -4,7 +4,7 @@
 //! alike.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::diff::{self, FileDiff};
 use crate::gitfiles::git;
@@ -33,6 +33,10 @@ pub fn changes_base(cwd: &Path, w: Option<&Worktree>) -> Option<(PathBuf, String
     Some((top, base))
 }
 
+/// The most of an untracked file read to count its lines: a log or a
+/// build left untracked could be any size.
+const UNTRACKED_MAX: u64 = 4 << 20;
+
 /// The files git does not track yet in `top`, each counted as all added.
 pub fn untracked(top: &Path) -> Vec<FileDiff> {
     let others =
@@ -41,7 +45,7 @@ pub fn untracked(top: &Path) -> Vec<FileDiff> {
         .split('\0')
         .filter(|p| !p.is_empty())
         .map(|path| {
-            let content = std::fs::read(top.join(path)).unwrap_or_default();
+            let content = crate::apart::read(top, path, UNTRACKED_MAX).unwrap_or_default();
             diff::untracked(path, &content)
         })
         .collect()
@@ -74,7 +78,7 @@ pub fn file_diff(top: &Path, base: &str, path: &str) -> Option<String> {
     if !tracked.is_empty() {
         return Some(tracked);
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::apart::git(top);
     cmd.args([
         "--no-optional-locks",
         "diff",
@@ -85,7 +89,6 @@ pub fn file_diff(top: &Path, base: &str, path: &str) -> Option<String> {
         "/dev/null",
         path,
     ])
-    .current_dir(top)
     .stdin(Stdio::null())
     .stderr(Stdio::null());
     #[cfg(windows)]

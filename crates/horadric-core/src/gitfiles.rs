@@ -4,7 +4,7 @@
 //! so both read git alike.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// What git says about one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,11 +112,13 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Vec<(String, Change)> {
 /// Runs git in `dir`, what it printed when it succeeded. It never takes
 /// git's optional locks: a plain `git status` may rewrite the index, which
 /// a watcher of the folder would hear as a change, and scan again forever.
+///
+/// On a node whose sessions run as another user, that user runs it, see
+/// [`crate::apart`].
 pub fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::apart::git(dir);
     cmd.arg("--no-optional-locks")
         .args(args)
-        .current_dir(dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]

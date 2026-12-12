@@ -1,0 +1,50 @@
+#!/bin/sh
+# Installed as /usr/local/lib/horadric-bot/git-as-bot (root, 0755). The
+# node, as botnode, runs git in the bot's folders only through it:
+#
+#   sudo -n -u bot /usr/local/lib/horadric-bot/git-as-bot DIR [--no-optional-locks] VERB [args]
+#
+# The bot writes the config, the attributes and the hooks of every
+# repository there, and git runs programs they name (core.fsmonitor, a
+# textconv, a filter, a hook). Run as bot, those run as the bot, which
+# could run them anyway; never as botnode, which holds the node's keys.
+# The flags below keep the usual ones from running at all, so a diff the
+# human reads is git's own.
+set -eu
+ME=bot
+ROOT=/home/bot
+if [ "$(id -un)" != "$ME" ]; then
+  echo "git-as-bot: runs as $ME, through sudo" >&2
+  exit 64
+fi
+if [ $# -lt 2 ]; then
+  echo "usage: git-as-bot DIR [--no-optional-locks] VERB [args]" >&2
+  exit 64
+fi
+cd -- "$1" 2>/dev/null || { echo "git-as-bot: no folder $1" >&2; exit 66; }
+shift
+here=$(pwd -P)
+case "$here/" in
+  "$ROOT"/*) ;;
+  *) echo "git-as-bot: $here is not under $ROOT" >&2; exit 77 ;;
+esac
+locks=
+if [ "$1" = --no-optional-locks ]; then
+  locks=$1
+  shift
+fi
+[ $# -ge 1 ] || { echo "git-as-bot: no verb" >&2; exit 64; }
+verb=$1
+shift
+case "$verb" in
+  -*) echo "git-as-bot: $verb is no verb" >&2; exit 64 ;;
+  diff | log | show) set -- --no-ext-diff --no-textconv "$@" ;;
+esac
+HOME=$ROOT USER=$ME LOGNAME=$ME
+PATH=/usr/local/bin:/usr/bin:/bin
+export HOME USER LOGNAME PATH
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS \
+  GIT_CONFIG_COUNT GIT_EXTERNAL_DIFF GIT_PAGER PAGER GIT_SSH GIT_SSH_COMMAND \
+  GIT_EXEC_PATH GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY 2>/dev/null || true
+exec git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \
+  -c core.pager=cat --no-pager $locks "$verb" "$@"

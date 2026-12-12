@@ -249,6 +249,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let result = match args.first().map(String::as_str) {
+        // So an install can be checked against the commit it came from.
+        Some("--version" | "-V") => {
+            let commit = option_env!("HORADRIC_COMMIT").unwrap_or("unknown");
+            println!("horadric {} ({commit})", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("serve") => console::serve(),
         Some("new") => run::new(&args[1..]),
         Some("run") => run::run(&args[1..]),

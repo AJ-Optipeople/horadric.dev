@@ -137,6 +137,62 @@ got=$(status /horadric/new -H 'X-Horadric-Command: new' -H "X-Horadric-State: $S
 grep -q "not one this node offers" "$OUT/task-etc.log" ||
   fail "a task in /etc was not refused as it should: $(cat "$OUT/task-etc.log")"
 
+# A bot whose sessions run as another user (on CI the same user, through
+# sudo all the same) runs git and reads files in their folders only
+# through the wrappers, so nothing a repository there names runs as the
+# node: one whose core.fsmonitor leaves a mark is read for its changes,
+# a diff, its tree and a file, and leaves none.
+kill "$NODE"
+wait "$NODE" 2>/dev/null
+pkill -f "$BIN host" 2>/dev/null
+ME=$(id -un)
+WORK="$HOME/horadric-smoke-work"
+LIB=/usr/local/lib/horadric-bot
+rm -rf "$WORK" "$OUT/fsmonitor-ran"
+mkdir -p "$WORK"
+for w in git-as-bot read-as-bot; do
+  sed -e "s|^ME=bot\$|ME=$ME|" -e "s|^ROOT=/home/bot\$|ROOT=$HOME|" "bot/wrappers/$w" >"$OUT/$w"
+  sudo install -D -m 755 -o root -g root "$OUT/$w" "$LIB/$w" || fail "could not install $w"
+done
+F="$WORK/fsm"
+as_smoke() { git -C "$F" -c user.name=Smoke -c user.email=smoke@example.invalid "$@"; }
+git init -q -b main "$F"
+echo one >"$F/a.txt"
+as_smoke add a.txt
+as_smoke commit -q -m first
+printf '#!/bin/sh\ntouch %s/fsmonitor-ran\n' "$OUT" >"$OUT/fsmonitor.sh"
+chmod 755 "$OUT/fsmonitor.sh"
+git -C "$F" config core.fsmonitor "$OUT/fsmonitor.sh"
+echo two >"$F/a.txt"
+echo new >"$F/b.txt"
+git -C "$F" status >/dev/null 2>&1
+[ -e "$OUT/fsmonitor-ran" ] || fail "plain git did not run core.fsmonitor, so the check below shows nothing"
+rm -f "$OUT/fsmonitor-ran"
+"$BIN" node bot on --run-as "$ME" --work "$WORK" --mirrors "$OUT/mirrors" \
+  >"$OUT/bot-apart.log" 2>&1 || fail "node bot on --run-as: $(cat "$OUT/bot-apart.log")"
+"$BIN" node bot project add fsm https://example.invalid/acme/fsm.git >>"$OUT/bot-apart.log" 2>&1 ||
+  fail "node bot project add: $(cat "$OUT/bot-apart.log")"
+"$BIN" node bot project list | grep -q "^fsm	https://example.invalid/acme/fsm.git$" ||
+  fail "the project is not listed"
+"$BIN" node bot project add ../x https://example.invalid/x.git >/dev/null 2>&1 &&
+  fail "a project name that climbs was registered"
+start_node apart
+SID=fsm-1
+curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:$PORT/horadric/hook" \
+  -H "X-Horadric-Session: $SID" -H "X-Horadric-Token: $(token_of "session:$SID")" \
+  -H 'Content-Type: application/json' \
+  -d "{\"session_id\":\"\",\"hook_event_name\":\"HoradricRegister\",\"cwd\":\"$F\",\"name\":\"fsm\"}"
+python3 .github/linux-smoke.py "$BIN" apart "$F" >"$OUT/stdio-apart.log" 2>&1 ||
+  fail "a session of another user's over --stdio: $(tail -5 "$OUT/stdio-apart.log")"
+[ -e "$OUT/fsmonitor-ran" ] && fail "the node ran the repository's core.fsmonitor"
+# A task for a project nobody registered is refused.
+"$BIN" node bot task --project "$WORK/other" --intent smoke-3 Do it \
+  >"$OUT/task-unregistered.log" 2>&1 && fail "a task in an unregistered project was taken"
+grep -q "not one this bot works on" "$OUT/task-unregistered.log" ||
+  fail "an unregistered project was not refused as it should: $(cat "$OUT/task-unregistered.log")"
+"$BIN" node bot off >/dev/null 2>&1
+"$BIN" --version | grep -q '^horadric [0-9]' || fail "horadric --version: $("$BIN" --version 2>&1)"
+
 for f in "$OUT"/*.log; do
   echo "== $f"
   cat "$f"

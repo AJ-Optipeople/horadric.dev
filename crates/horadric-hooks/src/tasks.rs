@@ -171,9 +171,7 @@ fn first_entry(project: &Path) -> String {
 
 /// What git printed, None when it failed or could not run.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = crate::no_window(&mut std::process::Command::new("git"))
-        .arg("-C")
-        .arg(dir)
+    let out = crate::no_window(&mut horadric_core::apart::git(dir))
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

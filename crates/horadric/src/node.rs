@@ -91,7 +91,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// How a node's commands are written, for a word it does not know.
 const USAGE: &str = "usage: horadric node [install | --stdio | signin [--to <name>] | signout | \
                      let-in | brothers | cast-out <name> | leave | view-only <name> [on|off] | \
-                     keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task]]";
+                     keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task|project]]";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     place_sockets();
@@ -374,6 +374,11 @@ impl Serve for Machine {
     /// A new folder in one of the roots `folders` offers, a git
     /// repository, with a session in it.
     fn create(&mut self, root: &str, name: &str) -> Result<(String, String), String> {
+        if RUN_AS.get().is_some() {
+            return Err("This bot's projects are registered by its human: \
+                        `horadric node bot project add <name> <url>`."
+                .to_string());
+        }
         if let Some(why) = wire::bad_name(name) {
             return Err(why.to_string());
         }
@@ -504,17 +509,33 @@ impl Serve for Machine {
     }
 
     fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
+        if RUN_AS.get().is_some() {
+            return Err(NO_HANDOFF.to_string());
+        }
         self.handoff_to(id, to)
     }
 
+    /// A handoff packs and lands a session with git in its checkout, as
+    /// this node's user: never where the sessions are another user's.
     fn handing(&mut self, who: &str, msg: &Value) -> Option<Job> {
+        if RUN_AS.get().is_some() {
+            if !horadric_core::handing::asks_receiver(msg) {
+                return None;
+            }
+            let id = msg["id"].as_str().unwrap_or("").to_string();
+            return Some(Box::new(move || horadric_core::handing::refused(&id, NO_HANDOFF)));
+        }
         self.serve_handing(who, msg)
     }
 
     /// The projects sessions here worked in that are in git, found by
     /// repository. Asked at a brother's hello, so a project worked in
-    /// since is shared from the next.
+    /// since is shared from the next. None where the sessions are another
+    /// user's: their lore stays on the node.
     fn lore_projects(&mut self) -> Vec<(Value, Value)> {
+        if RUN_AS.get().is_some() {
+            return Vec::new();
+        }
         self.lore = Lores::of(project_dirs(&self.node).into_iter().map(PathBuf::from));
         self.lore.told()
     }
@@ -631,6 +652,10 @@ impl Serve for Machine {
 /// Why a brother may not read a project's files.
 const NOT_SHOWN: &str = "That project is not on this node.";
 
+/// Why a bot whose sessions are another user's hands none over.
+const NO_HANDOFF: &str = "A bot's sessions are not handed over: their checkouts are its \
+                          session user's, and git would run in them as the node.";
+
 impl Machine {
     /// The folder of one of the projects this node lists, as `projects`
     /// spelled it: a brother reads the files of those and of nothing else.
@@ -660,6 +685,11 @@ fn project_dirs(node: &Shared) -> Vec<String> {
 /// Ends a session's program and forgets the session, as closing its tile
 /// does.
 fn end_session(node: &Shared, id: &str) -> Result<(), String> {
+    // Every process of it, whatever user it runs as and wherever it went
+    // in its process group, before the host lets the console go.
+    if RUN_AS.get().is_some() {
+        kill_scope(id);
+    }
     let mut n = lock(node);
     if let Some(h) = n.hosted.remove(id) {
         h.remote.kill();
@@ -670,6 +700,41 @@ fn end_session(node: &Shared, id: &str) -> Result<(), String> {
     drop(n);
     keeping::ended(id);
     Ok(())
+}
+
+/// Kills every process in the systemd scope of another user's session
+/// (`node_bot::scope_unit`), by its cgroup's `cgroup.kill`: the kernel
+/// kills each, whatever its user, and none can leave a cgroup the node's
+/// user manager made. When that cannot be done, what is still in it is
+/// said, to be killed by hand.
+fn kill_scope(id: &str) {
+    let Some(unit) = node_bot::scope_unit(id) else {
+        return;
+    };
+    let shown = std::process::Command::new("systemctl")
+        .args(["--user", "show", "--property=ControlGroup", "--value", &unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let group = shown
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    // Gone already, or not a path below the cgroup root.
+    if !group.starts_with('/') || group.split('/').any(|p| p == "..") {
+        return;
+    }
+    let dir = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+    if let Err(e) = std::fs::write(dir.join("cgroup.kill"), "1") {
+        let left = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        let pids: Vec<&str> = left.split_whitespace().collect();
+        if !pids.is_empty() {
+            eprintln!(
+                "horadric node: {unit} could not be killed whole ({e}); still in it: {}",
+                pids.join(" ")
+            );
+        }
+    }
 }
 
 /// What is known of a session for its last reply.
@@ -845,10 +910,20 @@ fn save(node: &Shared) {
 
 fn serve() -> Result<(), String> {
     let port = horadric_hooks::port();
+    let switch = bot_switch();
+    // Set before anything runs git or reads a session's folder: where the
+    // sessions are another user's, that user does both.
+    if let Some(run) = switch.as_ref().and_then(|s| s.run_as.as_ref()) {
+        horadric_core::apart::set(run.apart());
+    }
     memory::set_fetch(horadric_link::http::get);
     memory::set_unload_after(MODEL_REST);
-    memory::set_code_source(crate::lore::code_files);
-    memory::set_piece_source(crate::code::pieces);
+    // The code index reads every file of a project as this user, and the
+    // lore shows what it read to the project's sessions.
+    if !horadric_core::apart::on() {
+        memory::set_code_source(crate::lore::code_files);
+        memory::set_piece_source(crate::code::pieces);
+    }
     // Bound before the port, so whoever sees the port up can connect a
     // viewer at once.
     let first = Pipe::serve(&socket_name(), true)
@@ -856,7 +931,6 @@ fn serve() -> Result<(), String> {
     // A bot's port is reached by the user its sessions run as, so every
     // request is held to a token; one that cannot be kept keeps the bot
     // from starting at all.
-    let switch = bot_switch();
     let guard = match switch {
         Some(_) => Some(hook_guard().ok_or("this bot cannot keep its hook secret")?),
         None => None,
@@ -1006,6 +1080,11 @@ fn serve() -> Result<(), String> {
         // A turn's end is when the keeper is sent the snapshot.
         if t.event.hook_event_name == "Stop" && t.event.agent_id.is_none() {
             keeping::turn_ended(&t.horadric_id, &t.event.transcript_path);
+        }
+        // Anything at all from a session says it is up, before its task
+        // may know it is the task's.
+        if let Some(bot) = BOT.get() {
+            bot.alive(&t.horadric_id);
         }
         // A task's session is the bot's to follow too, by the same hooks.
         let bot = BOT.get().filter(|b| b.about(&t.horadric_id));
@@ -1181,7 +1260,10 @@ fn launch(
             let cwd_text = cwd.to_string_lossy();
             let sudo = node_bot::as_user(run, &cwd_text, &env_set, kept, &line)
                 .ok_or("a session variable cannot be given through sudo")?;
-            (PathBuf::from(node_bot::SUDO), sudo, token.into_iter().collect())
+            // In a scope of its own, so stopping it kills all of it.
+            let unit = node_bot::scope_unit(id).ok_or("the session's id is no unit name")?;
+            let scoped = node_bot::in_scope(&unit, node_bot::SUDO, &sudo);
+            (PathBuf::from(node_bot::SYSTEMD_RUN), scoped, token.into_iter().collect())
         }
     };
     let spec = Spec {
@@ -1325,6 +1407,10 @@ fn hold(node: &Shared, id: String, attached: Attached) {
         }
         n.dirty = true;
         drop(n);
+        // What its program left running goes with it.
+        if RUN_AS.get().is_some() {
+            kill_scope(&id);
+        }
         // A task's session that is gone hears no more.
         if let Some(bot) = BOT.get() {
             bot.gone(&id, false);
@@ -1803,6 +1889,20 @@ fn bot_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         node_bot::Said::Task(task) => bot_task(&task),
+        node_bot::Said::ProjectAdd { name, url } => {
+            node_bot::register(&dir, &name, &url)?;
+            let work = node_bot::switch(&dir, &fallback)
+                .and_then(|s| s.run_as)
+                .map_or_else(|| "<work>".to_string(), |r| r.work);
+            println!("Tasks may name {}/{name}; its branches go to {url}.", work.trim_end_matches('/'));
+            Ok(())
+        }
+        node_bot::Said::ProjectList => {
+            for r in node_bot::registered(&dir) {
+                println!("{}\t{}", r.name, r.url);
+            }
+            Ok(())
+        }
     }
 }
 

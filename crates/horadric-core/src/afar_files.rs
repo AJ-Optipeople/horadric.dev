@@ -6,7 +6,6 @@
 //! so what a repository keeps out of git (`.env`, keys, build output) never
 //! leaves the machine, and a path made up by the asker reads nothing else.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -122,12 +121,9 @@ pub fn read(project: &str, dir: &Path, path: &str) -> Value {
     if !known.is_some_and(|l| l.iter().any(|p| p == path)) {
         return refused(project, path, "That file is not one git knows.");
     }
-    let mut bytes = Vec::new();
-    let opened = std::fs::File::open(dir.join(path))
-        .and_then(|f| f.take(READ_BYTES as u64 + 1).read_to_end(&mut bytes));
-    match opened {
-        Ok(_) => file_message(project, path, bytes),
-        Err(_) => refused(project, path, "That file cannot be read now."),
+    match crate::apart::read(dir, path, READ_BYTES as u64 + 1) {
+        Some(bytes) => file_message(project, path, bytes),
+        None => refused(project, path, "That file cannot be read now."),
     }
 }
 

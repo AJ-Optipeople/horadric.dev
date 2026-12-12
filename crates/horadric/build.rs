@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../horadric-ui/src/icon.rs");
     println!("cargo:rerun-if-changed=../horadric-ui/assets/icon");
+    commit();
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !windows || !msvc {
@@ -204,4 +205,22 @@ fn block(key: &str, value: Value, children: Vec<Vec<u8>>) -> Vec<u8> {
     out[2..4].copy_from_slice(&value_len.to_le_bytes());
     out[4..6].copy_from_slice(&kind.to_le_bytes());
     out
+}
+
+/// The commit this build is of, for `horadric --version`: what git says
+/// of the checkout, else what CI says it checked out. Nothing when
+/// neither does, and the version says unknown.
+fn commit() {
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+    let git = std::process::Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let ci = env::var("GITHUB_SHA").ok().map(|s| s.chars().take(12).collect());
+    if let Some(commit) = git.or(ci).filter(|c: &String| !c.is_empty()) {
+        println!("cargo:rustc-env=HORADRIC_COMMIT={commit}");
+    }
 }

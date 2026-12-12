@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -55,9 +55,12 @@ pub(crate) fn private_ref(prefix: &str, session: &str) -> Option<String> {
 /// Runs git in `dir` with `env` set: what it printed, or what it said
 /// when it failed.
 pub(crate) fn git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
-    let mut cmd = Command::new("git");
+    // The wrapper that runs git as another user takes no environment.
+    if crate::apart::on() && !env.is_empty() {
+        return Err("git with its own environment is not run on this node".into());
+    }
+    let mut cmd = crate::apart::git(dir);
     cmd.args(args)
-        .current_dir(dir)
         .envs(env.iter().copied())
         .stdin(Stdio::null());
     #[cfg(windows)]

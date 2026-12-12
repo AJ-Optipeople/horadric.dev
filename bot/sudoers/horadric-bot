@@ -2,8 +2,18 @@
 #
 # The node runs as botnode and starts each Claude Code session as bot, so
 # a session can never reach the node's keys, its ledger or its control
-# socket. This is the one thing botnode may run as anyone else: a wrapper
-# owned by root that starts the bot's Claude Code and nothing more. SETENV
-# lets the node hand a session the variables it needs (its hook port, its
-# session id); the wrapper sets HOME and PATH itself.
+# socket. These are the only things botnode may run as anyone else, three
+# wrappers owned by root:
+#
+# claude-as-bot starts the bot's Claude Code. SETENV lets the node hand a
+# session the variables it needs (its hook port, its session id); the
+# wrapper sets HOME and PATH itself.
+#
+# git-as-bot and read-as-bot are how the node runs git in the bot's
+# folders and reads its files: as bot, so what the bot's config, hooks
+# and links name runs or opens as bot and never as botnode. They take no
+# variables: a tag in sudoers carries on to the commands after it, so
+# each has its own line with NOSETENV.
 botnode ALL=(bot) NOPASSWD:SETENV: /usr/local/lib/horadric-bot/claude-as-bot
+botnode ALL=(bot) NOPASSWD:NOSETENV: /usr/local/lib/horadric-bot/git-as-bot
+botnode ALL=(bot) NOPASSWD:NOSETENV: /usr/local/lib/horadric-bot/read-as-bot

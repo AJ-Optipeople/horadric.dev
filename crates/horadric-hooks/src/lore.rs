@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use horadric_core::lore::{self, Lore, Mark};
@@ -272,10 +272,9 @@ fn keep_positions_in(store: &Path, p: &Positions) -> Result<(), String> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = crate::no_window(&mut Command::new("git"))
+    let out = crate::no_window(&mut horadric_core::apart::git(dir))
         .arg("--no-optional-locks")
         .args(args)
-        .current_dir(dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

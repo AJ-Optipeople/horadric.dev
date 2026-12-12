@@ -82,6 +82,37 @@ def b64(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+def apart(link, project):
+    """A session of a node whose sessions are another user's: its changes,
+    a diff and its project's tree, which the node reads through the
+    wrappers. The caller looks whether anything the repository names ran."""
+    row = link.until(
+        "the registered session",
+        lambda m: m["t"] == "sessions" and any(r["name"] == "fsm" for r in m["list"]),
+    )
+    sid = next(r for r in row["list"] if r["name"] == "fsm")["id"]
+    link.send({"t": "changes", "id": sid})
+    changes = link.until("its changes", lambda m: m["t"] in ("changes", "error"))
+    paths = sorted(f["path"] for f in changes.get("files", []))
+    if paths != ["a.txt", "b.txt"]:
+        sys.exit(f"FAIL: changes {changes}")
+    for path, line in (("a.txt", "+two"), ("b.txt", "+new")):
+        link.send({"t": "diff", "id": sid, "path": path})
+        d = link.until(f"the diff of {path}", lambda m: m["t"] in ("diff", "error"))
+        if line not in d.get("text", ""):
+            sys.exit(f"FAIL: diff of {path}: {d}")
+    link.send({"t": "tree", "project": project})
+    tree = link.until("the tree", lambda m: m["t"] in ("tree", "error"))
+    if "a.txt" not in tree.get("files", []) or ["a.txt", "M"] not in tree.get("changes", []):
+        sys.exit(f"FAIL: tree {tree}")
+    link.send({"t": "read", "project": project, "path": "a.txt"})
+    read = link.until("a file", lambda m: m["t"] == "file" or m.get("for") == "read")
+    if read.get("text", "").strip() != "two":
+        sys.exit(f"FAIL: read {read}")
+    link.close()
+    print("OK: apart")
+
+
 def main():
     binary, mode = sys.argv[1], sys.argv[2]
     link = Link(binary)
@@ -90,6 +121,8 @@ def main():
     if hello["v"] != 3 or not hello.get("brother") or hello.get("control") is not True:
         sys.exit(f"FAIL: hello {hello}")
     link.s = hello["s"]
+    if mode == "apart":
+        return apart(link, sys.argv[3])
 
     # A host attached again after a restart is listed under its id,
     # which `horadric new` made from the name.

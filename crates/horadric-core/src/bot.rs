@@ -82,6 +82,12 @@ pub const GONE_MOST: usize = 2000;
 /// when it began: a session that never stops is stopped then, and fails.
 pub const WORK_LIMIT: u64 = 2 * 3600;
 
+/// How long a launched session has to say anything at all, in seconds. A
+/// `claude` that is not logged in, or stuck before its first turn, sits
+/// at a screen and sends no hook, and would hold its place to
+/// [`WORK_LIMIT`].
+pub const START_LIMIT: u64 = 3 * 60;
+
 /// What every repo task's branch starts with. The node pushes nothing
 /// else.
 pub const BRANCHES: &str = "bot/";
@@ -139,6 +145,8 @@ pub const FILES_MOST: usize = 50;
 
 const USAGE: &str =
     "It stopped on a usage limit. The bot is on hold until a controller frees it.";
+const USAGE_ALONE: &str = "It stopped on a usage limit. Say go on when the limit is over.";
+const NEVER_STARTED: &str = "The session never started: is claude logged in on the bot?";
 const BOOT_STARTING: &str = "The node restarted while it was starting. It was not started again.";
 const BOOT_GONE: &str = "The node restarted and its session was gone.";
 const NEVER_BEGAN: &str = "It was stopped before it started.";
@@ -422,6 +430,19 @@ pub struct Task {
     /// words that opened the turn. What [`WORK_LIMIT`] is measured from.
     #[serde(default)]
     pub began: u64,
+    /// Its session said something since its launch ([`Event::Heard`]),
+    /// so it did start. A task kept before this was known had.
+    #[serde(default = "yes")]
+    pub heard: bool,
+    /// Its session stopped on a usage limit and has not worked since.
+    /// One such session holds only its own task: a second, or the human,
+    /// holds the bot ([`Ledger::usage`]), so no single session can.
+    #[serde(default)]
+    pub limited: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A task dropped from the ledger, remembered by its intent for
@@ -512,7 +533,9 @@ pub struct Ledger {
     /// A controller's `bot_hold`.
     #[serde(default)]
     pub hold: bool,
-    /// Raised when a session stopped on a usage limit. Nothing here
+    /// Raised when a second session stopped on a usage limit while one
+    /// still was ([`Task::limited`]): a session can claim a limit it did
+    /// not meet, and one alone holds only its own task. Nothing here
     /// lowers it but a controller: a limit that "should be over by now"
     /// is a guess, and a wrong one burns the next task too.
     #[serde(default)]
@@ -773,6 +796,9 @@ pub enum Event {
     /// place for longer than `limit` seconds is stopped and fails.
     Clock { limit: u64 },
     LaunchFailed { intent: String, why: String },
+    /// The session said something, any hook at all: it did start, see
+    /// [`START_LIMIT`].
+    Heard { session: String },
     /// The session is blocked on its human: a permission, a question
     /// card.
     Waiting { session: String },
@@ -897,6 +923,8 @@ fn take_with(
         open: false,
         halt: false,
         began: 0,
+        heard: false,
+        limited: false,
     };
     let mut effects = vec![Effect::Audit(audit_line(&task, "taken", now))];
     let tasked = task.tasked();
@@ -1020,6 +1048,7 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 t.open = true;
                 t.at = now;
                 t.began = now;
+                t.heard = false;
                 if t.halt {
                     out.push(Effect::Stop {
                         intent: t.intent.clone(),
@@ -1047,13 +1076,18 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
         Event::Clock { limit } => {
             for t in l.tasks.iter_mut().filter(|t| t.state.active()) {
                 let from = if t.began > 0 { t.began } else { t.at };
-                if now.saturating_sub(from) <= *limit {
+                let silent = t.open && !t.heard && now.saturating_sub(from) > START_LIMIT;
+                if now.saturating_sub(from) <= *limit && !silent {
                     continue;
                 }
-                let reply = format!(
-                    "Its turn ran past the limit of {} minutes, so it was stopped.",
-                    limit / 60
-                );
+                let reply = if silent {
+                    NEVER_STARTED.to_string()
+                } else {
+                    format!(
+                        "Its turn ran past the limit of {} minutes, so it was stopped.",
+                        limit / 60
+                    )
+                };
                 if t.open {
                     t.open = false;
                     out.push(Effect::Stop {
@@ -1070,6 +1104,15 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 end_saying(&mut l.tasks[i], State::Failed, reply, now, &mut out);
             }
         }
+        Event::Heard { session } => {
+            if let Some(t) = l
+                .tasks
+                .iter_mut()
+                .find(|t| !session.is_empty() && t.session == *session)
+            {
+                t.heard = true;
+            }
+        }
         Event::Waiting { session } => {
             if let Some(t) = at_work(&mut l, session).filter(|t| t.state == State::Working) {
                 t.state = State::Waiting;
@@ -1081,10 +1124,13 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
             // A turn its session began by itself, not through `say`, takes
             // a place as a new one would, or is not let run.
             let room = !l.held() && l.active() < MOST_ACTIVE;
-            let t = l
+            let mut t = l
                 .tasks
                 .iter_mut()
                 .find(|t| !session.is_empty() && t.session == *session);
+            if let Some(t) = &mut t {
+                t.limited = false;
+            }
             match t {
                 Some(t) if t.state == State::Waiting => {
                     t.state = State::Working;
@@ -1119,16 +1165,23 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
             }
         }
         Event::RateLimited { session } => {
+            let another = l
+                .tasks
+                .iter()
+                .any(|o| o.limited && o.open && o.session != *session);
             if let Some(t) = at_work(&mut l, session) {
                 // Waiting, not failed: the session is whole, and "go on"
                 // from its human picks the turn up where the limit cut it.
                 t.state = State::Waiting;
-                t.reply = USAGE.to_string();
+                t.reply = if another { USAGE } else { USAGE_ALONE }.to_string();
                 t.reply_cut = false;
                 t.at = now;
+                t.limited = true;
                 out.push(Effect::Audit(audit_line(t, "usage limit", now)));
                 out.push(note(t, Note::Waiting));
-                l.usage = true;
+                if another {
+                    l.usage = true;
+                }
             }
         }
         Event::Failed { session, why } => {
@@ -1319,6 +1372,9 @@ fn boot(l: &mut Ledger, live: &[String], now: u64, pushes: bool, out: &mut Vec<E
         t.open = true;
         t.at = now;
         t.began = now;
+        // Whether it started before the node went is not known: it says
+        // so soon, or is stopped as one that never did.
+        t.heard = false;
         out.push(Effect::Audit(audit_line(t, "adopted", now)));
         if t.halt {
             out.push(Effect::Stop {
@@ -1822,10 +1878,16 @@ mod tests {
     /// A ledger with one task at work in session `s1`.
     fn working() -> Ledger {
         let (l, _) = taken(Ledger::default(), "i1", "Fix the login redirect");
-        stepped(
+        let (l, _) = stepped(
             l,
             Event::Started {
                 intent: "i1".into(),
+                session: "s1".into(),
+            },
+        );
+        stepped(
+            l,
+            Event::Heard {
                 session: "s1".into(),
             },
         )
@@ -2018,18 +2080,26 @@ mod tests {
 
     #[test]
     fn a_rate_limit_holds_the_bot_until_a_controller_frees_it() {
-        let l = taken(working(), "i2", "Second").0;
+        let limited = |session: &str| Event::RateLimited {
+            session: session.into(),
+        };
+        let l = working_beside(working());
         let l = taken(l, "i3", "Third").0;
-        let (l, out) = stepped(
-            l,
-            Event::RateLimited {
-                session: "s1".into(),
-            },
-        );
-        assert!(l.usage && !l.hold);
+        // One session alone holds only its own task: it could claim a
+        // limit it never met.
+        let (l, out) = stepped(l, limited("s1"));
+        assert!(!l.usage && !l.hold);
         assert_eq!(state(&l, "i1"), State::Waiting);
         assert_eq!(notes(&out), [Note::Waiting]);
         assert_eq!(audits(&out)[0].outcome, "usage limit");
+        assert!(take(l.clone(), &ask("new", "New"), "pc", &[], 1).1.is_ok());
+        // The same session again is still one.
+        let (l, _) = stepped(l, limited("s1"));
+        assert!(!l.usage);
+        // A second session meets it too: now the bot holds.
+        let (l, _) = stepped(l, limited("s2"));
+        assert!(l.usage && !l.hold);
+        assert_eq!(state(&l, "i2"), State::Waiting);
         assert_eq!(
             take(l.clone(), &ask("new", "New"), "pc", &[], 1).1,
             Err(Refused::Usage)
@@ -2041,6 +2111,7 @@ mod tests {
                 session: "s1".into(),
             },
         );
+        assert!(!l.task("i1").unwrap().limited);
         let (l, out) = stepped(l, stop("s1", None));
         assert!(l.usage);
         assert!(launches(&out).is_empty());
@@ -2055,6 +2126,42 @@ mod tests {
         assert!(!l.held());
         assert_eq!(launches(&out), ["i3"]);
         assert_eq!(audits(&out)[0].outcome, "hold off");
+    }
+
+    #[test]
+    fn a_session_that_never_says_anything_is_stopped_after_the_start_limit() {
+        let (l, _) = taken(Ledger::default(), "i1", "Fix it");
+        let (l, _) = step_with(
+            l,
+            &Event::Started {
+                intent: "i1".into(),
+                session: "s1".into(),
+            },
+            1000,
+            true,
+        );
+        let clock = Event::Clock { limit: WORK_LIMIT };
+        let (same, out) = step_with(l.clone(), &clock, 1000 + START_LIMIT, true);
+        assert_eq!(state(&same, "i1"), State::Working);
+        assert!(out.is_empty());
+        let (gone, out) = step_with(l.clone(), &clock, 1000 + START_LIMIT + 1, true);
+        let t = gone.task("i1").unwrap();
+        assert_eq!(t.state, State::Failed);
+        assert_eq!(t.reply, NEVER_STARTED);
+        assert!(!t.open);
+        assert!(out.contains(&Effect::Stop {
+            intent: "i1".into(),
+            session: "s1".into()
+        }));
+        // A session that said anything at all did start, and has the
+        // whole turn.
+        let (l, _) = step_with(l, &Event::Heard { session: "s1".into() }, 1010, true);
+        let (l, out) = step_with(l, &clock, 1000 + START_LIMIT * 10, true);
+        assert_eq!(state(&l, "i1"), State::Working);
+        assert!(out.is_empty());
+        // A task kept before the field was known had started.
+        let old = r#"{"tasks":[{"intent":"i","state":"working","open":true,"session":"s"}]}"#;
+        assert!(Ledger::read(old).unwrap().task("i").unwrap().heard);
     }
 
     #[test]
@@ -2468,10 +2575,16 @@ mod tests {
     /// Adds a second task, at work in session `s2`.
     fn working_beside(l: Ledger) -> Ledger {
         let l = taken(l, "i2", "Second").0;
-        stepped(
+        let (l, _) = stepped(
             l,
             Event::Started {
                 intent: "i2".into(),
+                session: "s2".into(),
+            },
+        );
+        stepped(
+            l,
+            Event::Heard {
                 session: "s2".into(),
             },
         )

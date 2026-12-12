@@ -878,7 +878,7 @@ fn handle(
             return browser(&stream, horadric_id, &body, commands);
         }
         if path == RECALL_PATH {
-            return recall(&stream, &body, commands);
+            return recall(&stream, &horadric_id, &body, commands);
         }
         if path == SECRET_SET_PATH {
             return secret_set(&stream, horadric_id, &body, commands);
@@ -911,7 +911,15 @@ fn handle(
     // A turn's checkpoint is taken before the agent hears back, so its
     // first edit cannot come before it. Only the app keeps them, and only
     // for sessions it holds: an event passed on is the owner's to keep.
-    if let (Some(event), Some(_), false) = (&parsed, commands, owner.is_some_and(|o| o != port)) {
+    // Not where the sessions are another user's: a checkpoint runs git
+    // over their folder as this one, under the attributes they wrote.
+    let own_folders = !horadric_core::apart::on();
+    if let (Some(event), Some(_), false, true) = (
+        &parsed,
+        commands,
+        owner.is_some_and(|o| o != port),
+        own_folders,
+    ) {
         checkpoint::hear(&horadric_id, event);
     }
     let prompt = parsed
@@ -1036,6 +1044,14 @@ fn sane(mut event: HookEvent) -> Option<HookEvent> {
         .as_deref()
         .is_some_and(|p| !p.is_empty() && transcript::trusted(p).is_none())
     {
+        event.agent_transcript_path = None;
+    }
+    // Where the sessions are another user's, the path is theirs to name
+    // and could lead to this user's own files: the memory would keep
+    // them and recall them to the session. Their transcripts are in a
+    // home this user cannot read anyway.
+    if horadric_core::apart::on() {
+        event.transcript_path.clear();
         event.agent_transcript_path = None;
     }
     Some(event)
@@ -1359,10 +1375,21 @@ fn wait_reply(
 }
 
 /// Hands a recall to the app and answers with what the app answers.
-fn recall(stream: &TcpStream, body: &[u8], commands: &Sender<Command>) -> io::Result<()> {
-    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+fn recall(
+    stream: &TcpStream,
+    session: &str,
+    body: &[u8],
+    commands: &Sender<Command>,
+) -> io::Result<()> {
+    let Ok(mut body) = serde_json::from_slice::<Value>(body) else {
         return respond(stream, "400 Bad Request");
     };
+    // A session's recall is about itself, as its header (and on a guarded
+    // listener its token) says, whatever its body names: one session must
+    // not take the line another was handed.
+    if !session.is_empty() && body.is_object() {
+        body["session"] = json!(session);
+    }
     let (reply, rx) = Reply::new();
     // The flag, not the reply, is kept: an app that drops the call
     // closes the reply, and the caller hears at once.

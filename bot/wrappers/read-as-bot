@@ -1,0 +1,52 @@
+#!/bin/sh
+# Installed as /usr/local/lib/horadric-bot/read-as-bot (root, 0755). The
+# node, as botnode, reads the bot's files only through it:
+#
+#   sudo -n -u bot /usr/local/lib/horadric-bot/read-as-bot DIR PATH MAX    the file, at most MAX bytes
+#   sudo -n -u bot /usr/local/lib/horadric-bot/read-as-bot --list DIR      size and path of every file below, NUL ended
+#   sudo -n -u bot /usr/local/lib/horadric-bot/read-as-bot --names DIR     the names in DIR, NUL ended
+#
+# Read as botnode, a link the bot left would be followed to the node's
+# own secrets. Read as bot, it can reach only what the bot reads anyway,
+# and a link out of the bot's home is refused all the same.
+set -eu
+ME=bot
+ROOT=/home/bot
+MOST=5000
+if [ "$(id -un)" != "$ME" ]; then
+  echo "read-as-bot: runs as $ME, through sudo" >&2
+  exit 64
+fi
+under() { # path: true when it is ROOT or below
+  case "$1/" in
+    "$ROOT"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+enter() { # dir
+  cd -- "$1" 2>/dev/null || { echo "read-as-bot: no folder $1" >&2; exit 66; }
+  under "$(pwd -P)" || { echo "read-as-bot: $1 is not under $ROOT" >&2; exit 77; }
+}
+case "${1:-}" in
+  --list)
+    [ $# -eq 2 ] || exit 64
+    enter "$2"
+    # -P: a link is never followed; it is not a file, so it is not listed.
+    find -P . -xdev -type f -printf '%s %P\0' 2>/dev/null | head -z -n "$MOST"
+    ;;
+  --names)
+    [ $# -eq 2 ] || exit 64
+    enter "$2"
+    find -P . -mindepth 1 -maxdepth 1 -printf '%f\0' 2>/dev/null | head -z -n "$MOST"
+    ;;
+  *)
+    [ $# -eq 3 ] || { echo "usage: read-as-bot DIR PATH MAX | --list DIR | --names DIR" >&2; exit 64; }
+    case "$3" in '' | *[!0-9]*) echo "read-as-bot: $3 is no size" >&2; exit 64 ;; esac
+    enter "$1"
+    case "$2" in /* | ../* | */../* | */.. | ..) echo "read-as-bot: $2 climbs out" >&2; exit 77 ;; esac
+    real=$(realpath -e -- "$2" 2>/dev/null) || { echo "read-as-bot: no file $2" >&2; exit 66; }
+    under "$real" || { echo "read-as-bot: $2 leads out of $ROOT" >&2; exit 77; }
+    [ -f "$real" ] || { echo "read-as-bot: $2 is no file" >&2; exit 66; }
+    exec head -c "$3" -- "$real"
+    ;;
+esac
