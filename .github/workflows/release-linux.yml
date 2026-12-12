@@ -3,14 +3,17 @@ name: Linux release
 # musl binary, so it runs on any x86_64 Linux whatever its glibc, and
 # attaches Horadric-linux-x86_64.tar.gz (for install.sh) to the draft
 # release of that tag. A node has no updater yet, so nothing is signed.
+# Run by hand with no tag, it builds the branch it was run on and leaves
+# the archive in the run's artifacts only, for a node installed by hand.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: The release tag to build and attach to, such as v0.17.0
-        required: true
+        description: The release tag to build and attach to, such as v0.17.0. Empty builds the branch and attaches nothing.
+        required: false
+        default: ""
 permissions:
   contents: write
 jobs:
@@ -47,6 +50,7 @@ jobs:
           name: Horadric-linux-x86_64
           path: dist/Horadric-linux-x86_64.tar.gz
       - name: Attach to the draft release
+        if: ${{ github.event_name == 'push' || github.event.inputs.tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
