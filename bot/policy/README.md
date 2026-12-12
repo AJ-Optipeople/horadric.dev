@@ -19,7 +19,10 @@ trusting it with anything.
   `python3 -m unittest test_line` in this folder.
 - `../home/CLAUDE.md` and `../home/PREFERENCES.md` are the bot's
   standing instructions and its memory, installed in `/home/bot/me`.
-- `../install-policy.sh` puts all of it in place, as root.
+- `../install-policy.sh` puts all of it in place, as root. It installs
+  the Playwright MCP server at a pinned version in
+  `~/.local/share/playwright-mcp` and registers that path, so a rerun
+  never pulls a newer release with tools the hook has not seen.
 
 Written on the box by `install-policy.sh`, never in the repository:
 
@@ -114,8 +117,10 @@ that off. Nothing means auto mode judges the call as it would anyway.
   reads like paying, buying, ordering, deleting, closing an account or
   changing a password asks, in English and Danish. Typing into a card,
   bank, identity or password field asks. Running script in the page
-  (`browser_evaluate`, `browser_run_code`) and uploading a file always
-  ask. Enter or Space, a typed field with submit, an accepted dialog
+  (any tool whose name holds `run_code`, `evaluate`, `unsafe`, `script`
+  or `exec`, such as `browser_run_code_unsafe`) and uploading a file
+  always ask. A Playwright tool not on `BROWSER_KNOWN_TOOLS` asks, as an
+  unknown connector tool does. Enter or Space, a typed field with submit, an accepted dialog
   and a click by coordinates ask when the last page opened or the last
   element named in the session looks like a checkout, a payment, an
   order, a confirmation or a delete.
@@ -234,6 +239,8 @@ run `install-policy.sh` again as root.
 | Which sites ask | `ASK_HOST_EDGE_WORDS`, `ASK_HOST_LABELS`, and `hosts-ask.txt` on the box |
 | Which sites are never opened | `DENY_HOST_EDGE_WORDS`, and `hosts-deny.txt` on the box |
 | Which clicks and keys ask | `BROWSER_ACTION_PATTERNS`, `BROWSER_RISKY_CONTEXT`, `BROWSER_BLIND_KEYS`, `BROWSER_ASK_TOOLS` |
+| Which browser tools run code, and which are known | `BROWSER_CODE_WORDS`, `BROWSER_KNOWN_TOOLS` |
+| Which Playwright MCP server is installed | `PLAYWRIGHT_MCP_VERSION` at the top of `install-policy.sh` (default 0.0.86) |
 | Which fields the bot never fills | `BROWSER_SENSITIVE_FIELDS` |
 | Which shell commands ask | `BASH_ASK_PATTERNS`, `OWN_BRANCH`, `GIT_RISKY_KEYS`, `READ_ONLY_API_HOSTS`, `NETWORK_OR_SUBPROCESS`, `SAFE_RM_ROOTS` |
 | Which shell commands are denied | `BASH_DENY_PATTERNS`, `BASH_POLICY_PATHS`, and `permissions.deny` in the settings |
@@ -255,7 +262,8 @@ hosts belong in the lists on the box.
 - That the connectors appear as `mcp__claude_ai_*` and the browser as
   `mcp__playwright__*`. Other MCP servers pass the hook untouched.
 - The names of the Playwright tools and their fields (`element`,
-  `text`, `url`, `key`, `submit`, `accept`).
+  `text`, `url`, `key`, `submit`, `accept`). A safe tool that asks only
+  because it is new goes in `BROWSER_KNOWN_TOOLS`.
 - That auto mode is on offer for the account, that
   `claude --dangerously-skip-permissions` is refused, and that an allow
   rule in `~/.claude/settings.json` is ignored.

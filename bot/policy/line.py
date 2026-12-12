@@ -280,6 +280,23 @@ BROWSER_ASK_TOOLS = {
     "browser_run_code": "running script in the page",
     "browser_file_upload": "uploading a file to a page",
 }
+# A tool whose name holds one of these runs code, whatever else it is
+# called: browser_run_code_unsafe came in a later Playwright release.
+BROWSER_CODE_WORDS = ("run_code", "evaluate", "unsafe", "script", "exec")
+# The Playwright tools the rules below know how to judge. Any other one
+# asks, as an unknown connector tool does: a new release can add a tool
+# that acts in ways no rule here looks at.
+BROWSER_KNOWN_TOOLS = frozenset("""
+    browser_navigate browser_navigate_back browser_navigate_forward
+    browser_snapshot browser_take_screenshot browser_pdf_save
+    browser_click browser_type browser_hover browser_select_option
+    browser_fill_form browser_drag browser_press_key browser_handle_dialog
+    browser_mouse_click_xy browser_mouse_move_xy browser_mouse_drag_xy
+    browser_wait_for browser_tabs browser_close browser_resize
+    browser_console_messages browser_network_requests
+    browser_generate_locator browser_verify_element_visible
+    browser_verify_text_visible browser_verify_list_visible browser_verify_value
+""".split())
 # Actions that carry no description of what they hit. They are judged by
 # the last page opened and the last element named in this session.
 BROWSER_BLIND_KEYS = ("enter", "return", "numpadenter", " ", "space", "spacebar")
@@ -744,6 +761,10 @@ def judge_browser(tool, tool_input, env, session):
     name = tool[len(BROWSER_PREFIXES[0]):] if tool.startswith(BROWSER_PREFIXES[0]) else tool
     if name in BROWSER_ASK_TOOLS:
         return ASK, "Needs the human: %s, which can do anything a click can." % BROWSER_ASK_TOOLS[name]
+    if any(word in name.lower() for word in BROWSER_CODE_WORDS):
+        return ASK, "Needs the human: %s runs code in the page, which can do anything a click can." % name
+    if name not in BROWSER_KNOWN_TOOLS:
+        return ASK, "Needs the human: %s is a browser tool the line does not know yet." % name
 
     urls = [value for key, value in tool_input.items() if key == "url" and isinstance(value, str)]
     for url in urls:

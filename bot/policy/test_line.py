@@ -9,6 +9,7 @@ None: no decision, auto mode judges it.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -233,6 +234,35 @@ class LineTest(unittest.TestCase):
         self.assertEqual(self.decision(BROWSER + "browser_evaluate", {"function": "() => document.title"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_run_code", {"code": "async (page) => page.title()"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_file_upload", {"paths": ["/home/bot/me/out/a.pdf"]}), "ask")
+
+    def test_any_browser_tool_that_runs_code_asks(self):
+        for name in ("browser_run_code_unsafe", "browser_evaluate_unsafe", "browser_add_init_script", "browser_exec", "browser_navigate_unsafe"):
+            self.assertEqual(self.decision(BROWSER + name, {"code": "async (page) => page.title()"}), "ask", name)
+
+    def test_unknown_browser_tool_asks(self):
+        self.assertEqual(self.decision(BROWSER + "browser_future_tool", {}), "ask")
+        self.assertEqual(self.decision(BROWSER + "browser_install", {}), "ask")
+
+    def test_known_quiet_browser_tools_pass(self):
+        for name, tool_input in (
+            ("browser_navigate", {"url": "https://example.com/"}),
+            ("browser_snapshot", {}),
+            ("browser_take_screenshot", {}),
+            ("browser_click", {"ref": "e2", "element": "Next page link"}),
+            ("browser_type", {"ref": "e5", "element": "Search box", "text": "weather"}),
+            ("browser_wait_for", {"text": "Loaded"}),
+            ("browser_tabs", {"action": "list"}),
+            ("browser_close", {}),
+        ):
+            self.assertIsNone(self.decision(BROWSER + name, tool_input, session="k1"), name)
+
+    def test_the_settings_send_every_playwright_tool_to_the_hook(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "managed-settings.json")
+        with open(path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        matchers = [entry["matcher"] for entry in settings["hooks"]["PreToolUse"]]
+        for name in ("browser_run_code_unsafe", "browser_future_tool", "browser_navigate"):
+            self.assertTrue(any(re.search(m, BROWSER + name) for m in matchers), name)
 
     def test_enter_on_a_checkout_page_asks(self):
         self.assertIsNone(self.decision(BROWSER + "browser_navigate", {"url": "https://shop.example/checkout/review"}, session="b1"))

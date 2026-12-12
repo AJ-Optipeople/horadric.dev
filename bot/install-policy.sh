@@ -16,8 +16,13 @@
 #   BOT_USER              the Linux user, default bot
 #   BOT_WRITING_TO_HUMAN  how the human likes to be written to
 #   BOT_LANGUAGE_RULES    which language the bot uses when
+#   PLAYWRIGHT_MCP_VERSION  the Playwright MCP server to install, default below
 
 set -euo pipefail
+
+# The Playwright MCP version line.py's browser rules were checked against.
+# Move it only together with a look at the new release's tool names.
+PLAYWRIGHT_MCP_VERSION=${PLAYWRIGHT_MCP_VERSION:-0.0.86}
 
 usage() {
     echo "usage: $0 \"<the human's name>\" <cdp port> <their mail address> <their mail domain | ->" >&2
@@ -233,13 +238,36 @@ fi
 echo "Browser"
 CDP_ENDPOINT=http://127.0.0.1:$CDP_PORT
 cd "$BOT_HOME"
-if as_bot sh -c 'command -v claude' >/dev/null 2>&1; then
+# Installed at a pinned version, never fetched as @latest at start: a new
+# release can bring tools the hook has not been taught.
+PW_DIR=$BOT_HOME/.local/share/playwright-mcp
+PW_PACKAGE=$PW_DIR/node_modules/@playwright/mcp/package.json
+PW_BIN=$PW_DIR/node_modules/.bin/mcp-server-playwright
+pw_version() {
+    python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' \
+        "$PW_PACKAGE" 2>/dev/null || true
+}
+PW_READY=
+if [ "$(pw_version)" = "$PLAYWRIGHT_MCP_VERSION" ] && [ -x "$PW_BIN" ]; then
+    PW_READY=1
+    did "@playwright/mcp $PLAYWRIGHT_MCP_VERSION is already installed in $PW_DIR"
+elif as_bot sh -c 'command -v npm' >/dev/null 2>&1; then
+    as_bot mkdir -p "$PW_DIR"
+    as_bot npm install --prefix "$PW_DIR" --no-fund --no-audit --save-exact \
+        "@playwright/mcp@$PLAYWRIGHT_MCP_VERSION" >/dev/null
+    [ "$(pw_version)" = "$PLAYWRIGHT_MCP_VERSION" ] && [ -x "$PW_BIN" ] \
+        || { echo "@playwright/mcp $PLAYWRIGHT_MCP_VERSION did not install in $PW_DIR" >&2; exit 1; }
+    PW_READY=1
+    did "@playwright/mcp $PLAYWRIGHT_MCP_VERSION installed in $PW_DIR"
+else
+    did "npm is not on $BOT_USER's path, so the Playwright MCP server was not installed. Once it is, run this script again."
+fi
+if [ -n "$PW_READY" ] && as_bot sh -c 'command -v claude' >/dev/null 2>&1; then
     as_bot claude mcp remove --scope user playwright >/dev/null 2>&1 || true
     as_bot claude mcp add --scope user playwright -- \
-        npx -y @playwright/mcp@latest --cdp-endpoint "$CDP_ENDPOINT"
-    did "the Playwright MCP server is registered for $BOT_USER at $CDP_ENDPOINT"
-    as_bot sh -c 'command -v npx' >/dev/null 2>&1 || did "npx is not on $BOT_USER's path yet: the server will not start until it is"
-else
+        "$PW_BIN" --cdp-endpoint "$CDP_ENDPOINT"
+    did "the Playwright MCP server $PLAYWRIGHT_MCP_VERSION is registered for $BOT_USER at $CDP_ENDPOINT"
+elif [ -n "$PW_READY" ]; then
     did "claude is not on $BOT_USER's path, so nothing was registered. Once it is, run this script again."
 fi
 
