@@ -29,10 +29,13 @@ never touches a firewall table but its own.
   read the node's keys, reach its control socket or type into its hosts.
   Linger is on for `botnode` and off for `bot`: the bot runs nothing of
   its own between sessions.
-- **The one sudo rule.** `/etc/sudoers.d/horadric-bot`, from `sudoers/`:
-  `botnode` may run `/usr/local/lib/horadric-bot/claude-as-bot` as `bot`,
-  and nothing else. That wrapper is owned by root and starts the bot's
-  Claude Code. The node starts a session with
+- **The sudo rules.** `/etc/sudoers.d/horadric-bot`, from `sudoers/`:
+  `botnode` may run three wrappers in `/usr/local/lib/horadric-bot/` as
+  `bot`, and nothing else. All are owned by root. `git-as-bot` and
+  `read-as-bot` (from `wrappers/`, tested by `wrappers/test.sh`) are how
+  the node runs git in the bot's folders and reads its files.
+  `claude-as-bot` starts the bot's Claude Code. The node starts a
+  session with
 
   ```sh
   sudo -n -u bot [VAR=value ...] /usr/local/lib/horadric-bot/claude-as-bot DIR [claude args]
@@ -90,8 +93,9 @@ never touches a firewall table but its own.
   (the bot's home for tasks) and `~bot/work` (its projects) are the
   bot's, read by `botnode`; `/srv/horadric-bot/mirror` (the node's copies
   of their remotes) is the node's, read by `bot`. All are 2750. Git
-  trusts every folder for both users, since each reads repositories the
-  other owns.
+  trusts every folder for `bot`, which reads the node's mirrors, and
+  none of another user's for `botnode`, which runs git in the bot's
+  folders only through `git-as-bot`.
 
 A machine set up by the first version of this script (the four services
 as the bot's own user units, the build in the bot's cache, the password

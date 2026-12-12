@@ -24,6 +24,7 @@ PORT_NOVNC=43121
 ETC=/etc/horadric-bot
 CHROMIUM=/opt/horadric-bot/chromium
 WRAPPER=/usr/local/lib/horadric-bot/claude-as-bot
+WRAPPERS_DIR=/usr/local/lib/horadric-bot
 SUDOERS=/etc/sudoers.d/horadric-bot
 UNITS="bot-xvfb.service bot-browser.service bot-vnc.service bot-novnc.service"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +42,8 @@ fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
          units/bot-xvfb.service units/bot-browser.service \
          units/bot-vnc.service units/bot-novnc.service \
-         apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot; do
+         apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot \
+         wrappers/git-as-bot wrappers/read-as-bot; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
 done
 # Commands for the bot run from a folder it can read.
@@ -236,7 +238,16 @@ if put "$HERE/sudoers/claude-as-bot" "$WRAPPER" 755 root; then
 else
   ok "$WRAPPER is there"
 fi
-chmod 755 "$(dirname "$WRAPPER")"
+# The node runs git in the bot's folders and reads its files only through
+# these, as bot, so nothing the bot left there runs or opens as botnode.
+for w in git-as-bot read-as-bot; do
+  if put "$HERE/wrappers/$w" "$WRAPPERS_DIR/$w" 755 root; then
+    did "installed $WRAPPERS_DIR/$w"
+  else
+    ok "$WRAPPERS_DIR/$w is there"
+  fi
+done
+chmod 755 "$WRAPPERS_DIR"
 SU_TMP="$(mktemp)"
 install -m 440 "$HERE/sudoers/horadric-bot" "$SU_TMP"
 visudo -cqf "$SU_TMP" >/dev/null || { rm -f "$SU_TMP"; die "the sudo rule does not parse"; }
@@ -250,7 +261,7 @@ else
     rm -f "$SUDOERS"
     die "sudo's whole configuration failed its check with the rule, so it was taken out again"
   fi
-  did "wrote $SUDOERS: $NODE may run $WRAPPER as $BOT, nothing else"
+  did "wrote $SUDOERS: $NODE may run the three wrappers as $BOT, nothing else"
 fi
 rm -f "$SU_TMP"
 
@@ -443,19 +454,27 @@ shared_dir "$BOT_HOME/me" "$BOT" "$NODE"
 shared_dir "$BOT_HOME/work" "$BOT" "$NODE"
 install -d -o root -g root -m 0755 /srv/horadric-bot
 shared_dir /srv/horadric-bot/mirror "$NODE" "$BOT"
-# Each reads repositories the other owns, which git refuses by default.
-safe_dirs() { # user
-  if runuser -u "$1" -- env HOME="$(getent passwd "$1" | cut -d: -f6)" \
-       git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
-    ok "git trusts every folder for $1"
-  else
-    runuser -u "$1" -- env HOME="$(getent passwd "$1" | cut -d: -f6)" \
-      git config --global --add safe.directory '*'
-    did "git trusts every folder for $1"
-  fi
+# The bot reads the node's mirrors, which git refuses by default for a
+# folder of another user's. The node never runs git in the bot's folders
+# itself (git-as-bot does, as bot), so it trusts none: a repository the
+# bot left there must never get git to run its config as botnode.
+as_git() { # user git-args
+  local u=$1
+  shift
+  runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" git "$@"
 }
-safe_dirs "$NODE"
-safe_dirs "$BOT"
+if as_git "$BOT" config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
+  ok "git trusts every folder for $BOT"
+else
+  as_git "$BOT" config --global --add safe.directory '*'
+  did "git trusts every folder for $BOT"
+fi
+if as_git "$NODE" config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
+  as_git "$NODE" config --global --unset-all safe.directory '^\*$'
+  did "git no longer trusts every folder for $NODE"
+else
+  ok "git trusts no other user's folder for $NODE"
+fi
 
 # -------------------------------------------------------------- the proof
 step "Checks"
@@ -544,11 +563,15 @@ else
   fail "the bot does not reach the outside"
 fi
 
-RULES="$(sudo -l -U "$NODE" | sed -n '/may run the following/,$p' | grep -vE 'may run the following|^$' | sed 's/^ *//')"
-if [ "$RULES" = "(bot) NOPASSWD: SETENV: $WRAPPER" ] || [ "$RULES" = "(bot) SETENV: NOPASSWD: $WRAPPER" ]; then
-  pass "$NODE may run $WRAPPER as $BOT and nothing else"
+# sudo prints a rule's two tags in either order, so they are put in order.
+RULES="$(sudo -l -U "$NODE" | sed -n '/may run the following/,$p' | grep -vE 'may run the following|^$' \
+  | awk '{ a = $2; b = $3; if (a > b) { t = a; a = b; b = t } print $1, a, b, $4 }' | sort)"
+WANT="$(printf '%s\n' "(bot) NOPASSWD: SETENV: $WRAPPER" "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/git-as-bot" \
+  "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/read-as-bot" | sort)"
+if [ "$RULES" = "$WANT" ]; then
+  pass "$NODE may run claude-as-bot, git-as-bot and read-as-bot as $BOT and nothing else"
 else
-  fail "the sudo rules of $NODE are: $RULES"
+  fail "the sudo rules of $NODE are: $(tr '\n' ';' <<<"$RULES")"
 fi
 if sudo -l -U "$BOT" | grep -q 'not allowed to run sudo'; then
   pass "$BOT may not use sudo"
@@ -572,6 +595,7 @@ else
 fi
 WRITABLE=""
 for p in /etc/systemd/system/bot-*.service /etc/systemd/system/horadric-bot.slice "$WRAPPER" "$SUDOERS" \
+         "$WRAPPERS_DIR/git-as-bot" "$WRAPPERS_DIR/read-as-bot" \
          /etc/apparmor.d/horadric-bot-chromium "$(chrome_path)"; do
   runuser -u "$BOT" -- test -w "$p" && WRITABLE="$WRITABLE $p"
 done
