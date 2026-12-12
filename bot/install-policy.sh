@@ -4,7 +4,9 @@
 #   install-policy.sh "<the human's name>" <cdp port> <their mail address> <their mail domain>
 #
 # The address and domain decide which forwards go without a question.
-# They are written to the box only, never to the repository.
+# They are written to the box only, never to the repository. For an
+# address at a public mail service, give the domain as `-`: only the
+# address itself is then the human's own.
 #
 # Safe to run again: it replaces the policy and the config, keeps the
 # host lists once they hold anything, keeps what the human changed in
@@ -18,7 +20,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 \"<the human's name>\" <cdp port> <their mail address> <their mail domain>" >&2
+    echo "usage: $0 \"<the human's name>\" <cdp port> <their mail address> <their mail domain | ->" >&2
     exit 2
 }
 
@@ -36,6 +38,9 @@ case "$HUMAN_ADDRESS" in
     *) echo "the mail address must look like name@domain" >&2; usage ;;
 esac
 case "$HUMAN_DOMAIN" in
+    # An address at a public mail service has no domain of the human's
+    # own: everyone there would count as them. `-` says so.
+    - ) HUMAN_DOMAIN= ;;
     *.* ) ;;
     *) echo "the mail domain must look like example.com" >&2; usage ;;
 esac
@@ -120,7 +125,11 @@ PY
 chown root:root "$POLICY_DST/line-config.json.new"
 chmod 0644 "$POLICY_DST/line-config.json.new"
 mv -f "$POLICY_DST/line-config.json.new" "$POLICY_DST/line-config.json"
-did "$POLICY_DST/line-config.json: forwards inside $HUMAN_DOMAIN go without a question"
+if [ -n "$HUMAN_DOMAIN" ]; then
+    did "$POLICY_DST/line-config.json: forwards inside $HUMAN_DOMAIN go without a question"
+else
+    did "$POLICY_DST/line-config.json: only forwards to the human's own address go without a question"
+fi
 
 # The named hosts of the human's own life. Written empty once, then the
 # human's: a list that holds anything is never overwritten.

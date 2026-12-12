@@ -85,6 +85,13 @@ never touches a firewall table but its own.
   terminal. Kernels without that key (before 6.2) allow TIOCSTI; the
   script then only says so.
 - **Git** `user.name` is "Horadric bot". No email, no credential.
+- **The folders the node and the bot share.** `/home/bot` is 0710 with
+  group `botnode`, so the node can enter it and nobody else. `~bot/me`
+  (the bot's home for tasks) and `~bot/work` (its projects) are the
+  bot's, read by `botnode`; `/srv/horadric-bot/mirror` (the node's copies
+  of their remotes) is the node's, read by `bot`. All are 2750. Git
+  trusts every folder for both users, since each reads repositories the
+  other owns.
 
 A machine set up by the first version of this script (the four services
 as the bot's own user units, the build in the bot's cache, the password

@@ -99,7 +99,10 @@ make_user() { # name home
     did "created system user $1"
   fi
   [ "$(getent passwd "$1" | cut -d: -f6)" = "$2" ] || die "$1 has another home than $2"
-  if [ "$(stat -c %a "$2")" != 700 ]; then
+  # The bot's home is opened to the node's group in step 10, and stays so.
+  if [ "$1" = "$BOT" ] && [ "$(stat -c %a:%G "$2")" = "710:$NODE" ]; then
+    ok "home of $1 is 0710, entered by $NODE only"
+  elif [ "$(stat -c %a "$2")" != 700 ]; then
     chmod 700 "$2"
     did "home of $1 set to 0700"
   fi
@@ -417,6 +420,42 @@ else
   as_bot git config --global user.name "Horadric bot"
   did "set user.name to Horadric bot (email and credentials are left unset)"
 fi
+
+# ------------------------------------------------------- 10. node's folders
+step "10. The folders the node and the bot share"
+# The node reads the bot's projects and its home to report on tasks, and
+# keeps copies of their remotes that the bot reads. Each side reads the
+# other's folder through its group and writes only its own.
+if [ "$(stat -c %a:%G "$BOT_HOME")" = "710:$NODE" ]; then
+  ok "$BOT_HOME is 0710, entered by $NODE only"
+else
+  chgrp "$NODE" "$BOT_HOME"
+  chmod 0710 "$BOT_HOME"
+  did "$BOT_HOME set to 0710, group $NODE"
+fi
+shared_dir() { # path owner group
+  install -d -o "$2" -g "$3" -m 2750 "$1"
+  chown "$2:$3" "$1"
+  chmod 2750 "$1"
+  ok "$1 is $2's, read by $3"
+}
+shared_dir "$BOT_HOME/me" "$BOT" "$NODE"
+shared_dir "$BOT_HOME/work" "$BOT" "$NODE"
+install -d -o root -g root -m 0755 /srv/horadric-bot
+shared_dir /srv/horadric-bot/mirror "$NODE" "$BOT"
+# Each reads repositories the other owns, which git refuses by default.
+safe_dirs() { # user
+  if runuser -u "$1" -- env HOME="$(getent passwd "$1" | cut -d: -f6)" \
+       git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
+    ok "git trusts every folder for $1"
+  else
+    runuser -u "$1" -- env HOME="$(getent passwd "$1" | cut -d: -f6)" \
+      git config --global --add safe.directory '*'
+    did "git trusts every folder for $1"
+  fi
+}
+safe_dirs "$NODE"
+safe_dirs "$BOT"
 
 # -------------------------------------------------------------- the proof
 step "Checks"
