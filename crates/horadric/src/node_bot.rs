@@ -1056,6 +1056,7 @@ impl Bot {
     /// Reads the ledger in state folder `dir` and tells it the node
     /// started, with the sessions that live and the bot's `home`. Its
     /// sessions run as the node's own user.
+    #[cfg(test)]
     pub fn start(host: Box<dyn Host>, dir: PathBuf, home: String) -> Bot {
         let switch = Switch {
             home,
