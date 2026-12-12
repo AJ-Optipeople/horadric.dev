@@ -242,7 +242,9 @@ cd "$BOT_HOME"
 # release can bring tools the hook has not been taught.
 PW_DIR=$BOT_HOME/.local/share/playwright-mcp
 PW_PACKAGE=$PW_DIR/node_modules/@playwright/mcp/package.json
-PW_BIN=$PW_DIR/node_modules/.bin/mcp-server-playwright
+# The package names its command playwright-mcp (mcp-server-playwright was
+# an older name).
+PW_BIN=$PW_DIR/node_modules/.bin/playwright-mcp
 pw_version() {
     python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' \
         "$PW_PACKAGE" 2>/dev/null || true

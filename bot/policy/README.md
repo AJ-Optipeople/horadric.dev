@@ -118,8 +118,11 @@ that off. Nothing means auto mode judges the call as it would anyway.
   changing a password asks, in English and Danish. Typing into a card,
   bank, identity or password field asks. Running script in the page
   (any tool whose name holds `run_code`, `evaluate`, `unsafe`, `script`
-  or `exec`, such as `browser_run_code_unsafe`) and uploading a file
-  always ask. A Playwright tool not on `BROWSER_KNOWN_TOOLS` asks, as an
+  or `exec`, such as `browser_run_code_unsafe`), uploading a file and
+  dropping files or data on a page always ask. A `filename` that is not
+  a plain name asks: the server lets it reach into the session's
+  working folder, where a page's words could become a project's
+  settings. A Playwright tool not on `BROWSER_KNOWN_TOOLS` asks, as an
   unknown connector tool does. Enter or Space, a typed field with submit, an accepted dialog
   and a click by coordinates ask when the last page opened or the last
   element named in the session looks like a checkout, a payment, an

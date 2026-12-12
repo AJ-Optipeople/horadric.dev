@@ -279,24 +279,34 @@ BROWSER_ASK_TOOLS = {
     "browser_evaluate": "running script in the page",
     "browser_run_code": "running script in the page",
     "browser_file_upload": "uploading a file to a page",
+    # Takes local paths or data and drops them on an element, an upload
+    # by another name.
+    "browser_drop": "dropping files or data onto a page",
 }
 # A tool whose name holds one of these runs code, whatever else it is
 # called: browser_run_code_unsafe came in a later Playwright release.
 BROWSER_CODE_WORDS = ("run_code", "evaluate", "unsafe", "script", "exec")
 # The Playwright tools the rules below know how to judge. Any other one
 # asks, as an unknown connector tool does: a new release can add a tool
-# that acts in ways no rule here looks at.
+# that acts in ways no rule here looks at. The first four lines are what
+# 0.0.86 lists with its default capabilities, read from the server on the
+# box; the rest come only with --caps and were known before.
 BROWSER_KNOWN_TOOLS = frozenset("""
-    browser_navigate browser_navigate_back browser_navigate_forward
-    browser_snapshot browser_take_screenshot browser_pdf_save
-    browser_click browser_type browser_hover browser_select_option
-    browser_fill_form browser_drag browser_press_key browser_handle_dialog
+    browser_navigate browser_navigate_back browser_tabs browser_close
+    browser_snapshot browser_take_screenshot browser_find browser_wait_for
+    browser_click browser_type browser_hover browser_select_option browser_fill_form
+    browser_drag browser_press_key browser_handle_dialog browser_resize
+    browser_emulate_media browser_console_messages browser_network_requests browser_network_request
+    browser_navigate_forward browser_pdf_save
     browser_mouse_click_xy browser_mouse_move_xy browser_mouse_drag_xy
-    browser_wait_for browser_tabs browser_close browser_resize
-    browser_console_messages browser_network_requests
     browser_generate_locator browser_verify_element_visible
     browser_verify_text_visible browser_verify_list_visible browser_verify_value
 """.split())
+# Many tools write what they read to `filename`, which the server lets
+# resolve into the session's working folder as well as its own output
+# folder. A plain name lands in the output folder; a path could put a
+# page's words in a project's .claude/settings.json or a git hook.
+BROWSER_PLAIN_FILENAME = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
 # Actions that carry no description of what they hit. They are judged by
 # the last page opened and the last element named in this session.
 BROWSER_BLIND_KEYS = ("enter", "return", "numpadenter", " ", "space", "spacebar")
@@ -765,6 +775,11 @@ def judge_browser(tool, tool_input, env, session):
         return ASK, "Needs the human: %s runs code in the page, which can do anything a click can." % name
     if name not in BROWSER_KNOWN_TOOLS:
         return ASK, "Needs the human: %s is a browser tool the line does not know yet." % name
+    filename = tool_input.get("filename")
+    if filename is not None and not (
+        isinstance(filename, str) and re.fullmatch(BROWSER_PLAIN_FILENAME, filename)
+    ):
+        return ASK, "Needs the human: %s writes to a path, not a plain file name." % name
 
     urls = [value for key, value in tool_input.items() if key == "url" and isinstance(value, str)]
     for url in urls:

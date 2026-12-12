@@ -234,6 +234,15 @@ class LineTest(unittest.TestCase):
         self.assertEqual(self.decision(BROWSER + "browser_evaluate", {"function": "() => document.title"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_run_code", {"code": "async (page) => page.title()"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_file_upload", {"paths": ["/home/bot/me/out/a.pdf"]}), "ask")
+        self.assertEqual(self.decision(BROWSER + "browser_drop", {"target": "e3", "element": "Drop zone", "paths": ["/home/bot/me/out/a.pdf"]}), "ask")
+        self.assertEqual(self.decision(BROWSER + "browser_drop", {"target": "e3", "element": "Drop zone", "data": {"text/plain": "hi"}}), "ask")
+
+    def test_a_browser_file_outside_the_output_folder_asks(self):
+        for filename in ("../.claude/settings.json", ".claude/settings.json", ".git/hooks/pre-commit",
+                         "/home/bot/.bashrc", "..", "a\\b.txt", "", 7):
+            self.assertEqual(self.decision(BROWSER + "browser_network_request", {"index": 1, "filename": filename}), "ask", filename)
+        for name in ("browser_snapshot", "browser_take_screenshot", "browser_console_messages", "browser_network_requests", "browser_find"):
+            self.assertIsNone(self.decision(BROWSER + name, {"filename": "page-1.md"}, session="f1"), name)
 
     def test_any_browser_tool_that_runs_code_asks(self):
         for name in ("browser_run_code_unsafe", "browser_evaluate_unsafe", "browser_add_init_script", "browser_exec", "browser_navigate_unsafe"):
@@ -253,6 +262,20 @@ class LineTest(unittest.TestCase):
             ("browser_wait_for", {"text": "Loaded"}),
             ("browser_tabs", {"action": "list"}),
             ("browser_close", {}),
+            # The rest of what 0.0.86 lists by default, read from the server.
+            ("browser_navigate_back", {}),
+            ("browser_hover", {"target": "e4", "element": "Menu"}),
+            ("browser_select_option", {"target": "e8", "element": "Country", "values": ["Denmark"]}),
+            ("browser_fill_form", {"fields": [{"name": "First name", "type": "textbox", "target": "e1", "value": "Ada"}]}),
+            ("browser_drag", {"startElement": "Card A", "startTarget": "e1", "endElement": "Column B", "endTarget": "e2"}),
+            ("browser_press_key", {"key": "ArrowDown"}),
+            ("browser_handle_dialog", {"accept": False}),
+            ("browser_resize", {"width": 1280, "height": 800}),
+            ("browser_emulate_media", {"colorScheme": "dark"}),
+            ("browser_find", {"text": "Contact"}),
+            ("browser_console_messages", {"level": "error"}),
+            ("browser_network_requests", {"static": False}),
+            ("browser_network_request", {"index": 3, "part": "response-body"}),
         ):
             self.assertIsNone(self.decision(BROWSER + name, tool_input, session="k1"), name)
 
