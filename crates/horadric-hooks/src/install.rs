@@ -70,11 +70,14 @@ fn handler(port: u16) -> Value {
     json!({
         "type": "http",
         "url": hook_url(port),
+        // The token is a bot node's ask of its sessions, see
+        // `listener::Guard`; elsewhere it is empty and not read.
         "headers": {
             "X-Horadric-Session": format!("${SESSION_ENV}"),
-            "X-Horadric-Port": format!("${OWNER_ENV}")
+            "X-Horadric-Port": format!("${OWNER_ENV}"),
+            "X-Horadric-Token": format!("${}", crate::listener::TOKEN_ENV)
         },
-        "allowedEnvVars": [SESSION_ENV, OWNER_ENV],
+        "allowedEnvVars": [SESSION_ENV, OWNER_ENV, crate::listener::TOKEN_ENV],
         "timeout": 5
     })
 }

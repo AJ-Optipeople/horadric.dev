@@ -94,6 +94,7 @@ const USAGE: &str = "usage: horadric node [install | --stdio | signin [--to <nam
                      keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task]]";
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    place_sockets();
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
         None => serve(),
@@ -123,6 +124,68 @@ extern "C" fn on_term(_: libc::c_int) {
 /// under the hosts' prefix, so it is never taken for a session.
 fn socket_name() -> String {
     format!("horadric-node-{}", horadric_hooks::instance())
+}
+
+/// How this node is set as a bot, None when it is none.
+fn bot_switch() -> Option<node_bot::Switch> {
+    let dir = horadric_hooks::state_dir()?;
+    let home = horadric_hooks::home()?;
+    node_bot::switch(&dir, &node_bot::default_home(&home))
+}
+
+/// On a bot whose sessions run as another user, the sockets (the
+/// viewers', the control one and every host's) go in a folder in the
+/// node's own home rather than `/tmp`, where that user could make the
+/// folder first. Set before anything starts, every `horadric node`
+/// command finds them, and every host inherits it.
+fn place_sockets() {
+    let var = horadric_pty::pipe::SOCKET_DIR_ENV;
+    if std::env::var_os(var).is_some() || bot_switch().and_then(|s| s.run_as).is_none() {
+        return;
+    }
+    if let Some(home) = horadric_hooks::home() {
+        std::env::set_var(var, format!("{}/.horadric-sock", home.trim_end_matches('/')));
+    }
+}
+
+/// The user the sessions run as, on a bot told so. Set once as the node
+/// starts.
+static RUN_AS: OnceLock<node_bot::RunAs> = OnceLock::new();
+
+/// What every request to a bot's port is held to, see
+/// [`listener::Guard`]. Set once as the node starts, and only on a bot.
+static GUARD: OnceLock<listener::Guard> = OnceLock::new();
+
+/// The guard of the secret in the state folder, made the first time:
+/// random, and readable by the node's own user alone.
+fn hook_guard() -> Option<listener::Guard> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = horadric_hooks::state_dir()?;
+    if let Some(guard) = listener::Guard::of_dir(&dir) {
+        return Some(guard);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut secret = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut r| r.read_exact(&mut secret))
+        .ok()?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(listener::SECRET_FILE))
+        .ok()?;
+    file.write_all(listener::hex(&secret).as_bytes()).ok()?;
+    file.sync_all().ok()?;
+    listener::Guard::of_dir(&dir)
+}
+
+/// Whether the process at the other end of a viewer's socket is the
+/// node's own user or root: the only ones its folder lets in, and the
+/// only ones who control the node through it.
+fn own_peer(pipe: &Pipe) -> bool {
+    let me = unsafe { libc::getuid() };
+    pipe.peer_uid().is_ok_and(|uid| uid == me || uid == 0)
 }
 
 #[derive(Default)]
@@ -671,8 +734,9 @@ impl node_bot::Host for BotHost {
         session_told(&self.node, id)
     }
 
+    /// The launcher another user's sessions run through starts Claude.
     fn flags(&self) -> bool {
-        agent_program().is_some_and(|p| wire::is_claude(&p))
+        RUN_AS.get().is_some() || agent_program().is_some_and(|p| wire::is_claude(&p))
     }
 
     fn push(&self, word: &node_bot::Word) {
@@ -699,8 +763,13 @@ impl node_bot::Host for BotHost {
 }
 
 /// Where a session may start or a project be made: home and the parents
-/// of the folders sessions work in.
+/// of the folders sessions work in, or on a bot whose sessions run as
+/// another user, the folder that user's projects are in, since they
+/// could enter no other.
 fn folder_roots(node: &Shared) -> Vec<String> {
+    if let Some(run) = RUN_AS.get() {
+        return vec![run.work.trim_end_matches('/').to_string()];
+    }
     wire::roots(&project_dirs(node), horadric_hooks::home().as_deref())
 }
 
@@ -731,8 +800,12 @@ fn subfolders(root: &Path) -> Vec<wire::Folder> {
 }
 
 /// Tells Claude Code it may trust `dir`, since nobody sits at a server to
-/// answer its trust prompt.
+/// answer its trust prompt. Not for another user's sessions: their Claude
+/// reads its own home, which that user's machine sets up.
 fn trust(dir: &Path) {
+    if RUN_AS.get().is_some() {
+        return;
+    }
     if let Some(home) = horadric_hooks::home() {
         horadric_core::trust::trust_folder(Path::new(&home), dir);
     }
@@ -780,11 +853,25 @@ fn serve() -> Result<(), String> {
     // viewer at once.
     let first = Pipe::serve(&socket_name(), true)
         .map_err(|e| format!("cannot serve {}: {e}", socket_name()))?;
+    // A bot's port is reached by the user its sessions run as, so every
+    // request is held to a token; one that cannot be kept keeps the bot
+    // from starting at all.
+    let switch = bot_switch();
+    let guard = match switch {
+        Some(_) => Some(hook_guard().ok_or("this bot cannot keep its hook secret")?),
+        None => None,
+    };
+    if let Some(guard) = &guard {
+        let _ = GUARD.set(guard.clone());
+    }
+    if let Some(run) = switch.as_ref().and_then(|s| s.run_as.clone()) {
+        let _ = RUN_AS.set(run);
+    }
     let (tx, rx) = mpsc::channel::<Tagged>();
     let (asked_tx, asked_rx) = mpsc::channel::<Asked>();
     let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
     thread::spawn(move || {
-        let r = listener::serve(port, tx, Some(asked_tx));
+        let r = listener::serve_guarded(port, tx, Some(asked_tx), guard);
         let _ = ready_tx.send(r);
     });
     if let Ok(Err(e)) = ready_rx.recv_timeout(Duration::from_millis(300)) {
@@ -832,7 +919,7 @@ fn serve() -> Result<(), String> {
     }
     // After the hosts are attached: the bot's ledger is told at once
     // which of its sessions lived through the restart.
-    start_bot(&node);
+    start_bot(&node, switch);
     let (events, heard) = mpsc::channel::<Event>();
     {
         let events = events.clone();
@@ -946,21 +1033,28 @@ fn phase_of(n: &Node, id: &str) -> Option<Phase> {
 
 /// Makes this node a bot if it was told to be one, see
 /// [`node_bot::switch`].
-fn start_bot(node: &Shared) {
-    let (Some(dir), Some(home)) = (horadric_hooks::state_dir(), horadric_hooks::home()) else {
+fn start_bot(node: &Shared, switch: Option<node_bot::Switch>) {
+    let (Some(dir), Some(switch)) = (horadric_hooks::state_dir(), switch) else {
         return;
     };
-    let Some(home) = node_bot::switch(&dir, &node_bot::default_home(&home)) else {
-        return;
-    };
-    if let Err(e) = std::fs::create_dir_all(&home) {
-        eprintln!("horadric node: bot: cannot make its home {home}: {e}");
+    let home = switch.home.clone();
+    match &switch.run_as {
+        // Another user's home is theirs to make.
+        Some(run) => eprintln!(
+            "horadric node: this node is a bot, its home is {home}, its sessions run as {}",
+            run.user
+        ),
+        None => {
+            if let Err(e) = std::fs::create_dir_all(&home) {
+                eprintln!("horadric node: bot: cannot make its home {home}: {e}");
+            }
+            eprintln!("horadric node: this node is a bot, its home is {home}");
+        }
     }
-    eprintln!("horadric node: this node is a bot, its home is {home}");
     let host = BotHost {
         node: Arc::clone(node),
     };
-    let _ = BOT.set(node_bot::Bot::start(Box::new(host), dir, home));
+    let _ = BOT.set(node_bot::Bot::start_with(Box::new(host), dir, switch));
 }
 
 /// Goes on SIGTERM, as systemd stops the node: a round of serving first
@@ -1049,22 +1143,47 @@ fn launch(
     if !cwd.is_dir() {
         return Err(format!("{} is not a folder here", cwd.display()));
     }
-    let program = agent_program().ok_or("`claude` is not on PATH")?;
     let exe = exe()?;
-    // Claude gets the lore tools, as the app's do; a shell put in its
-    // place with `HORADRIC_AGENT` would take the flags for a script.
-    let mut line = if wire::is_claude(&program) {
-        let config = mcp_config(&exe);
-        Agent::Claude.mcp_args(config.as_deref().and_then(Path::to_str))
-    } else {
-        Vec::new()
-    };
-    line.extend(args);
     let mut env_set = vec![
         (SESSION_ENV.to_string(), id.to_string()),
         (OWNER_ENV.to_string(), horadric_hooks::port().to_string()),
     ];
     env_set.extend(env);
+    let token = GUARD
+        .get()
+        .map(|g| (listener::TOKEN_ENV.to_string(), g.session_token(id)));
+    let (program, line, env_set) = match RUN_AS.get() {
+        None => {
+            let program = agent_program().ok_or("`claude` is not on PATH")?;
+            // Claude gets the lore tools, as the app's do; a shell put in
+            // its place with `HORADRIC_AGENT` would take the flags for a
+            // script.
+            let mut line = if wire::is_claude(&program) {
+                let config = mcp_config(&exe);
+                Agent::Claude.mcp_args(config.as_deref().and_then(Path::to_str))
+            } else {
+                Vec::new()
+            };
+            line.extend(args);
+            env_set.extend(token);
+            (program, line, env_set)
+        }
+        Some(run) => {
+            // The config is given whole, since the node's state folder is
+            // closed to that user, and it holds nothing secret.
+            let config = horadric_core::agent::mcp_config(&exe.to_string_lossy()).to_string();
+            let mut line = Agent::Claude.mcp_args(Some(config.as_str()));
+            line.extend(args);
+            // The token goes in sudo's own environment, which only it
+            // reads, and never on its command line, which everyone can.
+            let keep = [listener::TOKEN_ENV];
+            let kept: &[&str] = if token.is_some() { &keep } else { &[] };
+            let cwd_text = cwd.to_string_lossy();
+            let sudo = node_bot::as_user(run, &cwd_text, &env_set, kept, &line)
+                .ok_or("a session variable cannot be given through sudo")?;
+            (PathBuf::from(node_bot::SUDO), sudo, token.into_iter().collect())
+        }
+    };
     let spec = Spec {
         pipe: pipe_name(&instance, id),
         command: horadric_pty::Command {
@@ -1244,6 +1363,10 @@ fn viewers(first: Pipe, events: Sender<Event>) {
             },
         };
         if pipe.accept().is_ok() {
+            if !own_peer(&pipe) {
+                pipe.disconnect();
+                continue;
+            }
             ch = ch.wrapping_add(1);
             let events = events.clone();
             thread::spawn(move || viewer(ch, pipe, events));
@@ -1637,22 +1760,39 @@ fn bot_command(args: &[String]) -> Result<(), String> {
     match node_bot::command(args)? {
         node_bot::Said::Show => {
             match node_bot::switch(&dir, &fallback) {
-                Some(home) => println!("This node is a bot. Its home is {home}."),
+                Some(s) => {
+                    println!("This node is a bot. Its home is {}.", s.home);
+                    if let Some(run) = &s.run_as {
+                        println!(
+                            "  Its sessions run as {} through {}, its projects are in {}.",
+                            run.user, run.launcher, run.work
+                        );
+                    }
+                }
                 None => println!("This node is not a bot: `horadric node bot on`."),
             }
             Ok(())
         }
-        node_bot::Said::On { home } => {
-            let home = match home {
-                Some(given) => std::path::absolute(&given)
-                    .map_err(|e| format!("{given}: {e}"))?
-                    .to_string_lossy()
-                    .into_owned(),
-                None => fallback,
-            };
-            std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {home}: {e}"))?;
-            node_bot::set_switch(&dir, Some(&home)).map_err(|e| e.to_string())?;
+        node_bot::Said::On(mut on) => {
+            if let Some(given) = on.home.take() {
+                let home = std::path::absolute(&given).map_err(|e| format!("{given}: {e}"))?;
+                on.home = Some(home.to_string_lossy().into_owned());
+            }
+            let switch = on.switch(&fallback)?;
+            let home = &switch.home;
+            // Another user's home is theirs to make: their machine does.
+            if switch.run_as.is_none() {
+                std::fs::create_dir_all(home).map_err(|e| format!("cannot make {home}: {e}"))?;
+            }
+            node_bot::set_switch(&dir, Some(&switch)).map_err(|e| e.to_string())?;
             println!("This node is a bot from its next start. Its home is {home}.");
+            if let Some(run) = &switch.run_as {
+                println!(
+                    "  Its sessions run as {} through `sudo -u {} {}`, in projects in {}.",
+                    run.user, run.user, run.launcher, run.work
+                );
+                println!("  Its copies of their remotes are kept in {}.", run.mirrors);
+            }
             println!("  systemctl --user restart horadric");
             Ok(())
         }

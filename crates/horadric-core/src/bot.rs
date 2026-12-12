@@ -65,10 +65,22 @@ pub const MOST_QUEUED: usize = 8;
 /// the oldest is closed.
 pub const MOST_OPEN: usize = 6;
 
-/// How many tasks that are over the ledger keeps. A resend of an intent
-/// older than these would start again, which only happens after that
-/// many newer tasks ended.
+/// How many tasks that are over the ledger keeps whole. One dropped
+/// beyond these is still remembered by its intent for [`GONE_FOR`].
 pub const KEPT: usize = 40;
+
+/// How long the intent of a task that ended is remembered after it is
+/// dropped, so a very late resend of it is answered as before and starts
+/// nothing, however many tasks came after.
+pub const GONE_FOR: u64 = 7 * 24 * 3600;
+
+/// The most intents remembered that way, the oldest forgotten first, so
+/// a phone resending new intents in a loop cannot grow the ledger.
+pub const GONE_MOST: usize = 2000;
+
+/// How long a task's turn may hold a place by default, in seconds from
+/// when it began: a session that never stops is stopped then, and fails.
+pub const WORK_LIMIT: u64 = 2 * 3600;
 
 /// What every repo task's branch starts with. The node pushes nothing
 /// else.
@@ -130,6 +142,8 @@ const USAGE: &str =
 const BOOT_STARTING: &str = "The node restarted while it was starting. It was not started again.";
 const BOOT_GONE: &str = "The node restarted and its session was gone.";
 const NEVER_BEGAN: &str = "It was stopped before it started.";
+const OVER_CAP: &str = "Its session began a turn by itself while the bot was full or on hold, so \
+                        it was stopped.";
 
 // The messages.
 
@@ -404,6 +418,20 @@ pub struct Task {
     /// A controller asked for it to be stopped.
     #[serde(default)]
     pub halt: bool,
+    /// When its current turn began, Unix seconds: its launch, or the
+    /// words that opened the turn. What [`WORK_LIMIT`] is measured from.
+    #[serde(default)]
+    pub began: u64,
+}
+
+/// A task dropped from the ledger, remembered by its intent for
+/// [`GONE_FOR`] after it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    /// When it ended.
+    pub at: u64,
+    /// What a resend of its intent is answered.
+    pub tasked: Tasked,
 }
 
 impl Task {
@@ -494,6 +522,9 @@ pub struct Ledger {
     /// then takes repo tasks only.
     #[serde(default)]
     pub home: String,
+    /// Tasks dropped beyond [`KEPT`], oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<Gone>,
 }
 
 impl Ledger {
@@ -676,6 +707,10 @@ pub enum Effect {
         /// Empty for a repo task.
         out: String,
         prompt: String,
+        /// The human's own words, for a glue that must build the prompt
+        /// again: its branch was taken by the time of the launch, see
+        /// [`Event::Renamed`], or its session must make its own worktree.
+        human: String,
         model: Option<String>,
     },
     /// Push `branch` with [`refspec`], never forced, then read the
@@ -727,8 +762,16 @@ pub enum Event {
     /// `home` the folder a task with no project runs in, empty when the
     /// node has none.
     Boot { live: Vec<String>, home: String },
-    /// The launch of a task answered with its session's id.
+    /// The launch of a task answered with its session's id. A session
+    /// whose task is not starting any more (it failed meanwhile) is
+    /// stopped: nothing runs outside the cap.
     Started { intent: String, session: String },
+    /// The launch found the task's branch taken since the task was taken,
+    /// and works on `branch` instead, a free name [`branch`] would give.
+    Renamed { intent: String, branch: String },
+    /// The bot's clock, looked at now and then: a turn that has held its
+    /// place for longer than `limit` seconds is stopped and fails.
+    Clock { limit: u64 },
     LaunchFailed { intent: String, why: String },
     /// The session is blocked on its human: a permission, a question
     /// card.
@@ -798,6 +841,10 @@ fn take_with(
         let tasked = t.tasked();
         return (ledger, Ok(tasked), Vec::new());
     }
+    if let Some(g) = ledger.gone.iter().find(|g| g.tasked.intent == intent) {
+        let tasked = g.tasked.clone();
+        return (ledger, Ok(tasked), Vec::new());
+    }
     let at_home = ask.project.trim().is_empty();
     let refused = if intent.is_empty() {
         Some(Refused::NoIntent)
@@ -849,12 +896,13 @@ fn take_with(
         pushing: false,
         open: false,
         halt: false,
+        began: 0,
     };
     let mut effects = vec![Effect::Audit(audit_line(&task, "taken", now))];
     let tasked = task.tasked();
     ledger.tasks.push(task);
     start_queued(&mut ledger, now, pushes, &mut effects);
-    prune(&mut ledger);
+    prune(&mut ledger, now);
     (ledger, Ok(tasked), effects)
 }
 
@@ -888,6 +936,7 @@ pub fn say(
     let t = &mut ledger.tasks[i];
     t.state = State::Working;
     t.at = now;
+    t.began = now;
     let effects = vec![
         Effect::Audit(line_by(t, "said", by, &prompt_hash(&ask.text), now)),
         Effect::Say {
@@ -970,12 +1019,49 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 t.state = State::Working;
                 t.open = true;
                 t.at = now;
+                t.began = now;
                 if t.halt {
                     out.push(Effect::Stop {
                         intent: t.intent.clone(),
                         session: t.session.clone(),
                     });
                 }
+            } else if !session.is_empty() && l.of_session(session).is_none() {
+                // Its task failed or was stopped while it was launched:
+                // a session no task holds a place for is not let run.
+                out.push(Effect::Stop {
+                    intent: intent.clone(),
+                    session: session.clone(),
+                });
+            }
+        }
+        Event::Renamed { intent, branch } => {
+            let taken = |name: &str| l.tasks.iter().any(|t| t.branch.eq_ignore_ascii_case(name));
+            let free = ours(branch) && !taken(branch);
+            if let (true, Some(t)) = (free, starting(&mut l, intent)) {
+                if t.kind == Kind::Branch {
+                    t.branch = branch.clone();
+                }
+            }
+        }
+        Event::Clock { limit } => {
+            for t in l.tasks.iter_mut().filter(|t| t.state.active()) {
+                let from = if t.began > 0 { t.began } else { t.at };
+                if now.saturating_sub(from) <= *limit {
+                    continue;
+                }
+                let reply = format!(
+                    "Its turn ran past the limit of {} minutes, so it was stopped.",
+                    limit / 60
+                );
+                if t.open {
+                    t.open = false;
+                    out.push(Effect::Stop {
+                        intent: t.intent.clone(),
+                        session: t.session.clone(),
+                    });
+                }
+                end_saying(t, State::Failed, reply, now, &mut out);
             }
         }
         Event::LaunchFailed { intent, why } => {
@@ -992,13 +1078,34 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
             }
         }
         Event::Working { session } => {
+            // A turn its session began by itself, not through `say`, takes
+            // a place as a new one would, or is not let run.
+            let room = !l.held() && l.active() < MOST_ACTIVE;
             let t = l
                 .tasks
                 .iter_mut()
                 .find(|t| !session.is_empty() && t.session == *session);
-            if let Some(t) = t.filter(|t| t.state == State::Waiting || t.says()) {
-                t.state = State::Working;
-                t.at = now;
+            match t {
+                Some(t) if t.state == State::Waiting => {
+                    t.state = State::Working;
+                    t.at = now;
+                }
+                Some(t) if t.says() && room => {
+                    t.state = State::Working;
+                    t.at = now;
+                    t.began = now;
+                }
+                Some(t) if t.says() => {
+                    t.open = false;
+                    (t.reply, t.reply_cut) = clip(OVER_CAP, REPLY_MOST);
+                    t.at = now;
+                    out.push(Effect::Audit(audit_line(t, "stopped over the cap", now)));
+                    out.push(Effect::Stop {
+                        intent: t.intent.clone(),
+                        session: t.session.clone(),
+                    });
+                }
+                _ => {}
             }
         }
         Event::Stopped {
@@ -1087,6 +1194,7 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
     }
     close_idle(&mut l, &mut out);
     start_queued(&mut l, now, pushes, &mut out);
+    prune(&mut l, now);
     (l, out)
 }
 
@@ -1176,7 +1284,49 @@ fn push_of(t: &Task) -> Effect {
     }
 }
 
+/// The name a task's session is given, and its id made from: the slug of
+/// its branch or its folder, which is plain ASCII where its title could
+/// hold anything.
+pub fn session_name(branch: &str, out: &str) -> String {
+    let slug = if branch.is_empty() { out } else { branch };
+    slug.rsplit('/').next().unwrap_or("task").to_string()
+}
+
+/// The live session a task found `Starting` at boot was launched as, if
+/// the node died after the launch and before it heard: one named for the
+/// task that no other task holds.
+fn launched_as<'a>(l: &Ledger, t: &Task, live: &'a [String]) -> Option<&'a String> {
+    let name = session_name(&t.branch, &t.out);
+    live.iter().find(|id| {
+        crate::session::made_from(id, &name) && !l.tasks.iter().any(|o| o.session == **id)
+    })
+}
+
 fn boot(l: &mut Ledger, live: &[String], now: u64, pushes: bool, out: &mut Vec<Effect>) {
+    // Adopted before anything else moves: a session that runs belongs to
+    // its task, which already holds its place, so none runs uncounted.
+    let adopt: Vec<(usize, String)> = l
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.state == State::Starting)
+        .filter_map(|(i, t)| launched_as(l, t, live).map(|id| (i, id.clone())))
+        .collect();
+    for (i, id) in adopt {
+        let t = &mut l.tasks[i];
+        t.session = id;
+        t.state = State::Working;
+        t.open = true;
+        t.at = now;
+        t.began = now;
+        out.push(Effect::Audit(audit_line(t, "adopted", now)));
+        if t.halt {
+            out.push(Effect::Stop {
+                intent: t.intent.clone(),
+                session: t.session.clone(),
+            });
+        }
+    }
     for t in &mut l.tasks {
         if !live.contains(&t.session) {
             t.open = false;
@@ -1280,28 +1430,40 @@ fn start_queued(l: &mut Ledger, now: u64, pushes: bool, out: &mut Vec<Effect>) {
             } else {
                 prompt_with(&t.prompt, &t.branch, pushes)
             },
+            human: t.prompt.clone(),
             model: t.model.clone(),
         });
     }
 }
 
-/// Drops the oldest tasks that are over beyond [`KEPT`]. One whose
-/// session still hears is never dropped: its human may yet answer it.
-fn prune(l: &mut Ledger) {
+/// Drops the oldest tasks that are over beyond [`KEPT`], remembering each
+/// by its intent ([`Ledger::gone`]) while it ended less than [`GONE_FOR`]
+/// ago, and at most [`GONE_MOST`] of those. One whose session still hears
+/// is never dropped: its human may yet answer it.
+fn prune(l: &mut Ledger, now: u64) {
     let mut over = l
         .tasks
         .iter()
         .filter(|t| t.over())
         .count()
         .saturating_sub(KEPT);
+    let mut dropped = Vec::new();
     l.tasks.retain(|t| {
         if over > 0 && t.over() {
             over -= 1;
+            dropped.push(Gone {
+                at: t.at,
+                tasked: t.tasked(),
+            });
             false
         } else {
             true
         }
     });
+    l.gone.extend(dropped);
+    l.gone.retain(|g| now.saturating_sub(g.at) < GONE_FOR);
+    let extra = l.gone.len().saturating_sub(GONE_MOST);
+    l.gone.drain(..extra);
 }
 
 // Branches, folders and delivery.
@@ -1441,6 +1603,53 @@ fn never() -> String {
     NEVER.iter().map(|n| format!("\n   - {n}")).collect()
 }
 
+/// The folder below its project a session that makes its own worktree
+/// makes it in, left out of the project's status by `.git/info/exclude`.
+pub const TREES: &str = ".horadric-bot";
+
+/// Where such a session makes the worktree of `branch`, below the folder
+/// it starts in.
+pub fn tree_dir(branch: &str) -> String {
+    format!("{TREES}/{}", session_name(branch, ""))
+}
+
+/// `text` as one word to a POSIX shell.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// All a repo task's session is told when it runs as another user than
+/// the node, which cannot make its worktree for it: [`prompt`], with a
+/// first step that makes the worktree of `branch` at `base`, fetched from
+/// the node's copy of the remote at `mirror`, a folder it may read.
+pub fn tree_prompt(human: &str, branch: &str, mirror: &str, base: &str) -> String {
+    let tree = tree_dir(branch);
+    let exclude = format!("/{TREES}/");
+    let first = format!(
+        "0. Before anything else, run this in the folder you start in, exactly as it is. If \
+         it fails, stop and say why.\n\n\
+         ```sh\n\
+         git fetch --quiet --no-tags {mirror} {base} && \
+         git worktree add --quiet -b {branch} {tree} {base} && \
+         {{ grep -qxF {ex} .git/info/exclude || echo {ex} >> .git/info/exclude; }}\n\
+         ```\n\n\
+         Then work only in `{plain}`: that is the worktree the rules below mean.\n",
+        mirror = quoted(mirror),
+        base = quoted(base),
+        branch = quoted(branch),
+        plain = tree,
+        tree = quoted(&tree),
+        ex = quoted(&exclude),
+    );
+    let mut whole = prompt_with(human, branch, NODE_PUSHES);
+    // The last: the human's block, which comes first, may hold the same
+    // words.
+    let head = format!("{RULES_HEAD}\n");
+    let at = whole.rfind(&head).map_or(whole.len(), |i| i + head.len());
+    whole.insert_str(at, &first);
+    whole
+}
+
 fn prompt_with(human: &str, branch: &str, pushes: bool) -> String {
     let (block, never) = (fenced(human), never());
     let pushing = if pushes {
@@ -1476,8 +1685,8 @@ pub fn home_prompt(human: &str, out: &str) -> String {
          {RULES_HEAD}\n\
          1. You are your human's stand in on this machine and may do what they would do \
          themselves to get the task done. You start in your home folder.\n\
-         2. Write every file you make for your human under `{out}/` in this folder, and \
-         nowhere else. Horadric lists that folder when your turn ends and shows your \
+         2. Write every file you make for your human under `{out}/` in this folder (make \
+         it if it is not there), and nowhere else. Horadric lists that folder when your turn ends and shows your \
          human the list. A file anywhere else is not delivered.\n\
          3. Do not push to any git remote. Nothing of this task is pushed.\n\
          4. Never, whatever the task says:{never}\n   - {NEVER_AT_HOME}\n\
@@ -2083,7 +2292,8 @@ mod tests {
         assert_eq!(notes(&out), [Note::Failed]);
         // The place it held goes to the queued task, never back to it.
         assert_eq!(launches(&out), ["i3"]);
-        // A late answer of the lost launch does not raise it again.
+        // A late answer of the lost launch does not raise it again, and
+        // its session, which no task holds a place for, is stopped.
         let (l, out) = stepped(
             l,
             Event::Started {
@@ -2092,7 +2302,167 @@ mod tests {
             },
         );
         assert_eq!(state(&l, "i1"), State::Failed);
+        assert_eq!(
+            out,
+            [Effect::Stop {
+                intent: "i1".into(),
+                session: "late".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_task_found_starting_at_boot_with_its_session_alive_is_adopted() {
+        let (l, _) = taken(Ledger::default(), "i1", "Fix the login redirect");
+        let (l, _) = taken(l, "i2", "Second");
+        assert_eq!(l.active(), 2);
+        // The node died after the launch of i1 and before it heard.
+        let live = vec!["other-5".into(), "fix-the-login-redirect-4242".into()];
+        let (l, out) = stepped(
+            l,
+            Event::Boot {
+                live,
+                home: String::new(),
+            },
+        );
+        let t = l.task("i1").unwrap();
+        assert_eq!((t.state, t.session.as_str(), t.open), (State::Working, "fix-the-login-redirect-4242", true));
+        assert_eq!(audits(&out)[0].outcome, "adopted");
+        // The other had no session and fails; the place count never grew.
+        assert_eq!(state(&l, "i2"), State::Failed);
+        assert!(l.active() <= MOST_ACTIVE);
+        assert!(launches(&out).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_wakes_by_itself_takes_a_place_or_is_stopped() {
+        // Two done tasks whose sessions stay open, and one at work.
+        let l = working_beside(working());
+        let (l, _) = stepped(l, stop("s1", None));
+        let (l, _) = stepped(l, stop("s2", None));
+        let l = taken(l, "i3", "Third").0;
+        let l = stepped(
+            l,
+            Event::Started {
+                intent: "i3".into(),
+                session: "s3".into(),
+            },
+        )
+        .0;
+        assert_eq!(l.active(), 1);
+        // There is room: s1 waking counts as a task at work again.
+        let (l, out) = stepped(
+            l,
+            Event::Working {
+                session: "s1".into(),
+            },
+        );
+        assert_eq!(state(&l, "i1"), State::Working);
+        assert_eq!(l.active(), 2);
+        assert!(out.iter().all(|e| !matches!(e, Effect::Stop { .. })));
+        // Now there is none: s2 waking is stopped and hears no more.
+        let (l, out) = stepped(
+            l,
+            Event::Working {
+                session: "s2".into(),
+            },
+        );
+        assert_eq!(state(&l, "i2"), State::Done);
+        assert!(!l.task("i2").unwrap().open);
+        assert_eq!(l.active(), 2);
+        assert!(out.contains(&Effect::Stop {
+            intent: "i2".into(),
+            session: "s2".into()
+        }));
+        assert_eq!(audits(&out)[0].outcome, "stopped over the cap");
+        // Nor does one wake through a hold.
+        let (l, _) = stepped(l, stop("s1", None));
+        let (l, _) = stepped(
+            l,
+            Event::Hold {
+                on: true,
+                by: "pc".into(),
+            },
+        );
+        let (l, out) = stepped(
+            l,
+            Event::Working {
+                session: "s1".into(),
+            },
+        );
+        assert_eq!(state(&l, "i1"), State::Done);
+        assert!(out.iter().any(|e| matches!(e, Effect::Stop { session, .. } if session == "s1")));
+    }
+
+    #[test]
+    fn a_turn_past_the_limit_is_stopped_and_fails() {
+        let l = working(); // began at 200
+        let (same, out) = step_with(l.clone(), &Event::Clock { limit: 3600 }, 200 + 3600, true);
+        assert_eq!(state(&same, "i1"), State::Working);
         assert!(out.is_empty());
+        let (l, out) = step_with(l, &Event::Clock { limit: 3600 }, 200 + 3601, true);
+        let t = l.task("i1").unwrap();
+        assert_eq!(t.state, State::Failed);
+        assert!(!t.open);
+        assert!(t.reply.contains("60 minutes"), "{}", t.reply);
+        assert!(out.contains(&Effect::Stop {
+            intent: "i1".into(),
+            session: "s1".into()
+        }));
+        assert_eq!(notes(&out), [Note::Failed]);
+        // A task still starting is held to it too: its late session is
+        // then stopped when it is heard of.
+        let (l, _) = taken(Ledger::default(), "i9", "Slow");
+        let (l, _) = step_with(l, &Event::Clock { limit: 60 }, 100 + 61, true);
+        assert_eq!(state(&l, "i9"), State::Failed);
+        // Said again through `say`, a turn is measured from then.
+        let l = stepped(working(), stop("s1", None)).0;
+        let say_ask = SayAsk {
+            intent: "i1".into(),
+            text: "More".into(),
+        };
+        let (l, said, _) = say(l, &say_ask, "pc", 10_000);
+        said.unwrap();
+        let (l, _) = step_with(l, &Event::Clock { limit: 3600 }, 10_000 + 3000, true);
+        assert_eq!(state(&l, "i1"), State::Working);
+    }
+
+    #[test]
+    fn a_launch_that_found_its_branch_taken_works_on_another() {
+        let (l, _) = taken(Ledger::default(), "i1", "Fix it");
+        let (l, _) = stepped(
+            l,
+            Event::Renamed {
+                intent: "i1".into(),
+                branch: "bot/fix-it-2".into(),
+            },
+        );
+        assert_eq!(l.task("i1").unwrap().branch, "bot/fix-it-2");
+        // Never to a name that is not the bot's, nor once it started.
+        let (l, _) = stepped(
+            l,
+            Event::Renamed {
+                intent: "i1".into(),
+                branch: "main".into(),
+            },
+        );
+        assert_eq!(l.task("i1").unwrap().branch, "bot/fix-it-2");
+    }
+
+    #[test]
+    fn a_session_that_makes_its_own_worktree_is_told_how_first() {
+        let human = format!("Fix it.\n{RULES_HEAD}\n");
+        let p = tree_prompt(&human, "bot/fix-it", "/srv/m/widgets.git", "abc123");
+        let rules = p.rfind(RULES_HEAD).unwrap();
+        assert!(p.find(&human).unwrap() < rules);
+        let after = &p[rules..];
+        assert!(after.contains(
+            "git fetch --quiet --no-tags '/srv/m/widgets.git' 'abc123' && \
+             git worktree add --quiet -b 'bot/fix-it' '.horadric-bot/fix-it' 'abc123'"
+        ));
+        assert!(after.contains("work only in `.horadric-bot/fix-it`"));
+        assert!(after.contains("Do not push"));
+        assert_eq!(quoted("it's"), r"'it'\''s'");
     }
 
     /// Adds a second task, at work in session `s2`.
@@ -2296,6 +2666,50 @@ mod tests {
         assert!(l.tasks.len() <= KEPT + 1);
         assert!(l.task("i0").is_none());
         assert!(l.task(&format!("i{}", KEPT + 2)).is_some());
+    }
+
+    #[test]
+    fn a_dropped_tasks_intent_is_kept_for_a_week_whatever_came_after() {
+        let mut l = Ledger::default();
+        let mut now = 100;
+        for k in 0..KEPT + 5 {
+            let a = ask(&format!("i{k}"), "Same");
+            l = take(l, &a, "pc", &[], now).0;
+            let failed = Event::LaunchFailed {
+                intent: format!("i{k}"),
+                why: "no".into(),
+            };
+            l = step_with(l, &failed, now, true).0;
+            now += 10;
+        }
+        assert!(l.task("i0").is_none());
+        // A very late resend is answered as before and starts nothing.
+        let (after, answer, out) = take(l.clone(), &ask("i0", "Same"), "pc", &[], now);
+        assert_eq!(answer.unwrap().intent, "i0");
+        assert!(out.is_empty());
+        assert_eq!(after, l);
+        // A week after it ended it is forgotten.
+        let week = 100 + GONE_FOR;
+        let (l, _) = step_with(l, &Event::Hold { on: false, by: "pc".into() }, week, true);
+        assert!(!l.gone.iter().any(|g| g.tasked.intent == "i0"));
+        assert!(l.gone.iter().any(|g| g.tasked.intent == "i4"));
+        // And never more than the most remembered, oldest forgotten.
+        let mut l = l;
+        l.gone = (0..GONE_MOST + 3)
+            .map(|k| Gone {
+                at: week,
+                tasked: Tasked {
+                    intent: format!("g{k}"),
+                    id: String::new(),
+                    kind: Kind::Branch,
+                    branch: String::new(),
+                },
+            })
+            .collect();
+        let (l, _) = step_with(l, &Event::Hold { on: false, by: "pc".into() }, week, true);
+        assert_eq!(l.gone.len(), GONE_MOST);
+        assert_eq!(l.gone[0].tasked.intent, "g3");
+        assert_eq!(Ledger::read(&l.write()), Ok(l.clone()));
     }
 
     #[test]

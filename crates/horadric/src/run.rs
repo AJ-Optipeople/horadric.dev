@@ -72,10 +72,17 @@ pub fn new(args: &[String]) -> Result<(), String> {
     };
     let port = horadric_hooks::port();
     let state = horadric_hooks::state_header();
+    let mut headers = vec![(COMMAND_HEADER, "new".to_string()), (STATE_HEADER, state)];
+    // A bot node takes a new session only from its own user, who alone
+    // can read the token.
+    if let Some(token) = horadric_hooks::listener::command_token_here() {
+        headers.push((horadric_hooks::listener::TOKEN_HEADER, token));
+    }
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
     match client::ask(
         port,
         NEW_PATH,
-        &[(COMMAND_HEADER, "new"), (STATE_HEADER, &state)],
+        &headers,
         &request.to_json(),
         Duration::from_secs(2),
     ) {

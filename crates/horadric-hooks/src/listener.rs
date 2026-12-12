@@ -544,6 +544,92 @@ pub enum Command {
     SecretNames(SecretNames),
 }
 
+/// Header a request to a guarded listener carries its token in: a
+/// session's for what a session posts, the node's for a command.
+pub const TOKEN_HEADER: &str = "x-horadric-token";
+
+/// Environment variable a session of a guarded node gets its token in.
+/// Given through the environment and never on a command line, which every
+/// local user can read.
+pub const TOKEN_ENV: &str = "HORADRIC_HOOK_TOKEN";
+
+/// The file in the state folder the node's secret is kept in, readable by
+/// the node's own user alone.
+pub const SECRET_FILE: &str = "hook-secret";
+
+/// What a bot node asks of every request to its port, which other local
+/// users and its own sessions can reach: a session's hooks carry the token
+/// the node made for that session, so one session cannot speak for
+/// another and nobody speaks for a session the node did not start; a
+/// command carries the node's own token, which only the node's user can
+/// read. The tokens are made from one secret, so nothing is kept per
+/// session and a session whose host outlived the node is still known.
+#[derive(Clone)]
+pub struct Guard {
+    secret: Vec<u8>,
+}
+
+impl Guard {
+    /// None for a secret too short to be one.
+    pub fn new(secret: Vec<u8>) -> Option<Guard> {
+        (secret.len() >= 16).then_some(Guard { secret })
+    }
+
+    /// The guard of the secret kept in state folder `dir`.
+    pub fn of_dir(dir: &std::path::Path) -> Option<Guard> {
+        let text = std::fs::read_to_string(dir.join(SECRET_FILE)).ok()?;
+        Guard::new(unhex(text.trim())?)
+    }
+
+    /// The token of session `id`, given to it in [`TOKEN_ENV`].
+    pub fn session_token(&self, id: &str) -> String {
+        hex(&horadric_core::webpush::hmac_sha256(
+            &self.secret,
+            format!("session:{id}").as_bytes(),
+        ))
+    }
+
+    /// The token a command from the node's own user carries.
+    pub fn command_token(&self) -> String {
+        hex(&horadric_core::webpush::hmac_sha256(&self.secret, b"command"))
+    }
+
+    /// Whether a request naming session `id` and carrying `token` comes
+    /// from that session.
+    pub fn session_ok(&self, id: &str, token: &str) -> bool {
+        !id.is_empty() && same(token, &self.session_token(id))
+    }
+
+    pub fn command_ok(&self, token: &str) -> bool {
+        same(token, &self.command_token())
+    }
+}
+
+/// The command token of the node keeping its state here, for `horadric
+/// new` run as the node's user. None where there is no guarded node.
+pub fn command_token_here() -> Option<String> {
+    Guard::of_dir(&crate::state_dir()?).map(|g| g.command_token())
+}
+
+/// Compared in time that does not depend on where they differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
 /// Starts listening on 127.0.0.1 and forwards every tagged event on `tx`,
 /// and every command on `commands` when there is an app to take them.
 ///
@@ -552,7 +638,20 @@ pub enum Command {
 /// running outside Horadric, and it must never be slowed down or shown an error.
 /// Events owned by a Horadric on another port are passed on to it.
 pub fn serve(port: u16, tx: Sender<Tagged>, commands: Option<Sender<Command>>) -> io::Result<()> {
+    serve_guarded(port, tx, commands, None)
+}
+
+/// [`serve`], and with a [`Guard`] every request is held to it: what a
+/// session posts must carry its token, a command the node's, and nothing
+/// is passed on to another port. A request that fails it is refused, 403.
+pub fn serve_guarded(
+    port: u16,
+    tx: Sender<Tagged>,
+    commands: Option<Sender<Command>>,
+    guard: Option<Guard>,
+) -> io::Result<()> {
     let listener = bind(port)?;
+    let guard = guard.map(Arc::new);
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -560,12 +659,13 @@ pub fn serve(port: u16, tx: Sender<Tagged>, commands: Option<Sender<Command>>) -
         };
         let tx = tx.clone();
         let commands = commands.clone();
+        let guard = guard.clone();
         thread::spawn(move || {
             // Claude Code waits for the hook to finish. A slow reply is a
             // slow agent, so every path here answers fast and gives up fast.
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = handle(stream, port, &tx, commands.as_ref());
+            let _ = handle(stream, port, &tx, commands.as_ref(), guard.as_deref());
         });
     }
     Ok(())
@@ -592,6 +692,7 @@ fn handle(
     port: u16,
     tx: &Sender<Tagged>,
     commands: Option<&Sender<Command>>,
+    guard: Option<&Guard>,
 ) -> io::Result<()> {
     // Read through a borrow, never a `try_clone`: on Windows the clone is
     // an inheritable handle, so a git or a session the app starts meanwhile
@@ -611,6 +712,7 @@ fn handle(
     let mut owner = None;
     let mut command = String::new();
     let mut state = String::new();
+    let mut token = String::new();
     let mut from_browser = false;
     let mut foreign_host = false;
     let mut count = 0;
@@ -635,6 +737,7 @@ fn handle(
                 n if n == OWNER_HEADER => owner = value.parse::<u16>().ok(),
                 n if n == COMMAND_HEADER => command = value.to_string(),
                 n if n == STATE_HEADER => state = value.to_string(),
+                n if n == TOKEN_HEADER => token = value.to_string(),
                 "host" => foreign_host = !local_host(value, port),
                 n if n == "origin" || n.starts_with("sec-fetch-") => from_browser = true,
                 _ => {}
@@ -669,6 +772,14 @@ fn handle(
     ];
     if method != "POST" || !paths.contains(&path) {
         return respond(&stream, "404 Not Found");
+    }
+    if let Some(guard) = guard {
+        if !guarded(guard, path, &horadric_id, &token, &command, &state) {
+            return respond(&stream, "403 Forbidden");
+        }
+        // Every session of a guarded node is its own: an owner header
+        // would only send its events to another port.
+        owner = None;
     }
     // A megabyte is far more than any hook payload. Anything bigger is not
     // Claude Code and is not worth reading.
@@ -882,6 +993,27 @@ fn handle(
         (Some(ask), Some(commands)) => offer(&stream, ask, commands),
         (Some(_), None) => respond(&stream, "200 OK"),
         (None, _) => Ok(()),
+    }
+}
+
+/// Whether a guarded listener takes a request to `path` from session `id`
+/// (empty for none) carrying `token`, command header `command` and state
+/// header `state`. What a session says of itself needs that session's
+/// token. A new session needs the node's: only its user starts one. Any
+/// other command needs the node's or a session's own, and the node's
+/// comes with the state folder it is for, never with none.
+pub fn guarded(guard: &Guard, path: &str, id: &str, token: &str, command: &str, state: &str) -> bool {
+    let by_node = || {
+        guard.command_ok(token)
+            && !state.trim().is_empty()
+            && crate::same_state(&crate::state_header(), state)
+    };
+    match path {
+        HOOK_PATH | STATUS_PATH | KNOW_PATH | otel::LOGS_PATH | otel::METRICS_PATH => {
+            guard.session_ok(id, token)
+        }
+        NEW_PATH => command == "new" && by_node(),
+        _ => by_node() || guard.session_ok(id, token),
     }
 }
 
@@ -1618,6 +1750,96 @@ mod tests {
         // Untagged, it is a status line outside Horadric.
         post_to(port, STATUS_PATH, "", body);
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    fn guard() -> Guard {
+        Guard::new(b"a secret of sixteen bytes or more".to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_guard_knows_each_session_by_its_own_token() {
+        let g = guard();
+        assert!(g.session_ok("s1", &g.session_token("s1")));
+        // One session's token does not speak for another.
+        assert!(!g.session_ok("s2", &g.session_token("s1")));
+        assert!(!g.session_ok("", &g.session_token("")));
+        assert!(!g.session_ok("s1", ""));
+        // A session's token is no command's, nor the other way.
+        assert!(!g.command_ok(&g.session_token("s1")));
+        assert!(!g.session_ok("s1", &g.command_token()));
+        assert!(Guard::new(b"short".to_vec()).is_none());
+        assert_eq!(unhex(&hex(&[0, 1, 254])), Some(vec![0, 1, 254]));
+        assert_eq!(unhex("0g"), None);
+    }
+
+    #[test]
+    fn a_guard_holds_commands_to_the_nodes_token_and_its_state() {
+        let g = guard();
+        let ours = crate::state_header();
+        let node = g.command_token();
+        let s1 = g.session_token("s1");
+        let ok = |path: &str, id: &str, token: &str, cmd: &str, state: &str| {
+            guarded(&g, path, id, token, cmd, state)
+        };
+        assert!(ok(NEW_PATH, "", &node, "new", &ours));
+        // No state, a session's token, or none at all: refused.
+        assert!(!ok(NEW_PATH, "", &node, "new", ""));
+        assert!(!ok(NEW_PATH, "s1", &s1, "new", &ours));
+        assert!(!ok(NEW_PATH, "", "", "new", &ours));
+        assert!(ok(HOOK_PATH, "s1", &s1, "", ""));
+        assert!(!ok(HOOK_PATH, "s2", &s1, "", ""));
+        assert!(!ok(HOOK_PATH, "s1", &node, "", &ours));
+        // A session asks the lore with its own token.
+        assert!(ok(RECALL_PATH, "s1", &s1, "recall", ""));
+        assert!(!ok(RECALL_PATH, "", "", "recall", &ours));
+    }
+
+    #[test]
+    fn a_guarded_listener_refuses_a_hook_without_its_sessions_token() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (tx, rx) = mpsc::channel();
+        let (new_tx, new_rx) = mpsc::channel();
+        thread::spawn(move || serve_guarded(port, tx, Some(new_tx), Some(guard())));
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stop = r#"{"session_id":"c","hook_event_name":"Stop"}"#;
+        let forged = post(port, "X-Horadric-Session: s2\r\n", stop);
+        assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+        let other = format!(
+            "X-Horadric-Session: s2\r\nX-Horadric-Token: {}\r\n",
+            guard().session_token("s1")
+        );
+        assert!(post(port, &other, stop).starts_with("HTTP/1.1 403"));
+        assert!(post(port, "", stop).starts_with("HTTP/1.1 403"));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        let own = format!(
+            "X-Horadric-Session: s2\r\nX-Horadric-Token: {}\r\n",
+            guard().session_token("s2")
+        );
+        assert!(post(port, &own, stop).starts_with("HTTP/1.1 200"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().horadric_id, "s2");
+        let body = r#"{"cwd":"/tmp"}"#;
+        let refused = post_new(port, "X-Horadric-Command: new\r\n", body);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let mut asked = format!(
+            "X-Horadric-Command: new\r\nX-Horadric-Token: {}\r\n",
+            guard().command_token()
+        );
+        let ours = crate::state_header();
+        if !ours.is_empty() {
+            asked.push_str(&format!("X-Horadric-State: {ours}\r\n"));
+            assert!(post_new(port, &asked, body).starts_with("HTTP/1.1 200"));
+            assert!(matches!(
+                new_rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Command::New(_))
+            ));
+        }
     }
 
     #[test]

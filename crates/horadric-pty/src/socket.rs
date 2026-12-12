@@ -24,11 +24,20 @@ const PIPE_ROOT: &str = r"\\.\pipe\";
 /// The longest socket path the Mac takes, less its terminating NUL.
 const MAX_PATH: usize = 103;
 
+/// Names a folder of the user's own to listen in instead of `/tmp`. A bot
+/// node sets it to one in its home before it starts anything, so the user
+/// its sessions run as cannot take the name in `/tmp` first, and its
+/// hosts inherit it.
+pub const SOCKET_DIR_ENV: &str = "HORADRIC_SOCKET_DIR";
+
 /// The folder every host of this user listens in. Made private to the
 /// user, and refused when someone else made it first.
 pub fn socket_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
-    let dir = PathBuf::from(format!("/tmp/horadric-{uid}"));
+    let dir = std::env::var_os(SOCKET_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/horadric-{uid}")));
     match fs::create_dir(&dir) {
         Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -150,6 +159,38 @@ impl Pipe {
         })
     }
 
+    /// The user id of the process at the other end, as the kernel says
+    /// it, not as anything it sent says.
+    pub fn peer_uid(&self) -> io::Result<u32> {
+        let fd = self.stream()?.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let r = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&raw mut cred).cast(),
+                    &mut len,
+                )
+            };
+            if r != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(cred.uid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (mut uid, mut gid) = (0, 0);
+            if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(uid)
+        }
+    }
+
     fn stream(&self) -> io::Result<&UnixStream> {
         self.stream
             .get()
@@ -269,6 +310,7 @@ mod tests {
         assert_eq!(list(&prefix), vec!["sock".to_string()]);
         let t = std::thread::spawn(move || {
             server.accept().unwrap();
+            assert_eq!(server.peer_uid().unwrap(), unsafe { libc::getuid() });
             server.write_all(b"hi").unwrap();
             let mut b = [0u8; 2];
             server.read_exact(&mut b).unwrap();

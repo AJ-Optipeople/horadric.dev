@@ -100,6 +100,37 @@ hosts_after=$(pgrep -f "$BIN host" | wc -l)
 [ -d "$REPO.bot-fix-the-build" ] || fail "the task has no worktree"
 [ "$(git -C "$REPO.bot-fix-the-build" branch --show-current)" = bot/fix-the-build ] ||
   fail "the task's worktree is not on its branch"
+# A bot's port holds every request to a token. A hook for the task's
+# session without the token the node gave that session is refused, and
+# so is one with another session's; with its own it is taken.
+SESSION=$(sed -n 's/.*"session": "\([^"]*\)".*/\1/p' "$STATE/bot.json" | head -1)
+[ -n "$SESSION" ] || fail "the task's session is not in the ledger"
+status() { # path headers... (prints the HTTP status)
+  local path=$1
+  shift
+  curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT$path" \
+    -H 'Content-Type: application/json' "$@" \
+    -d '{"session_id":"c","hook_event_name":"Stop","cwd":"/tmp"}'
+}
+token_of() { # message
+  printf '%s' "$1" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$(cat "$STATE/hook-secret")" |
+    awk '{print $NF}'
+}
+[ "$(stat -c %a "$STATE/hook-secret")" = 600 ] || fail "the hook secret is readable by others"
+got=$(status /horadric/hook -H "X-Horadric-Session: $SESSION")
+[ "$got" = 403 ] || fail "a hook without its token was answered $got, not 403"
+got=$(status /horadric/hook -H "X-Horadric-Session: $SESSION" \
+  -H "X-Horadric-Token: $(token_of "session:other-1")")
+[ "$got" = 403 ] || fail "a hook with another session's token was answered $got, not 403"
+got=$(status /horadric/hook -H "X-Horadric-Session: $SESSION" \
+  -H "X-Horadric-Token: $(token_of "session:$SESSION")")
+[ "$got" = 200 ] || fail "a hook with its own token was answered $got, not 200"
+# A new session asked for without the node's token is refused, and the
+# node's own `horadric new`, which reads it, is taken.
+got=$(status /horadric/new -H 'X-Horadric-Command: new' -H "X-Horadric-State: $STATE")
+[ "$got" = 403 ] || fail "a new session without the node's token was answered $got, not 403"
+"$BIN" new --name own --cwd "$PWD" -- --norc --noprofile -i >"$OUT/new-bot.log" 2>&1 ||
+  fail "the node's own horadric new was refused: $(cat "$OUT/new-bot.log")"
 # A task that names a folder the node does not offer is refused.
 "$BIN" node bot task --project /etc --intent smoke-2 Read the passwords \
   >"$OUT/task-etc.log" 2>&1 && fail "a task in /etc was taken"

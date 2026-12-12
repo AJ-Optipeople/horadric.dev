@@ -51,26 +51,113 @@ pub fn default_home(user_home: &str) -> String {
     format!("{}/{HOME}", user_home.trim_end_matches('/'))
 }
 
-/// The bot's home if the node in state folder `dir` was told to be a bot,
-/// None if not. A switch file that does not read still says on: its
-/// human wrote it, and `fallback` is then the home.
-pub fn switch(dir: &Path, fallback: &str) -> Option<String> {
-    let text = fs::read_to_string(dir.join(SWITCH_FILE)).ok()?;
-    let home = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v["home"].as_str().map(str::trim).map(str::to_string))
-        .filter(|h| !h.is_empty());
-    Some(home.unwrap_or_else(|| fallback.to_string()))
+/// The wrapper the bot's machine (`bot/`) installs, which `run_as` may
+/// run through sudo and nothing else.
+pub const LAUNCHER: &str = "/usr/local/lib/horadric-bot/claude-as-bot";
+
+/// Where the node keeps its copies of the remotes when its sessions run
+/// as another user, unless `--mirrors` says another: a folder that user
+/// may read and not write.
+pub const MIRRORS: &str = "/srv/horadric-bot/mirror";
+
+/// How a bot node is set, from [`SWITCH_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    /// Where a task with no project runs.
+    pub home: String,
+    /// Sessions run as this user, through sudo and [`Switch::launcher`],
+    /// so nothing a session runs can reach the node: its keys, its
+    /// sockets, the terminals of its hosts. None runs them as the node's
+    /// own user, as a node that is no bot does.
+    pub run_as: Option<RunAs>,
+    /// How long a turn may hold a place, in seconds.
+    pub limit: u64,
 }
 
-/// Turns the bot on, with `home`, or off with None. A running node reads
+/// Sessions run as another user, see [`Switch::run_as`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAs {
+    pub user: String,
+    pub launcher: String,
+    /// The folder that user's projects are in, which is what a task may
+    /// name. The node reads them and never runs git in them but to fetch.
+    pub work: String,
+    /// The node's copies of their remotes, which that user reads.
+    pub mirrors: String,
+}
+
+/// A user name sudo is given: nothing it could read as an option or a
+/// number.
+fn plain_user(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn absolute(path: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|p| p == "..")
+}
+
+impl Switch {
+    /// The switch as `v` says it, `fallback` the home when it names none.
+    fn read(v: &Value, fallback: &str) -> Switch {
+        let text = |k: &str| {
+            v[k].as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let run_as = text("run_as").filter(|u| plain_user(u)).map(|user| RunAs {
+            launcher: text("launcher").unwrap_or_else(|| LAUNCHER.to_string()),
+            work: text("work").unwrap_or_else(|| format!("/home/{user}/work")),
+            mirrors: text("mirrors").unwrap_or_else(|| MIRRORS.to_string()),
+            user,
+        });
+        let home = text("home").unwrap_or_else(|| match &run_as {
+            Some(r) => format!("/home/{}/{HOME}", r.user),
+            None => fallback.to_string(),
+        });
+        let limit = v["limit_minutes"]
+            .as_u64()
+            .filter(|m| *m > 0)
+            .map_or(bot::WORK_LIMIT, |m| m * 60);
+        Switch {
+            home,
+            run_as,
+            limit,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = json!({ "home": self.home, "limit_minutes": self.limit / 60 });
+        if let Some(r) = &self.run_as {
+            v["run_as"] = json!(r.user);
+            v["launcher"] = json!(r.launcher);
+            v["work"] = json!(r.work);
+            v["mirrors"] = json!(r.mirrors);
+        }
+        v
+    }
+}
+
+/// How the bot is set if the node in state folder `dir` was told to be a
+/// bot, None if not. A switch file that does not read still says on: its
+/// human wrote it, and `fallback` is then the home.
+pub fn switch(dir: &Path, fallback: &str) -> Option<Switch> {
+    let text = fs::read_to_string(dir.join(SWITCH_FILE)).ok()?;
+    let v = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+    Some(Switch::read(&v, fallback))
+}
+
+/// Turns the bot on as `on` says, or off with None. A running node reads
 /// it at its next start.
-pub fn set_switch(dir: &Path, home: Option<&str>) -> io::Result<()> {
+pub fn set_switch(dir: &Path, on: Option<&Switch>) -> io::Result<()> {
     let path = dir.join(SWITCH_FILE);
-    match home {
-        Some(home) => {
+    match on {
+        Some(on) => {
             fs::create_dir_all(dir)?;
-            fs::write(path, json!({ "home": home }).to_string())
+            fs::write(path, on.to_json().to_string())
         }
         None => match fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -79,12 +166,47 @@ pub fn set_switch(dir: &Path, home: Option<&str>) -> io::Result<()> {
     }
 }
 
+/// `horadric node bot on`, as it was said.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OnArgs {
+    pub home: Option<String>,
+    pub run_as: Option<String>,
+    pub launcher: Option<String>,
+    pub work: Option<String>,
+    pub mirrors: Option<String>,
+    pub limit_minutes: Option<u64>,
+}
+
+impl OnArgs {
+    /// The switch it makes, `fallback` the home when none is said and
+    /// sessions run as the node's own user. Err for a value that is no
+    /// path or no user.
+    pub fn switch(&self, fallback: &str) -> Result<Switch, String> {
+        for path in [&self.home, &self.launcher, &self.work, &self.mirrors]
+            .into_iter()
+            .flatten()
+        {
+            if !absolute(path) {
+                return Err(format!("`{path}` is not a full path"));
+            }
+        }
+        if let Some(user) = self.run_as.as_deref().filter(|u| !plain_user(u)) {
+            return Err(format!("`{user}` is not a user name"));
+        }
+        let v = json!({
+            "home": self.home, "run_as": self.run_as, "launcher": self.launcher,
+            "work": self.work, "mirrors": self.mirrors, "limit_minutes": self.limit_minutes,
+        });
+        Ok(Switch::read(&v, fallback))
+    }
+}
+
 /// What `horadric node bot ...` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
     /// No word after `bot`: say whether it is on.
     Show,
-    On { home: Option<String> },
+    On(OnArgs),
     Off,
     Task(TaskArgs),
 }
@@ -99,7 +221,8 @@ pub struct TaskArgs {
     pub prompt: String,
 }
 
-pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] | off | \
+pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
+     [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] | off | \
      task [--project <path>] [--intent <id>] [--model <name>] <what to do>]";
 
 /// Reads the words after `horadric node bot`.
@@ -108,13 +231,48 @@ pub fn command(args: &[String]) -> Result<Said, String> {
     match args.first().map(String::as_str) {
         None => Ok(Said::Show),
         Some("on") => {
-            let (flags, words) = parse_flags(rest, &["--home"])?;
+            let names = [
+                "--home",
+                "--run-as",
+                "--launcher",
+                "--work",
+                "--mirrors",
+                "--limit-minutes",
+            ];
+            let (flags, words) = parse_flags(rest, &names)?;
             if !words.is_empty() {
                 return Err(BOT_USAGE.to_string());
             }
-            Ok(Said::On {
-                home: flags.into_iter().map(|(_, v)| v).next(),
-            })
+            let of = |name: &str| {
+                flags
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+            };
+            let limit_minutes = match of("--limit-minutes") {
+                Some(m) => Some(
+                    m.parse::<u64>()
+                        .ok()
+                        .filter(|m| *m > 0)
+                        .ok_or_else(|| format!("--limit-minutes takes a number, not `{m}`"))?,
+                ),
+                None => None,
+            };
+            let on = OnArgs {
+                home: of("--home"),
+                run_as: of("--run-as"),
+                launcher: of("--launcher"),
+                work: of("--work"),
+                mirrors: of("--mirrors"),
+                limit_minutes,
+            };
+            let others = [&on.launcher, &on.work, &on.mirrors];
+            if on.run_as.is_none() && others.iter().any(|o| o.is_some()) {
+                return Err(format!(
+                    "--launcher, --work and --mirrors go with --run-as\n{BOT_USAGE}"
+                ));
+            }
+            Ok(Said::On(on))
         }
         Some("off") if rest.is_empty() => Ok(Said::Off),
         Some("task") => {
@@ -258,12 +416,7 @@ pub fn tree_folder(project: &str, branch: &str) -> String {
     worktree::folder(project, &branch.replace('/', "-"))
 }
 
-/// What a session is called and its id made from: the task's slug, which
-/// is plain ASCII, where its title could hold anything.
-fn session_name(branch: &str, out: &str) -> String {
-    let slug = if branch.is_empty() { out } else { branch };
-    slug.rsplit('/').next().unwrap_or("task").to_string()
-}
+use bot::session_name;
 
 /// What the agent is started with for a task: unattended in auto mode,
 /// never bypass, on the model asked for, with the prompt as its first
@@ -279,6 +432,82 @@ pub fn agent_args(prompt: &str, model: Option<&str>, flags: bool) -> Vec<String>
     }
     args.push(prompt.to_string());
     args
+}
+
+/// What starts a session as another user.
+pub const SUDO: &str = "/usr/bin/sudo";
+
+/// The arguments of [`SUDO`] that start `args` in `cwd` as `run.user`,
+/// through its launcher: `env` as `VAR=value` before the launcher, which
+/// every local user can read on the command line, so never a secret, and
+/// the variables named in `keep` taken from sudo's own environment, which
+/// nobody else can read. `-n`, so a rule that does not allow it fails at
+/// once rather than asking a password no one types. None for a variable
+/// whose name or value would read as more than one.
+pub fn as_user(
+    run: &RunAs,
+    cwd: &str,
+    env: &[(String, String)],
+    keep: &[&str],
+    args: &[String],
+) -> Option<Vec<String>> {
+    let named = |k: &str| {
+        !k.is_empty()
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut line = vec!["-n".to_string()];
+    if !keep.is_empty() {
+        if !keep.iter().all(|k| named(k)) {
+            return None;
+        }
+        line.push(format!("--preserve-env={}", keep.join(",")));
+    }
+    line.extend(["-u".to_string(), run.user.clone()]);
+    for (k, v) in env {
+        if !named(k) || v.contains(['\n', '\0']) {
+            return None;
+        }
+        line.push(format!("{k}={v}"));
+    }
+    line.extend([run.launcher.clone(), cwd.to_string()]);
+    line.extend(args.iter().cloned());
+    Some(line)
+}
+
+/// Whether the node may push to `url` with its own credential: a remote
+/// on another machine, by https or ssh. A project's config is written by
+/// the user its sessions run as, so a url that runs a program (`ext::`),
+/// reads a local path or carries an option is refused.
+pub fn remote_ok(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        return matches!(scheme, "https" | "ssh") && !rest.is_empty() && !rest.starts_with('/');
+    }
+    // scp's form, user@host:path, which git reads as ssh.
+    match url.split_once(':') {
+        Some((host, path)) => {
+            !host.is_empty() && !host.contains('/') && !path.is_empty() && !path.starts_with('/')
+        }
+        None => false,
+    }
+}
+
+/// The node's copy of the remote of `project`, in `mirrors`: named for
+/// its folder, and for its whole path so two of the same name never meet.
+pub fn mirror_of(mirrors: &str, project: &str) -> PathBuf {
+    let name: String = Path::new(project)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let hash = horadric_core::lore::hash(project.as_bytes()) & 0xffff_ffff;
+    Path::new(mirrors).join(format!("{name}-{hash:08x}.git"))
 }
 
 /// The human's next words as they are typed into a session, before the
@@ -510,14 +739,10 @@ pub fn base_ref(origin_head: Option<&str>, refs: &[String]) -> Option<String> {
 }
 
 /// The commit a new branch of `project` starts at: the default branch's
-/// head, see [`base_ref`].
-fn base(project: &Path) -> Result<String, String> {
-    let origin_head = git(
-        project,
-        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
-        LOCAL,
-    )
-    .ok();
+/// head, see [`base_ref`]. `head` is the ref that names that branch: the
+/// remote's HEAD in a checkout, the repository's own in a bare copy.
+fn base(project: &Path, head: &str) -> Result<String, String> {
+    let origin_head = git(project, &["symbolic-ref", "-q", head], LOCAL).ok();
     let from = base_ref(origin_head.as_deref(), &heads(project)).unwrap_or_else(|| "HEAD".into());
     git(
         project,
@@ -754,7 +979,7 @@ struct Inner {
     host: Box<dyn Host>,
     /// The state folder, where the ledger and the audit are.
     dir: PathBuf,
-    home: String,
+    switch: Switch,
     ledger: Mutex<Ledger>,
     /// Why the ledger on disk did not read. No task is taken then: a
     /// ledger begun anew would forget every intent it answered.
@@ -764,10 +989,57 @@ struct Inner {
 
 /// What waits for the bot's own thread, done in the order it came.
 enum Work {
-    Do(Effect),
+    /// A ledger a step made, to be written, and only then the effects it
+    /// allows, in order. No ledger when the step changed none.
+    Commit(Option<Ledger>, Vec<Effect>),
     Fed(Event),
     /// A session's turn ended.
     Turn(String),
+}
+
+/// How often the bot looks for a turn past its limit.
+const CLOCK_EVERY: Duration = Duration::from_secs(60);
+
+/// A first copy of a whole remote.
+const CLONE: Duration = Duration::from_secs(600);
+
+/// Fails a launch whose thread ends without saying how it went, by a
+/// panic or a return nobody wrote, so no task is left starting.
+struct Unheard {
+    bot: Bot,
+    intent: String,
+    armed: bool,
+}
+
+impl Unheard {
+    fn heard(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unheard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bot.feed(Event::LaunchFailed {
+                intent: std::mem::take(&mut self.intent),
+                why: "its launch stopped before it said how it went".into(),
+            });
+        }
+    }
+}
+
+/// Whether `branch` is among `heads`, as git lists them, whatever the
+/// case: the remote's other clones may sit on a disk that does not tell
+/// it apart.
+fn among(branch: &str, heads: &[String]) -> bool {
+    heads.iter().any(|h| {
+        let h = h.trim();
+        let name = ["refs/heads/", "refs/remotes/origin/"]
+            .iter()
+            .find_map(|p| h.strip_prefix(p))
+            .unwrap_or(h);
+        name.eq_ignore_ascii_case(branch)
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -782,8 +1054,19 @@ fn now() -> u64 {
 
 impl Bot {
     /// Reads the ledger in state folder `dir` and tells it the node
-    /// started, with the sessions that live and the bot's `home`.
+    /// started, with the sessions that live and the bot's `home`. Its
+    /// sessions run as the node's own user.
     pub fn start(host: Box<dyn Host>, dir: PathBuf, home: String) -> Bot {
+        let switch = Switch {
+            home,
+            run_as: None,
+            limit: bot::WORK_LIMIT,
+        };
+        Bot::start_with(host, dir, switch)
+    }
+
+    /// [`Bot::start`], set as `switch` says.
+    pub fn start_with(host: Box<dyn Host>, dir: PathBuf, switch: Switch) -> Bot {
         let (ledger, broken) = match load(&dir) {
             Ok(ledger) => (ledger, None),
             Err(why) => (Ledger::default(), Some(why)),
@@ -792,7 +1075,7 @@ impl Bot {
         let bot = Bot(Arc::new(Inner {
             host,
             dir,
-            home,
+            switch,
             ledger: Mutex::new(ledger),
             broken,
             work: Mutex::new(tx),
@@ -805,10 +1088,14 @@ impl Bot {
             Some(why) => eprintln!("horadric node: bot: {why}. No task is taken until it reads."),
             None => bot.feed(Event::Boot {
                 live: bot.0.host.live(),
-                home: bot.0.home.clone(),
+                home: bot.0.switch.home.clone(),
             }),
         }
         bot
+    }
+
+    fn home(&self) -> &str {
+        &self.0.switch.home
     }
 
     /// The `tasks` message.
@@ -821,19 +1108,28 @@ impl Bot {
         lock(&self.0.ledger).of_session(session).is_some()
     }
 
-    /// A controller's `task`.
+    /// A controller's `task`, answered from the ledger at once: it is
+    /// called on the thread that serves every viewer. What takes time (git
+    /// looking at the project's branches, the disk taking the ledger) is
+    /// done on the bot's own thread and the launch's.
     pub fn task(&self, ask: &Ask, by: &str) -> Result<Tasked, String> {
         self.whole()?;
         // A resend is answered from the ledger alone: its project may be
         // gone by now and its answer is owed all the same.
-        let known = lock(&self.0.ledger).task(ask.intent.trim()).is_some();
+        let intent = ask.intent.trim();
+        let known = {
+            let l = lock(&self.0.ledger);
+            l.task(intent).is_some() || l.gone.iter().any(|g| g.tasked.intent == intent)
+        };
         let project = ask.project.trim();
         let taken = if known {
             Vec::new()
         } else if project.is_empty() {
-            folders(&Path::new(&self.0.home).join(bot::OUT))
+            folders(&Path::new(self.home()).join(bot::OUT))
         } else {
-            heads(&self.project(project)?)
+            // A branch the project has already is met at the launch.
+            self.project(project)?;
+            Vec::new()
         };
         self.turn(|l| bot::take(l, ask, by, &taken, now()))?
             .map_err(Refused::why)
@@ -902,24 +1198,59 @@ impl Bot {
         let _ = lock(&self.0.work).send(work);
     }
 
-    /// One step of the ledger: `f` decides, what it decided is written to
-    /// disk, and only then are its effects handed on to be carried out.
-    /// When it cannot be written nothing is done and the ledger stays as
-    /// it was, so nothing ever happens that the disk does not know of.
+    /// One step of the ledger: `f` decides, and the bot's thread writes
+    /// what it decided to disk and only then carries its effects out, so
+    /// nothing ever happens that the disk does not know of. The answer
+    /// comes from the ledger as decided, without waiting on the disk.
     fn turn<T>(&self, f: impl FnOnce(Ledger) -> (Ledger, T, Vec<Effect>)) -> Result<T, String> {
         let mut held = lock(&self.0.ledger);
         let (next, answer, effects) = f(held.clone());
-        if next != *held {
-            save(&self.0.dir, &next)
-                .map_err(|e| format!("The bot's ledger could not be written: {e}"))?;
-            *held = next;
+        let changed = next != *held;
+        if changed {
+            *held = next.clone();
         }
-        // Handed on with the ledger still held, so effects are done in
-        // the order their ledgers were written.
-        for effect in effects {
-            self.later(Work::Do(effect));
+        // Handed on with the ledger still held, so ledgers are written,
+        // and their effects done, in the order they were decided.
+        if changed || !effects.is_empty() {
+            self.later(Work::Commit(changed.then_some(next), effects));
         }
         Ok(answer)
+    }
+
+    /// Writes a step's ledger, then carries out its effects. When it
+    /// cannot be written, what it would have started is failed instead,
+    /// and only a stop goes ahead.
+    fn commit(&self, ledger: Option<Ledger>, effects: Vec<Effect>) {
+        let written = match &ledger {
+            Some(l) => save(&self.0.dir, l),
+            None => Ok(()),
+        };
+        let Err(e) = written else {
+            for effect in effects {
+                self.carry(effect);
+            }
+            return;
+        };
+        let why = format!("the bot's ledger could not be written: {e}");
+        eprintln!("horadric node: bot: {why}");
+        for effect in effects {
+            match effect {
+                Effect::Launch { intent, .. } => self.feed(Event::LaunchFailed {
+                    intent,
+                    why: why.clone(),
+                }),
+                Effect::Push { intent, .. } => self.feed(Event::PushFailed {
+                    intent,
+                    why: why.clone(),
+                }),
+                Effect::Say { session, .. } => self.feed(Event::Failed {
+                    session,
+                    why: why.clone(),
+                }),
+                stop @ Effect::Stop { .. } => self.carry(stop),
+                _ => {}
+            }
+        }
     }
 
     fn feed(&self, event: Event) {
@@ -934,12 +1265,24 @@ impl Bot {
 
     /// The bot's own thread: what the hooks said and what the ledger
     /// asked for, one after another, off the threads that serve.
+    /// Now and then, however busy, it looks whether a turn ran past its
+    /// limit: the one thing that moves on time rather than on a hook,
+    /// since a session that never stops says nothing.
     fn work(self, rx: Receiver<Work>) {
-        for work in rx {
-            match work {
-                Work::Fed(event) => self.feed(event),
-                Work::Turn(session) => self.turn_ended(&session),
-                Work::Do(effect) => self.carry(effect),
+        let mut looked = Instant::now();
+        loop {
+            match rx.recv_timeout(CLOCK_EVERY) {
+                Ok(Work::Fed(event)) => self.feed(event),
+                Ok(Work::Turn(session)) => self.turn_ended(&session),
+                Ok(Work::Commit(ledger, effects)) => self.commit(ledger, effects),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if looked.elapsed() >= CLOCK_EVERY && self.0.broken.is_none() {
+                looked = Instant::now();
+                self.feed(Event::Clock {
+                    limit: self.0.switch.limit,
+                });
             }
         }
     }
@@ -979,17 +1322,27 @@ impl Bot {
                 branch,
                 out,
                 prompt,
+                human,
                 model,
             } => {
                 // A worktree and a fetch take their time, and the next
                 // hook must not wait on them.
                 let bot = self.clone();
                 thread::spawn(move || {
-                    let args = agent_args(&prompt, model.as_deref(), bot.0.host.flags());
-                    let started = match kind {
-                        Kind::Branch => bot.launch_in_tree(&dir, &branch, args),
-                        _ => bot.launch_at_home(&dir, &out, args),
+                    let unheard = Unheard {
+                        bot: bot.clone(),
+                        intent: intent.clone(),
+                        armed: true,
                     };
+                    let model = model.as_deref();
+                    let started = match kind {
+                        Kind::Branch => bot.launch_repo(&intent, &dir, &branch, &prompt, &human, model),
+                        _ => {
+                            let args = agent_args(&prompt, model, bot.0.host.flags());
+                            bot.launch_at_home(&dir, &out, args)
+                        }
+                    };
+                    unheard.heard();
                     bot.feed(match started {
                         Ok(session) => Event::Started { intent, session },
                         Err(why) => Event::LaunchFailed { intent, why },
@@ -1053,22 +1406,67 @@ impl Bot {
         Ok(dir)
     }
 
-    /// A repo task's launch: a worktree of `project` on the new `branch`,
-    /// from the default branch's head, and a session in it.
-    fn launch_in_tree(
+    /// A repo task's launch, as the node's own user or another, see
+    /// [`Switch::run_as`].
+    fn launch_repo(
         &self,
+        intent: &str,
         project: &str,
         branch: &str,
-        args: Vec<String>,
+        prompt: &str,
+        human: &str,
+        model: Option<&str>,
     ) -> Result<String, String> {
         if !bot::ours(branch) {
             return Err(format!("`{branch}` is not a branch the bot makes."));
         }
+        match self.0.switch.run_as.clone() {
+            Some(run) => self.launch_as(&run, intent, project, branch, human, model),
+            None => self.launch_in_tree(intent, project, branch, prompt, human, model),
+        }
+    }
+
+    /// `branch`, or when `heads` has it already a free name the ledger is
+    /// told of ([`Event::Renamed`]), so the task works on that one.
+    fn free_branch(&self, intent: &str, branch: &str, human: &str, heads: &[String]) -> String {
+        if !among(branch, heads) {
+            return branch.to_string();
+        }
+        let other = bot::branch(human, &lock(&self.0.ledger), heads);
+        self.feed(Event::Renamed {
+            intent: intent.to_string(),
+            branch: other,
+        });
+        lock(&self.0.ledger)
+            .task(intent)
+            .map_or_else(|| branch.to_string(), |t| t.branch.clone())
+    }
+
+    /// A repo task's launch as the node's own user: a worktree of
+    /// `project` on the new `branch`, from the default branch's head, and
+    /// a session in it.
+    fn launch_in_tree(
+        &self,
+        intent: &str,
+        project: &str,
+        branch: &str,
+        prompt: &str,
+        human: &str,
+        model: Option<&str>,
+    ) -> Result<String, String> {
         let dir = self.project(project)?;
         // So the branch starts where the remote is now. A project with no
         // remote, or one out of reach, starts from what this clone has.
         let _ = git(&dir, &["fetch", "--quiet", "origin"], REMOTE);
-        let base = base(&dir)?;
+        let base = base(&dir, "refs/remotes/origin/HEAD")?;
+        let free = self.free_branch(intent, branch, human, &heads(&dir));
+        let prompt = if free == branch {
+            prompt.to_string()
+        } else {
+            bot::prompt(human, &free)
+        };
+        let branch = free.as_str();
+        let args = agent_args(&prompt, model, self.0.host.flags());
         let path = tree_folder(project, branch);
         if Path::new(&path).exists() {
             return Err(format!("{path} is there already."));
@@ -1102,14 +1500,120 @@ impl Bot {
         started
     }
 
+    /// A repo task's launch as another user, who owns the project and is
+    /// the only one who writes in it. The node never runs git there but to
+    /// fetch from it, which runs nothing the project says: it keeps its
+    /// own copy of the remote ([`mirror_of`]), which that user may read,
+    /// and the session's first step makes its worktree from it.
+    fn launch_as(
+        &self,
+        run: &RunAs,
+        intent: &str,
+        project: &str,
+        branch: &str,
+        human: &str,
+        model: Option<&str>,
+    ) -> Result<String, String> {
+        self.project(project)?;
+        let mirror = self.mirror(run, project)?;
+        let base = base(&mirror, "HEAD")?;
+        let mut taken = heads(&mirror);
+        // Branches the project has that the remote has not seen.
+        if let Ok(listed) = git(&mirror, &["ls-remote", "--heads", "--", project], LOCAL) {
+            taken.extend(bot::ls_remote(&listed).into_iter().map(|(name, _)| name));
+        }
+        let branch = self.free_branch(intent, branch, human, &taken);
+        let key = format!("branch.{branch}.{BASE_KEY}");
+        let _ = git(&mirror, &["config", &key, &base], LOCAL);
+        let prompt = bot::tree_prompt(human, &branch, &mirror.to_string_lossy(), &base);
+        let tree = Path::new(project).join(bot::tree_dir(&branch));
+        self.0.host.start(Start {
+            name: session_name(&branch, ""),
+            cwd: PathBuf::from(project),
+            tree: Some(Worktree {
+                path: tree.to_string_lossy().into_owned(),
+                main: project.to_string(),
+                branch: branch.clone(),
+                ports: None,
+            }),
+            args: agent_args(&prompt, model, self.0.host.flags()),
+            unattended: unattended(),
+        })
+    }
+
+    /// The node's copy of the remote of `project`, made the first time
+    /// from the url the project names and fetched again every other.
+    fn mirror(&self, run: &RunAs, project: &str) -> Result<PathBuf, String> {
+        let mirror = mirror_of(&run.mirrors, project);
+        let path = mirror.to_string_lossy().into_owned();
+        let mirrors = Path::new(&run.mirrors);
+        if mirror.join("HEAD").is_file() {
+            let _ = git(
+                &mirror,
+                &["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                REMOTE,
+            );
+            return Ok(mirror);
+        }
+        // Read as a file, never as the project's repository, whose
+        // config could name programs for git to run.
+        let config = Path::new(project).join(".git").join("config");
+        let url = git(
+            mirrors,
+            &["config", "--file", &config.to_string_lossy(), "--get", "remote.origin.url"],
+            LOCAL,
+        )
+        .map(|u| u.trim().to_string())
+        .map_err(|_| "The project has no remote `origin` for its branch to go to.".to_string())?;
+        if !remote_ok(&url) {
+            return Err(format!(
+                "`{url}` is not a remote the node pushes to: only https and ssh ones are."
+            ));
+        }
+        git(mirrors, &["clone", "--bare", "--quiet", "--", &url, &path], CLONE)?;
+        // So the session can fetch the commit its branch starts at.
+        git(&mirror, &["config", "uploadpack.allowAnySHA1InWant", "true"], LOCAL)?;
+        Ok(mirror)
+    }
+
+    /// Where the node runs git for a task's branch: the project itself,
+    /// or its copy of the remote when the project is another user's.
+    fn git_dir(&self, project: &str) -> Result<PathBuf, String> {
+        let dir = self.project(project)?;
+        Ok(match &self.0.switch.run_as {
+            Some(run) => mirror_of(&run.mirrors, project),
+            None => dir,
+        })
+    }
+
+    /// The commit a task's branch is at when its session moved it, see
+    /// [`moved`]. Another user's branch is fetched into the node's copy
+    /// first, with a `+`: that user may have rewritten it, and it is only
+    /// read and pushed from there, never forced to the remote.
+    fn head_of(&self, project: &str, branch: &str) -> Option<String> {
+        if !bot::ours(branch) {
+            return None;
+        }
+        let dir = self.git_dir(project).ok()?;
+        if self.0.switch.run_as.is_some() {
+            let spec = format!("+refs/heads/{branch}:refs/heads/{branch}");
+            git(&dir, &["fetch", "--quiet", "--no-tags", "--", project, &spec], TREE).ok()?;
+        }
+        moved(&dir, branch)
+    }
+
     /// A home task's launch: its folder made, and a session in the home.
+    /// Another user's home is theirs to make folders in: the prompt tells
+    /// the session to.
     fn launch_at_home(&self, home: &str, out: &str, args: Vec<String>) -> Result<String, String> {
-        if home.is_empty() || home != self.0.home {
+        if home.is_empty() || home != self.home() {
             return Err("This bot has no home to run it in.".to_string());
         }
         let folder =
             out_path(home, out).ok_or_else(|| format!("`{out}` is not a folder the bot makes."))?;
-        fs::create_dir_all(&folder).map_err(|e| format!("Could not make {out}: {e}"))?;
+        if self.0.switch.run_as.is_none() {
+            fs::create_dir_all(&folder).map_err(|e| format!("Could not make {out}: {e}"))?;
+        }
         self.0.host.start(Start {
             name: session_name("", out),
             cwd: PathBuf::from(home),
@@ -1124,7 +1628,7 @@ impl Bot {
     fn push(&self, project: &str, branch: &str) -> Result<Vec<(String, String)>, String> {
         let spec = bot::refspec(branch)
             .ok_or_else(|| format!("`{branch}` is not a branch the bot pushes"))?;
-        let dir = self.project(project)?;
+        let dir = self.git_dir(project)?;
         git(&dir, &["push", "--quiet", "origin", &spec], REMOTE)?;
         let listed = git(&dir, &["ls-remote", "--heads", "origin"], REMOTE)?;
         Ok(bot::ls_remote(&listed))
@@ -1148,10 +1652,10 @@ impl Bot {
             .and_then(last_reply)
             .unwrap_or_default();
         let head = (task.kind == Kind::Branch)
-            .then(|| moved(Path::new(&task.project), &task.branch))
+            .then(|| self.head_of(&task.project, &task.branch))
             .flatten();
         let files = out
-            .and_then(|out| out_path(&self.0.home, &out))
+            .and_then(|out| out_path(self.home(), &out))
             .map(|folder| listing(&folder))
             .unwrap_or_default();
         let session = session.to_string();
@@ -1196,27 +1700,145 @@ mod tests {
     #[test]
     fn the_switch_is_a_file_and_holds_the_home() {
         let dir = scratch("switch");
-        assert_eq!(switch(&dir, "/home/me/me"), None);
-        set_switch(&dir, Some("/srv/bot")).unwrap();
-        assert_eq!(switch(&dir, "/home/me/me").as_deref(), Some("/srv/bot"));
+        let home = |dir: &Path| switch(dir, "/home/me/me").map(|s| s.home);
+        assert_eq!(home(&dir), None);
+        let on = OnArgs {
+            home: Some("/srv/bot".into()),
+            ..OnArgs::default()
+        };
+        set_switch(&dir, Some(&on.switch("/x").unwrap())).unwrap();
+        assert_eq!(home(&dir).as_deref(), Some("/srv/bot"));
+        let read = switch(&dir, "/home/me/me").unwrap();
+        assert_eq!((read.run_as, read.limit), (None, bot::WORK_LIMIT));
         // Written by hand with nothing in it, it still says on.
         fs::write(dir.join(SWITCH_FILE), "").unwrap();
-        assert_eq!(switch(&dir, "/home/me/me").as_deref(), Some("/home/me/me"));
+        assert_eq!(home(&dir).as_deref(), Some("/home/me/me"));
         set_switch(&dir, None).unwrap();
         set_switch(&dir, None).unwrap();
-        assert_eq!(switch(&dir, "/home/me/me"), None);
+        assert_eq!(home(&dir), None);
         assert_eq!(default_home("/home/me/"), "/home/me/me");
+    }
+
+    #[test]
+    fn a_bot_that_runs_its_sessions_as_another_user_says_so_in_its_switch() {
+        let dir = scratch("run-as");
+        let said = command(&words(
+            "on --run-as bot --launcher /usr/local/lib/horadric-bot/claude-as-bot \
+             --limit-minutes 90",
+        ))
+        .unwrap();
+        let Said::On(on) = said else {
+            panic!("not on: {said:?}");
+        };
+        let s = on.switch("/home/botnode/me").unwrap();
+        set_switch(&dir, Some(&s)).unwrap();
+        let read = switch(&dir, "/home/botnode/me").unwrap();
+        assert_eq!(read, s);
+        assert_eq!(read.home, "/home/bot/me");
+        assert_eq!(read.limit, 90 * 60);
+        assert_eq!(
+            read.run_as,
+            Some(RunAs {
+                user: "bot".into(),
+                launcher: LAUNCHER.into(),
+                work: "/home/bot/work".into(),
+                mirrors: MIRRORS.into(),
+            })
+        );
+        for bad in [
+            "on --run-as -u",
+            "on --run-as bot --launcher relative/x",
+            "on --run-as bot --work /a/../etc",
+            "on --launcher /x",
+            "on --limit-minutes 0",
+            "on --limit-minutes soon",
+        ] {
+            let said = command(&words(bad));
+            let refused = match said {
+                Ok(Said::On(on)) => on.switch("/h").is_err(),
+                other => other.is_err(),
+            };
+            assert!(refused, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_session_as_another_user_gets_no_secret_on_its_command_line() {
+        let run = RunAs {
+            user: "bot".into(),
+            launcher: LAUNCHER.into(),
+            work: "/home/bot/work".into(),
+            mirrors: MIRRORS.into(),
+        };
+        let env = [
+            ("HORADRIC_SESSION".to_string(), "fix-it-12".to_string()),
+            ("HORADRIC_OWNER_PORT".to_string(), "43100".to_string()),
+        ];
+        let args = ["--permission-mode".to_string(), "auto".to_string(), "Fix it".into()];
+        let line = as_user(&run, "/home/bot/work/widgets", &env, &["HORADRIC_HOOK_TOKEN"], &args)
+            .unwrap();
+        assert_eq!(
+            line,
+            [
+                "-n",
+                "--preserve-env=HORADRIC_HOOK_TOKEN",
+                "-u",
+                "bot",
+                "HORADRIC_SESSION=fix-it-12",
+                "HORADRIC_OWNER_PORT=43100",
+                LAUNCHER,
+                "/home/bot/work/widgets",
+                "--permission-mode",
+                "auto",
+                "Fix it",
+            ]
+        );
+        let odd = [("A=B".to_string(), "x".to_string())];
+        assert_eq!(as_user(&run, "/w", &odd, &[], &[]), None);
+        let broken = [("A".to_string(), "x\ny".to_string())];
+        assert_eq!(as_user(&run, "/w", &broken, &[], &[]), None);
+        assert_eq!(as_user(&run, "/w", &[], &["X,Y"], &[]), None);
+    }
+
+    #[test]
+    fn the_node_pushes_only_to_a_remote_on_another_machine() {
+        for ok in [
+            "https://github.com/acme/widgets.git",
+            "ssh://git@github.com/acme/widgets.git",
+            "git@github.com:acme/widgets.git",
+        ] {
+            assert!(remote_ok(ok), "{ok}");
+        }
+        for no in [
+            "ext::sh -c touch% /tmp/x",
+            "file:///home/bot/x",
+            "/home/bot/x",
+            "../x",
+            "-uhelp",
+            "http://example.invalid/x",
+            "https:///x",
+            "git@github.com:/etc",
+            "",
+        ] {
+            assert!(!remote_ok(no), "{no}");
+        }
+        let m = mirror_of("/srv/m", "/home/bot/work/wid gets");
+        assert!(m.starts_with("/srv/m"));
+        let name = m.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("widgets-") && name.ends_with(".git"), "{name}");
+        assert_ne!(m, mirror_of("/srv/m", "/home/bot/other/widgets"));
     }
 
     #[test]
     fn the_bot_command_reads_its_words() {
         assert_eq!(command(&[]), Ok(Said::Show));
-        assert_eq!(command(&words("on")), Ok(Said::On { home: None }));
+        assert_eq!(command(&words("on")), Ok(Said::On(OnArgs::default())));
         assert_eq!(
             command(&words("on --home /srv/bot")),
-            Ok(Said::On {
-                home: Some("/srv/bot".into())
-            })
+            Ok(Said::On(OnArgs {
+                home: Some("/srv/bot".into()),
+                ..OnArgs::default()
+            }))
         );
         assert_eq!(command(&words("off")), Ok(Said::Off));
         assert_eq!(
@@ -1752,6 +2374,69 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(next.id, "");
         let second = until(&bot, "h2", |t| t.state == State::Working);
         assert_eq!(second.out, "out/find-a-dentist-2");
+    }
+
+    #[test]
+    fn a_branch_the_project_has_is_met_at_the_launch_not_on_the_serving_thread() {
+        let root = scratch("taken");
+        let (repo, state) = (root.join("widgets"), root.join("state"));
+        fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "--quiet", "-b", "main"]);
+        sh(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        sh(&repo, &["branch", "bot/fix-it"]);
+        let project = repo.to_string_lossy().into_owned();
+        let fake = Arc::new(Fake {
+            projects: vec![project.clone()],
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state, String::new());
+        // Answered from the ledger alone, with the name it would have.
+        let tasked = bot.task(&ask("i1", &project, "Fix it"), "pc").unwrap();
+        assert_eq!(tasked.branch, "bot/fix-it");
+        // The launch meets the branch and works on a free one.
+        let task = until(&bot, "i1", |t| t.state == State::Working);
+        assert_eq!(task.branch, "bot/fix-it-2");
+        let tree = PathBuf::from(tree_folder(&project, "bot/fix-it-2"));
+        assert_eq!(sh(&tree, &["branch", "--show-current"]).trim(), "bot/fix-it-2");
+        let started = lock(&fake.started);
+        assert!(started[0].0.args[2].contains("`bot/fix-it-2`"));
+    }
+
+    /// A host whose start never comes back as it should.
+    struct Broken;
+
+    impl Host for Broken {
+        fn start(&self, _start: Start) -> Result<String, String> {
+            panic!("the launch thread dies");
+        }
+        fn type_in(&self, _session: &str, _bytes: &[u8]) -> bool {
+            false
+        }
+        fn end(&self, _session: &str) {}
+        fn live(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn offers(&self) -> Offers {
+            Offers::default()
+        }
+        fn session(&self, _id: &str) -> Option<Told> {
+            None
+        }
+        fn flags(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_launch_thread_that_dies_leaves_no_task_starting() {
+        let root = scratch("broken-launch");
+        let home = root.join("me").to_string_lossy().into_owned();
+        let bot = Bot::start(Box::new(Broken), root.join("state"), home);
+        bot.task(&ask("h1", "", "Find a dentist"), "pc").unwrap();
+        let task = until(&bot, "h1", |t| t.state != State::Starting);
+        assert_eq!(task.state, State::Failed);
+        assert!(task.reply.contains("stopped before it said"), "{}", task.reply);
     }
 
     #[test]
