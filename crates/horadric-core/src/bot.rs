@@ -89,6 +89,11 @@ pub const GONE_FOR: u64 = 7 * 24 * 3600;
 /// a phone resending new intents in a loop cannot grow the ledger.
 pub const GONE_MOST: usize = 2000;
 
+/// How long a task that is over stays in the `tasks` list when its human
+/// never closes it, in seconds from when it took its state. The list a
+/// page shows would otherwise grow for ever, since [`KEPT`] counts them.
+pub const CLOSE_AFTER: u64 = 3 * 24 * 3600;
+
 /// How long a task's turn may hold a place by default, in seconds from
 /// when it began: a session that never stops is stopped then, and fails.
 pub const WORK_LIMIT: u64 = 2 * 3600;
@@ -222,6 +227,16 @@ pub struct StopAsk {
     pub intent: String,
 }
 
+/// `task_close`, from a controller: one task by its intent, or with
+/// `finished` every task that is done, failed or stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloseAsk {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished: bool,
+}
+
 /// `bot_hold`, from a controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldAsk {
@@ -236,6 +251,7 @@ pub enum Heard {
     Task(Ask),
     TaskSay(SayAsk),
     TaskStop(StopAsk),
+    TaskClose(CloseAsk),
     BotHold(HoldAsk),
     BotProject(ProjectAsk),
 }
@@ -253,6 +269,7 @@ impl Heard {
             Heard::Task(_) => "task",
             Heard::TaskSay(_) => "task_say",
             Heard::TaskStop(_) => "task_stop",
+            Heard::TaskClose(_) => "task_close",
             Heard::BotHold(_) => "bot_hold",
             Heard::BotProject(_) => "bot_project",
         }
@@ -543,6 +560,11 @@ pub struct Task {
     /// moved on: its human pushed to it.
     #[serde(default)]
     pub behind: bool,
+    /// Its human closed it, or it was over long enough ([`CLOSE_AFTER`]):
+    /// it leaves the `tasks` list but stays here, so a late resend of its
+    /// intent still answers the same and starts nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 fn yes() -> bool {
@@ -718,6 +740,7 @@ impl Ledger {
             .tasks
             .iter()
             .rev()
+            .filter(|t| !t.closed)
             .map(|t| {
                 let mut e = t.entry();
                 if e.reply.len() > left {
@@ -1067,6 +1090,7 @@ fn take_with(
         base: plain_branch(&ask.base).unwrap_or_default(),
         context: ask.context.trim().to_string(),
         behind: false,
+        closed: false,
     };
     let mut effects = vec![Effect::Audit(audit_line(&task, "taken", now))];
     let tasked = task.tasked();
@@ -1163,8 +1187,15 @@ pub fn halt(
         &prompt_hash(&t.prompt),
         now,
     ))];
+    stop_task(t, now, &mut effects);
+    let tasked = t.tasked();
+    (ledger, Ok(tasked), effects)
+}
+
+/// What [`halt`] does to a task, shared with [`close`].
+fn stop_task(t: &mut Task, now: u64, effects: &mut Vec<Effect>) {
     match t.state {
-        State::Queued => end_saying(t, State::Stopped, NEVER_BEGAN.into(), now, &mut effects),
+        State::Queued => end_saying(t, State::Stopped, NEVER_BEGAN.into(), now, effects),
         // It has no session to end yet: `Started` ends it when it has.
         State::Starting => t.halt = true,
         _ if t.open => {
@@ -1176,8 +1207,74 @@ pub fn halt(
         }
         _ => {}
     }
-    let tasked = t.tasked();
-    (ledger, Ok(tasked), effects)
+}
+
+/// Takes a controller's word to close a task, or with `finished` every
+/// task that is done, failed or stopped, and answers how many it closed.
+/// One not over is stopped first as [`halt`] stops it; one whose turn
+/// ended has its session ended, if it has one, as an idle one is. A
+/// closed task leaves the `tasks` list and stays in the ledger. Closing
+/// one closed before, or one dropped from the ledger, changes nothing.
+pub fn close(
+    mut ledger: Ledger,
+    ask: &CloseAsk,
+    by: &str,
+    now: u64,
+) -> (Ledger, Result<usize, Refused>, Vec<Effect>) {
+    let mut effects = Vec::new();
+    if ask.finished {
+        let mut count = 0;
+        for t in ledger.tasks.iter_mut().filter(|t| !t.closed && t.state.ended()) {
+            shut(t, &mut effects);
+            count += 1;
+        }
+        effects.push(Effect::Audit(closed_all_line(by, count, now)));
+        return (ledger, Ok(count), effects);
+    }
+    let intent = ask.intent.trim();
+    if intent.is_empty() {
+        return (ledger, Err(Refused::NoIntent), effects);
+    }
+    let Some(i) = ledger.at(intent) else {
+        let gone = ledger.gone.iter().any(|g| g.tasked.intent == intent);
+        let answer = if gone { Ok(0) } else { Err(Refused::Unknown) };
+        return (ledger, answer, effects);
+    };
+    let t = &mut ledger.tasks[i];
+    if t.closed {
+        return (ledger, Ok(0), effects);
+    }
+    effects.push(Effect::Audit(line_by(t, "closed", by, &prompt_hash(&t.prompt), now)));
+    if t.state.ended() {
+        shut(t, &mut effects);
+    } else {
+        stop_task(t, now, &mut effects);
+        t.closed = true;
+    }
+    (ledger, Ok(1), effects)
+}
+
+/// Closes a task whose turn ended, its session ended first if it has one.
+fn shut(t: &mut Task, out: &mut Vec<Effect>) {
+    if t.open {
+        t.open = false;
+        out.push(Effect::Stop {
+            intent: t.intent.clone(),
+            session: t.session.clone(),
+        });
+    }
+    t.closed = true;
+}
+
+/// Closes every task over for longer than `after` seconds that its human
+/// never closed: its session is gone and nothing more can come of it.
+fn close_aged(l: &mut Ledger, after: u64, now: u64, out: &mut Vec<Effect>) {
+    for t in l.tasks.iter_mut().filter(|t| !t.closed && t.over()) {
+        if now.saturating_sub(t.at) > after {
+            t.closed = true;
+            out.push(Effect::Audit(audit_line(t, "closed, aged", now)));
+        }
+    }
 }
 
 /// The queued task that starts next, the oldest, when a place is free
@@ -1238,6 +1335,7 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
         }
         Event::Clock { limit, idle } => {
             close_resting(&mut l, *idle, now, &mut out);
+            close_aged(&mut l, CLOSE_AFTER, now, &mut out);
             for t in l.tasks.iter_mut().filter(|t| t.state.active()) {
                 let from = if t.began > 0 { t.began } else { t.at };
                 let silent = t.open && !t.heard && now.saturating_sub(from) > START_LIMIT;
@@ -2136,7 +2234,8 @@ pub struct Audit {
     /// Unix seconds by the node's clock.
     pub at: u64,
     /// `taken`, `done`, `failed`, `stopped`, `usage limit`, `said`,
-    /// `stop asked`, `hold on` or `hold off`.
+    /// `stop asked`, `closed`, `closed, aged`, `closed all`, `hold on` or
+    /// `hold off`.
     pub outcome: String,
     /// Who sent the task, or for `said`, `stop asked` and the holds who
     /// sent that.
@@ -2152,6 +2251,9 @@ pub struct Audit {
     /// The commit the remote was seen to hold, None when nothing was
     /// pushed.
     pub head: Option<String>,
+    /// For `closed all`, how many tasks it closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 /// The hash the audit keeps of a prompt, 16 hex digits.
@@ -2176,6 +2278,7 @@ fn line_by(task: &Task, outcome: &str, by: &str, prompt: &str, now: u64) -> Stri
         session: task.session.clone(),
         branch: task.branch.clone(),
         head: task.head.clone().filter(|_| task.pushed),
+        count: None,
     })
 }
 
@@ -2189,6 +2292,7 @@ fn hold_line(by: &str, outcome: &str, now: u64) -> String {
         session: String::new(),
         branch: String::new(),
         head: None,
+        count: None,
     })
 }
 
@@ -2205,6 +2309,22 @@ pub fn project_line(by: &str, name: &str, url: &str, now: u64) -> String {
         session: String::new(),
         branch: url.to_string(),
         head: None,
+        count: None,
+    })
+}
+
+/// The audit line of a `task_close` with `finished` from `by`.
+fn closed_all_line(by: &str, count: usize, now: u64) -> String {
+    line(&Audit {
+        at: now,
+        outcome: "closed all".to_string(),
+        by: by.to_string(),
+        intent: String::new(),
+        prompt: String::new(),
+        session: String::new(),
+        branch: String::new(),
+        head: None,
+        count: Some(count),
     })
 }
 
@@ -3919,5 +4039,186 @@ mod tests {
         assert_eq!(closed, ["s0", "s1"]);
         assert!(l.task("i0").unwrap().entry().ended);
         assert_eq!(l.tasks.iter().filter(|t| t.says()).count(), MOST_OPEN);
+    }
+
+    fn closed(l: Ledger, intent: &str) -> (Ledger, Vec<Effect>) {
+        let ask = CloseAsk {
+            intent: intent.into(),
+            finished: false,
+        };
+        let (l, answer, out) = close(l, &ask, "pc-2", 400);
+        answer.expect("known");
+        (l, out)
+    }
+
+    fn listed_intents(l: &Ledger) -> Vec<String> {
+        l.tasks().list.into_iter().map(|e| e.intent).collect()
+    }
+
+    #[test]
+    fn closing_a_task_at_work_stops_it_first_and_it_leaves_the_list() {
+        let (l, out) = closed(working(), "i1");
+        assert_eq!(stops(&out), ["s1"]);
+        let audit = &audits(&out)[0];
+        assert_eq!((audit.outcome.as_str(), audit.by.as_str()), ("closed", "pc-2"));
+        assert!(listed_intents(&l).is_empty());
+        let (l, _) = stepped(
+            l,
+            Event::Ended {
+                session: "s1".into(),
+                asked: false,
+            },
+        );
+        assert_eq!(state(&l, "i1"), State::Stopped);
+        assert!(l.task("i1").unwrap().closed);
+        assert!(listed_intents(&l).is_empty());
+
+        // Queued: it never starts. Starting: its session is ended once it
+        // has one.
+        let l = taken(working_beside(working()), "i3", "Third").0;
+        let (l, out) = closed(l, "i3");
+        assert!(stops(&out).is_empty());
+        assert_eq!(state(&l, "i3"), State::Stopped);
+        let (l, out) = stepped(l, stop("s1", None));
+        assert!(launches(&out).is_empty());
+        assert_eq!(listed_intents(&l), ["i1", "i2"]);
+
+        let (l, _) = taken(Ledger::default(), "i1", "Fix it");
+        let (l, _) = closed(l, "i1");
+        let (_, out) = stepped(
+            l,
+            Event::Started {
+                intent: "i1".into(),
+                session: "s1".into(),
+            },
+        );
+        assert_eq!(stops(&out), ["s1"]);
+    }
+
+    #[test]
+    fn closing_a_finished_task_ends_its_session_and_keeps_it_in_the_ledger() {
+        let (l, out) = closed(done(), "i1");
+        assert_eq!(stops(&out), ["s1"]);
+        let t = l.task("i1").unwrap();
+        assert!(t.closed && !t.open && t.state == State::Done);
+        assert!(listed_intents(&l).is_empty());
+        // More words are refused: its session is gone.
+        let (_, answer, _) = say(l.clone(), &said("i1", "More"), "phone-1", 500);
+        assert_eq!(answer, Err(Refused::Closed));
+        // A late resend of its task answers the same and starts nothing.
+        let (l, answer, out) = take(l, &ask("i1", "Fix the login redirect"), "phone-1", &[], 500);
+        assert_eq!(answer.unwrap().intent, "i1");
+        assert!(out.is_empty());
+        // Closed again, or after its session went, nothing more happens.
+        let (l2, out) = closed(l.clone(), "i1");
+        assert!(out.is_empty());
+        assert_eq!(l2, l);
+        let (l, _) = stepped(
+            l,
+            Event::Ended {
+                session: "s1".into(),
+                asked: false,
+            },
+        );
+        assert!(listed_intents(&l).is_empty());
+
+        let ask = CloseAsk {
+            intent: "nope".into(),
+            finished: false,
+        };
+        assert_eq!(close(done(), &ask, "pc", 1).1, Err(Refused::Unknown));
+        assert_eq!(
+            close(done(), &CloseAsk::default(), "pc", 1).1,
+            Err(Refused::NoIntent)
+        );
+    }
+
+    #[test]
+    fn closing_the_finished_closes_done_failed_and_stopped_and_counts_them() {
+        // i1 done with its session open, i2 failed, i3 and i4 at work, i5
+        // stopped while queued.
+        let l = working_beside(done());
+        let (l, _) = stepped(
+            l,
+            Event::Failed {
+                session: "s2".into(),
+                why: "boom".into(),
+            },
+        );
+        let l = taken(l, "i3", "Third").0;
+        let l = stepped(
+            l,
+            Event::Started {
+                intent: "i3".into(),
+                session: "s3".into(),
+            },
+        )
+        .0;
+        let l = taken(l, "i4", "Fourth").0;
+        let l = taken(l, "i5", "Fifth").0;
+        let (l, _) = halted(l, "i5");
+        assert_eq!(state(&l, "i4"), State::Starting);
+        let ask = CloseAsk {
+            intent: String::new(),
+            finished: true,
+        };
+        let (l, answer, out) = close(l, &ask, "pc-2", 400);
+        assert_eq!(answer, Ok(3));
+        assert_eq!(stops(&out), ["s1", "s2"]);
+        let lines = audits(&out);
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].outcome.as_str(), lines[0].count), ("closed all", Some(3)));
+        assert_eq!(listed_intents(&l), ["i3", "i4"]);
+        // The same again closes none and still says so.
+        let (_, answer, out) = close(l, &ask, "pc-2", 401);
+        assert_eq!(answer, Ok(0));
+        assert_eq!(audits(&out)[0].count, Some(0));
+    }
+
+    #[test]
+    fn a_task_over_for_three_days_is_closed_by_the_clock() {
+        let (l, _) = stepped(
+            done(),
+            Event::Ended {
+                session: "s1".into(),
+                asked: false,
+            },
+        );
+        let at = l.task("i1").unwrap().at;
+        let clock = Event::Clock {
+            limit: WORK_LIMIT,
+            idle: IDLE_LIMIT,
+        };
+        let (l, out) = step_with(l, &clock, at + CLOSE_AFTER, true);
+        assert!(out.is_empty());
+        assert_eq!(listed_intents(&l), ["i1"]);
+        let (l, out) = step_with(l, &clock, at + CLOSE_AFTER + 1, true);
+        assert_eq!(audits(&out)[0].outcome, "closed, aged");
+        assert!(listed_intents(&l).is_empty());
+        assert!(l.task("i1").is_some());
+        // One whose session still hears is the idle close's, not this.
+        let keep = Event::Clock {
+            limit: WORK_LIMIT,
+            idle: 0,
+        };
+        let (l, out) = step_with(done(), &keep, 200 + CLOSE_AFTER + 1, true);
+        assert!(out.is_empty());
+        assert_eq!(listed_intents(&l), ["i1"]);
+    }
+
+    #[test]
+    fn a_close_reads_both_forms() {
+        let one = json!({"t": "task_close", "intent": "7f3a9c"});
+        let all = json!({"t": "task_close", "finished": true});
+        let Some(Heard::TaskClose(a)) = Heard::read(&one) else {
+            panic!("reads")
+        };
+        assert_eq!((a.intent.as_str(), a.finished), ("7f3a9c", false));
+        let Some(Heard::TaskClose(b)) = Heard::read(&all) else {
+            panic!("reads")
+        };
+        assert!(b.finished && b.intent.is_empty());
+        assert_eq!(serde_json::to_value(Heard::TaskClose(a)).unwrap(), one);
+        assert_eq!(serde_json::to_value(Heard::TaskClose(b)).unwrap(), all);
     }
 }

@@ -1526,7 +1526,7 @@ answers nothing, so a controller must not send `task` blind:
 
 ### Controller to node
 
-All four need control as `start` does: on a link without it they answer
+Each needs control as `start` does: on a link without it they answer
 `{"t":"error","text":"view only","for":"<t>"}` and do nothing. One the
 node does not take is answered
 `{"t":"error","for":"<t>","intent":"<intent>","text":"<why>"}`.
@@ -1594,6 +1594,29 @@ task says nothing.
   session.
 - A `done` or `failed` task with a session has it ended: it keeps its
   state and what it delivered, and turns `"ended":true`.
+
+`task_close` takes a task off the list, or every finished one:
+
+```json
+{"t":"task_close","intent":"7f3a9c"}
+{"t":"task_close","finished":true}
+```
+
+- Gated as `task_stop` is, and sent only to a node whose hello says
+  `"cowork":1`.
+- A `queued`, `starting`, `working` or `waiting` task is stopped first,
+  as `task_stop` stops it, then closed. A `done`, `failed` or `stopped`
+  task has its session ended if it still has one, then is closed.
+  `finished` closes every `done`, `failed` and `stopped` task and
+  leaves the others.
+- A closed task leaves `tasks`. The node still keeps it, so a late
+  resend of its `task` answers the same and starts nothing, and closing
+  it again changes nothing.
+- No answer of its own: the `tasks` that follows shows it gone. An
+  unknown intent is answered
+  `{"t":"error","for":"task_close","intent":"7f3a9c","text":"The bot has no such task."}`.
+- A task over for 3 days (its turn ended and its session is gone) that
+  nobody closed is closed by the node itself.
 
 `bot_hold` holds and frees the bot:
 
@@ -1740,7 +1763,7 @@ whenever it changes, oldest task first:
 ```
 
 - `hold` is true while a controller holds the bot, `usage` while a
-  usage limit does.
+  usage limit does. Closed tasks are not listed (`task_close` above).
 - `id` is the session's id, `""` before it has one.
 - `state` is `queued`, `starting`, `working`, `waiting` (its session is
   blocked on the human: a permission prompt, a question card, a usage
@@ -1831,11 +1854,13 @@ does, and it is delivered the same.
   `failed` is pushed to the human's phones, where the machine holds a
   push key and a subscription (below). Each turn that ends tells anew.
 - **An audit line** for every task taken and every turn ended, every
-  `task_say`, `task_stop` and hold, in `bot-audit.jsonl` beside
+  `task_say`, `task_stop`, `task_close` and hold, in `bot-audit.jsonl` beside
   `bot.json`:
   `{"at","outcome","by","intent","prompt","session","branch","head"}`.
   `outcome` is `taken`, `done`, `behind`, `failed`, `stopped`,
-  `usage limit`, `said`, `stop asked`, `hold on`, `hold off` or
+  `usage limit`, `said`, `stop asked`, `closed`, `closed, aged` (the
+  node's own close after 3 days), `closed all` (a `task_close` with
+  `finished`, with `"count"` how many it closed), `hold on`, `hold off` or
   `project` (a `bot_project` taken: `intent` is its name and `branch`
   its url). `by` is who sent the
   task, and for `said`, `stop asked` and the holds who sent that.

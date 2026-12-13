@@ -270,6 +270,9 @@ pub enum Said {
     Say { intent: String, text: String },
     /// `stop <intent>`, as `task_stop`.
     Stop { intent: String },
+    /// `close <intent>`, or `close --finished` with no intent, as
+    /// `task_close`.
+    Close { intent: Option<String> },
 }
 
 /// `horadric node bot task`: a task sent from a terminal on the node
@@ -289,7 +292,7 @@ pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run
      [--idle-minutes <n>] | off | \
      task [--project <name or path>] [--intent <id>] [--model <name>] [--base <branch>] \
      [--context <text>] <what to do> | say <intent> <words> | stop <intent> | \
-     project add <name> <url> | project list]";
+     close <intent> | close --finished | project add <name> <url> | project list]";
 
 /// Reads the words after `horadric node bot`.
 pub fn command(args: &[String]) -> Result<Said, String> {
@@ -378,6 +381,13 @@ pub fn command(args: &[String]) -> Result<Said, String> {
             }),
             _ => Err(BOT_USAGE.to_string()),
         },
+        Some("close") => match rest {
+            [finished] if finished == "--finished" => Ok(Said::Close { intent: None }),
+            [intent] if !intent.starts_with("--") => Ok(Said::Close {
+                intent: Some(intent.clone()),
+            }),
+            _ => Err(BOT_USAGE.to_string()),
+        },
         Some("task") => {
             let names = ["--project", "--intent", "--model", "--base", "--context"];
             let (flags, words) = parse_flags(rest, &names)?;
@@ -437,7 +447,8 @@ pub fn task_message(task: &TaskArgs, intent: &str) -> Value {
     serde_json::to_value(bot::Heard::Task(ask)).unwrap_or(Value::Null)
 }
 
-/// The `task_say` or `task_stop` message of `said`, None for any other.
+/// The `task_say`, `task_stop` or `task_close` message of `said`, None
+/// for any other.
 pub fn follow_message(said: &Said) -> Option<Value> {
     let heard = match said {
         Said::Say { intent, text } => bot::Heard::TaskSay(SayAsk {
@@ -446,6 +457,10 @@ pub fn follow_message(said: &Said) -> Option<Value> {
         }),
         Said::Stop { intent } => bot::Heard::TaskStop(StopAsk {
             intent: intent.clone(),
+        }),
+        Said::Close { intent } => bot::Heard::TaskClose(bot::CloseAsk {
+            intent: intent.clone().unwrap_or_default(),
+            finished: intent.is_none(),
         }),
         _ => return None,
     };
@@ -1673,6 +1688,14 @@ impl Bot {
             .map_err(Refused::why)
     }
 
+    /// A controller's `task_close`.
+    pub fn close(&self, ask: &bot::CloseAsk, by: &str) -> Result<(), String> {
+        self.whole()?;
+        self.turn(|l| bot::close(l, ask, by, now()))?
+            .map(|_| ())
+            .map_err(Refused::why)
+    }
+
     /// A controller's `bot_hold`.
     pub fn hold(&self, on: bool, by: &str) -> Result<(), String> {
         self.whole()?;
@@ -2764,6 +2787,14 @@ mod tests {
         let stop = command(&words("stop i1")).unwrap();
         assert_eq!(stop, Said::Stop { intent: "i1".into() });
         assert_eq!(follow_message(&stop), Some(json!({"t": "task_stop", "intent": "i1"})));
+        let close = command(&words("close i1")).unwrap();
+        assert_eq!(follow_message(&close), Some(json!({"t": "task_close", "intent": "i1"})));
+        let all = command(&words("close --finished")).unwrap();
+        assert_eq!(all, Said::Close { intent: None });
+        assert_eq!(follow_message(&all), Some(json!({"t": "task_close", "finished": true})));
+        for bad in ["close", "close i1 i2", "close --all", "close --finished i1"] {
+            assert!(command(&words(bad)).is_err(), "{bad}");
+        }
         assert_eq!(follow_message(&Said::Show), None);
         for bad in ["say", "say i1", "say --intent i1 go", "stop", "stop i1 now", "stop --x"] {
             assert!(command(&words(bad)).is_err(), "{bad}");

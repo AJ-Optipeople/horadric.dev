@@ -504,6 +504,10 @@ impl Serve for Machine {
         the_bot()?.stop(ask, &self.shown(by))
     }
 
+    fn task_close(&mut self, ask: &bot::CloseAsk, by: &str) -> Result<(), String> {
+        the_bot()?.close(ask, &self.shown(by))
+    }
+
     fn bot_hold(&mut self, on: bool, by: &str) -> Result<(), String> {
         the_bot()?.hold(on, &self.shown(by))
     }
@@ -1901,6 +1905,7 @@ fn bot_command(args: &[String]) -> Result<(), String> {
         }
         node_bot::Said::Task(task) => bot_task(&task),
         said @ (node_bot::Said::Say { .. } | node_bot::Said::Stop { .. }) => bot_follow(&said),
+        said @ node_bot::Said::Close { .. } => bot_close(&said),
         node_bot::Said::ProjectAdd { name, url } => {
             let work = node_bot::switch(&dir, &fallback)
                 .and_then(|s| s.run_as)
@@ -2088,6 +2093,51 @@ fn bot_follow(said: &node_bot::Said) -> Result<(), String> {
     let msg = node_bot::follow_message(said).ok_or("not a follow up")?;
     let intent = msg["intent"].as_str().unwrap_or("").to_string();
     NodeTalk::open()?.tasked(msg, &intent)
+}
+
+/// How long `horadric node bot close` waits for an `error` when nothing
+/// it closes is listed: a close that changes no list is answered by
+/// nothing at all.
+const CLOSE_QUIET: Duration = Duration::from_secs(3);
+
+/// `horadric node bot close`, sent as the PC's `task_close` is. Prints
+/// the tasks left in the list, one a line.
+fn bot_close(said: &node_bot::Said) -> Result<(), String> {
+    let msg = node_bot::follow_message(said).ok_or("not a close")?;
+    let mut talk = NodeTalk::open()?;
+    let before = talk.tasks()?;
+    let intent = msg["intent"].as_str().unwrap_or("");
+    let finished = |e: &bot::Entry| {
+        matches!(e.state, bot::State::Done | bot::State::Failed | bot::State::Stopped)
+    };
+    // The answer is the next `tasks`, sent only when the list changed.
+    let changes = before
+        .list
+        .iter()
+        .any(|e| if intent.is_empty() { finished(e) } else { e.intent == intent });
+    talk.send(msg)?;
+    let until = Instant::now() + if changes { TASK_ANSWER } else { CLOSE_QUIET };
+    let after = loop {
+        match talk.next(until) {
+            Ok(m) if m["t"] == "tasks" => {
+                break serde_json::from_value::<bot::Tasks>(m)
+                    .map_err(|e| format!("its tasks do not read: {e}"))?;
+            }
+            Ok(m) if m["t"] == "error" && m["for"] == "task_close" => {
+                return Err(m["text"].as_str().unwrap_or("refused").to_string());
+            }
+            Ok(_) => {}
+            Err(_) if !changes => break before.clone(),
+            Err(e) => return Err(e),
+        }
+    };
+    let closed = before.list.len().saturating_sub(after.list.len());
+    println!("Closed {closed}. {} left:", after.list.len());
+    for e in &after.list {
+        let state = serde_json::to_value(e.state).unwrap_or_default();
+        println!("{}\t{}\t{}", e.intent, state.as_str().unwrap_or(""), e.title);
+    }
+    Ok(())
 }
 
 /// How long `horadric node bot task` waits for the node's answer.

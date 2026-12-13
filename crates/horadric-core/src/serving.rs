@@ -269,6 +269,11 @@ pub trait Serve {
     fn task_stop(&mut self, _ask: &bot::StopAsk, _by: &str) -> Result<bot::Tasked, String> {
         Err(NOT_A_BOT.to_string())
     }
+    /// A controller's `task_close` from `by`. What it closed is told by
+    /// the `tasks` that follows.
+    fn task_close(&mut self, _ask: &bot::CloseAsk, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
     /// A controller's `bot_hold` from `by`. What it changed is told by
     /// the `tasks` that follows.
     fn bot_hold(&mut self, _on: bool, _by: &str) -> Result<(), String> {
@@ -680,7 +685,7 @@ impl Server {
             }
             // One with a field missing reads as nothing and is dropped,
             // as any message this machine does not know.
-            "task" | "task_say" | "task_stop" | "bot_hold" | "bot_project" => {
+            "task" | "task_say" | "task_stop" | "task_close" | "bot_hold" | "bot_project" => {
                 if let Some(heard) = bot::Heard::read(msg) {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
@@ -1361,12 +1366,16 @@ pub fn lore_message(project: &Value, have: &Value) -> Value {
 
 /// Carries out what a controller sent the bot and answers it: `tasked`,
 /// or an `error` naming the message and the intent it was about. A hold
-/// that was taken has no answer of its own.
+/// or a close that was taken has no answer of its own.
 fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<Value> {
     let (intent, result) = match heard {
         bot::Heard::Task(ask) => (ask.intent.as_str(), serve.task(ask, who)),
         bot::Heard::TaskSay(ask) => (ask.intent.as_str(), serve.task_say(ask, who)),
         bot::Heard::TaskStop(ask) => (ask.intent.as_str(), serve.task_stop(ask, who)),
+        bot::Heard::TaskClose(ask) => match serve.task_close(ask, who) {
+            Ok(()) => return None,
+            Err(why) => (ask.intent.as_str(), Err(why)),
+        },
         bot::Heard::BotHold(ask) => match serve.bot_hold(ask.on, who) {
             Ok(()) => return None,
             Err(why) => ("", Err(why)),
@@ -1632,6 +1641,10 @@ mod tests {
         fn task_stop(&mut self, ask: &bot::StopAsk, by: &str) -> Result<bot::Tasked, String> {
             let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
             self.kept(bot::halt(ledger, ask, by, 7))
+        }
+        fn task_close(&mut self, ask: &bot::CloseAsk, by: &str) -> Result<(), String> {
+            let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
+            self.kept(bot::close(ledger, ask, by, 7)).map(|_| ())
         }
         fn bot_hold(&mut self, on: bool, by: &str) -> Result<(), String> {
             let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
@@ -2535,12 +2548,14 @@ mod tests {
     }
 
     /// What a controller may send a bot, one of each.
-    fn bot_messages() -> [Value; 4] {
+    fn bot_messages() -> [Value; 6] {
         [
             json!({"t": "task", "intent": "i1", "prompt": "Find a dentist"}),
             json!({"t": "task_say", "intent": "i1", "text": "Go on"}),
             json!({"t": "task_stop", "intent": "i1"}),
             json!({"t": "bot_hold", "on": true}),
+            json!({"t": "task_close", "intent": "i1"}),
+            json!({"t": "task_close", "finished": true}),
         ]
     }
 
@@ -2588,7 +2603,7 @@ mod tests {
     fn the_bot_answers_what_is_said_stopped_and_held() {
         let mut serve = Fake::bot();
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        let [task, more, stop, hold] = bot_messages();
+        let [task, more, stop, hold, _, _] = bot_messages();
         let msgs = say(&mut server, &mut serve, 1, task, 0);
         assert_eq!(of(&msgs, "tasked")[0]["kind"], "files");
         // Its turn has not ended, so more words are refused by intent.
@@ -2604,6 +2619,27 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 4, hold, 0);
         assert_eq!(msgs.len(), 1);
         assert_eq!((&msgs[0]["t"], &msgs[0]["hold"]), (&json!("tasks"), &json!(true)));
+    }
+
+    #[test]
+    fn a_close_is_answered_by_the_tasks_that_follow_or_an_error_by_intent() {
+        let mut serve = Fake::bot();
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let [task, _, _, _, close, close_all] = bot_messages();
+        say(&mut server, &mut serve, 1, task, 0);
+        let msgs = say(&mut server, &mut serve, 2, close, 0);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["t"], "tasks");
+        assert_eq!(msgs[0]["list"], json!([]));
+        assert!(serve.bot.as_ref().unwrap().tasks[0].closed);
+        // Nothing left that is finished: nothing changed, nothing sent.
+        assert!(say(&mut server, &mut serve, 3, close_all, 0).is_empty());
+        let unknown = json!({"t": "task_close", "intent": "nope"});
+        let msgs = say(&mut server, &mut serve, 4, unknown, 0);
+        assert_eq!(
+            msgs,
+            [bot::refused_message("task_close", "nope", &bot::Refused::Unknown.why())]
+        );
     }
 
     #[test]
