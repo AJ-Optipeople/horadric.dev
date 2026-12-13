@@ -21,12 +21,16 @@ NODE_HOME=/home/botnode
 PORT_DEBUG=43110
 PORT_VNC=43120
 PORT_NOVNC=43121
+# noVNC's own defaults suit a fast LAN. These suit a link with 100 ms or
+# more: connect at once, fit the window, JPEG only where it pays, little
+# compression work for the server, a dot for the cursor, back after a drop.
+VIEW_QUERY="autoconnect=1&resize=scale&quality=6&compression=2&show_dot=1&reconnect=1"
 ETC=/etc/horadric-bot
 CHROMIUM=/opt/horadric-bot/chromium
 WRAPPER=/usr/local/lib/horadric-bot/claude-as-bot
 WRAPPERS_DIR=/usr/local/lib/horadric-bot
 SUDOERS=/etc/sudoers.d/horadric-bot
-UNITS="bot-xvfb.service bot-browser.service bot-vnc.service bot-novnc.service"
+UNITS="bot-vnc.service bot-browser.service bot-novnc.service"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 did()  { printf '  did   %s\n' "$*"; }
@@ -40,8 +44,7 @@ fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
-         units/bot-xvfb.service units/bot-browser.service \
-         units/bot-vnc.service units/bot-novnc.service \
+         units/bot-vnc.service units/bot-browser.service units/bot-novnc.service \
          apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot \
          wrappers/git-as-bot wrappers/read-as-bot; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
@@ -211,7 +214,7 @@ nft list table inet horadric_bot >/dev/null || die "the wall's table is missing"
 
 # --------------------------------------------------------------- 4. tools
 step "4. Tools"
-apt_add git curl ca-certificates xvfb xauth x11vnc novnc websockify tmux jq unzip \
+apt_add git curl ca-certificates xauth tigervnc-standalone-server tigervnc-tools novnc websockify tmux jq unzip \
   fonts-liberation fonts-noto-color-emoji
 if command -v node >/dev/null; then
   NODE_MAJOR="$(node --version | sed 's/^v\([0-9]*\).*/\1/')"
@@ -398,6 +401,16 @@ else
   did "made a display cookie"
 fi
 
+# The display was Xvfb with x11vnc beside it, which polled the screen and
+# made the view crawl. Xtigervnc in bot-vnc is both now, so bot-xvfb goes.
+# Stopping it stops the browser too; it starts again below on the new one.
+if [ -f /etc/systemd/system/bot-xvfb.service ]; then
+  systemctl disable -q --now bot-xvfb.service 2>/dev/null || true
+  rm -f /etc/systemd/system/bot-xvfb.service
+  systemctl daemon-reload
+  did "removed bot-xvfb.service, the display is in bot-vnc now"
+fi
+
 CHANGED_UNITS=""
 for u in $UNITS; do
   if put "$HERE/units/$u" "/etc/systemd/system/$u" 644 root; then
@@ -567,7 +580,7 @@ check_slice() { # slice max high cpu-prefix tasks
 }
 check_slice "user-$NODE_UID.slice" 2684354560 2415919104 1.5 768
 check_slice "user-$BOT_UID.slice" 1073741824 939524096 1s 256
-check_slice horadric-bot.slice 1073741824 939524096 1s 512
+check_slice horadric-bot.slice 2147483648 1879048192 1s 512
 
 # Every TCP port something else listens on, on loopback or on all
 # addresses, must be shut to the bot and still open to everyone else.
@@ -734,7 +747,7 @@ else
   fail "the bot's listeners are wrong: $LISTEN"
 fi
 mem="$(systemctl show horadric-bot.slice -p MemoryCurrent --value)"
-printf '  note  the browser and its view use %s MB of their 1024 MB\n' "$((mem / 1024 / 1024))"
+printf '  note  the browser and its view use %s MB of their 2048 MB\n' "$((mem / 1024 / 1024))"
 
 # -------------------------------------------------------------- what is left
 step "Left to do by hand"
@@ -742,7 +755,7 @@ cat <<EOF
   1. Log claude in:   sudo -u $BOT -i claude   (then /login)
   2. Watch the browser from your own machine, as $VIEWER:
        ssh -L $PORT_NOVNC:127.0.0.1:$PORT_NOVNC $VIEWER@<host>
-       open http://localhost:$PORT_NOVNC/vnc.html
+       open http://localhost:$PORT_NOVNC/vnc.html?$VIEW_QUERY
        the password:  sudo cat $ETC/vnc-password
   3. Not done here: the Horadric node (as $NODE, on 43100 to 43109), Claude
      settings and hooks, the git email and credential, any sign in.

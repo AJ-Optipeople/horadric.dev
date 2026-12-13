@@ -1,20 +1,25 @@
 [Unit]
-Description=The view of the bot's display (x11vnc, loopback only)
-Requires=bot-xvfb.service
-After=bot-xvfb.service
+Description=The bot's display with its view built in (Xtigervnc, loopback only)
+After=horadric-bot-wall.service
 
+# A system unit owned by root that runs as bot, so the bot cannot change it.
+# One X server that is also the VNC server: it knows what changed on the
+# screen and sends only that, Tight encoded, where Xvfb with x11vnc beside
+# it polled the whole screen and sent it raw over a slow link.
 [Service]
 User=bot
 Group=bot
 Slice=horadric-bot.slice
-ExecStartPre=/bin/sh -c 'i=0; until grep -q "@/tmp/.X11-unix/X99" /proc/net/unix; do i=$$((i+1)); [ $$i -gt 50 ] && exit 1; sleep 0.2; done'
-# The password is root's. The "!" runs this one line as root but inside
-# the unit's private /tmp, whose folder on the host only root may enter,
-# so x11vnc can read its copy and the rest of the bot cannot.
-ExecStartPre=!/usr/bin/install -m 0400 -o bot -g bot /etc/horadric-bot/vnc-password /tmp/vnc-password
-# -rfbportv6 -1 is what keeps it on 127.0.0.1: with -no6 and -noipv6
-# alone the VNC library still opens [::1]:5900, outside the bot's range.
-ExecStart=/usr/bin/x11vnc -display :99 -auth /home/bot/.config/bot-view/Xauthority -passwdfile /tmp/vnc-password -localhost -no6 -noipv6 -rfbport 43120 -rfbportv6 -1 -forever -shared -nolookup -quiet
+# The password is root's, in the plain form. The "!" runs this one line as
+# root but inside the unit's private /tmp, whose folder on the host only
+# root may enter, so the server reads its copy and the rest of the bot
+# cannot. vncpasswd -f turns it into the form TigerVNC reads.
+ExecStartPre=!/bin/sh -c 'umask 077; /usr/bin/vncpasswd -f </etc/horadric-bot/vnc-password >/tmp/vnc-passwd && chown bot:bot /tmp/vnc-passwd'
+# The cookie keeps other local users off the display: without it anyone on
+# the box could watch and type into the bot's browser. With a private /tmp
+# the others reach the display by its abstract socket only. -interface and
+# UseIPv6=0 keep the VNC port on 127.0.0.1 alone, inside the bot's range.
+ExecStart=/usr/bin/Xtigervnc :99 -geometry 1280x800 -depth 24 -nolisten tcp -auth /home/bot/.config/bot-view/Xauthority -desktop bot -rfbport 43120 -localhost=1 -interface 127.0.0.1 -UseIPv6=0 -SecurityTypes VncAuth -PasswordFile /tmp/vnc-passwd -AlwaysShared -FrameRate 30
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes

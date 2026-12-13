@@ -51,7 +51,9 @@ never touches a firewall table but its own.
 - **Limits.** The sessions start through sudo, which opens no login, so
   they count against `botnode`'s slice: 2.5 GB of memory (pressure from
   2.25 GB), one and a half CPU, 768 tasks. The browser and its view sit in
-  `horadric-bot.slice`: 1 GB, one CPU, 512 tasks. Together 3.5 GB. `bot`'s
+  `horadric-bot.slice`: 2 GB (pressure from 1.75 GB), one CPU, 512 tasks.
+  Together 4.5 GB. At 1 GB a logged in browser with a few tabs spent its
+  time reclaiming its own memory and the view crawled. `bot`'s
   own user slice gets 1 GB, though nothing should run there.
 - **The wall.** `horadric-bot-wall.service` loads the nftables table
   `inet horadric_bot` from `/etc/horadric-bot/wall.nft` (and the viewer's
@@ -61,7 +63,7 @@ never touches a firewall table but its own.
   cannot call the admin or control port of another service on the box.
   Stopping the unit deletes that one table. It is not `nftables.service`
   and must never be replaced by it.
-- **Tools.** git, curl, tmux, jq, unzip, Xvfb, x11vnc, noVNC and fonts.
+- **Tools.** git, curl, tmux, jq, unzip, TigerVNC's X server, noVNC and fonts.
   The system Node is used as it is and never changed.
 - **Claude Code**, from the native installer, in the bot's home. Not
   logged in.
@@ -72,17 +74,19 @@ never touches a firewall table but its own.
   give user namespaces to any program the bot put there. Never start it
   with the sandbox off. The bot's Playwright MCP attaches to it over CDP
   and needs no browser of its own.
-- **Four system services** from `units/`, owned by root and run as `bot`,
-  so the bot cannot change the debug address or a flag: `bot-xvfb`
-  (display `:99`, 1280 by 800), `bot-browser` (profile in
-  `/home/bot/.local/share/bot-browser`), `bot-vnc` and `bot-novnc`. Each
+- **Three system services** from `units/`, owned by root and run as `bot`,
+  so the bot cannot change the debug address or a flag: `bot-vnc`
+  (Xtigervnc, an X server with VNC built in: display `:99`, 1280 by 800,
+  VNC on 43120), `bot-browser` (profile in
+  `/home/bot/.local/share/bot-browser`) and `bot-novnc`. Each
   has `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`
   (the browser may write its profile, `~/.cache` and its NSS database),
   `PrivateTmp`, and the kernel module, log and cgroup protections. The
   display is reached by its abstract socket, since each has its own /tmp.
 - **The VNC password** is root's, in `/etc/horadric-bot/vnc-password`
-  (0600). The vnc unit copies it as root into its private /tmp, whose
-  folder only root may enter, so x11vnc reads it and the bot cannot.
+  (0600). The vnc unit writes it as root, in TigerVNC's form
+  (`vncpasswd -f`), into its private /tmp, whose folder only root may
+  enter, so the server reads it and the bot cannot.
 - **No jobs of the bot's own.** `/etc/cron.allow` (and `/etc/at.allow`
   when `at` is installed) names root and every user who already had a
   crontab, never `bot`, so a session cannot leave a job that runs
@@ -119,7 +123,7 @@ browser and has no password.
 |---------------|----------------------------------------|----------------------------|
 | 43100 to 43109| the node's hook and serving ports      | root, `bot`, `botnode`     |
 | 43110 to 43119| the browser's debug port (CDP), 43110  | root, `bot`                |
-| 43120         | x11vnc                                 | root, `bot` (noVNC), viewer|
+| 43120         | the VNC server (Xtigervnc)             | root, `bot` (noVNC), viewer|
 | 43121 to 43129| noVNC, the view in a web page, 43121   | root, viewer               |
 | 43130 to 43199| spare, the bot's own                   | root, `bot`                |
 
@@ -161,8 +165,17 @@ From your own machine, as the viewer, with a tunnel:
 ssh -L 43121:127.0.0.1:43121 <viewer>@<host>
 ```
 
-Then open `http://localhost:43121/vnc.html` and connect. The password
-was made at install and is never printed. Read it with:
+Then open this, which connects at once with settings for a slow link
+(Tight with JPEG at quality 6, light compression, scaled to the window,
+a dot for the cursor, reconnect after a drop):
+
+```
+http://localhost:43121/vnc.html?autoconnect=1&resize=scale&quality=6&compression=2&show_dot=1&reconnect=1
+```
+
+If text looks blurry, raise `quality` (9 is near lossless); if it lags on
+a thin line, lower it. The password was made at install and is never
+printed. Read it with:
 
 ```sh
 ssh <viewer>@<host> sudo cat /etc/horadric-bot/vnc-password
@@ -170,6 +183,11 @@ ssh <viewer>@<host> sudo cat /etc/horadric-bot/vnc-password
 
 If 43121 is taken on your machine, put another number first:
 `ssh -L 6080:127.0.0.1:43121 ...` and open port 6080.
+
+A machine set up before the view moved to TigerVNC (Xvfb in `bot-xvfb`,
+x11vnc in `bot-vnc`) is moved over by running `setup.sh` again: `bot-xvfb`
+is removed and the browser starts once on the new display, with its
+profile and logins as they were. The password stays the same.
 
 ## Looking after it
 

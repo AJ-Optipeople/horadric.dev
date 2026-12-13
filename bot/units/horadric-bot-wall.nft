@@ -7,7 +7,7 @@
 #
 #   43100-43109  the node's hook and serving ports   root, bot, botnode
 #   43110-43119  the browser's debug port (CDP)      root, bot
-#   43120        x11vnc                              root, bot (for noVNC), the viewer
+#   43120        the VNC server                      root, bot (for noVNC), the viewer
 #   43121-43129  noVNC, the view in a web page       root, the viewer
 #   43130-43199  spare, the bot's own                root, bot
 #

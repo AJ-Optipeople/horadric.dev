@@ -4,9 +4,11 @@ Before=slices.target
 
 # The bot shares its machine, so its browser can never take the memory or
 # the CPU from the rest. The node and the Claude sessions it starts have
-# their own cap, on the user slice of botnode (see setup.sh).
+# their own cap, on the user slice of botnode (see setup.sh). A logged in
+# browser with a few tabs open needs more than 1G: held under that, it spent
+# its time reclaiming its own pages and the view crawled.
 [Slice]
-MemoryMax=1G
-MemoryHigh=896M
+MemoryMax=2G
+MemoryHigh=1792M
 CPUQuota=100%
 TasksMax=512
