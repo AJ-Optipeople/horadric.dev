@@ -435,6 +435,10 @@ for u in $UNITS; do
   if ! systemctl is-active -q "$u"; then
     systemctl start "$u"
     did "started $u"
+  elif [ "$u" = bot-browser.service ] && [[ " $CHANGED_UNITS " == *" $u "* ]]; then
+    # A restart would close the human's tabs and whatever a session is
+    # doing in them. Its new unit or build takes over at its next start.
+    did "left $u running; its new unit or build takes over at its next start"
   elif [[ " $CHANGED_UNITS " == *" $u "* ]]; then
     systemctl restart "$u"
     did "restarted $u with its new unit"

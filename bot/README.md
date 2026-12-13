@@ -90,6 +90,11 @@ never touches a firewall table but its own.
   (the browser may write its profile, `~/.cache` and its NSS database),
   `PrivateTmp`, and the kernel module, log and cgroup protections. The
   display is reached by its abstract socket, since each has its own /tmp.
+  `bot-browser` restarts always, also after a clean exit (its last window
+  closed, or `Browser.close` over CDP). `setup.sh` never restarts a running
+  browser: a new unit or build waits for its next start, so the human's
+  tabs stay open. The Playwright MCP is given `--cdp-endpoint`, so with
+  the browser down it fails; it never launches a Chromium of its own.
 - **The VNC password** is root's, in `/etc/horadric-bot/vnc-password`
   (0600). The vnc unit writes it as root, in TigerVNC's form
   (`vncpasswd -f`), into its private /tmp, whose folder only root may

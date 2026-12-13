@@ -2,6 +2,8 @@
 Description=The bot's browser (Playwright's Chromium on the bot's display)
 Requires=bot-vnc.service
 After=bot-vnc.service
+# It comes back however often it goes: RestartSec keeps it from spinning.
+StartLimitIntervalSec=0
 
 # A system unit owned by root that runs as bot, so the bot can neither move
 # the debug port off loopback nor add a flag.
@@ -24,7 +26,11 @@ ExecStartPre=/bin/sh -c 'i=0; until grep -q "@/tmp/.X11-unix/X99" /proc/net/unix
 # and forward cache keeping pages alive after they are left. Memory saver
 # has no switch in this build (it is a profile setting), so it is not here.
 ExecStart=/bin/sh -c 'exec "$$(ls -d /opt/horadric-bot/chromium/chromium-*/chrome-linux*/chrome | sort -V | tail -n 1)" --user-data-dir=/home/bot/.local/share/bot-browser --remote-debugging-port=43110 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --password-store=basic --window-position=0,0 --window-size=1280,800 --disable-smooth-scrolling --force-device-scale-factor=1 --disable-gpu --renderer-process-limit=4 --disable-features=BackForwardCache about:blank'
-Restart=on-failure
+# Always, not on-failure: closing its last window, or a Browser.close sent
+# over CDP, ends Chromium with status 0, and on-failure then left the bot
+# without its browser until someone started it by hand. A stop through
+# systemctl still stops it.
+Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
