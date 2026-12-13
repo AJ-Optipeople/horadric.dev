@@ -51,9 +51,13 @@ never touches a firewall table but its own.
 - **Limits.** The sessions start through sudo, which opens no login, so
   they count against `botnode`'s slice: 2.5 GB of memory (pressure from
   2.25 GB), one and a half CPU, 768 tasks. The browser and its view sit in
-  `horadric-bot.slice`: 2 GB (pressure from 1.75 GB), one CPU, 512 tasks.
-  Together 4.5 GB. At 1 GB a logged in browser with a few tabs spent its
-  time reclaiming its own memory and the view crawled. `bot`'s
+  `horadric-bot.slice`: 3 GB (pressure from 2.75 GB), one CPU, 512 tasks.
+  Together 5.5 GB of a 7.9 GB machine without swap, which leaves room for
+  production, the kernel and the page cache. At 2 GB a logged in browser
+  with Gmail and a few more tabs sat at its cap and the view froze; see
+  its pressure with
+  `cat /sys/fs/cgroup/horadric.slice/horadric-bot.slice/memory.pressure`
+  (a `some` above 10 means it is waiting on memory). `bot`'s
   own user slice gets 1 GB, though nothing should run there.
 - **The wall.** `horadric-bot-wall.service` loads the nftables table
   `inet horadric_bot` from `/etc/horadric-bot/wall.nft` (and the viewer's

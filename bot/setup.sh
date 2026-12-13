@@ -146,7 +146,7 @@ step "2. Limits"
 # Claude sessions start through sudo, which opens no login session, so they
 # stay in the cgroup of the node that started them. That makes botnode's
 # slice the budget of the node and every session; the browser and its view
-# have their own slice. Together 3.5 GB, as one bot had before. Nothing
+# have their own slice (3 GB, see units/horadric-bot.slice). Nothing
 # should run in bot's own slice any more, so it gets little.
 SLICE_CHANGED=0
 limits() { # slice max high cpu tasks
@@ -580,7 +580,7 @@ check_slice() { # slice max high cpu-prefix tasks
 }
 check_slice "user-$NODE_UID.slice" 2684354560 2415919104 1.5 768
 check_slice "user-$BOT_UID.slice" 1073741824 939524096 1s 256
-check_slice horadric-bot.slice 2147483648 1879048192 1s 512
+check_slice horadric-bot.slice 3221225472 2952790016 1s 512
 
 # Every TCP port something else listens on, on loopback or on all
 # addresses, must be shut to the bot and still open to everyone else.
@@ -747,7 +747,7 @@ else
   fail "the bot's listeners are wrong: $LISTEN"
 fi
 mem="$(systemctl show horadric-bot.slice -p MemoryCurrent --value)"
-printf '  note  the browser and its view use %s MB of their 2048 MB\n' "$((mem / 1024 / 1024))"
+printf '  note  the browser and its view use %s MB of their 3072 MB\n' "$((mem / 1024 / 1024))"
 
 # -------------------------------------------------------------- what is left
 step "Left to do by hand"
