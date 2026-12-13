@@ -61,6 +61,12 @@ const SCHEDULE_ACTS: usize = 4;
 /// How many schedules the menu lists; `horadric bot schedule list` has
 /// the rest.
 const SCHEDULES_SHOWN: usize = 40;
+/// A bot's cluster menu: the rows of its sensors, each [`SENSOR_ACTS`]
+/// ids from here.
+const SENSOR_ROWS: usize = 2700;
+const SENSOR_ACTS: usize = 3;
+/// A bot keeps at most 20 sensors; the rest of the range is spare.
+const SENSORS_SHOWN: usize = 40;
 
 /// How long a fetch of the bot's branch may take, so a remote that hangs
 /// never leaves the pull waiting for ever.
@@ -436,6 +442,112 @@ pub(super) fn schedules_line(list: &[afar::Schedule], change: bool, keeps: bool,
     Some(Item::Submenu("Schedules".into(), rows))
 }
 
+/// What can be done with a sensor from its row. There is no edit: the bot
+/// writes its sensors, and the human switches off or removes what they
+/// do not want.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SensorAct {
+    Switch,
+    Run,
+    Remove,
+}
+
+const SENSOR_ACTS_ALL: [SensorAct; SENSOR_ACTS] = [SensorAct::Switch, SensorAct::Run, SensorAct::Remove];
+
+/// The menu id of `act` on the sensor in row `row`.
+pub(super) fn sensor_id(row: usize, act: SensorAct) -> usize {
+    SENSOR_ROWS + row * SENSOR_ACTS + SENSOR_ACTS_ALL.iter().position(|a| *a == act).unwrap_or(0)
+}
+
+/// The row and the act a menu id is, None for any other id.
+pub(super) fn sensor_pick(picked: usize) -> Option<(usize, SensorAct)> {
+    let i = picked.checked_sub(SENSOR_ROWS)?;
+    (i < SENSORS_SHOWN * SENSOR_ACTS).then(|| (i / SENSOR_ACTS, SENSOR_ACTS_ALL[i % SENSOR_ACTS]))
+}
+
+/// What a sensor's last run said, short for its row: "ok today 10:42",
+/// "fired today 10:40", "error yesterday 23:10", "not run yet".
+pub(super) fn sensor_last(s: &afar::Sensor, now: u64, offset: i64) -> String {
+    let at = |t: u64| match afar::local_when(t, now, offset) {
+        w if w.is_empty() => String::new(),
+        w => format!(" {w}"),
+    };
+    match s.last_result {
+        None => "not run yet".into(),
+        Some(afar::SensorResult::Ok) => format!("ok{}", at(s.last)),
+        Some(afar::SensorResult::Error) => format!("error{}", at(s.last)),
+        Some(afar::SensorResult::Fired) => format!("fired{}", at(if s.fired_at != 0 { s.fired_at } else { s.last })),
+    }
+}
+
+/// A sensor's reason as one menu line: its first line, cut to fit.
+fn reason_line(reason: &str) -> String {
+    let first = reason.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut line: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 || reason.trim().lines().count() > 1 {
+        line.push_str("...");
+    }
+    line
+}
+
+/// One sensor's row: its name, rhythm and last result, and inside how it
+/// stands and, when this PC may change it, what can be done.
+pub(super) fn sensor_row(row: usize, s: &afar::Sensor, change: bool, now: u64, offset: i64) -> Item {
+    let every = afar::every_words(s.every);
+    let last = sensor_last(s, now, offset);
+    let mut lines = vec![Item::Disabled(every.clone())];
+    lines.push(Item::Disabled(format!("Last: {last}")));
+    if !s.last_reason.trim().is_empty() && s.last_result != Some(afar::SensorResult::Ok) {
+        lines.push(Item::Disabled(reason_line(&s.last_reason)));
+    }
+    if s.by_bot() {
+        lines.push(Item::Disabled("Made by the bot".into()));
+    }
+    if change {
+        lines.push(Item::Separator);
+        lines.push(Item::Action {
+            id: sensor_id(row, SensorAct::Switch),
+            label: "On".into(),
+            checked: s.on,
+            bold: false,
+        });
+        lines.push(Item::action(sensor_id(row, SensorAct::Run), "Run now"));
+        lines.push(Item::action(sensor_id(row, SensorAct::Remove), "Remove\u{2026}"));
+    }
+    let mut name = s.name.clone();
+    if s.by_bot() {
+        name.push_str(" \u{2022} bot");
+    }
+    if !s.on {
+        name.push_str(" (off)");
+    }
+    Item::Submenu(format!("{name}\t{every}, {last}"), lines)
+}
+
+/// "Sensors" on a bot's cluster menu: its sensors, each a row with what
+/// can be done with it. None for a bot that runs none. `change` is as
+/// [`schedules_change`] decides it.
+pub(super) fn sensors_line(list: &[afar::Sensor], change: bool, runs: bool, now: u64, offset: i64) -> Option<Item> {
+    if !runs {
+        return None;
+    }
+    let mut rows: Vec<Item> = (list.iter().take(SENSORS_SHOWN).enumerate())
+        .map(|(i, s)| sensor_row(i, s, change, now, offset))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Item::Disabled("No sensors yet".into()));
+    }
+    if !change {
+        rows.push(Item::Disabled("View only".into()));
+    }
+    Some(Item::Submenu("Sensors".into(), rows))
+}
+
+/// The question before a sensor is removed.
+pub(super) fn unsensor_text(name: &str, bot: &str) -> String {
+    format!("\"{name}\" stops running on {bot}. The tasks it started stay.")
+}
+
 /// A schedule's name and prompt from the form's line and notes: the
 /// line names it and the notes say what to do. Either alone is both, the
 /// name cut to a line that fits a menu. None when nothing was written.
@@ -620,6 +732,8 @@ enum Composer {
     },
     /// Asks before a schedule is removed.
     Unschedule { bot: String, id: String, name: String },
+    /// Asks before a sensor is removed.
+    Unsensor { bot: String, id: String, name: String },
     /// Asks before closing a task still at work, or every finished one
     /// when `intent` is None.
     Close {
@@ -786,6 +900,25 @@ fn compose(c: Composer) {
             }
             with_app(|app| {
                 if let Err(why) = app.bot_schedule_tell(&bot, afar::schedule_remove_message(&id)) {
+                    app.toasts.show(Kind::Failed, &shown, &why);
+                }
+            });
+        }
+        Composer::Unsensor { bot, id, name } => {
+            let shown = with_app(|app| app.bot_name(&bot)).unwrap_or_default();
+            let pressed = super::super::ask(&Dialog {
+                tone: Tone::Warning,
+                title: "Remove this sensor?",
+                text: &unsensor_text(&name, &shown),
+                buttons: &["Remove", "Keep"],
+                default: 1,
+                check: None,
+            });
+            if pressed != Some(0) {
+                return;
+            }
+            with_app(|app| {
+                if let Err(why) = app.bot_sensor_tell(&bot, afar::sensor_remove_message(&id)) {
                     app.toasts.show(Kind::Failed, &shown, &why);
                 }
             });
@@ -1417,6 +1550,8 @@ impl App {
         if change {
             items.push(Item::action(NEW_SCHEDULE, "New schedule\u{2026}"));
         }
+        let sensing = schedules_change(&offer, p.sensors);
+        items.extend(sensors_line(&p.tasks.sensors, sensing, p.sensors, now, offset));
         items
     }
 
@@ -1450,6 +1585,10 @@ impl App {
             picked if schedule_pick(picked).is_some() => {
                 let (row, act) = schedule_pick(picked).unwrap_or((0, SchedAct::Run));
                 self.bot_schedule_act(cluster, &key, row, act)
+            }
+            picked if sensor_pick(picked).is_some() => {
+                let (row, act) = sensor_pick(picked).unwrap_or((0, SensorAct::Run));
+                self.bot_sensor_act(&key, row, act)
             }
             CLOSE_DONE => {
                 let count = (self.far.peers.get(&key))
@@ -1507,6 +1646,33 @@ impl App {
                 Ok(())
             }
         }
+    }
+
+    /// Does `act` to the sensor in row `row` of bot `key`'s list.
+    fn bot_sensor_act(&mut self, key: &str, row: usize, act: SensorAct) -> Result<(), String> {
+        let p = self.far.peers.get(key).ok_or("The bot is gone.")?;
+        let s = p.tasks.sensors.get(row).cloned().ok_or("The sensor is gone.")?;
+        match act {
+            SensorAct::Switch => self.bot_sensor_tell(key, afar::sensor_switch_message(&s.id, !s.on)),
+            SensorAct::Run => self.bot_sensor_tell(key, afar::sensor_run_message(&s.id)),
+            SensorAct::Remove => {
+                ask_later(Composer::Unsensor {
+                    bot: key.to_string(),
+                    id: s.id,
+                    name: s.name,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends bot `key` one of the sensor messages, only when its hello
+    /// said it runs them.
+    fn bot_sensor_tell(&mut self, key: &str, msg: serde_json::Value) -> Result<(), String> {
+        if !self.far.peers.get(key).is_some_and(|p| p.sensors) {
+            return Err(format!("{} runs no sensors: it needs a newer Horadric.", self.bot_name(key)));
+        }
+        self.bot_tell(key, msg)
     }
 
     /// Sends bot `key` one of the schedule messages, only when its hello
@@ -2992,6 +3158,95 @@ mod tests {
         assert_eq!(schedule_pick(2500), Some((0, SchedAct::Switch)));
         assert_eq!(schedule_pick(CLOSE_DONE), None);
         assert_eq!(schedule_pick(SCHEDULE_ROWS + SCHEDULES_SHOWN * SCHEDULE_ACTS), None);
+    }
+
+    fn sensor(id: &str, on: bool, by: &str) -> afar::Sensor {
+        afar::Sensor {
+            id: id.into(),
+            name: "exit1 errors".into(),
+            every: 5,
+            cooldown: 120,
+            path: "/home/bot/me/sensors/errors.sh".into(),
+            project: None,
+            on,
+            // Sunday 13 December 2026, 11:40 in Copenhagen.
+            last: 1_797_162_000,
+            last_result: Some(afar::SensorResult::Ok),
+            last_reason: String::new(),
+            fired_at: 0,
+            by: by.into(),
+            made: 1,
+        }
+    }
+
+    #[test]
+    fn a_sensors_row_says_what_it_last_saw_and_offers_what_this_pc_may_do() {
+        let (now, cph) = (1_797_163_200, 3600);
+        let Item::Submenu(label, lines) = sensor_row(0, &sensor("n1", true, "phone"), true, now, cph) else {
+            panic!("not a row");
+        };
+        assert_eq!(label, "exit1 errors\tEvery 5 minutes, ok today 12:40");
+        assert_eq!(
+            labels(&lines),
+            [
+                "- Every 5 minutes",
+                "- Last: ok today 12:40",
+                "|",
+                "2700 On [x]",
+                "2701 Run now",
+                "2702 Remove\u{2026}",
+            ]
+        );
+        // One the bot made, which fired and was switched off, from a link
+        // that watches: its reason in one line, no actions.
+        let fired = afar::Sensor {
+            last_result: Some(afar::SensorResult::Fired),
+            last_reason: "5xx at 4.1% & rising\nmore".into(),
+            fired_at: 1_797_162_600,
+            every: 60,
+            ..sensor("n2", false, "bot:t1")
+        };
+        let Item::Submenu(label, lines) = sensor_row(1, &fired, false, now, cph) else {
+            panic!("not a row");
+        };
+        assert_eq!(label, "exit1 errors \u{2022} bot (off)\tEvery hour, fired today 12:50");
+        assert_eq!(
+            labels(&lines),
+            [
+                "- Every hour",
+                "- Last: fired today 12:50",
+                "- 5xx at 4.1% & rising...",
+                "- Made by the bot",
+            ]
+        );
+        let never = afar::Sensor { last: 0, last_result: None, ..sensor("n3", true, "pc") };
+        assert_eq!(sensor_last(&never, now, cph), "not run yet");
+        let error = afar::Sensor { last_result: Some(afar::SensorResult::Error), ..sensor("n3", true, "pc") };
+        assert_eq!(sensor_last(&error, now, cph), "error today 12:40");
+        assert_eq!(sensor_id(2, SensorAct::Remove), 2708);
+        assert_eq!(sensor_pick(2708), Some((2, SensorAct::Remove)));
+        assert_eq!(sensor_pick(2700), Some((0, SensorAct::Switch)));
+        assert_eq!(sensor_pick(schedule_id(0, SchedAct::Switch)), None);
+        assert_eq!(schedule_pick(SENSOR_ROWS), None, "the two ranges never meet");
+        assert_eq!(sensor_pick(SENSOR_ROWS + SENSORS_SHOWN * SENSOR_ACTS), None);
+    }
+
+    #[test]
+    fn the_sensors_show_only_for_a_bot_that_runs_them() {
+        let (now, cph) = (1_797_163_200, 3600);
+        assert!(sensors_line(&[], true, false, now, cph).is_none());
+        let Some(Item::Submenu(title, rows)) = sensors_line(&[], true, true, now, cph) else {
+            panic!("no list");
+        };
+        assert_eq!(title, "Sensors");
+        assert_eq!(labels(&rows), ["- No sensors yet"]);
+        let list = [sensor("n1", true, "pc")];
+        let Some(Item::Submenu(_, rows)) = sensors_line(&list, false, true, now, cph) else {
+            panic!("no list");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(labels(&rows[1..]), ["- View only"]);
+        assert_eq!(unsensor_text("ci", "vps"), "\"ci\" stops running on vps. The tasks it started stay.");
     }
 
     #[test]

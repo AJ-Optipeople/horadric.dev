@@ -447,6 +447,7 @@ mod tests {
                 }],
                 projects: Vec::new(),
                 schedules: Vec::new(),
+                sensors: Vec::new(),
             },
         };
         let text = board(&bot);

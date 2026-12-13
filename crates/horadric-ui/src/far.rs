@@ -102,6 +102,9 @@ struct Peer {
     cowork: bool,
     /// Its hello said it keeps schedules: tasks it starts by itself.
     schedules: bool,
+    /// Its hello said it runs sensors: checks that start a task when
+    /// something is off.
+    sensors: bool,
     /// A bot's tasks as last told, kept while its link is down so their
     /// tiles stay.
     tasks: afar::Tasks,
@@ -636,6 +639,7 @@ impl App {
             bot: false,
             cowork: false,
             schedules: false,
+            sensors: false,
             tasks: afar::Tasks::default(),
             asks: afar::Asks::default(),
         });
@@ -715,6 +719,7 @@ impl App {
                 bot: false,
                 cowork: false,
                 schedules: false,
+                sensors: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             });
@@ -875,6 +880,7 @@ impl App {
                 p.bot = afar::is_bot(msg);
                 p.cowork = afar::is_cowork(msg);
                 p.schedules = afar::is_schedules(msg);
+                p.sensors = afar::is_sensors(msg);
                 // Tasks sent on a link that dropped go again, as they went.
                 self.bot_linked(&name);
                 self.portal_brother_said(&name, matches!(via, Via::Channel(_)), msg);
@@ -1351,6 +1357,7 @@ impl App {
                 bot: false,
                 cowork: false,
                 schedules: false,
+                sensors: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             },

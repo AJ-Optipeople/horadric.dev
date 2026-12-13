@@ -708,6 +708,10 @@ pub struct Tasks {
     /// `"schedules":1`.
     #[serde(default)]
     pub schedules: Vec<Schedule>,
+    /// Its sensors, `[]` from a bot whose hello did not say
+    /// `"sensors":1`.
+    #[serde(default)]
+    pub sensors: Vec<Sensor>,
 }
 
 impl Tasks {
@@ -749,7 +753,7 @@ pub enum BotHeard {
 }
 
 /// The messages a bot answers a controller's with.
-const BOT_ASKS: [&str; 9] = [
+const BOT_ASKS: [&str; 12] = [
     "task",
     "task_say",
     "task_stop",
@@ -759,6 +763,9 @@ const BOT_ASKS: [&str; 9] = [
     "bot_schedule",
     "bot_schedule_remove",
     "bot_schedule_run",
+    "bot_sensor",
+    "bot_sensor_remove",
+    "bot_sensor_run",
 ];
 
 /// Reads a bot's own message, None for any other. A task a newer bot
@@ -791,6 +798,7 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            sensors: listed(msg, "sensors"),
         })),
         "bot_projected" => Some(BotHeard::Projected {
             name: text("name").filter(|n| !n.is_empty())?,
@@ -807,7 +815,7 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
             let what = text("for").filter(|w| BOT_ASKS.contains(&w.as_str()))?;
             let named = match what.as_str() {
                 "bot_project" => "name",
-                w if w.starts_with("bot_schedule") => "id",
+                w if w.starts_with("bot_schedule") || w.starts_with("bot_sensor") => "id",
                 _ => "intent",
             };
             Some(BotHeard::Refused {
@@ -822,6 +830,14 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
         }),
         _ => None,
     }
+}
+
+/// The entries of list `k` this build reads; one a newer bot tells in a
+/// way it does not is left out, as a task is.
+fn listed<T: serde::de::DeserializeOwned>(msg: &Value, k: &str) -> Vec<T> {
+    (msg.get(k).and_then(Value::as_array))
+        .map(|l| (l.iter()).filter_map(|v| serde_json::from_value(v.clone()).ok()).collect())
+        .unwrap_or_default()
 }
 
 fn kind(v: &Value) -> bot::Kind {
@@ -1053,6 +1069,94 @@ pub fn schedule_remove_message(id: &str) -> Value {
 /// `bot_schedule_run`: runs it now, its rhythm kept.
 pub fn schedule_run_message(id: &str) -> Value {
     json!({"t": "bot_schedule_run", "id": id})
+}
+
+// Sensors: cheap checks the bot writes and registers itself, which start
+// a task when something is off. The human only watches them and switches,
+// runs or removes one, so nothing here makes one. Built by hand as the
+// schedules are.
+
+/// Whether a bot's hello says it runs sensors. None is shown for or sent
+/// to a bot that did not say so.
+pub fn is_sensors(hello: &Value) -> bool {
+    is_bot(hello) && hello.get("sensors").and_then(Value::as_u64).is_some_and(|v| v >= 1)
+}
+
+/// What a sensor's last run said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorResult {
+    Ok,
+    /// It exited 1, whether or not that started a task.
+    Fired,
+    Error,
+}
+
+/// One sensor of a bot's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sensor {
+    pub id: String,
+    pub name: String,
+    /// Minutes between runs.
+    pub every: u32,
+    /// Minutes after it started a task before it starts another.
+    #[serde(default)]
+    pub cooldown: u32,
+    #[serde(default)]
+    pub path: String,
+    /// A path there, None for the bot's home.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub on: bool,
+    /// When it last ran and last started a task, Unix seconds, 0 for never.
+    #[serde(default)]
+    pub last: u64,
+    /// None before its first run.
+    #[serde(default)]
+    pub last_result: Option<SensorResult>,
+    /// What it printed when it fired, or why it was an error.
+    #[serde(default)]
+    pub last_reason: String,
+    #[serde(default)]
+    pub fired_at: u64,
+    /// A human, or `bot:<intent>` when a task of the bot's added it.
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub made: u64,
+}
+
+impl Sensor {
+    pub fn by_bot(&self) -> bool {
+        self.by.starts_with("bot:")
+    }
+}
+
+/// "Every 5 minutes", "Every hour", "Every 3 hours": how often a sensor
+/// looks, in plain words.
+pub fn every_words(minutes: u32) -> String {
+    match minutes {
+        1 => "Every minute".into(),
+        60 => "Every hour".into(),
+        m if m > 60 && m % 60 == 0 => format!("Every {} hours", m / 60),
+        m => format!("Every {m} minutes"),
+    }
+}
+
+/// `bot_sensor`: switches it on or off.
+pub fn sensor_switch_message(id: &str, on: bool) -> Value {
+    json!({"t": "bot_sensor", "id": id, "on": on})
+}
+
+/// `bot_sensor_remove`.
+pub fn sensor_remove_message(id: &str) -> Value {
+    json!({"t": "bot_sensor_remove", "id": id})
+}
+
+/// `bot_sensor_run`: runs it once now, an off one too.
+pub fn sensor_run_message(id: &str) -> Value {
+    json!({"t": "bot_sensor_run", "id": id})
 }
 
 const DAYS: [(&str, &str); 7] = [
@@ -2481,6 +2585,7 @@ mod tests {
                 list: Vec::new(),
                 projects: Vec::new(),
                 schedules: Vec::new(),
+                sensors: Vec::new(),
             }))
         );
         // A task without an intent, or in a state a newer bot made up, is
@@ -3078,6 +3183,48 @@ mod tests {
         assert_eq!(pc_zone(None, -3 * 3600), "Etc/GMT+3");
         assert_eq!(pc_zone(None, 0), "UTC");
         assert_eq!(pc_zone(None, 5 * 3600 + 1800), "UTC");
+    }
+
+    #[test]
+    fn a_bots_sensors_are_heard_and_said_as_the_contract_says() {
+        assert!(is_sensors(&json!({"t":"hello","v":3,"bot":1,"sensors":1})));
+        assert!(!is_sensors(&json!({"t":"hello","v":3,"bot":1})));
+        assert!(!is_sensors(&json!({"t":"hello","v":3,"sensors":1})));
+        let told = json!({"t":"tasks","hold":false,"usage":false,"list":[],"sensors":[
+            {"id":"9b3e01c4","name":"exit1 errors","every":5,"cooldown":120,
+             "path":"/home/bot/me/sensors/errors.sh","project":"site","on":true,
+             "last":1800000300u64,"last_result":"fired","last_reason":"5xx at 4.1%",
+             "fired_at":1800000300u64,"by":"bot:t1a2b","made":1799990000u64},
+            {"id":"n2","name":"ci","every":60,"cooldown":120,"path":"/home/bot/me/sensors/ci.sh",
+             "on":false,"last":0,"last_result":null,"last_reason":"","fired_at":0,"by":"phone","made":1},
+            {"id":"n3","name":"odd","every":5,"on":true,"last_result":"pondering"}]});
+        let Some(BotHeard::Tasks(t)) = hear_bot(&told) else {
+            panic!("not tasks");
+        };
+        assert_eq!(t.sensors.len(), 2, "one a newer bot made up is left out");
+        let (errors, ci) = (&t.sensors[0], &t.sensors[1]);
+        assert_eq!(errors.last_result, Some(SensorResult::Fired));
+        assert_eq!(errors.project.as_deref(), Some("site"));
+        assert!(errors.by_bot() && !ci.by_bot());
+        assert_eq!((ci.last_result, ci.project.as_deref(), ci.on), (None, None, false));
+        assert_eq!(
+            sensor_switch_message("n2", true),
+            json!({"t":"bot_sensor","id":"n2","on":true})
+        );
+        assert_eq!(sensor_remove_message("n2"), json!({"t":"bot_sensor_remove","id":"n2"}));
+        assert_eq!(sensor_run_message("n2"), json!({"t":"bot_sensor_run","id":"n2"}));
+        assert_eq!(
+            hear_bot(&json!({"t":"error","for":"bot_sensor_run","id":"n2","text":"It is running now."})),
+            Some(BotHeard::Refused {
+                what: "bot_sensor_run".into(),
+                intent: Some("n2".into()),
+                text: "It is running now.".into(),
+            })
+        );
+        assert_eq!(every_words(5), "Every 5 minutes");
+        assert_eq!(every_words(60), "Every hour");
+        assert_eq!(every_words(180), "Every 3 hours");
+        assert_eq!(every_words(90), "Every 90 minutes");
     }
 
     #[test]
