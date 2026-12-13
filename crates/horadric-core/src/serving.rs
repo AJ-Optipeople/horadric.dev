@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::bot;
+use crate::bot_clock;
 use crate::brotherhood::{gate, HEARTBEAT_SECS, VIEW_ONLY};
 use crate::folio::wire::{self, Act};
 use crate::portal::{
@@ -296,6 +297,24 @@ pub trait Serve {
     /// that makes the node's copy of the remote, off the serving thread,
     /// and answers `bot_projected` or the `error` saying why not.
     fn bot_project(&mut self, _ask: &bot::ProjectAsk, _by: &str) -> Result<Job, String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// The bot's schedules (`crate::bot_clock`), sent as the `schedules`
+    /// of its `tasks`. None on a machine that keeps none.
+    fn schedules(&self) -> Option<Vec<bot_clock::Schedule>> {
+        None
+    }
+    /// A controller's `bot_schedule` from `by`. What it changed is told
+    /// by the `tasks` that follows.
+    fn bot_schedule(&mut self, _ask: &bot_clock::ScheduleAsk, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `bot_schedule_remove` from `by`.
+    fn bot_schedule_remove(&mut self, _id: &str, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `bot_schedule_run` from `by`: one run now.
+    fn bot_schedule_run(&mut self, _id: &str, _by: &str) -> Result<(), String> {
         Err(NOT_A_BOT.to_string())
     }
 }
@@ -709,7 +728,8 @@ impl Server {
             }
             // One with a field missing reads as nothing and is dropped,
             // as any message this machine does not know.
-            "task" | "task_say" | "task_stop" | "task_close" | "bot_hold" | "bot_project" => {
+            "task" | "task_say" | "task_stop" | "task_close" | "bot_hold" | "bot_project"
+            | "bot_schedule" | "bot_schedule_remove" | "bot_schedule_run" => {
                 if let Some(heard) = bot::Heard::read(msg) {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
@@ -1019,7 +1039,7 @@ impl Server {
         };
         let usage = if brothers { serve.usage() } else { None };
         let state = serve.state();
-        let tasks = serve.tasks().map(|t| bot::Told::Tasks(t).message());
+        let tasks = tasks_message(serve);
         let pushes = serve.pushes();
         for &ch in hellos {
             let Some(c) = self.clients.get_mut(&ch) else {
@@ -1183,8 +1203,7 @@ impl Server {
             }
             self.projects_sent = Some(print);
         }
-        if let Some(tasks) = serve.tasks().filter(|_| !greeted.is_empty()) {
-            let tasks = bot::Told::Tasks(tasks).message();
+        if let Some(tasks) = tasks_message(serve).filter(|_| !greeted.is_empty()) {
             let print = fingerprint(&tasks);
             if self.tasks_sent != Some(print) {
                 for &ch in &greeted {
@@ -1472,11 +1491,33 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
         },
         // Answered by its job, see `Server::answer`.
         bot::Heard::BotProject(_) => return None,
+        bot::Heard::BotSchedule(ask) => return schedule_answer(heard, &ask.id, serve.bot_schedule(ask, who)),
+        bot::Heard::BotScheduleRemove(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_schedule_remove(&ask.id, who))
+        }
+        bot::Heard::BotScheduleRun(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_schedule_run(&ask.id, who))
+        }
     };
     Some(match result {
         Ok(tasked) => bot::Told::Tasked(tasked).message(),
         Err(why) => bot::refused_message(heard.word(), intent, &why),
     })
+}
+
+/// A schedule's message taken has no answer of its own, the `tasks`
+/// that follows shows it; one refused is an `error` naming the schedule.
+fn schedule_answer(heard: &bot::Heard, id: &str, result: Result<(), String>) -> Option<Value> {
+    result.err().map(|why| bot_clock::refused(heard.word(), id, &why))
+}
+
+/// The `tasks` message of a bot, with its schedules where it keeps them.
+fn tasks_message(serve: &impl Serve) -> Option<Value> {
+    let mut msg = bot::Told::Tasks(serve.tasks()?).message();
+    if let Some(list) = serve.schedules() {
+        msg["schedules"] = serde_json::to_value(list).unwrap_or(Value::Null);
+    }
+    Some(msg)
 }
 
 /// Whether the state goes to the brothers now: when it changed, and
@@ -1529,6 +1570,8 @@ mod tests {
         /// The ledger of a machine that takes tasks, None on one that
         /// does not.
         bot: Option<bot::Ledger>,
+        /// The schedules of a bot that keeps them.
+        clock: Option<bot_clock::Schedules>,
         /// The intents whose sessions were launched.
         launched: Vec<String>,
         /// It pushes for itself.
@@ -1546,6 +1589,14 @@ mod tests {
                     ..bot::Ledger::default()
                 }),
                 ..Fake::default()
+            }
+        }
+
+        /// A bot that keeps schedules too.
+        fn clocked() -> Fake {
+            Fake {
+                clock: Some(bot_clock::Schedules::default()),
+                ..Fake::bot()
             }
         }
 
@@ -1770,6 +1821,29 @@ mod tests {
                 ok: true,
             };
             Ok(Box::new(move || bot::Told::BotProjected(projected).message()))
+        }
+        fn schedules(&self) -> Option<Vec<bot_clock::Schedule>> {
+            self.clock.as_ref().map(|c| c.list.clone())
+        }
+        fn bot_schedule(&mut self, ask: &bot_clock::ScheduleAsk, by: &str) -> Result<(), String> {
+            let clock = self.clock.clone().ok_or(NOT_A_BOT)?;
+            let tz = ask.tz.clone().unwrap_or_else(|| bot_clock::UTC.into());
+            let zone = bot_clock::Zone::utc();
+            self.clock = Some(bot_clock::put(clock, ask, &tz, &zone, by, 7)?.0);
+            Ok(())
+        }
+        fn bot_schedule_remove(&mut self, id: &str, _by: &str) -> Result<(), String> {
+            let clock = self.clock.clone().ok_or(NOT_A_BOT)?;
+            self.clock = Some(bot_clock::remove(clock, id)?);
+            Ok(())
+        }
+        fn bot_schedule_run(&mut self, id: &str, _by: &str) -> Result<(), String> {
+            let (clock, ledger) = (self.clock.clone().ok_or(NOT_A_BOT)?, self.bot.clone().ok_or(NOT_A_BOT)?);
+            let intent = bot_clock::run_now(&clock, &ledger, id, 7)?;
+            let s = clock.get(id).cloned().ok_or(NOT_A_BOT)?;
+            self.kept(bot::take_scheduled(ledger, &s.ask(&intent), &s.runs_by(), &[], 7))?;
+            self.clock = Some(bot_clock::ran(clock, id, &intent, &bot_clock::Zone::utc(), 7, false));
+            Ok(())
         }
         fn keeping(&mut self, who: &str, msg: &Value) -> Option<Job> {
             self.kept.push((who.into(), msg.clone()));
@@ -2833,6 +2907,56 @@ mod tests {
             msgs,
             [bot::refused_message("task_close", "nope", &bot::Refused::Unknown.why())]
         );
+    }
+
+    #[test]
+    fn a_schedule_is_made_run_and_removed_and_the_tasks_that_follow_show_it() {
+        let mut serve = Fake::clocked();
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert_eq!(msgs[0]["schedules"], 1);
+        assert_eq!(of(&msgs, "tasks")[0]["schedules"], json!([]));
+        let make = json!({"t": "bot_schedule", "name": "Brief", "prompt": "Brief me",
+            "when": {"every": "hours", "hours": 3}});
+        let msgs = say(&mut server, &mut serve, 1, make, 0);
+        assert_eq!(msgs.len(), 1);
+        let s = &of(&msgs, "tasks")[0]["schedules"][0];
+        assert_eq!((&s["name"], &s["by"], &s["on"], &s["tz"]), (&json!("Brief"), &json!("phone"), &json!(true), &json!("UTC")));
+        assert_eq!((&s["next"], &s["last"], &s["when"]), (&json!(7 + 3 * 3600), &json!(0), &json!({"every": "hours", "hours": 3})));
+        let id = s["id"].as_str().unwrap().to_string();
+        // Run once now: an ordinary task by the schedule, its time kept.
+        let run = json!({"t": "bot_schedule_run", "id": id});
+        let msgs = say(&mut server, &mut serve, 2, run.clone(), 0);
+        let tasks = of(&msgs, "tasks")[0];
+        assert_eq!(tasks["list"][0]["by"], format!("schedule:{id}"));
+        assert_eq!((&tasks["schedules"][0]["last"], &tasks["schedules"][0]["next"]), (&json!(7), &json!(7 + 3 * 3600)));
+        assert_eq!(serve.launched.len(), 1);
+        // Never two runs at once.
+        let msgs = say(&mut server, &mut serve, 3, run, 0);
+        assert_eq!((&msgs[0]["t"], &msgs[0]["for"], &msgs[0]["id"]), (&json!("error"), &json!("bot_schedule_run"), &json!(id)));
+        assert_eq!(serve.launched.len(), 1);
+        // A `when` that is wrong is answered, not dropped.
+        let bad = json!({"t": "bot_schedule", "name": "B", "prompt": "p", "when": {"every": "month"}});
+        let msgs = say(&mut server, &mut serve, 4, bad, 0);
+        assert_eq!((&msgs[0]["t"], &msgs[0]["for"]), (&json!("error"), &json!("bot_schedule")));
+        assert!(msgs[0].get("id").is_none());
+        let remove = json!({"t": "bot_schedule_remove", "id": id});
+        let msgs = say(&mut server, &mut serve, 5, remove.clone(), 0);
+        assert_eq!(of(&msgs, "tasks")[0]["schedules"], json!([]));
+        let msgs = say(&mut server, &mut serve, 6, remove, 0);
+        assert_eq!(msgs, [bot_clock::refused("bot_schedule_remove", &id, "The bot has no such schedule.")]);
+    }
+
+    #[test]
+    fn a_view_only_link_changes_no_schedule() {
+        let mut serve = Fake::clocked();
+        let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
+        for (n, t) in ["bot_schedule", "bot_schedule_remove", "bot_schedule_run"].into_iter().enumerate() {
+            let msg = json!({"t": t, "id": "x", "name": "B", "prompt": "p",
+                "when": {"every": "day", "at": "08:00"}, "s": "S", "n": n + 1});
+            let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
+            assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": t})]);
+        }
+        assert_eq!(serve.clock, Some(bot_clock::Schedules::default()));
     }
 
     #[test]

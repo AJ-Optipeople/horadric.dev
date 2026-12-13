@@ -80,9 +80,33 @@ respects that a remote project has no quest log.
 
 ### 4. The clock
 
-A stone with `"bot": true` and one prompt step, armed from the tome.
-The node keeps its own armed list, and each firing is a task through
-the same ledger.
+Reworked on 2026-12-13: recurring tasks (daily briefs, checks,
+reviews) run on the VPS with the bot's logins and browser whether the
+PC is on or not. They no longer hang on tome stones on the PC: the
+schedules live on the node and are managed from the phone, the desktop
+and the node's own terminal. Built as PORTAL.md, "The clock"; the hello
+says `"schedules":1`.
+
+- **A schedule** is a name, a prompt, a project or none, and a `when`:
+  every day, on weekdays or one day a week at a time, or every 1 to 24
+  hours from when it was made. Times are on its own IANA zone, the
+  node's (`horadric node bot schedule tz`, the human's) unless it names
+  one. Kept in `bot-schedules.json`, 20 at most.
+- **A firing** is an ordinary task by `schedule:<id>` through the same
+  ledger, caps and holds, on the node's existing clock tick. Full or on
+  hold, it waits in the queue while there is room, else it is skipped
+  with an audit line. Never two runs of one schedule at once. A fire
+  missed while the node was down runs once at start if it is less than
+  6 hours late. Runs are attended: their questions reach the phone.
+- **Time zones** come from the TZif files in `/usr/share/zoneinfo`, read
+  by `horadric-core/src/bot_clock.rs` with no dependency (64 bit
+  transitions, the footer rule beyond them).
+- **The bot itself** may schedule from a task (`horadric bot request
+  schedule`), at most 3 a day and never more often than every 2 hours,
+  and turn any schedule off, never remove one. Each is pushed to the
+  human and audited.
+- **The command line:** `horadric node bot schedule
+  list|add|remove|run|on|off|tz`.
 
 ### 5. Later
 
@@ -166,10 +190,9 @@ publishing, spending, deleting remote refs.
 - `task` is gated exactly like `start`: the existing control and phone
   vouching rules.
 - Teammates never reach a node.
-- A node has no human at it. So every armed stone records who armed it,
-  and each firing checks that this person still controls. If not, the
-  stone disarms and the audit log says why.
-- The node never arms anything itself.
+- A node has no human at it. So every schedule records who made it or
+  last changed it, and only a controller, or a task's session within
+  the bot's limits, makes one.
 
 ## Testing
 

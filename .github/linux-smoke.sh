@@ -209,6 +209,35 @@ grep -q '"by": "bot:smoke-1"' "$STATE/bot.json" ||
 grep -q '"outcome":"requested task"' "$STATE/bot-audit.jsonl" || fail "the audit does not say requested task"
 grep -q '"outcome":"request refused"' "$STATE/bot-audit.jsonl" || fail "the audit does not say request refused"
 
+# The clock: a schedule made from the node's terminal runs once now as a
+# task of its own and never twice at once, and a task's session schedules
+# work by itself within the bot's limits and may turn one off.
+"$BIN" node bot schedule add --name Check --every hours --hours 3 --tz Europe/Copenhagen   Check the notes >"$OUT/schedule-add.log" 2>&1 || fail "node bot schedule add: $(cat "$OUT/schedule-add.log")"
+SCHED=$(awk -F'	' '$3 == "Check" {print $1}' "$OUT/schedule-add.log")
+[ -n "$SCHED" ] || fail "the schedule is not listed: $(cat "$OUT/schedule-add.log")"
+grep -q "	on	Check	every 3 hours	Europe/Copenhagen	next " "$OUT/schedule-add.log" ||
+  fail "the schedule is not listed as made: $(cat "$OUT/schedule-add.log")"
+"$BIN" node bot schedule run "$SCHED" >"$OUT/schedule-run.log" 2>&1 ||
+  fail "node bot schedule run: $(cat "$OUT/schedule-run.log")"
+grep -q "\"by\": \"schedule:$SCHED\"" "$STATE/bot.json" ||
+  fail "the run is no task by its schedule: $(cat "$STATE/bot.json")"
+"$BIN" node bot schedule run "$SCHED" >"$OUT/schedule-again.log" 2>&1 &&
+  fail "a schedule ran twice at once"
+grep -q "still at work" "$OUT/schedule-again.log" ||
+  fail "a second run was not refused as it should: $(cat "$OUT/schedule-again.log")"
+grep -q '"outcome":"schedule run"' "$STATE/bot-audit.jsonl" || fail "the audit does not say schedule run"
+request "$SESSION" schedule --name Hourly --every hours --hours 1 Look around   >"$OUT/request-hourly.log" 2>&1 && fail "the bot scheduled work every hour"
+request "$SESSION" schedule --name Brief --every weekdays --at 07:30 Write the brief   >"$OUT/request-schedule.log" 2>&1 || fail "a task's session could not schedule: $(cat "$OUT/request-schedule.log")"
+BRIEF=$("$BIN" node bot schedule list | awk -F'	' '$3 == "Brief" {print $1}')
+[ -n "$BRIEF" ] || fail "the bot's schedule is not listed: $("$BIN" node bot schedule list)"
+request "$SESSION" schedule off "$BRIEF" >"$OUT/request-schedule-off.log" 2>&1 ||
+  fail "a task's session could not turn a schedule off: $(cat "$OUT/request-schedule-off.log")"
+"$BIN" node bot schedule list | grep -q "^$BRIEF	off	Brief	on weekdays at 07:30	" ||
+  fail "the bot's schedule is not off: $("$BIN" node bot schedule list)"
+"$BIN" node bot schedule remove "$SCHED" >"$OUT/schedule-remove.log" 2>&1 ||
+  fail "node bot schedule remove: $(cat "$OUT/schedule-remove.log")"
+"$BIN" node bot schedule list | grep -q "	Check	" && fail "a removed schedule is still listed"
+
 # A bot whose sessions run as another user (on CI the same user, through
 # sudo all the same) runs git and reads files in their folders only
 # through the wrappers, so nothing a repository there names runs as the

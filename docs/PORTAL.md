@@ -1814,6 +1814,119 @@ X-Horadric-Token: <the session's own token, HORADRIC_HOOK_TOKEN>
   asking task (`session:<id>` for a session of none), `session`, `intent`
   what it was about, and for a refusal `why`.
 
+### The clock: schedules
+
+Recurring tasks the node starts by itself on its own clock, whether the
+PC is on or not. A node that keeps them says `"schedules":1` in its
+hello beside `"bot":1`; a page and the desktop show schedules, and send
+the messages below, only to a machine whose hello said so. What is
+decided is in `horadric-core/src/bot_clock.rs`.
+
+A schedule, as `tasks` lists it in `schedules`:
+
+```json
+{"id":"5c1e9a02","name":"Morning brief","when":{"every":"weekdays","at":"07:30"},
+ "tz":"Europe/Copenhagen","prompt":"Write my morning brief","project":"",
+ "on":true,"next":1800000000,"last":1799913600,"last_intent":"sched-5c1e9a02-1799913600",
+ "by":"phone-1","made":1799000000}
+```
+
+- `when` is one of `{"every":"day","at":"HH:MM"}`,
+  `{"every":"weekdays","at":"HH:MM"}` (Monday to Friday),
+  `{"every":"week","day":"mon","at":"HH:MM"}` (`mon` to `sun`) and
+  `{"every":"hours","hours":N}`, N from 1 to 24, counted from `made`.
+- `tz` is the IANA zone its times are on: the one it was given, else
+  the node's (`horadric node bot schedule tz <zone>`, set to the
+  human's), else `UTC`. A time the clock skips as daylight saving
+  starts fires just after the jump; one it repeats fires once.
+- `project` is left out or `""` for the bot's home, else a project as
+  `task` names it (a registered project's name is taken and kept as its
+  folder).
+- `next` and `last` are Unix seconds, `0` for none; `next` is `0` while
+  it is off. `last_intent` is its last run's task. `by` is who made it
+  or last changed it, `bot:<intent>` for a task's session.
+
+`tasks` gains `"schedules":[...]` on such a node, every field above
+kept.
+
+`bot_schedule` makes one, or replaces the one its `id` names:
+
+```json
+{"t":"bot_schedule","name":"Morning brief","when":{"every":"weekdays","at":"07:30"},
+ "tz":"Europe/Copenhagen","prompt":"Write my morning brief","project":"","on":true}
+{"t":"bot_schedule","id":"5c1e9a02","name":"Morning brief","when":{"every":"day","at":"07:00"},"prompt":"Write my morning brief"}
+```
+
+- Controller only, gated as `task`. `tz`, `project` and `on` are
+  optional; `on` left out is on for a new one and as it was for one
+  replaced. A replaced one keeps `last`, and keeps `next` when its time
+  and zone did not change.
+- At most 20 schedules. A name of 1 to 100 characters and a prompt of
+  at most 16,000.
+- No answer of its own: the `tasks` that follows shows it. Refused, it
+  is answered `{"t":"error","for":"bot_schedule","id":"<id, when one was sent>","text":"<why>"}`:
+  a `when` that does not read, a zone the node does not know, a project
+  it does not take, no such id, or the 20 there are.
+
+`bot_schedule_remove` and `bot_schedule_run`, controller only:
+
+```json
+{"t":"bot_schedule_remove","id":"5c1e9a02"}
+{"t":"bot_schedule_run","id":"5c1e9a02"}
+```
+
+- A run asked for now is a run like any other and leaves `next` as it
+  is. Each is answered by the `tasks` that follows, or an `error` with
+  `for` the message's `t` and the `id`.
+
+How the clock fires, on the node's existing tick (about a minute), with
+no timer of its own:
+
+- **A run is an ordinary task**, `by` `schedule:<id>`, with the
+  schedule's prompt and project, its intent `sched-<id>-<time>`, so a
+  node that dies between the two writes meets the same intent and
+  starts nothing twice. It holds to the caps, the hold and the usage
+  hold. When it cannot start (full, on hold) it waits in the queue if
+  the queue has room, else the fire is skipped: an audit line, `last`
+  not moved, `next` on to the next time.
+- **Never two runs at once.** While the last run is `queued`,
+  `starting`, `working` or `waiting`, a fire is skipped and audited, and
+  `bot_schedule_run` is refused.
+- **Missed while the node was down:** a fire less than 6 hours late runs
+  once when the node is up, however many were missed; one later is
+  skipped. Either way `next` is the next time to come.
+- **Attended.** A run's questions reach the human's phone as any task's
+  do, and its task closes by itself after 3 days like any other.
+- **Audit:** `schedule set`, `schedule removed`, `schedule run`,
+  `schedule on`, `schedule off` and `schedule skipped` (with `why`),
+  `intent` the schedule's id and `prompt` its name.
+
+A task's session may ask for schedules itself, as "Requests from a
+session" asks for tasks:
+
+```
+{"kind":"schedule","name":"Build check","when":{"every":"hours","hours":4},"project":"widgets","prompt":"Check the nightly build"}
+{"kind":"schedule_off","id":"5c1e9a02"}
+```
+
+- Sent by `horadric bot request schedule --name <n> --every
+  day|weekdays|week|hours [--at HH:MM] [--day mon] [--hours N]
+  [--project <name>] "<prompt>"` and `horadric bot request schedule off
+  <id>`, on the node's zone.
+- At most 3 made by the bot's sessions in a day (one removed still
+  counts), never more often than every 2 hours, and the 20 in all. It
+  may turn any schedule off, its own or the human's, and never remove
+  one.
+- Each one taken is pushed to the human as `done`, titled "The bot
+  scheduled: <name>, <when>" or "The bot turned off: <name>", and
+  audited; a refusal is a `request refused` line.
+
+On the node's own terminal: `horadric node bot schedule list`, `add
+--name <n> --every ... [--tz <zone>] [--project <p>] <prompt>`, `remove
+<id>`, `run <id>`, `on <id>`, `off <id>`, through the control socket as
+a controller; and `tz <zone>`, which sets the node's zone in its switch
+for its next start.
+
 ### Node to every viewer
 
 To phone and brother, with or without control, after the hello and

@@ -1,6 +1,6 @@
 //! `horadric bot request`: what a session of a bot's task asks its node
-//! for by itself, with no human in between. A project to register, or a
-//! follow on task to queue. The node holds both to its own limits
+//! for by itself, with no human in between. A project to register, a
+//! follow on task to queue, or a recurring task to schedule or turn off. The node holds both to its own limits
 //! (`horadric_core::bot`, "Requests from a session"); this only carries
 //! the words there with the session's token and prints the answer.
 //!
@@ -12,16 +12,23 @@ use std::time::Duration;
 
 use horadric_hooks::listener::{BOT_REQUEST_WAIT, TOKEN_ENV, TOKEN_HEADER};
 use horadric_hooks::{client, BOT_REQUEST_PATH, COMMAND_HEADER, OWNER_ENV, SESSION_ENV, SESSION_HEADER};
+use horadric_core::bot_clock;
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
 usage: horadric bot request project <owner/name or GitHub url> [--name <name>]
-       horadric bot request task [--project <name>] \"<what to do>\"";
+       horadric bot request task [--project <name>] \"<what to do>\"
+       horadric bot request schedule --name <name> --every day|weekdays|week|hours [--at HH:MM]
+           [--day mon] [--hours N] [--project <name>] \"<what to do>\"
+       horadric bot request schedule off <id>";
 
 /// Reads the words after `horadric bot request` into the body the node
 /// takes.
 fn body(args: &[String]) -> Result<Value, String> {
     let (what, rest) = args.split_first().ok_or(USAGE)?;
+    if what == "schedule" {
+        return schedule(rest);
+    }
     let mut flag: Option<(&str, String)> = None;
     let mut words = Vec::new();
     let mut it = rest.iter();
@@ -54,6 +61,43 @@ fn body(args: &[String]) -> Result<Value, String> {
             Ok(json!({"kind": "task", "project": flagged, "prompt": prompt}))
         }
     }
+}
+
+/// The body of `horadric bot request schedule ...`.
+fn schedule(args: &[String]) -> Result<Value, String> {
+    if let [off, id] = args {
+        if off == "off" && !id.starts_with("--") {
+            return Ok(json!({"kind": "schedule_off", "id": id}));
+        }
+    }
+    let known = ["--name", "--every", "--at", "--day", "--hours", "--project"];
+    let mut flags: Vec<(&str, &str)> = Vec::new();
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(k) = known.iter().find(|k| **k == a) {
+            let v = it.next().ok_or_else(|| format!("{a} needs a value
+{USAGE}"))?;
+            flags.push((k, v));
+        } else if a.starts_with("--") {
+            return Err(format!("unknown `{a}`
+{USAGE}"));
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    let of = |k: &str| flags.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+    let (Some(name), Some(every)) = (of("--name"), of("--every")) else {
+        return Err(format!("a schedule needs --name and --every
+{USAGE}"));
+    };
+    let prompt = words.join(" ");
+    if prompt.trim().is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let when = bot_clock::when_of(every, of("--at"), of("--day"), of("--hours"))?;
+    Ok(json!({"kind": "schedule", "name": name, "when": when,
+        "project": of("--project").unwrap_or(""), "prompt": prompt}))
 }
 
 /// The port the session's node listens on: the one its hooks post to.
@@ -136,6 +180,35 @@ mod tests {
             &["task", "--name", "w", "go"],
             &["merge", "x"],
             &[],
+        ] {
+            assert!(body(&words(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_schedule_is_read_from_its_words() {
+        assert_eq!(
+            body(&words(&["schedule", "--name", "Brief", "--every", "weekdays", "--at", "07:30",
+                "Write", "my", "brief"])).unwrap(),
+            json!({"kind": "schedule", "name": "Brief", "when": {"every": "weekdays", "at": "07:30"},
+                "project": "", "prompt": "Write my brief"})
+        );
+        assert_eq!(
+            body(&words(&["schedule", "--name", "Check", "--every", "hours", "--hours", "4",
+                "--project", "widgets", "Check the build"])).unwrap()["when"],
+            json!({"every": "hours", "hours": 4})
+        );
+        assert_eq!(
+            body(&words(&["schedule", "off", "ab12cd34"])).unwrap(),
+            json!({"kind": "schedule_off", "id": "ab12cd34"})
+        );
+        for bad in [
+            &["schedule"][..],
+            &["schedule", "--name", "B", "go"],
+            &["schedule", "--name", "B", "--every", "day", "go"],
+            &["schedule", "--name", "B", "--every", "month", "--at", "07:00", "go"],
+            &["schedule", "--name", "B", "--every", "day", "--at", "07:00"],
+            &["schedule", "--every", "day", "--at", "07:00", "go"],
         ] {
             assert!(body(&words(bad)).is_err(), "{bad:?}");
         }

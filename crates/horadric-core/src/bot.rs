@@ -36,6 +36,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::bot_clock;
 use crate::lore;
 use crate::tasks;
 
@@ -254,6 +255,9 @@ pub enum Heard {
     TaskClose(CloseAsk),
     BotHold(HoldAsk),
     BotProject(ProjectAsk),
+    BotSchedule(bot_clock::ScheduleAsk),
+    BotScheduleRemove(bot_clock::IdAsk),
+    BotScheduleRun(bot_clock::IdAsk),
 }
 
 impl Heard {
@@ -272,6 +276,9 @@ impl Heard {
             Heard::TaskClose(_) => "task_close",
             Heard::BotHold(_) => "bot_hold",
             Heard::BotProject(_) => "bot_project",
+            Heard::BotSchedule(_) => "bot_schedule",
+            Heard::BotScheduleRemove(_) => "bot_schedule_remove",
+            Heard::BotScheduleRun(_) => "bot_schedule_run",
         }
     }
 }
@@ -424,6 +431,7 @@ pub fn refused_message(what: &str, intent: &str, why: &str) -> Value {
 pub fn hello(answer: &mut Value) {
     answer[HELLO] = json!(HELLO_VERSION);
     answer[COWORK] = json!(1);
+    answer[bot_clock::HELLO] = json!(1);
 }
 
 /// The `error` that answers a `bot_project` not taken, or whose copy
@@ -1021,7 +1029,34 @@ pub fn take(
     take_with(ledger, ask, by, taken, now, NODE_PUSHES, 0)
 }
 
+/// Takes a run of a schedule as [`take`] takes a task, by
+/// `schedule:<id>`, but a hold or a full bot does not refuse it while the
+/// queue has room: it waits there, as the human's own tasks do, and
+/// starts when the bot is free.
+pub fn take_scheduled(
+    ledger: Ledger,
+    ask: &Ask,
+    by: &str,
+    taken: &[String],
+    now: u64,
+) -> (Ledger, Result<Tasked, Refused>, Vec<Effect>) {
+    take_full(ledger, ask, by, taken, now, NODE_PUSHES, 0, true)
+}
+
 fn take_with(
+    ledger: Ledger,
+    ask: &Ask,
+    by: &str,
+    taken: &[String],
+    now: u64,
+    pushes: bool,
+    depth: u32,
+) -> (Ledger, Result<Tasked, Refused>, Vec<Effect>) {
+    take_full(ledger, ask, by, taken, now, pushes, depth, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_full(
     mut ledger: Ledger,
     ask: &Ask,
     by: &str,
@@ -1029,6 +1064,7 @@ fn take_with(
     now: u64,
     pushes: bool,
     depth: u32,
+    queue_held: bool,
 ) -> (Ledger, Result<Tasked, Refused>, Vec<Effect>) {
     let intent = ask.intent.trim();
     // Before the hold and the cap: a resend asks about what was taken,
@@ -1058,11 +1094,13 @@ fn take_with(
         Some(Refused::LongContext)
     } else if at_home && ledger.home.trim().is_empty() {
         Some(Refused::NoHome)
-    } else if ledger.hold {
+    } else if ledger.hold && !queue_held {
         Some(Refused::Held)
-    } else if ledger.usage {
+    } else if ledger.usage && !queue_held {
         Some(Refused::Usage)
-    } else if ledger.active() >= MOST_ACTIVE && ledger.queued() >= MOST_QUEUED {
+    } else if ledger.queued() >= MOST_QUEUED
+        && (ledger.active() >= MOST_ACTIVE || ledger.held())
+    {
         Some(Refused::Full)
     } else {
         None
@@ -2287,6 +2325,19 @@ pub enum Request {
         project: String,
         prompt: String,
     },
+    /// A recurring task, see `crate::bot_clock`: `when` as a
+    /// `bot_schedule` says it, in a registered project or in none.
+    Schedule {
+        name: String,
+        when: Value,
+        #[serde(default)]
+        project: String,
+        prompt: String,
+    },
+    /// A schedule turned off, any one: a session may stop what it or
+    /// another set going, never remove it.
+    #[serde(rename = "schedule_off")]
+    ScheduleOff { id: String },
 }
 
 /// What a request took.
@@ -3735,7 +3786,7 @@ mod tests {
         );
         let mut answer = json!({"t": "hello", "v": 3});
         hello(&mut answer);
-        assert_eq!(answer, json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1}));
+        assert_eq!(answer, json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1, "schedules": 1}));
         assert_eq!(
             Told::BotProjected(Projected {
                 name: "widgets".into(),

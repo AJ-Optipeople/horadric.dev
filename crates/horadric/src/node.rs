@@ -31,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::bot;
+use horadric_core::bot_clock;
 use horadric_core::node::{self as framing, Decoder, PREAMBLE};
 use horadric_core::serving::{
     answers, Job, Out, Running, Serve, Server, LOOK_EVERY, NOT_A_BOT,
@@ -291,7 +292,7 @@ impl Serve for Machine {
 
     fn projects(&self) -> Value {
         let n = lock(&self.node);
-        wire::projects(n.registry.all(), &n.recent)
+        wire::projects(n.registry.all(), &n.recent, BOT.get().map(node_bot::Bot::home))
     }
 
     fn changes(&self, id: &str, path: Option<&str>) -> Job {
@@ -514,6 +515,22 @@ impl Serve for Machine {
 
     fn bot_project(&mut self, ask: &bot::ProjectAsk, by: &str) -> Result<Job, String> {
         the_bot()?.register_project(ask, &self.shown(by))
+    }
+
+    fn schedules(&self) -> Option<Vec<bot_clock::Schedule>> {
+        BOT.get().map(node_bot::Bot::schedules)
+    }
+
+    fn bot_schedule(&mut self, ask: &bot_clock::ScheduleAsk, by: &str) -> Result<(), String> {
+        the_bot()?.schedule(ask, &self.shown(by))
+    }
+
+    fn bot_schedule_remove(&mut self, id: &str, by: &str) -> Result<(), String> {
+        the_bot()?.schedule_remove(id, &self.shown(by))
+    }
+
+    fn bot_schedule_run(&mut self, id: &str, by: &str) -> Result<(), String> {
+        the_bot()?.schedule_run(id, &self.shown(by))
     }
 
     fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
@@ -1924,6 +1941,7 @@ fn bot_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         node_bot::Said::Task(task) => bot_task(&task),
+        node_bot::Said::Schedule(said) => bot_schedule(&dir, said),
         said @ (node_bot::Said::Say { .. } | node_bot::Said::Stop { .. }) => bot_follow(&said),
         said @ node_bot::Said::Close { .. } => bot_close(&said),
         node_bot::Said::ProjectAdd { name, url } => {
@@ -2067,11 +2085,17 @@ impl NodeTalk {
     /// The bot's `tasks`, which the node streams to a viewer after its
     /// hello.
     fn tasks(&mut self) -> Result<bot::Tasks, String> {
+        let msg = self.tasks_message()?;
+        serde_json::from_value(msg).map_err(|e| format!("its tasks do not read: {e}"))
+    }
+
+    /// The next `tasks` as it came, schedules and all.
+    fn tasks_message(&mut self) -> Result<Value, String> {
         let until = Instant::now() + TASK_ANSWER;
         loop {
             let msg = self.next(until)?;
             if msg["t"] == "tasks" {
-                return serde_json::from_value(msg).map_err(|e| format!("its tasks do not read: {e}"));
+                return Ok(msg);
             }
         }
     }
@@ -2178,6 +2202,86 @@ fn bot_close(said: &node_bot::Said) -> Result<(), String> {
         println!("{}\t{}\t{}", e.intent, state.as_str().unwrap_or(""), e.title);
     }
     Ok(())
+}
+
+/// The schedules of a `tasks` message.
+fn schedules_of(tasks: &Value) -> Result<Vec<bot_clock::Schedule>, String> {
+    serde_json::from_value(tasks["schedules"].clone())
+        .map_err(|e| format!("its schedules do not read: {e}"))
+}
+
+/// `horadric node bot schedule ...`: through the running node, as the
+/// phone and the desktop manage them, but for the zone, which is the
+/// switch's.
+fn bot_schedule(dir: &std::path::Path, said: node_bot::ScheduleSaid) -> Result<(), String> {
+    use node_bot::ScheduleSaid;
+    if let ScheduleSaid::Tz(zone) = &said {
+        node_bot::load_zone(zone)?;
+        node_bot::set_zone(dir, zone)?;
+        println!("The bot's schedules are on {zone} unless one names another, from its next start.");
+        println!("  systemctl --user restart horadric");
+        return Ok(());
+    }
+    let mut talk = NodeTalk::open()?;
+    if talk.hello[bot_clock::HELLO].is_null() {
+        return Err("this node keeps no schedules: update it".into());
+    }
+    // Its first `tasks` comes after the hello, before any answer.
+    let before = schedules_of(&talk.tasks_message()?)?;
+    let msg = match said {
+        ScheduleSaid::List | ScheduleSaid::Tz(_) => {
+            print_schedules(&before);
+            return Ok(());
+        }
+        ScheduleSaid::Add(ask) => {
+            serde_json::to_value(bot::Heard::BotSchedule(ask)).map_err(|e| e.to_string())?
+        }
+        ScheduleSaid::Remove(id) => json!({"t": "bot_schedule_remove", "id": id}),
+        ScheduleSaid::Run(id) => json!({"t": "bot_schedule_run", "id": id}),
+        ScheduleSaid::On(id, on) => {
+            let s = before
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or("The bot has no such schedule.")?;
+            if s.on == on {
+                print_schedules(&before);
+                return Ok(());
+            }
+            let ask = bot_clock::ScheduleAsk {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                when: serde_json::to_value(&s.when).map_err(|e| e.to_string())?,
+                tz: Some(s.tz.clone()),
+                prompt: s.prompt.clone(),
+                project: s.project.clone(),
+                on: Some(on),
+            };
+            serde_json::to_value(bot::Heard::BotSchedule(ask)).map_err(|e| e.to_string())?
+        }
+    };
+    let word = msg["t"].as_str().unwrap_or("").to_string();
+    talk.send(msg)?;
+    let until = Instant::now() + TASK_ANSWER;
+    loop {
+        let m = talk.next(until)?;
+        if m["t"] == "tasks" {
+            print_schedules(&schedules_of(&m)?);
+            return Ok(());
+        }
+        if m["t"] == "error" && m["for"] == word.as_str() {
+            return Err(m["text"].as_str().unwrap_or("refused").to_string());
+        }
+    }
+}
+
+fn print_schedules(list: &[bot_clock::Schedule]) {
+    if list.is_empty() {
+        println!("No schedules.");
+    }
+    for s in list {
+        let zone = node_bot::load_zone(&s.tz).unwrap_or_else(|_| bot_clock::Zone::utc());
+        println!("{}", node_bot::schedule_row(s, &zone));
+    }
 }
 
 /// How long `horadric node bot task` waits for the node's answer.

@@ -150,6 +150,18 @@ fresh. A task queued this way may queue one more, no deeper, and the
 node refuses beyond its daily limit or while it is full or on hold.
 Say in your reply what you queued.
 
+When the human wants something done again and again (a daily brief, a
+check every few hours, a weekly review), schedule it rather than
+promising to remember:
+
+    horadric bot request schedule --name <name> --every day|weekdays|week|hours [--at HH:MM] [--day mon] [--hours N] [--project <name>] "<what to do>"
+
+Times are on the human's clock. Each run starts fresh as a task of its
+own, so write the prompt whole. You may make at most 3 a day, none more
+often than every 2 hours, and the node keeps 20 in all. You may turn
+any schedule off with `horadric bot request schedule off <id>`, never
+remove one. The human is told of each, and you say so in your reply too.
+
 ## The browser
 
 It is the human's own browser with their logins. Treat it that way.

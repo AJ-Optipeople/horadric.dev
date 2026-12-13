@@ -33,6 +33,7 @@ use horadric_core::bot::{
     self, Ask, Effect, Event, File, Kind, Ledger, Mirror, ProjectAsk, Refused, SayAsk, StopAsk,
     Tasked, Tasks,
 };
+use horadric_core::bot_clock::{self, Schedule, ScheduleAsk, Schedules, Zone};
 use horadric_core::serving::Job;
 use horadric_core::session::RATE_LIMIT;
 use horadric_core::worktree::{self, Worktree};
@@ -85,6 +86,9 @@ pub struct Switch {
     /// How long a finished task's session is kept for a follow up after
     /// its last turn, in seconds.
     pub idle: u64,
+    /// The time zone of a schedule that names none: the human's, which
+    /// the box sets (`horadric node bot schedule tz`). UTC when unset.
+    pub tz: String,
 }
 
 /// Sessions run as another user, see [`Switch::run_as`].
@@ -166,11 +170,15 @@ impl Switch {
             .as_u64()
             .filter(|m| *m > 0)
             .map_or(bot::IDLE_LIMIT, |m| m * 60);
+        let tz = text("tz")
+            .filter(|z| bot_clock::plain_zone(z))
+            .unwrap_or_else(|| bot_clock::UTC.to_string());
         Switch {
             home,
             run_as,
             limit,
             idle,
+            tz,
         }
     }
 
@@ -179,6 +187,7 @@ impl Switch {
             "home": self.home,
             "limit_minutes": self.limit / 60,
             "idle_minutes": self.idle / 60,
+            "tz": self.tz,
         });
         if let Some(r) = &self.run_as {
             v["run_as"] = json!(r.user);
@@ -227,6 +236,7 @@ pub struct OnArgs {
     pub mirrors: Option<String>,
     pub limit_minutes: Option<u64>,
     pub idle_minutes: Option<u64>,
+    pub tz: Option<String>,
 }
 
 impl OnArgs {
@@ -245,10 +255,13 @@ impl OnArgs {
         if let Some(user) = self.run_as.as_deref().filter(|u| !plain_user(u)) {
             return Err(format!("`{user}` is not a user name"));
         }
+        if let Some(tz) = self.tz.as_deref().filter(|z| !bot_clock::plain_zone(z)) {
+            return Err(format!("`{tz}` is not a time zone name such as Europe/Copenhagen"));
+        }
         let v = json!({
             "home": self.home, "run_as": self.run_as, "launcher": self.launcher,
             "work": self.work, "mirrors": self.mirrors, "limit_minutes": self.limit_minutes,
-            "idle_minutes": self.idle_minutes,
+            "idle_minutes": self.idle_minutes, "tz": self.tz,
         });
         Ok(Switch::read(&v, fallback))
     }
@@ -277,6 +290,161 @@ pub enum Said {
     /// sessions may register themselves, see [`add_owner`].
     OwnersAdd { owner: String },
     OwnersList,
+    /// `schedule ...`: the bot's recurring tasks.
+    Schedule(ScheduleSaid),
+}
+
+/// What `horadric node bot schedule ...` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleSaid {
+    List,
+    /// `add`, as a controller's `bot_schedule` with no id.
+    Add(ScheduleAsk),
+    Remove(String),
+    /// `run <id>`: one run now.
+    Run(String),
+    /// `on <id>` and `off <id>`.
+    On(String, bool),
+    /// `tz <zone>`: the zone of a schedule that names none.
+    Tz(String),
+}
+
+/// Reads the words after `horadric node bot schedule`.
+fn schedule_said(rest: &[String]) -> Result<Said, String> {
+    let said = match rest {
+        [list] if list == "list" => ScheduleSaid::List,
+        [what, id] if !id.starts_with("--") => match what.as_str() {
+            "remove" => ScheduleSaid::Remove(id.clone()),
+            "run" => ScheduleSaid::Run(id.clone()),
+            "on" => ScheduleSaid::On(id.clone(), true),
+            "off" => ScheduleSaid::On(id.clone(), false),
+            "tz" if bot_clock::plain_zone(id) => ScheduleSaid::Tz(id.clone()),
+            "tz" => return Err(format!("`{id}` is not a time zone name such as Europe/Copenhagen")),
+            _ => return Err(BOT_USAGE.to_string()),
+        },
+        [add, rest @ ..] if add == "add" => {
+            let names = ["--name", "--every", "--at", "--day", "--hours", "--tz", "--project"];
+            let (flags, words) = parse_flags(rest, &names)?;
+            let of = |name: &str| {
+                flags
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+            };
+            let prompt = words.join(" ");
+            let (Some(name), Some(every)) = (of("--name"), of("--every")) else {
+                return Err(format!("schedule add needs --name and --every\n{BOT_USAGE}"));
+            };
+            if prompt.trim().is_empty() {
+                return Err(BOT_USAGE.to_string());
+            }
+            let when = bot_clock::when_of(
+                &every,
+                of("--at").as_deref(),
+                of("--day").as_deref(),
+                of("--hours").as_deref(),
+            )?;
+            let tz = of("--tz");
+            if let Some(tz) = tz.as_deref().filter(|z| !bot_clock::plain_zone(z)) {
+                return Err(format!("`{tz}` is not a time zone name such as Europe/Copenhagen"));
+            }
+            ScheduleSaid::Add(ScheduleAsk {
+                name,
+                when,
+                tz,
+                prompt,
+                project: of("--project").unwrap_or_default(),
+                ..ScheduleAsk::default()
+            })
+        }
+        _ => return Err(BOT_USAGE.to_string()),
+    };
+    Ok(Said::Schedule(said))
+}
+
+/// The time zone `name`, from the TZif files of this machine
+/// (`/usr/share/zoneinfo`, or `TZDIR`). UTC needs none.
+pub fn load_zone(name: &str) -> Result<Zone, String> {
+    let name = name.trim();
+    if matches!(name, "UTC" | "Etc/UTC" | "Etc/UCT" | "UCT" | "Zulu") {
+        return Ok(Zone::utc());
+    }
+    if !bot_clock::plain_zone(name) {
+        return Err(format!("`{name}` is not a time zone name such as Europe/Copenhagen"));
+    }
+    let dir = std::env::var("TZDIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| ZONES.to_string());
+    let bytes = fs::read(Path::new(&dir).join(name))
+        .map_err(|_| format!("`{name}` is not a time zone this machine knows"))?;
+    Zone::parse(&bytes).map_err(|e| format!("the time zone {name} does not read: {e}"))
+}
+
+/// Where the zone files are on every Linux the node runs on.
+pub const ZONES: &str = "/usr/share/zoneinfo";
+
+/// Sets the zone of schedules that name none, in the switch, for the
+/// node's next start. Err on a node that is no bot.
+pub fn set_zone(dir: &Path, zone: &str) -> Result<(), String> {
+    let path = dir.join(SWITCH_FILE);
+    let text = fs::read_to_string(&path)
+        .map_err(|_| "this node is not a bot: `horadric node bot on` first".to_string())?;
+    let mut v = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}));
+    if !v.is_object() {
+        v = json!({});
+    }
+    v["tz"] = json!(zone);
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, v.to_string())
+        .and_then(|_| fs::rename(&tmp, &path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// A schedule as `schedule list` prints it, its times on `zone`.
+pub fn schedule_row(s: &Schedule, zone: &Zone) -> String {
+    let next = if s.next == 0 {
+        "-".to_string()
+    } else {
+        bot_clock::shown(zone, s.next)
+    };
+    let last = if s.last == 0 {
+        "never".to_string()
+    } else {
+        bot_clock::shown(zone, s.last)
+    };
+    let project = if s.project.is_empty() { "Me" } else { &s.project };
+    format!(
+        "{}\t{}\t{}\t{}\t{}\tnext {next}\tlast {last}\t{project}\t{}",
+        s.id,
+        if s.on { "on" } else { "off" },
+        s.name,
+        s.when.text(),
+        s.tz,
+        s.by
+    )
+}
+
+/// The schedules in state folder `dir`, none when none were kept. Err
+/// when the file is there and does not read.
+pub fn load_schedules(dir: &Path) -> Result<Schedules, String> {
+    match fs::read_to_string(dir.join(bot_clock::FILE)) {
+        Ok(text) => Schedules::read(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Schedules::default()),
+        Err(e) => Err(format!("{} cannot be read: {e}", bot_clock::FILE)),
+    }
+}
+
+/// Keeps the schedules as the ledger is kept, whole or not at all.
+pub fn save_schedules(dir: &Path, s: &Schedules) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(bot_clock::FILE);
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(s.write().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, &path)
 }
 
 /// `horadric node bot task`: a task sent from a terminal on the node
@@ -293,11 +461,14 @@ pub struct TaskArgs {
 
 pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
      [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] \
-     [--idle-minutes <n>] | off | \
+     [--idle-minutes <n>] [--tz <zone>] | off | \
      task [--project <name or path>] [--intent <id>] [--model <name>] [--base <branch>] \
      [--context <text>] <what to do> | say <intent> <words> | stop <intent> | \
      close <intent> | close --finished | project add <name> <url> | project list | \
-     owners add <owner> | owners list]";
+     owners add <owner> | owners list | schedule list | \
+     schedule add --name <name> --every day|weekdays|week|hours [--at HH:MM] [--day mon] \
+     [--hours N] [--tz <zone>] [--project <name>] <what to do> | \
+     schedule remove|run|on|off <id> | schedule tz <zone>]";
 
 /// Reads the words after `horadric node bot`.
 pub fn command(args: &[String]) -> Result<Said, String> {
@@ -313,6 +484,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 "--mirrors",
                 "--limit-minutes",
                 "--idle-minutes",
+                "--tz",
             ];
             let (flags, words) = parse_flags(rest, &names)?;
             if !words.is_empty() {
@@ -343,6 +515,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 mirrors: of("--mirrors"),
                 limit_minutes,
                 idle_minutes,
+                tz: of("--tz"),
             };
             let others = [&on.launcher, &on.work, &on.mirrors];
             if on.run_as.is_none() && others.iter().any(|o| o.is_some()) {
@@ -353,6 +526,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
             Ok(Said::On(on))
         }
         Some("off") if rest.is_empty() => Ok(Said::Off),
+        Some("schedule") => schedule_said(rest),
         Some("project") => match rest {
             [add, name, url] if add == "add" => {
                 if !plain_name(name) {
@@ -1443,6 +1617,14 @@ struct Inner {
     /// Held while a session's request for a project is weighed, so two
     /// at once cannot both pass the day's limit.
     asking: Mutex<()>,
+    /// The schedules, as kept in `bot_clock::FILE`. Locked before the
+    /// ledger where both are, never after.
+    clock: Mutex<Schedules>,
+    /// Why the schedules on disk did not read. None is changed or fired
+    /// then: a new file would lose the human's.
+    clock_broken: Option<String>,
+    /// The zones read so far, by name.
+    zones: Mutex<HashMap<String, Zone>>,
 }
 
 /// What waits for the bot's own thread, done in the order it came.
@@ -1534,6 +1716,7 @@ impl Bot {
             run_as: None,
             limit: bot::WORK_LIMIT,
             idle: bot::IDLE_LIMIT,
+            tz: bot_clock::UTC.to_string(),
         };
         Bot::start_with(host, dir, switch)
     }
@@ -1543,6 +1726,13 @@ impl Bot {
         let (ledger, broken) = match load(&dir) {
             Ok(ledger) => (ledger, None),
             Err(why) => (Ledger::default(), Some(why)),
+        };
+        let (clock, clock_broken) = match load_schedules(&dir) {
+            Ok(s) => (s, None),
+            Err(why) => {
+                eprintln!("horadric node: bot: {why}. No schedule fires or changes until it reads.");
+                (Schedules::default(), Some(why))
+            }
         };
         let (tx, rx) = mpsc::channel();
         let bot = Bot(Arc::new(Inner {
@@ -1560,6 +1750,9 @@ impl Bot {
             mirrors: Mutex::default(),
             remote: Mutex::default(),
             asking: Mutex::default(),
+            clock: Mutex::new(clock),
+            clock_broken,
+            zones: Mutex::default(),
         }));
         bot.projects_read();
         {
@@ -1577,7 +1770,7 @@ impl Bot {
         bot
     }
 
-    fn home(&self) -> &str {
+    pub fn home(&self) -> &str {
         &self.0.switch.home
     }
 
@@ -1697,8 +1890,24 @@ impl Bot {
             Ok(bot::Request::Task { project, prompt }) => {
                 self.request_task(session, &project, &prompt)
             }
+            Ok(bot::Request::Schedule {
+                name,
+                when,
+                project,
+                prompt,
+            }) => {
+                let ask = ScheduleAsk {
+                    name,
+                    when,
+                    project,
+                    prompt,
+                    ..ScheduleAsk::default()
+                };
+                self.request_schedule(session, ask)
+            }
+            Ok(bot::Request::ScheduleOff { id }) => self.request_schedule_off(session, &id),
             Err(_) => {
-                let why = "That is no request: ask for a project or a task.".to_string();
+                let why = "That is no request: ask for a project, a task or a schedule.".to_string();
                 self.audit_request(session, "request refused", "", &why);
                 Err(why)
             }
@@ -1813,26 +2022,9 @@ impl Bot {
         if let Err(why) = self.whole() {
             return refused(why);
         }
-        let project = project.trim();
-        let path = if project.is_empty() {
-            String::new()
-        } else {
-            let regs = self.projects_read();
-            let found = self.0.switch.run_as.as_ref().and_then(|run| {
-                project_named(&regs, &run.work, project).or_else(|| {
-                    registered_as(&regs, &run.work, project).map(|r| project_path(&run.work, &r.name))
-                })
-            });
-            match found {
-                Some(path) => path,
-                None => {
-                    return refused(format!(
-                        "`{project}` is not a registered project. Register it first with \
-                         `horadric bot request project <owner/name>`, or queue a task with \
-                         no project."
-                    ))
-                }
-            }
+        let path = match self.requested_project(project) {
+            Ok(path) => path,
+            Err(why) => return refused(why),
         };
         let taken = if path.is_empty() {
             lock(&self.0.outs).clone()
@@ -1864,6 +2056,255 @@ impl Bot {
         };
         notify(&*self.0.host, &word);
         Ok(text)
+    }
+
+    /// The folder of the registered project a session names, by its name
+    /// or its folder, empty for none.
+    fn requested_project(&self, project: &str) -> Result<String, String> {
+        let project = project.trim();
+        if project.is_empty() {
+            return Ok(String::new());
+        }
+        let regs = self.projects_read();
+        let found = self.0.switch.run_as.as_ref().and_then(|run| {
+            project_named(&regs, &run.work, project).or_else(|| {
+                registered_as(&regs, &run.work, project).map(|r| project_path(&run.work, &r.name))
+            })
+        });
+        found.ok_or_else(|| {
+            format!(
+                "`{project}` is not a registered project. Register it first with `horadric bot \
+                 request project <owner/name>`, or give no project to work in the home."
+            )
+        })
+    }
+
+    /// A session's request for a schedule, see [`bot_clock::bot_put`]:
+    /// on the node's zone, held to the bot's limits, and told to the
+    /// human.
+    fn request_schedule(&self, session: &str, ask: ScheduleAsk) -> Result<String, String> {
+        let asked = self.weigh_schedule(session, ask);
+        if let Err(why) = &asked {
+            self.audit_request(session, "request refused", "schedule", why);
+        }
+        asked
+    }
+
+    fn weigh_schedule(&self, session: &str, mut ask: ScheduleAsk) -> Result<String, String> {
+        self.whole()?;
+        let by = bot::asker(&lock(&self.0.ledger), session)?;
+        ask.project = self.requested_project(&ask.project)?;
+        if ask.project.is_empty() && self.home().trim().is_empty() {
+            return Err(Refused::NoHome.why());
+        }
+        let tz = self.0.switch.tz.clone();
+        let zone = self.zone(&tz)?;
+        let now = now();
+        let id = self.clock(|c| bot_clock::bot_put(c, &ask, &tz, &zone, &by, now))?;
+        let s = lock(&self.0.clock).get(&id).cloned().ok_or("the schedule went")?;
+        self.audit_line(&bot_clock::line(now, &by, "schedule set", &id, &s.name, ""));
+        let when = s.when.text();
+        let first = bot_clock::shown(&zone, s.next);
+        let text = format!(
+            "Scheduled \"{}\" as {id}, {when}, first at {first} ({tz}). The human was told; \
+             say so in your reply too.",
+            s.name
+        );
+        let title = format!("The bot scheduled: {}, {when}", s.name);
+        self.tell(&by, session, title, &s.project, &text);
+        Ok(text)
+    }
+
+    /// A session's request to turn schedule `id` off: any one, its own or
+    /// the human's, never removed, and told to the human.
+    fn request_schedule_off(&self, session: &str, id: &str) -> Result<String, String> {
+        let asked = (|| -> Result<String, String> {
+            self.whole()?;
+            let by = bot::asker(&lock(&self.0.ledger), session)?;
+            let s = lock(&self.0.clock).get(id).cloned().ok_or("The bot has no such schedule.")?;
+            let zone = self.zone_or_utc(&s.tz);
+            let now = now();
+            self.clock(|c| bot_clock::set_on(c, id, false, &zone, now).map(|c| (c, ())))?;
+            self.audit_line(&bot_clock::line(now, &by, "schedule off", &s.id, &s.name, ""));
+            let text = format!(
+                "Turned off \"{}\" ({}). The human can turn it on again; say so in your reply.",
+                s.name, s.id
+            );
+            let title = format!("The bot turned off: {}", s.name);
+            self.tell(&by, session, title, &s.project, &text);
+            Ok(text)
+        })();
+        if let Err(why) = &asked {
+            self.audit_request(session, "request refused", id.trim(), why);
+        }
+        asked
+    }
+
+    // The clock.
+
+    /// The schedules, for `tasks`.
+    pub fn schedules(&self) -> Vec<Schedule> {
+        lock(&self.0.clock).list.clone()
+    }
+
+    /// The time zone `tz`, read once.
+    fn zone(&self, tz: &str) -> Result<Zone, String> {
+        if let Some(z) = lock(&self.0.zones).get(tz) {
+            return Ok(z.clone());
+        }
+        let z = load_zone(tz)?;
+        lock(&self.0.zones).insert(tz.to_string(), z.clone());
+        Ok(z)
+    }
+
+    /// The zone of a schedule kept already, UTC when it no longer reads
+    /// (its file went with a system update): a fire an hour off beats a
+    /// schedule that never fires again.
+    fn zone_or_utc(&self, tz: &str) -> Zone {
+        self.zone(tz).unwrap_or_else(|why| {
+            eprintln!("horadric node: bot: {why}; UTC instead");
+            Zone::utc()
+        })
+    }
+
+    fn audit_line(&self, line: &str) {
+        if let Err(e) = audit(&self.0.dir, line) {
+            eprintln!("horadric node: bot: the audit could not be written: {e}");
+        }
+    }
+
+    /// One change of the schedules: `f` decides, and what it decided is
+    /// on the disk before it is told.
+    fn clock<T>(&self, f: impl FnOnce(Schedules) -> Result<(Schedules, T), String>) -> Result<T, String> {
+        if let Some(why) = &self.0.clock_broken {
+            return Err(format!("The bot's schedules cannot change: {why}"));
+        }
+        let mut held = lock(&self.0.clock);
+        let (next, answer) = f(held.clone())?;
+        if next != *held {
+            save_schedules(&self.0.dir, &next)
+                .map_err(|e| format!("the bot's schedules could not be written: {e}"))?;
+            *held = next;
+        }
+        Ok(answer)
+    }
+
+    /// A schedule's project as the ledger knows it: a registered
+    /// project's folder for its name, checked as a `task`'s is. Empty is
+    /// the home, which a bot without one cannot run in.
+    fn schedule_project(&self, project: &str) -> Result<String, String> {
+        let project = project.trim();
+        if project.is_empty() {
+            if self.home().trim().is_empty() {
+                return Err(Refused::NoHome.why());
+            }
+            return Ok(String::new());
+        }
+        let ask = self.named(&Ask {
+            project: project.to_string(),
+            ..Ask::default()
+        });
+        self.project(&ask.project)?;
+        Ok(ask.project)
+    }
+
+    /// A controller's `bot_schedule`.
+    pub fn schedule(&self, ask: &ScheduleAsk, by: &str) -> Result<(), String> {
+        self.whole()?;
+        let tz = match ask.tz.as_deref().map(str::trim) {
+            Some(tz) if !tz.is_empty() => tz.to_string(),
+            _ => self.0.switch.tz.clone(),
+        };
+        let zone = self.zone(&tz)?;
+        let ask = ScheduleAsk {
+            project: self.schedule_project(&ask.project)?,
+            ..ask.clone()
+        };
+        let now = now();
+        let id = self.clock(|c| bot_clock::put(c, &ask, &tz, &zone, by, now))?;
+        self.audit_line(&bot_clock::line(now, by, "schedule set", &id, ask.name.trim(), ""));
+        Ok(())
+    }
+
+    /// A controller's `bot_schedule_remove`.
+    pub fn schedule_remove(&self, id: &str, by: &str) -> Result<(), String> {
+        self.whole()?;
+        let name = lock(&self.0.clock).get(id).map(|s| s.name.clone()).unwrap_or_default();
+        self.clock(|c| bot_clock::remove(c, id).map(|c| (c, ())))?;
+        self.audit_line(&bot_clock::line(now(), by, "schedule removed", id.trim(), &name, ""));
+        Ok(())
+    }
+
+    /// A controller's `bot_schedule_run`: one run now, its time kept.
+    pub fn schedule_run(&self, id: &str, by: &str) -> Result<(), String> {
+        self.whole()?;
+        let now = now();
+        let (s, intent) = {
+            let c = lock(&self.0.clock);
+            let l = lock(&self.0.ledger);
+            let intent = bot_clock::run_now(&c, &l, id, now)?;
+            (c.get(id).cloned().ok_or("The bot has no such schedule.")?, intent)
+        };
+        self.fire(&s, &intent)?;
+        let zone = self.zone_or_utc(&s.tz);
+        self.clock(|c| Ok((bot_clock::ran(c, &s.id, &intent, &zone, now, false), ())))?;
+        self.audit_line(&bot_clock::line(now, by, "schedule run", &s.id, &s.name, ""));
+        Ok(())
+    }
+
+    /// Takes a run of `s` as a task, by `schedule:<id>`.
+    fn fire(&self, s: &Schedule, intent: &str) -> Result<(), String> {
+        let ask = s.ask(intent);
+        let taken = if ask.project.is_empty() {
+            lock(&self.0.outs).clone()
+        } else {
+            self.project(&ask.project)?;
+            Vec::new()
+        };
+        self.turn(|l| bot::take_scheduled(l, &ask, &s.runs_by(), &taken, now()))?
+            .map(|_| ())
+            .map_err(Refused::why)
+    }
+
+    /// The clock's tick: every schedule whose time came fires, or lets
+    /// the fire go with a line in the audit saying why.
+    fn tick_clock(&self) {
+        if self.0.clock_broken.is_some() || self.0.broken.is_some() {
+            return;
+        }
+        let now = now();
+        let dues = {
+            let c = lock(&self.0.clock);
+            let l = lock(&self.0.ledger);
+            bot_clock::due(&c, &l, now)
+        };
+        for due in dues {
+            let (id, fired) = match due {
+                bot_clock::Due::Fire { id, intent } => {
+                    let Some(s) = lock(&self.0.clock).get(&id).cloned() else {
+                        continue;
+                    };
+                    let fired = self.fire(&s, &intent).map(|()| intent);
+                    (id, fired)
+                }
+                bot_clock::Due::Skip { id, why } => (id, Err(why)),
+            };
+            let Some(s) = lock(&self.0.clock).get(&id).cloned() else {
+                continue;
+            };
+            let zone = self.zone_or_utc(&s.tz);
+            let kept = match &fired {
+                Ok(intent) => self.clock(|c| Ok((bot_clock::ran(c, &id, intent, &zone, now, true), ()))),
+                Err(_) => self.clock(|c| Ok((bot_clock::skipped(c, &id, &zone, now), ()))),
+            };
+            if let Err(why) = kept {
+                eprintln!("horadric node: bot: {why}");
+            }
+            if let Err(why) = fired {
+                let line = bot_clock::line(now, &s.runs_by(), "schedule skipped", &id, &s.name, &why);
+                self.audit_line(&line);
+            }
+        }
     }
 
     /// Tells the human what a session did by itself: a project it added.
@@ -2164,6 +2605,7 @@ impl Bot {
                     limit: self.0.switch.limit,
                     idle: self.0.switch.idle,
                 });
+                self.tick_clock();
             }
         }
     }
@@ -3024,6 +3466,70 @@ mod tests {
     }
 
     #[test]
+    fn the_schedule_command_reads_its_words() {
+        assert_eq!(command(&words("schedule list")), Ok(Said::Schedule(ScheduleSaid::List)));
+        assert_eq!(
+            command(&words("schedule off ab12")),
+            Ok(Said::Schedule(ScheduleSaid::On("ab12".into(), false)))
+        );
+        assert_eq!(
+            command(&words("schedule tz Europe/Copenhagen")),
+            Ok(Said::Schedule(ScheduleSaid::Tz("Europe/Copenhagen".into())))
+        );
+        let Ok(Said::Schedule(ScheduleSaid::Add(ask))) = command(&words(
+            "schedule add --name Brief --every week --day fri --at 07:30 --project widgets Write it",
+        )) else {
+            panic!("not read");
+        };
+        assert_eq!(
+            (ask.name.as_str(), ask.prompt.as_str(), ask.project.as_str(), ask.tz),
+            ("Brief", "Write it", "widgets", None)
+        );
+        assert_eq!(ask.when, json!({"every": "week", "day": "fri", "at": "07:30"}));
+        for bad in [
+            "schedule",
+            "schedule tz ../etc",
+            "schedule add --name B --every day go",
+            "schedule add --every day --at 07:00 go",
+            "schedule add --name B --every hours --hours 30 go",
+            "schedule kick ab12",
+        ] {
+            assert!(command(&words(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_zone_of_schedules_is_kept_in_the_switch() {
+        let dir = scratch("zone");
+        assert!(set_zone(&dir, "Europe/Copenhagen").is_err());
+        set_switch(&dir, Some(&OnArgs::default().switch("/home/me/me").unwrap())).unwrap();
+        assert_eq!(switch(&dir, "/x").unwrap().tz, "UTC");
+        set_zone(&dir, "Europe/Copenhagen").unwrap();
+        let read = switch(&dir, "/x").unwrap();
+        assert_eq!((read.tz.as_str(), read.home.as_str()), ("Europe/Copenhagen", "/home/me/me"));
+        assert_eq!(load_zone("UTC"), Ok(Zone::utc()));
+        assert!(load_zone("../../etc/passwd").is_err());
+        let s = bot_clock::put(
+            Schedules::default(),
+            &ScheduleAsk {
+                name: "Brief".into(),
+                when: json!({"every": "day", "at": "07:00"}),
+                prompt: "p".into(),
+                ..ScheduleAsk::default()
+            },
+            "UTC",
+            &Zone::utc(),
+            "pc",
+            86_400,
+        )
+        .unwrap()
+        .0;
+        let row = schedule_row(&s.list[0], &Zone::utc());
+        assert!(row.ends_with("	on	Brief	every day at 07:00	UTC	next 1970-01-03 07:00	last never	Me	pc")
+            || row.contains("	on	Brief	every day at 07:00	UTC	next 1970-01-02 07:00	last never	Me	pc"), "{row}");
+    }
+
+    #[test]
     fn a_task_is_followed_up_and_stopped_from_a_terminal() {
         let say = command(&words("say i1 Also fix the logout")).unwrap();
         assert_eq!(
@@ -3659,6 +4165,41 @@ ExecStartPre=/bin/sh")), unit);
         }
         assert!(clone_failed(url, "git clone was stopped after 600 seconds").contains("stopped"));
         assert_eq!(project_path("/home/bot/work/", "widgets"), "/home/bot/work/widgets");
+    }
+
+    #[test]
+    fn a_schedule_runs_as_a_task_of_its_own_and_never_twice_at_once() {
+        let root = scratch("clock");
+        let (home, state) = (root.join("me"), root.join("state"));
+        let fake = Arc::new(Fake {
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let ask = ScheduleAsk {
+            name: "Brief".into(),
+            when: json!({"every": "hours", "hours": 3}),
+            prompt: "Write my brief".into(),
+            ..ScheduleAsk::default()
+        };
+        bot.schedule(&ask, "phone").unwrap();
+        let s = bot.schedules()[0].clone();
+        assert_eq!((s.by.as_str(), s.tz.as_str(), s.on), ("phone", "UTC", true));
+        // Kept on the disk, as the ledger is.
+        assert_eq!(load_schedules(&state).unwrap().list, bot.schedules());
+        bot.schedule_run(&s.id, "phone").unwrap();
+        let ran = bot.schedules()[0].clone();
+        assert!(ran.last > 0);
+        assert_eq!(ran.next, s.next);
+        let t = until(&bot, &ran.last_intent, |t| t.state == State::Working);
+        assert_eq!(t.by, format!("schedule:{}", s.id));
+        assert!(bot.schedule_run(&s.id, "phone").is_err());
+        bot.schedule_remove(&s.id, "phone").unwrap();
+        assert!(bot.schedules().is_empty());
+        let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap();
+        for outcome in ["schedule set", "schedule run", "schedule removed"] {
+            assert!(audit.contains(outcome), "{outcome}");
+        }
     }
 
     #[test]
