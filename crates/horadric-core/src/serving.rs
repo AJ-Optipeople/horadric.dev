@@ -128,6 +128,19 @@ pub trait Serve {
     /// Adds what this machine says in its hello beyond the protocol's own
     /// fields.
     fn hello(&self, _answer: &mut Value) {}
+    /// Whether this machine shows its screen to phones: switched on, and
+    /// capture works. A phone's hello says so, and a `display_watch`
+    /// while it is not is answered off.
+    fn display_offered(&self) -> bool {
+        false
+    }
+    /// Starts streaming the screen to the phone on `ch`, drawn to fit
+    /// within `max`, or moves the one stream there and starts it over.
+    fn display_watch(&mut self, _ch: u32, _max: (u32, u32)) {}
+    /// The phone watching asked for a keyframe now.
+    fn display_key(&mut self) {}
+    /// Stops the stream, the phone having stopped watching or gone.
+    fn display_stop(&mut self) {}
     /// The `quests` message, None where there are no quest logs.
     fn quests(&self) -> Option<Value> {
         None
@@ -337,6 +350,8 @@ struct Client {
     /// What this brother holds of each shared project's lore, as it said
     /// and as was sent it since.
     lore: HashMap<String, (Value, Value)>,
+    /// The size it watches this PC's screen at most, while it does.
+    display: Option<(u32, u32)>,
 }
 
 impl Client {
@@ -412,6 +427,11 @@ struct Asked {
     keeping: Vec<(u32, String, Value)>,
     /// What a controller sent the bot: channel, who, the message.
     bot: Vec<(u32, String, bot::Heard)>,
+    /// A phone's `display_watch`: channel, and the size, None when it
+    /// gave none usable.
+    display_watches: Vec<(u32, Option<(u32, u32)>)>,
+    /// Channels that asked for a keyframe.
+    display_keys: Vec<u32>,
 }
 
 /// Every connection one machine serves, and what was sent them.
@@ -439,6 +459,9 @@ pub struct Server {
     told: Option<(&'static str, Instant)>,
     lore_looked: Option<Instant>,
     control_looked: Option<Instant>,
+    /// The channel the screen streams to: one stream at a time, so the
+    /// capture and the encoder are never run twice.
+    display_ch: Option<u32>,
 }
 
 impl Server {
@@ -505,6 +528,7 @@ impl Server {
             c.roster_sent = None;
             c.usage_sent = None;
             c.lore.clear();
+            c.display = None;
             asked.hellos.push(ch);
             return Vec::new();
         }
@@ -690,6 +714,12 @@ impl Server {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
             }
+            // Only a phone: a brother sees this PC's sessions, not its screen.
+            "display_watch" if c.kind == Kind::Phone => {
+                asked.display_watches.push((ch, crate::display::watch(msg)));
+            }
+            "display_unwatch" if c.kind == Kind::Phone => c.display = None,
+            "display_key" if c.kind == Kind::Phone => asked.display_keys.push(ch),
             "entries" if c.kind == Kind::Brother => {
                 if let (false, Some(b64)) = (msg["project"].is_null(), text("b64")) {
                     asked
@@ -894,6 +924,7 @@ impl Server {
         }
         self.streams(serve, &mut out);
         self.look(serve, &mut out);
+        self.displaying(serve, asked.display_watches, asked.display_keys, &mut out);
         out
     }
 
@@ -905,7 +936,63 @@ impl Server {
         if self.looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
             self.look(serve, &mut out);
         }
+        self.displaying(serve, Vec::new(), Vec::new(), &mut out);
         out
+    }
+
+    /// Starts, moves and stops the screen's one stream to match what the
+    /// phones asked: the newest watch wins and the phone it took the
+    /// stream from is told. A phone that went, said hello again or
+    /// unwatched stops it, and so does the switch going off.
+    fn displaying(
+        &mut self,
+        serve: &mut impl Serve,
+        watches: Vec<(u32, Option<(u32, u32)>)>,
+        keys: Vec<u32>,
+        out: &mut Out,
+    ) {
+        let offered = serve.display_offered();
+        for (ch, max) in watches {
+            let Some(c) = self.clients.get_mut(&ch) else {
+                continue;
+            };
+            let Some(max) = max.filter(|_| offered) else {
+                c.display = None;
+                let why = if offered { "no size to draw at" } else { "switched off" };
+                out.send(ch, crate::display::off(why));
+                continue;
+            };
+            c.display = Some(max);
+            if let Some(was) = self.display_ch.filter(|&was| was != ch) {
+                if let Some(c) = self.clients.get_mut(&was).filter(|c| c.display.is_some()) {
+                    c.display = None;
+                    out.send(was, crate::display::off("watched from another phone"));
+                }
+            }
+            self.display_ch = Some(ch);
+            serve.display_watch(ch, max);
+        }
+        let Some(ch) = self.display_ch else {
+            return;
+        };
+        let watching = self
+            .clients
+            .get(&ch)
+            .is_some_and(|c| c.hello() && c.display.is_some());
+        if watching && !offered {
+            out.send(ch, crate::display::off("switched off"));
+        }
+        if !watching || !offered {
+            if let Some(c) = self.clients.get_mut(&ch) {
+                c.display = None;
+            }
+            self.display_ch = None;
+            serve.display_stop();
+            return;
+        }
+        if keys.contains(&ch) {
+            serve.display_key();
+        }
     }
 
     /// Gives back every size a viewer held, as serving stops.
@@ -955,6 +1042,9 @@ impl Server {
             }
             if pushes {
                 hello[crate::webpush::PUSHES] = json!(1);
+            }
+            if c.kind == Kind::Phone && serve.display_offered() {
+                hello["display"] = json!(true);
             }
             serve.hello(&mut hello);
             out.send(ch, hello);
@@ -1428,6 +1518,9 @@ mod tests {
         projects: Vec<&'static str>,
         /// The session limit used, in percent, when one was heard.
         used: Option<u32>,
+        /// It shows its screen, and what the stream was told, in order.
+        display: bool,
+        displayed: Vec<String>,
         /// `s1` is a Folio with these replies.
         replies: Option<Vec<String>>,
         acted: Vec<(String, Act)>,
@@ -1475,6 +1568,18 @@ mod tests {
     impl Serve for Fake {
         fn name(&self) -> String {
             "Desk".into()
+        }
+        fn display_offered(&self) -> bool {
+            self.display
+        }
+        fn display_watch(&mut self, ch: u32, max: (u32, u32)) {
+            self.displayed.push(format!("watch {ch} {}x{}", max.0, max.1));
+        }
+        fn display_key(&mut self) {
+            self.displayed.push("key".into());
+        }
+        fn display_stop(&mut self) {
+            self.displayed.push("stop".into());
         }
         fn sessions(&self) -> Value {
             json!({"t": "sessions", "list": [{"id": "s1"}]})
@@ -1709,6 +1814,94 @@ mod tests {
         let two = json!([{"t": "entries"}, {"t": "entries"}]);
         assert_eq!(answers(two).len(), 2);
         assert_eq!(answers(json!({"t": "bases"})), [json!({"t": "bases"})]);
+    }
+
+    #[test]
+    fn the_screen_is_offered_only_when_switched_on() {
+        let mut serve = Fake::default();
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert!(msgs[0].get("display").is_none());
+        let said = say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        assert_eq!(of(&said, "display")[0]["state"], "off");
+        assert!(serve.displayed.is_empty());
+        serve.display = true;
+        let (_, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert_eq!(msgs[0]["display"], true);
+        let (_, msgs) = greeted(&mut serve, "b", json!({"t": "hello", "v": 3, "kind": "brother"}));
+        assert!(msgs[0].get("display").is_none());
+    }
+
+    #[test]
+    fn a_watched_screen_stops_when_the_phone_unwatches_leaves_or_says_hello() {
+        let mut serve = Fake {
+            display: true,
+            ..Fake::default()
+        };
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let said = say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        assert!(of(&said, "display").is_empty());
+        say(&mut server, &mut serve, 2, json!({"t": "display_key"}), 0);
+        say(&mut server, &mut serve, 3, json!({"t": "display_unwatch"}), 0);
+        assert_eq!(serve.displayed, ["watch 1 800x600", "key", "stop"]);
+        // A key with nothing watched asks nothing.
+        say(&mut server, &mut serve, 4, json!({"t": "display_key"}), 0);
+        assert_eq!(serve.displayed.len(), 3);
+
+        say(&mut server, &mut serve, 5, json!({"t": "display_watch", "w": 400, "h": 300}), 0);
+        server.close(1);
+        server.answer(&mut serve, 0);
+        assert_eq!(serve.displayed[3..], ["watch 1 400x300", "stop"]);
+
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 400, "h": 300}), 0);
+        server.heard(1, "phone", &json!({"t": "hello", "v": 3}), 0, || "S".into());
+        server.answer(&mut serve, 0);
+        assert_eq!(serve.displayed.last().unwrap(), "stop");
+    }
+
+    #[test]
+    fn the_switch_going_off_stops_the_stream_and_says_so() {
+        let mut serve = Fake {
+            display: true,
+            ..Fake::default()
+        };
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        serve.display = false;
+        let told = sent(server.tick(&mut serve));
+        assert_eq!(of(&told, "display")[0]["why"], "switched off");
+        assert_eq!(serve.displayed.last().unwrap(), "stop");
+        // Told once, stopped once.
+        assert!(of(&sent(server.tick(&mut serve)), "display").is_empty());
+        assert_eq!(serve.displayed, ["watch 1 800x600", "stop"]);
+    }
+
+    #[test]
+    fn the_newest_phone_to_watch_takes_the_stream() {
+        let mut serve = Fake {
+            display: true,
+            ..Fake::default()
+        };
+        let mut server = Server::default();
+        for ch in [1, 2] {
+            server.open(ch);
+            server.heard(ch, "phone", &json!({"t": "hello", "v": 3}), 0, || "S".into());
+        }
+        server.answer(&mut serve, 0);
+        let watch = |n| json!({"t": "display_watch", "w": 800, "h": 600, "s": "S", "n": n});
+        server.heard(1, "phone", &watch(1), 0, || unreachable!());
+        server.answer(&mut serve, 0);
+        server.heard(2, "phone", &watch(1), 0, || unreachable!());
+        let out = server.answer(&mut serve, 0);
+        let told: Vec<_> = out.msgs.iter().filter(|(_, m)| m["t"] == "display").collect();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, 1);
+        assert_eq!(told[0].1["why"], "watched from another phone");
+        assert_eq!(serve.displayed, ["watch 1 800x600", "watch 2 800x600"]);
+        // The first phone going now stops nothing.
+        server.close(1);
+        server.answer(&mut serve, 0);
+        assert_eq!(serve.displayed.len(), 2);
     }
 
     fn of<'a>(msgs: &'a [Value], t: &str) -> Vec<&'a Value> {

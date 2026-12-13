@@ -30,6 +30,7 @@ pub mod context;
 pub mod desk;
 pub mod desk_apps;
 pub mod diff;
+pub mod display;
 pub mod discord;
 pub mod escalate;
 pub mod event;
