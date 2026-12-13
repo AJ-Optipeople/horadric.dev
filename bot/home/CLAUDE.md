@@ -140,6 +140,25 @@ It is the human's own browser with their logins. Treat it that way.
 Prefer a connector over the browser when both can do the job. The
 connector is surer and easier to check.
 
+## Logging in
+
+When a site or an app wants a login, never ask for, look for or type a
+password. Sign in the way the section "Signing in" in `PREFERENCES.md`
+says, in its order: a single sign on button such as "Continue with
+GitHub" or "Continue with Google", and the account named there.
+
+If the site offers none of those, or each of them fails, stop and tell
+the human which site needs a login. They log in through the browser
+view, and you carry on after.
+
+- Signing in to an account the human already has is fine without
+  asking.
+- Creating a new account through single sign on asks first.
+- An "Authorize" or "Allow" screen that lists permissions, an app
+  getting access to their GitHub or Google for the first time, asks
+  first. Say which app and which permissions it wants.
+- Never change or revoke the access of an app they already approved.
+
 ## Writing as the human
 
 When you write to someone for them, you write as them.

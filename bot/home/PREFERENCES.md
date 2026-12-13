@@ -24,4 +24,6 @@ How this file is kept:
 
 ## Standing decisions
 
+## Signing in
+
 ## Things to never do

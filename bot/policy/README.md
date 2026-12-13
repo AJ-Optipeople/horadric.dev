@@ -118,7 +118,10 @@ that off. Nothing means auto mode judges the call as it would anyway.
   `hosts-ask.txt`, asks. A password store, by name or on
   `hosts-deny.txt`, is denied. A click or a field whose description
   reads like paying, buying, ordering, deleting, closing an account or
-  changing a password asks, in English and Danish. Typing into a card,
+  changing a password asks, in English and Danish. So does an OAuth
+  consent button ("Authorize", "Allow", "Grant", "Tillad", "Godkend",
+  but not a cookie banner's "Allow all"); a "Continue with GitHub" or
+  "Sign in with Google" click passes. Typing into a card,
   bank, identity or password field asks. Running script in the page
   (any tool whose name holds `run_code`, `evaluate`, `unsafe`, `script`
   or `exec`, such as `browser_run_code_unsafe`), uploading a file and

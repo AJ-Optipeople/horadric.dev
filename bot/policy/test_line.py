@@ -216,6 +216,40 @@ class LineTest(unittest.TestCase):
         self.assertEqual(self.decision(BROWSER + "browser_click", {"target": "e14", "element": "Gå til kassen"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_click", {"target": "e15", "element": "Delete account link"}), "ask")
 
+    def test_single_sign_on_click_has_no_decision(self):
+        for element in (
+            "Continue with GitHub button",
+            "Continue with Google",
+            "Sign in with GitHub",
+            "Sign in with Google button",
+            "Log in with Google",
+            "Fortsæt med Google",
+            "Account chooser entry for the signed in Google account",
+        ):
+            self.assertIsNone(self.decision(BROWSER + "browser_click", {"target": "e1", "element": element}, session="sso"), element)
+
+    def test_oauth_consent_click_asks_as_an_app_access_approval(self):
+        for element in (
+            "Authorize acme-app button",
+            "Authorise Globex",
+            "Allow",
+            "Allow button",
+            "Allow access",
+            "Grant",
+            "Grant access button",
+            "Tillad",
+            "Godkend",
+        ):
+            result = self.call(BROWSER + "browser_click", {"target": "e9", "element": element}, session="consent")
+            self.assertIsNotNone(result, element)
+            out = result["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "ask", element)
+            self.assertIn("app's access", out["permissionDecisionReason"], element)
+
+    def test_cookie_banners_that_say_allow_have_no_decision(self):
+        for element in ("Allow all cookies", "Allow all", "Allow selection", "Allow necessary cookies", "Tillad alle", "Tillad valgte", "Godkend alle"):
+            self.assertIsNone(self.decision(BROWSER + "browser_click", {"target": "e2", "element": element}, session="cookies"), element)
+
     def test_typing_a_card_number_asks(self):
         self.assertEqual(self.decision(BROWSER + "browser_type", {"target": "e3", "element": "Card number", "text": "4111 1111 1111 1111"}), "ask")
         self.assertEqual(self.decision(BROWSER + "browser_type", {"target": "e3", "element": "Text field", "text": "4111111111111111"}), "ask")

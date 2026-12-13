@@ -248,6 +248,15 @@ BROWSER_ACTION_PATTERNS = [
     ("deleting", r"\bdelete\b|\btrash\b|\bempty (the )?(trash|bin)\b|\bslet\w*|\bpapirkurv\w*"),
     ("closing an account", r"\b(close|delete|deactivate|remove|cancel) (my |your |this |the )?(account|membership|subscription)\b"),
     ("closing an account", r"\b(luk|slet|nedlæg|deaktiver|opsig) (min |din |mit |dit )?(konto|profil|medlemskab|abonnement)\w*"),
+    # The consent screen of single sign on: an app asking for access to the
+    # human's GitHub or Google. Signing in with an app already approved shows
+    # no such button and passes. Cookie banners say allow too, so those
+    # forms are left out.
+    ("approving an app's access to the human's account (an OAuth consent screen)",
+     r"\bauthori[sz]e\b|\b(allow|grant|give) access\b|\bgrant\b"
+     r"|\ballow\b(?!\s+(all|cookies|selected|selection|necessary|essential|required)\b)"
+     r"|\btillad\b(?!\s+(alle|cookies|valgte|nødvendige)\b)"
+     r"|\bgodkend\b(?!\s+(alle|cookies|valgte|nødvendige)\b)"),
     ("creating an account", r"\b(sign ?up|create (an |my |your |a new )?account|register)\b|\bopret (en |min )?(konto|bruger|profil)\b"),
     ("changing a password", r"\b(change|reset|update|new|set) (my |your |the )?password\b|\b(skift|ændr|nulstil|ny) (adgangskode|kodeord|password)\b"),
     ("changing security settings", r"\b(two[- ]factor|2fa|two[- ]step|recovery (email|phone|codes?)|security settings|passkey)\b|\b(tofaktor|totrins)\w*"),
