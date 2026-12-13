@@ -720,9 +720,13 @@ mod tests {
     use serde_json::json;
 
     fn repo() -> PathBuf {
+        // Tests start side by side, and on Windows two can read the same
+        // clock tick, so the clock alone gave two tests one repository.
+        static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "horadric-checkpoint-{}-{}",
+            "horadric-checkpoint-{}-{}-{}",
             std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
