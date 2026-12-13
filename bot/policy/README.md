@@ -138,9 +138,15 @@ that off. Nothing means auto mode judges the call as it would anyway.
   push asks. `git config` that touches `remote.*.push`, `remote.*.url`,
   `push.default`, `alias.*` or `url.*`, `git -c` with an alias, remote,
   url or push key, changing remotes, and writing a git config file ask.
-  `gh repo`, `gh release`, `gh secret`, `gh pr merge` and any `gh api`
-  call that is not a GET ask. `curl`, `wget` and `http` that send data
-  ask, unless every host is on `READ_ONLY_API_HOSTS`, which is empty.
+  The GitHub CLI reads without a question (`GH_READ_ONLY`: list, view,
+  diff, checks, status, clone, search, `gh browse --no-browser`, a GET
+  `gh api`, a GraphQL query with no mutation), and so does a draft pull
+  request from a `bot/*` branch. Every other action of a group in
+  `GH_WRITE_GROUPS` asks: create, edit, merge, close, delete, comment,
+  review, secrets, variables, workflow runs, reruns, and `gh api` with a
+  write method or fields. `curl`, `wget` and `http` that send data
+  ask (data with `curl -G` is a GET and reads), unless every host is on
+  `READ_ONLY_API_HOSTS`, which is empty.
   `ssh`, `scp`, `nc` and the like ask. A `python`, `node`, `perl` or
   similar one liner that reaches the network or starts programs asks.
   Publishing a package and `rm -r` outside the home ask.
@@ -254,7 +260,7 @@ run `install-policy.sh` again as root.
 | Which browser tools run code, and which are known | `BROWSER_CODE_WORDS`, `BROWSER_KNOWN_TOOLS` |
 | Which Playwright MCP server is installed | `PLAYWRIGHT_MCP_VERSION` at the top of `install-policy.sh` (default 0.0.86) |
 | Which fields the bot never fills | `BROWSER_SENSITIVE_FIELDS` |
-| Which shell commands ask | `BASH_ASK_PATTERNS`, `OWN_BRANCH`, `GIT_RISKY_KEYS`, `READ_ONLY_API_HOSTS`, `NETWORK_OR_SUBPROCESS`, `SAFE_RM_ROOTS` |
+| Which shell commands ask | `BASH_ASK_PATTERNS`, `GH_READ_ONLY`, `GH_WRITE_GROUPS`, `OWN_BRANCH`, `GIT_RISKY_KEYS`, `READ_ONLY_API_HOSTS`, `NETWORK_OR_SUBPROCESS`, `SAFE_RM_ROOTS` |
 | Which shell commands are denied | `BASH_DENY_PATTERNS`, `BASH_POLICY_PATHS`, and `permissions.deny` in the settings |
 | Which files the bot cannot edit | `POLICY_DIRS`, `PROTECTED_HOME_FILES`, `PROTECTED_HOME_DIRS`, `PROTECTED_HOME_PATTERNS`, `PROTECTED_BOT_FILES` |
 | Which tools the hook sees | the `matcher` in `managed-settings.json`, and `CONNECTOR_PREFIXES`, `BROWSER_PREFIXES` |

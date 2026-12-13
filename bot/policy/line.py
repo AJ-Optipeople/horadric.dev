@@ -335,11 +335,6 @@ BROWSER_ELEMENT_TOOLS = (
 # ---------------------------------------------------------------------------
 
 BASH_ASK_PATTERNS = [
-    ("a repository command on GitHub", r"\bgh\s+repo\b"),
-    ("a release", r"\bgh\s+release\b"),
-    ("merging a pull request", r"\bgh\s+pr\s+merge\b"),
-    ("changing GitHub secrets", r"\bgh\s+secret\b"),
-    ("changing GitHub keys or logins", r"\bgh\s+(ssh-key|gpg-key|auth)\s+(set|delete|remove|add|login|logout|refresh)\b"),
     ("publishing a package", r"\b(npm|pnpm|yarn|bun)\s+(npm\s+)?publish\b"),
     ("publishing a package", r"\bcargo\s+(publish|yank)\b"),
     ("publishing a package", r"\b(twine\s+upload|gem\s+push|poetry\s+publish|uv\s+publish|dotnet\s+nuget\s+push|docker\s+push)\b"),
@@ -375,6 +370,38 @@ BASH_POLICY_PATHS = (
     r"|/etc/systemd|/lib/systemd|/usr/lib/systemd|/run/systemd)(/|\b))"
 )
 BASH_WRITE_MARKS = r"(>|\btee\b|\bsed\s+(-\w*\s+)*-\w*i|\brm\b|\bmv\b|\bcp\b|\bchmod\b|\bchown\b|\bln\b|\btruncate\b|\bdd\b|\binstall\b|\bpython3?\b|\bperl\b|\bnode\b|\bsystemctl\b)"
+
+# GitHub CLI commands that only read. Reading never asks; every other
+# action of these groups changes something on GitHub and asks. An empty
+# set means any action reads.
+GH_READ_ONLY = {
+    "repo": {"list", "view", "clone"},
+    "pr": {"list", "view", "diff", "checks", "status"},
+    "issue": {"list", "view", "status"},
+    "run": {"list", "view", "watch"},
+    "workflow": {"list", "view"},
+    "release": {"list", "view"},
+    "label": {"list"},
+    "gist": {"list", "view"},
+    "cache": {"list"},
+    "org": {"list"},
+    "ruleset": {"list", "view", "check"},
+    "project": {"list", "view"},
+    "auth": {"status"},
+    "search": set(),
+    "status": set(),
+    "help": set(),
+    "version": set(),
+    "completion": set(),
+}
+# The groups whose other actions write: create, edit, merge, close,
+# delete, comment, review, rerun, cancel, set and the like.
+GH_WRITE_GROUPS = frozenset("""
+    repo pr issue run workflow release secret variable label gist cache org
+    ruleset project auth ssh-key gpg-key codespace
+""".split())
+# Flags of gh that take a value, so the value is not taken for the action.
+GH_VALUE_FLAGS = ("-R", "--repo", "--hostname")
 
 # The only push that goes without a question.
 OWN_REMOTE = "origin"
@@ -982,30 +1009,111 @@ def judge_git(tokens):
     return None
 
 
-def judge_gh_api(tokens):
+def judge_gh_api(args):
+    method = None
+    fields = False
+    values = []
+    endpoint = None
+    at = 0
+    while at < len(args):
+        arg = args[at]
+        if arg in ("-X", "--method") and at + 1 < len(args):
+            method = args[at + 1]
+            at += 1
+        elif arg.startswith("--method="):
+            method = arg.split("=", 1)[1]
+        elif arg.startswith("-X") and len(arg) > 2:
+            method = arg[2:]
+        elif arg in ("-f", "-F", "--field", "--raw-field", "--input"):
+            fields = True
+            if at + 1 < len(args):
+                values.append(("--input " if arg == "--input" else "") + args[at + 1])
+                at += 1
+        elif arg.startswith(("--field=", "--raw-field=", "--input=")):
+            fields = True
+            values.append(("--input " if arg.startswith("--input=") else "") + arg.split("=", 1)[1])
+        elif arg.startswith(("-f", "-F")) and len(arg) > 2:
+            fields = True
+            values.append(arg[2:])
+        elif arg in ("-H", "--header", "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview") and at + 1 < len(args):
+            at += 1
+        elif endpoint is None and not arg.startswith("-"):
+            endpoint = arg
+        at += 1
+    if (endpoint or "").strip("/") == "graphql" and (method or "POST").upper() == "POST":
+        # A GraphQL query posts, and only a mutation changes anything.
+        for value in values:
+            if value.startswith("--input") or "=@" in value or value.startswith("@"):
+                return "a GraphQL call whose query the line cannot read"
+        if re.search(r"\bmutation\b", "\n".join(values), re.I):
+            return "a GraphQL mutation on GitHub"
+        return None
+    # gh api posts by itself once it is given fields.
+    method = (method or ("POST" if fields else "GET")).upper()
+    if method != "GET":
+        return "a %s call to the GitHub API" % method
+    return None
+
+
+def gh_value(args, *names):
+    for at, arg in enumerate(args):
+        for name in names:
+            if arg == name and at + 1 < len(args):
+                return args[at + 1]
+            if name.startswith("--") and arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+
+def own_draft_pr(args):
+    """A draft pull request from the bot's own branch, which its rules allow.
+
+    Without --head gh takes the branch checked out, and the bot can push
+    only bot/* branches, so that is its own too.
+    """
+    if not ("--draft" in args or "-d" in args):
+        return False
+    head = gh_value(args, "--head", "-H")
+    return head is None or bool(OWN_BRANCH.match(head.split(":", 1)[-1]))
+
+
+def judge_gh(tokens):
     for index, token in enumerate(tokens):
-        if posixpath.basename(token) != "gh" or tokens[index + 1:index + 2] != ["api"]:
+        if posixpath.basename(token) != "gh":
             continue
-        method = None
-        fields = False
-        args = tokens[index + 2:]
+        rest = tokens[index + 1:]
+        if not rest or "--help" in rest or "-h" in rest or rest[0] in ("--version", "help"):
+            continue
+        group = rest[0]
+        args = rest[1:]
+        if group == "api":
+            found = judge_gh_api(args)
+            if found:
+                return found
+            continue
+        if group == "browse":
+            if "--no-browser" not in args and "-n" not in args:
+                return "gh browse, which opens a browser"
+            continue
+        action = ""
         at = 0
         while at < len(args):
-            arg = args[at]
-            if arg in ("-X", "--method") and at + 1 < len(args):
-                method = args[at + 1]
-                at += 1
-            elif arg.startswith("--method="):
-                method = arg.split("=", 1)[1]
-            elif arg.startswith("-X") and len(arg) > 2:
-                method = arg[2:]
-            elif arg in ("-f", "-F", "--field", "--raw-field", "--input") or arg.startswith(("--field=", "--raw-field=", "--input=")):
-                fields = True
+            if args[at] in GH_VALUE_FLAGS:
+                at += 2
+                continue
+            if not args[at].startswith("-"):
+                action = args[at]
+                break
             at += 1
-        # gh api posts by itself once it is given fields.
-        method = (method or ("POST" if fields else "GET")).upper()
-        if method != "GET":
-            return "a %s call to the GitHub API" % method
+        if group == "pr" and action == "create" and own_draft_pr(args[at + 1:]):
+            continue
+        reads = GH_READ_ONLY.get(group)
+        if reads is not None and (not reads or action in reads):
+            continue
+        if group not in GH_WRITE_GROUPS:
+            # Not a gh command this line knows, or "gh" as a plain word.
+            continue
+        return "gh %s%s, which changes something on GitHub" % (group, " " + action if action else "")
     return None
 
 
@@ -1022,9 +1130,13 @@ def wget_uploads(args):
 
 
 def curl_uploads(args):
+    # With -G the data goes in the address of a GET, which reads.
+    gets = "--get" in args or any(re.fullmatch(r"-[A-Za-z]*G[A-Za-z]*", arg) for arg in args)
     for at, arg in enumerate(args):
         if arg.startswith("--"):
             name, _, value = arg.partition("=")
+            if gets and name.startswith("--data"):
+                continue
             if name.startswith(("--data", "--form", "--upload-file", "--json", "--post")):
                 return True
             if name in ("--request", "--method"):
@@ -1034,6 +1146,8 @@ def curl_uploads(args):
         elif arg.startswith("-") and len(arg) > 1:
             letters = arg[1:]
             for place, letter in enumerate(letters):
+                if letter == "d" and gets:
+                    break
                 if letter in "dFT":
                     return True
                 if letter == "X":
@@ -1091,7 +1205,7 @@ def split_command(command):
 def judge_command(command, cwd, home, depth=0):
     """Why this command asks, or None."""
     for tokens in split_command(command):
-        found = judge_git(tokens) or judge_gh_api(tokens) or judge_http(tokens) or judge_rm(tokens, cwd, home)
+        found = judge_git(tokens) or judge_gh(tokens) or judge_http(tokens) or judge_rm(tokens, cwd, home)
         if found:
             return found
         if tokens[0] == "cd":

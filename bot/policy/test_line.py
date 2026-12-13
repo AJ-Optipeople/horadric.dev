@@ -414,14 +414,37 @@ class LineTest(unittest.TestCase):
         for command in (
             "gh repo delete acme/site --yes",
             "gh repo create acme/new",
+            "gh repo edit acme/site --visibility public",
+            "gh repo archive acme/site",
+            "gh repo rename new-name",
             "gh release create v1.0",
-            "gh release list",
+            "gh release delete v1.0",
             "gh pr merge 12",
+            "gh pr close 12",
+            "gh pr comment 12 --body hi",
+            "gh pr review 12 --approve",
+            "gh pr edit 12 --title x",
+            "gh pr create --title x --body y",
+            "gh pr create --draft --head main --title x",
+            "gh issue create --title x",
+            "gh issue comment 3 --body hi",
+            "gh issue close 3",
             "gh secret set TOKEN",
+            "gh secret list",
+            "gh variable set NAME --body x",
+            "gh workflow run deploy.yml",
+            "gh run rerun 123",
+            "gh run cancel 123",
+            "gh label create bug",
+            "gh auth login",
+            "gh browse",
             "gh api -X DELETE repos/acme/site",
             "gh api --method=PATCH repos/acme/site",
             "gh api repos/acme/site/issues -f title=x",
+            "gh api repos/acme/site/issues --raw-field title=x",
+            "gh api repos/acme/site/issues --input body.json",
             "gh api graphql -F query=@q.graphql",
+            "gh api graphql -f query='mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }'",
             "npm publish",
             "cargo publish",
         ):
@@ -429,6 +452,85 @@ class LineTest(unittest.TestCase):
         self.assertIsNone(self.bash("gh api repos/acme/site/pulls"))
         self.assertIsNone(self.bash("gh api -X GET search/issues -f q=bug"))
         self.assertIsNone(self.bash("gh pr create --draft --title x --body y"))
+
+    def test_gh_that_only_reads_has_no_decision(self):
+        for command in (
+            "gh repo list acme --limit 50 --json name,description",
+            "gh repo view acme/site --json name,description",
+            "gh repo clone acme/site /home/bot/work/site",
+            "gh pr list -R acme/site --state open",
+            "gh pr view 12 --comments",
+            "gh pr diff 12",
+            "gh pr checks 12",
+            "gh pr status",
+            "gh issue list --repo acme/site",
+            "gh issue view 3",
+            "gh issue status",
+            "gh run list --limit 5",
+            "gh run view 123 --log-failed",
+            "gh run watch 123",
+            "gh workflow list",
+            "gh workflow view ci.yml",
+            "gh release list",
+            "gh release view v1.0",
+            "gh search repos widgets --owner acme",
+            "gh search issues 'is:open author:@me'",
+            "gh browse --no-browser",
+            "gh status",
+            "gh auth status",
+            "gh api repos/acme/site",
+            "gh api -X GET repos/acme/site/commits",
+            "gh api --method GET repos/acme/site/commits",
+            "gh api graphql -f query='query { viewer { login repositories(first: 50) { nodes { name } } } }'",
+            "gh pr --help",
+            "gh --version",
+        ):
+            self.assertIsNone(self.bash(command), command)
+
+    def test_the_discovery_rounds_survey_has_no_decision(self):
+        # The command that once stopped a discovery round to ask.
+        command = (
+            "cd /home/bot/work/horadric.dev && ls docs docs/plan bot tools 2>/dev/null | head -80;"
+            " echo ----; sed -n 1,80p RELEASING.md; echo ----;"
+            " git log --format='%ad %s' --date=short | head -30; echo;"
+            " git log --format='%ad' --date=short | cut -c1-7 | sort | uniq -c | tail -8;"
+            " echo ---- tags; git tag | tail -10; echo ---- gh; which gh &&"
+            " gh auth status 2>&1 | head -5;"
+            " gh repo list acme --limit 50 --json name,description,pushedAt,isPrivate,stargazerCount 2>&1 | head -80"
+        )
+        self.assertIsNone(self.bash(command))
+
+    def test_own_draft_pull_requests_have_no_decision(self):
+        for command in (
+            "gh pr create --draft --head bot/fix-typo --title x --body y",
+            "gh pr create -d -H bot/fix-typo --title x --body y",
+            "gh pr create --draft --head=bot/fix-typo --base main --fill",
+        ):
+            self.assertIsNone(self.bash(command), command)
+
+    def test_plain_reading_in_the_shell_has_no_decision(self):
+        for command in (
+            "git log --oneline -20",
+            "git show HEAD~1 --stat",
+            "git diff main...bot/x",
+            "git status -sb",
+            "git branch -a",
+            "git remote -v",
+            "git ls-remote origin",
+            "git fetch --all --prune",
+            "curl -s https://api.example.com/items | jq '.[] | .name'",
+            "curl -G https://example.com/search -d q=bug",
+            "curl -sG --data-urlencode q=x https://example.com/search",
+            "jq '.items | length' data.json",
+            "ls -la ~/work",
+            "cat ~/work/site/README.md",
+            "cat /etc/os-release",
+            "grep -rn TODO ~/work/site | head",
+            "node -e \"console.log(require('./package.json').version)\"",
+            "node -p \"require('fs').readdirSync('.')\"",
+            "grep gh notes.txt",
+        ):
+            self.assertIsNone(self.bash(command), command)
 
     # Bash: uploads, secrets, scripts
 
