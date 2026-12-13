@@ -508,6 +508,10 @@ impl Serve for Machine {
         the_bot()?.hold(on, &self.shown(by))
     }
 
+    fn bot_project(&mut self, ask: &bot::ProjectAsk, by: &str) -> Result<Job, String> {
+        the_bot()?.register_project(ask, &self.shown(by))
+    }
+
     fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
         if RUN_AS.get().is_some() {
             return Err(NO_HANDOFF.to_string());

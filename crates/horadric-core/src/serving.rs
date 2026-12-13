@@ -274,6 +274,12 @@ pub trait Serve {
     fn bot_hold(&mut self, _on: bool, _by: &str) -> Result<(), String> {
         Err(NOT_A_BOT.to_string())
     }
+    /// A controller's `bot_project` from `by`: refused at once, or a job
+    /// that makes the node's copy of the remote, off the serving thread,
+    /// and answers `bot_projected` or the `error` saying why not.
+    fn bot_project(&mut self, _ask: &bot::ProjectAsk, _by: &str) -> Result<Job, String> {
+        Err(NOT_A_BOT.to_string())
+    }
 }
 
 /// What a machine that is not a bot answers whatever is asked of one.
@@ -674,7 +680,7 @@ impl Server {
             }
             // One with a field missing reads as nothing and is dropped,
             // as any message this machine does not know.
-            "task" | "task_say" | "task_stop" | "bot_hold" => {
+            "task" | "task_say" | "task_stop" | "bot_hold" | "bot_project" => {
                 if let Some(heard) = bot::Heard::read(msg) {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
@@ -788,7 +794,12 @@ impl Server {
         // Before the lists are looked at below, so the `tasks` that
         // follows an answer already shows what it changed.
         for (ch, who, heard) in &asked.bot {
-            if let Some(reply) = bot_answer(serve, who, heard) {
+            if let bot::Heard::BotProject(ask) = heard {
+                match serve.bot_project(ask, who) {
+                    Ok(job) => out.later.push((*ch, job)),
+                    Err(why) => out.send(*ch, bot::project_refused(&ask.name, &why)),
+                }
+            } else if let Some(reply) = bot_answer(serve, who, heard) {
                 out.send(*ch, reply);
             }
         }
@@ -1360,6 +1371,8 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
             Ok(()) => return None,
             Err(why) => ("", Err(why)),
         },
+        // Answered by its job, see `Server::answer`.
+        bot::Heard::BotProject(_) => return None,
     };
     Some(match result {
         Ok(tasked) => bot::Told::Tasked(tasked).message(),
@@ -1628,6 +1641,17 @@ mod tests {
             };
             self.bot = Some(bot::step(ledger, &event, 7).0);
             Ok(())
+        }
+        fn bot_project(&mut self, ask: &bot::ProjectAsk, _by: &str) -> Result<Job, String> {
+            self.bot.as_ref().ok_or(NOT_A_BOT)?;
+            bot::registering(&[], &ask.name, &ask.url)?;
+            let projected = bot::Projected {
+                name: ask.name.clone(),
+                url: ask.url.clone(),
+                project: format!("/work/{}", ask.name),
+                ok: true,
+            };
+            Ok(Box::new(move || bot::Told::BotProjected(projected).message()))
         }
         fn keeping(&mut self, who: &str, msg: &Value) -> Option<Job> {
             self.kept.push((who.into(), msg.clone()));
@@ -2583,10 +2607,35 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_answered_by_its_job_or_refused_by_name_at_once() {
+        let mut serve = Fake::bot();
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert_eq!(msgs[0]["cowork"], 1);
+        let url = "https://github.com/acme/widgets.git";
+        let ask = json!({"t": "bot_project", "name": "widgets", "url": url});
+        let msgs = say(&mut server, &mut serve, 1, ask, 0);
+        assert_eq!(
+            of(&msgs, "bot_projected"),
+            [&json!({"t": "bot_projected", "name": "widgets", "url": url,
+                "project": "/work/widgets", "ok": true})]
+        );
+        let local = json!({"t": "bot_project", "name": "w", "url": "/srv/w.git"});
+        let msgs = say(&mut server, &mut serve, 2, local, 0);
+        let refused = of(&msgs, "error");
+        assert_eq!((&refused[0]["for"], &refused[0]["name"]), (&json!("bot_project"), &json!("w")));
+        // A link that may only watch registers nothing.
+        let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
+        let msg = json!({"t": "bot_project", "name": "widgets", "url": url, "s": "S", "n": 1});
+        let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
+        assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": "bot_project"})]);
+        assert!(sent(server.answer(&mut serve, 0)).is_empty());
+    }
+
+    #[test]
     fn tasks_go_out_after_hello_and_only_when_they_change() {
         let mut serve = Fake::bot();
         let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        let empty = json!({"t": "tasks", "hold": false, "usage": false, "list": []});
+        let empty = json!({"t": "tasks", "hold": false, "usage": false, "list": [], "projects": []});
         assert_eq!(of(&msgs, "tasks"), [&empty]);
         for _ in 0..3 {
             assert!(of(&sent(server.answer(&mut serve, 0)), "tasks").is_empty());

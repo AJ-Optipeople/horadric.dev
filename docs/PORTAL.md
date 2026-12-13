@@ -1836,7 +1836,8 @@ does, and it is delivered the same.
   `{"at","outcome","by","intent","prompt","session","branch","head"}`.
   `outcome` is `taken`, `done`, `behind`, `failed`, `stopped`,
   `usage limit`, `said`, `stop asked`, `hold on`, `hold off` or
-  `project` (a `bot_project` taken, `intent` its name). `by` is who sent the
+  `project` (a `bot_project` taken: `intent` is its name and `branch`
+  its url). `by` is who sent the
   task, and for `said`, `stop asked` and the holds who sent that.
   `prompt` is a hash of the human's words (FNV-1a, 16 hex digits), for
   `said` of the words said, never the words. `head` is the commit the

@@ -30,8 +30,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::bot::{
-    self, Ask, Effect, Event, File, Kind, Ledger, Refused, SayAsk, StopAsk, Tasked, Tasks,
+    self, Ask, Effect, Event, File, Kind, Ledger, Mirror, ProjectAsk, Refused, SayAsk, StopAsk,
+    Tasked, Tasks,
 };
+use horadric_core::serving::Job;
 use horadric_core::session::RATE_LIMIT;
 use horadric_core::worktree::{self, Worktree};
 use horadric_core::{HookEvent, Phase, WaitReason};
@@ -273,13 +275,16 @@ pub struct TaskArgs {
     pub intent: Option<String>,
     pub project: Option<String>,
     pub model: Option<String>,
+    pub base: Option<String>,
+    pub context: Option<String>,
     pub prompt: String,
 }
 
 pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
      [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] \
      [--idle-minutes <n>] | off | \
-     task [--project <path>] [--intent <id>] [--model <name>] <what to do> | \
+     task [--project <path>] [--intent <id>] [--model <name>] [--base <branch>] \
+     [--context <text>] <what to do> | \
      project add <name> <url> | project list]";
 
 /// Reads the words after `horadric node bot`.
@@ -355,7 +360,8 @@ pub fn command(args: &[String]) -> Result<Said, String> {
             _ => Err(BOT_USAGE.to_string()),
         },
         Some("task") => {
-            let (flags, words) = parse_flags(rest, &["--project", "--intent", "--model"])?;
+            let names = ["--project", "--intent", "--model", "--base", "--context"];
+            let (flags, words) = parse_flags(rest, &names)?;
             let prompt = words.join(" ");
             if prompt.trim().is_empty() {
                 return Err(BOT_USAGE.to_string());
@@ -370,6 +376,8 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 intent: of("--intent"),
                 project: of("--project"),
                 model: of("--model"),
+                base: of("--base"),
+                context: of("--context"),
                 prompt,
             }))
         }
@@ -404,6 +412,8 @@ pub fn task_message(task: &TaskArgs, intent: &str) -> Value {
         project: task.project.clone().unwrap_or_default(),
         prompt: task.prompt.clone(),
         model: task.model.clone(),
+        base: task.base.clone().unwrap_or_default(),
+        context: task.context.clone().unwrap_or_default(),
     };
     serde_json::to_value(bot::Heard::Task(ask)).unwrap_or(Value::Null)
 }
@@ -428,11 +438,39 @@ pub struct Registered {
 /// A project's name as its folder is called: nothing that climbs, hides
 /// or reads as an option.
 pub fn plain_name(name: &str) -> bool {
-    name.len() <= 100
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    bot::plain_name(name)
+}
+
+/// The folder of registered project `name` in `work`, what a task names
+/// as its project.
+pub fn project_path(work: &str, name: &str) -> String {
+    format!("{}/{name}", work.trim_end_matches('/'))
+}
+
+/// What a controller is told when the node's copy of `url` could not be
+/// made. Want of access is said as what the human can do about it: the
+/// node's token does not reach the repository, which GitHub also answers
+/// for one that is not there.
+pub fn clone_failed(url: &str, err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    let denied = [
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "repository not found",
+        "permission denied",
+        "access denied",
+        "403",
+        "401",
+    ];
+    if denied.iter().any(|d| lower.contains(d)) {
+        format!(
+            "The bot has no access to {url}: give its GitHub token access to this repository."
+        )
+    } else {
+        format!("The bot could not copy {url}: {err}")
+    }
 }
 
 /// The projects in `text`, as [`PROJECTS_FILE`] holds them. One whose
@@ -995,6 +1033,25 @@ fn base(project: &Path, head: &str) -> Result<String, String> {
     .map_err(|_| "The project has no commit to start a branch from.".to_string())
 }
 
+/// The commit `refname` is at, the head of the remote's branch `name`
+/// a task starts from.
+fn head_at(repo: &Path, refname: &str, name: &str) -> Result<String, String> {
+    git(repo, &["rev-parse", "--verify", "-q", &format!("{refname}^{{commit}}")], LOCAL)
+        .map(|sha| sha.trim().to_string())
+        .map_err(|_| format!("The branch `{name}` is not on the remote."))
+}
+
+/// What a repo task's launch is told besides where: its prompt as the
+/// ledger made it, and what that was made of, for a launch that must
+/// make it again.
+struct Brief<'a> {
+    prompt: &'a str,
+    human: &'a str,
+    /// The remote's branch it starts from, empty for the default.
+    base: &'a str,
+    context: &'a str,
+}
+
 /// The key under `branch.<name>.` in the project's git config where the
 /// commit a task's branch began at is kept, to tell at each turn's end
 /// whether the branch moved. With the branch, so it outlives the node
@@ -1249,6 +1306,16 @@ struct Inner {
     /// The folders in the home's `out`, as last listed off the serving
     /// thread, which a new home task's must not meet.
     outs: Mutex<Vec<String>>,
+    /// The registered projects as last read, so `tasks`, sent often,
+    /// does not read the disk.
+    projects: Mutex<Vec<Registered>>,
+    /// Where each registered project's copy of its remote is, by name.
+    mirrors: Mutex<HashMap<String, (Mirror, String)>>,
+    /// Held while the node's copies of remotes are fetched, made or
+    /// pushed from: a fetch of every head would otherwise put the
+    /// remote's branch back between a task's branch brought in and
+    /// pushed.
+    remote: Mutex<()>,
 }
 
 /// What waits for the bot's own thread, done in the order it came.
@@ -1358,7 +1425,11 @@ impl Bot {
             heard: Mutex::default(),
             up: Mutex::default(),
             outs: Mutex::default(),
+            projects: Mutex::default(),
+            mirrors: Mutex::default(),
+            remote: Mutex::default(),
         }));
+        bot.projects_read();
         {
             let bot = bot.clone();
             thread::spawn(move || bot.work(rx));
@@ -1380,7 +1451,107 @@ impl Bot {
 
     /// The `tasks` message.
     pub fn tasks(&self) -> Tasks {
-        lock(&self.0.ledger).tasks()
+        let mut tasks = lock(&self.0.ledger).tasks();
+        let Some(run) = &self.0.switch.run_as else {
+            return tasks;
+        };
+        let projects = lock(&self.0.projects);
+        let mirrors = lock(&self.0.mirrors);
+        tasks.projects = projects
+            .iter()
+            .map(|r| {
+                let (mirror, why) = mirrors.get(&r.name).cloned().unwrap_or_default();
+                bot::Project {
+                    name: r.name.clone(),
+                    url: r.url.clone(),
+                    project: project_path(&run.work, &r.name),
+                    mirror,
+                    why,
+                }
+            })
+            .collect();
+        for e in tasks.list.iter_mut().filter(|e| e.kind == Kind::Branch) {
+            if let Some(r) = registered_as(&projects, &run.work, &e.project) {
+                e.branch_url = bot::branch_url(&r.url, &e.branch);
+            }
+        }
+        tasks
+    }
+
+    /// Reads the registered projects again, and finds out for each one
+    /// not seen before whether its copy of the remote is there.
+    fn projects_read(&self) -> Vec<Registered> {
+        let Some(run) = &self.0.switch.run_as else {
+            return Vec::new();
+        };
+        let all = registered(&self.0.dir);
+        let mut mirrors = lock(&self.0.mirrors);
+        for r in &all {
+            mirrors.entry(r.name.clone()).or_insert_with(|| {
+                let there = mirror_of(&run.mirrors, &project_path(&run.work, &r.name))
+                    .join("HEAD")
+                    .is_file();
+                (if there { Mirror::Ready } else { Mirror::None }, String::new())
+            });
+        }
+        *lock(&self.0.projects) = all.clone();
+        all
+    }
+
+    fn set_mirror(&self, name: &str, mirror: Mirror, why: String) {
+        lock(&self.0.mirrors).insert(name.to_string(), (mirror, why));
+    }
+
+    /// A controller's `bot_project`: written down at once, or refused,
+    /// and the node's copy of its remote made by the job it answers,
+    /// which says `bot_projected` or why the copy failed.
+    pub fn register_project(&self, ask: &ProjectAsk, by: &str) -> Result<Job, String> {
+        self.whole()?;
+        let run = self.0.switch.run_as.clone().ok_or(
+            "This bot works in the folders its node offers, so it takes no project to register.",
+        )?;
+        let (name, url) = (ask.name.trim().to_string(), ask.url.trim().to_string());
+        let had: Vec<(String, String)> = self
+            .projects_read()
+            .into_iter()
+            .map(|r| (r.name, r.url))
+            .collect();
+        let url = if bot::registering(&had, &name, &url)? {
+            register(&self.0.dir, &name, &url)?;
+            let line = bot::project_line(by, &name, &url, now());
+            if let Err(e) = audit(&self.0.dir, &line) {
+                eprintln!("horadric node: bot: the audit could not be written: {e}");
+            }
+            self.projects_read();
+            url
+        } else {
+            // The remote as it was registered: it is the one pushed to.
+            had.into_iter()
+                .find(|(n, _)| *n == name)
+                .map_or(url, |(_, u)| u)
+        };
+        let project = project_path(&run.work, &name);
+        let bot = self.clone();
+        Ok(Box::new(move || {
+            bot.set_mirror(&name, Mirror::Cloning, String::new());
+            match bot.mirror(&run, &project, &url) {
+                Ok(_) => {
+                    bot.set_mirror(&name, Mirror::Ready, String::new());
+                    let projected = bot::Projected {
+                        name,
+                        url,
+                        project,
+                        ok: true,
+                    };
+                    bot::Told::BotProjected(projected).message()
+                }
+                Err(e) => {
+                    let why = clone_failed(&url, &e);
+                    bot.set_mirror(&name, Mirror::Failed, why.clone());
+                    bot::project_refused(&name, &why)
+                }
+            }
+        }))
     }
 
     /// Whether `session` is a task's, so its hooks are the bot's to hear.
@@ -1687,6 +1858,8 @@ impl Bot {
                 prompt,
                 human,
                 model,
+                base,
+                context,
             } => {
                 // A worktree and a fetch take their time, and the next
                 // hook must not wait on them.
@@ -1699,7 +1872,15 @@ impl Bot {
                     };
                     let model = model.as_deref();
                     let started = match kind {
-                        Kind::Branch => bot.launch_repo(&intent, &dir, &branch, &prompt, &human, model),
+                        Kind::Branch => {
+                            let brief = Brief {
+                                prompt: &prompt,
+                                human: &human,
+                                base: &base,
+                                context: &context,
+                            };
+                            bot.launch_repo(&intent, &dir, &branch, &brief, model)
+                        }
                         _ => bot.launch_at_home(&dir, &out, &prompt, model),
                     };
                     unheard.heard();
@@ -1713,21 +1894,30 @@ impl Bot {
                 intent,
                 project,
                 branch,
-                head: _,
+                head,
             } => {
                 let bot = self.clone();
                 thread::spawn(move || {
                     bot.feed(match bot.push(&project, &branch) {
                         Ok(remote) => Event::Pushed { intent, remote },
+                        Err(_) if bot.moved_on(&project, &branch, &head) => Event::Behind { intent },
                         Err(why) => Event::PushFailed { intent, why },
                     });
                 });
             }
             Effect::Say {
-                intent: _,
+                intent,
                 session,
                 text,
-            } => self.type_words(session, &text),
+            } => {
+                // The fetch asks the remote, and the next hook must not
+                // wait on it.
+                let bot = self.clone();
+                thread::spawn(move || {
+                    bot.refresh(&intent);
+                    bot.type_words(session, &text);
+                });
+            }
             Effect::Stop { intent: _, session } => {
                 self.0.host.end(&session);
                 self.feed(Event::Ended {
@@ -1777,16 +1967,18 @@ impl Bot {
         intent: &str,
         project: &str,
         branch: &str,
-        prompt: &str,
-        human: &str,
+        brief: &Brief,
         model: Option<&str>,
     ) -> Result<String, String> {
         if !bot::ours(branch) {
             return Err(format!("`{branch}` is not a branch the bot makes."));
         }
+        if !brief.base.is_empty() && bot::plain_branch(brief.base).as_deref() != Some(brief.base) {
+            return Err(format!("`{}` is not a plain branch name.", brief.base));
+        }
         match self.0.switch.run_as.clone() {
-            Some(run) => self.launch_as(&run, intent, project, branch, human, model),
-            None => self.launch_in_tree(intent, project, branch, prompt, human, model),
+            Some(run) => self.launch_as(&run, intent, project, branch, brief, model),
+            None => self.launch_in_tree(intent, project, branch, brief, model),
         }
     }
 
@@ -1814,20 +2006,23 @@ impl Bot {
         intent: &str,
         project: &str,
         branch: &str,
-        prompt: &str,
-        human: &str,
+        brief: &Brief,
         model: Option<&str>,
     ) -> Result<String, String> {
         let dir = self.project(project)?;
         // So the branch starts where the remote is now. A project with no
         // remote, or one out of reach, starts from what this clone has.
         let _ = git(&dir, &["fetch", "--quiet", "origin"], REMOTE);
-        let base = base(&dir, "refs/remotes/origin/HEAD")?;
-        let free = self.free_branch(intent, branch, human, &heads(&dir));
-        let prompt = if free == branch {
-            prompt.to_string()
+        let base = if brief.base.is_empty() {
+            base(&dir, "refs/remotes/origin/HEAD")?
         } else {
-            bot::prompt(human, &free)
+            head_at(&dir, &format!("refs/remotes/origin/{}", brief.base), brief.base)?
+        };
+        let free = self.free_branch(intent, branch, brief.human, &heads(&dir));
+        let prompt = if free == branch {
+            brief.prompt.to_string()
+        } else {
+            bot::repo_prompt(brief.human, &free, brief.base, brief.context)
         };
         let branch = free.as_str();
         let args = agent_args(&prompt, model, self.0.host.flags());
@@ -1877,9 +2072,10 @@ impl Bot {
         intent: &str,
         project: &str,
         branch: &str,
-        human: &str,
+        brief: &Brief,
         model: Option<&str>,
     ) -> Result<String, String> {
+        let human = brief.human;
         let dir = self.project(project)?;
         let projects = registered(&self.0.dir);
         let reg = registered_as(&projects, &run.work, project)
@@ -1887,7 +2083,11 @@ impl Bot {
             .ok_or("That project is not one this bot works on.")?;
         let mirror = self.mirror(run, project, &reg.url)?;
         let mirror_path = mirror.to_string_lossy().into_owned();
-        let base = base(&mirror, "HEAD")?;
+        let base = if brief.base.is_empty() {
+            base(&mirror, "HEAD")?
+        } else {
+            head_at(&mirror, &format!("refs/heads/{}", brief.base), brief.base)?
+        };
         if !dir.join(".git").exists() {
             bots_git(
                 Path::new(&run.work),
@@ -1904,7 +2104,8 @@ impl Bot {
         let branch = self.free_branch(intent, branch, human, &taken);
         let key = format!("branch.{branch}.{BASE_KEY}");
         let _ = git(&mirror, &["config", &key, &base], LOCAL);
-        let prompt = bot::tree_prompt(human, &branch, &mirror_path, &base);
+        let prompt =
+            bot::tree_prompt(human, &branch, &mirror_path, &base, brief.base, brief.context);
         let tree = Path::new(project).join(bot::tree_dir(&branch));
         let id = self.0.host.start(Start {
             name: session_name(&branch, ""),
@@ -1934,6 +2135,7 @@ impl Bot {
         let mirror = mirror_of(&run.mirrors, project);
         let path = mirror.to_string_lossy().into_owned();
         let mirrors = Path::new(&run.mirrors);
+        let _one = lock(&self.0.remote);
         if mirror.join("HEAD").is_file() {
             git(&mirror, &["remote", "set-url", "origin", url], LOCAL)?;
             let _ = git(
@@ -1971,6 +2173,7 @@ impl Bot {
         }
         let dir = self.git_dir(project).ok()?;
         if self.0.switch.run_as.is_some() {
+            let _one = lock(&self.0.remote);
             if let Err(why) = self.bring(project, &dir, branch) {
                 eprintln!("horadric node: bot: {branch} was not brought over: {why}");
             }
@@ -2052,9 +2255,69 @@ impl Bot {
         let spec = bot::refspec(branch)
             .ok_or_else(|| format!("`{branch}` is not a branch the bot pushes"))?;
         let dir = self.git_dir(project)?;
+        let _one = lock(&self.0.remote);
+        // A fetch for another task may have put the remote's branch back
+        // in the node's copy since the turn ended: brought in again here,
+        // where nothing comes between.
+        if self.0.switch.run_as.is_some() {
+            self.bring(project, &dir, branch)?;
+        }
         git(&dir, &["push", "--quiet", "origin", &spec], REMOTE)?;
         let listed = git(&dir, &["ls-remote", "--heads", "origin"], REMOTE)?;
         Ok(bot::ls_remote(&listed))
+    }
+
+    /// Whether a push of `head` to `branch` was refused because the
+    /// remote's branch holds commits `head` lacks: its human pushed to it
+    /// meanwhile. Fetched to tell, into `FETCH_HEAD` only, so no branch of
+    /// the node's moves.
+    fn moved_on(&self, project: &str, branch: &str, head: &str) -> bool {
+        let Ok(dir) = self.git_dir(project) else {
+            return false;
+        };
+        let refname = format!("refs/heads/{branch}");
+        let _one = lock(&self.0.remote);
+        let listed = git(&dir, &["ls-remote", "--heads", "origin", &refname], REMOTE)
+            .map(|l| bot::ls_remote(&l))
+            .unwrap_or_default();
+        let Some(theirs) = bot::remote_head(branch, &listed) else {
+            return false;
+        };
+        if theirs == head
+            || git(&dir, &["fetch", "--quiet", "--no-tags", "origin", &refname], REMOTE).is_err()
+        {
+            return false;
+        }
+        // Not an ancestor of ours: a push of ours would drop their commits.
+        git(&dir, &["merge-base", "--is-ancestor", &theirs, head], LOCAL).is_err()
+            && git(&dir, &["cat-file", "-e", &format!("{theirs}^{{commit}}")], LOCAL).is_ok()
+    }
+
+    /// Fetches the remote of a repo task's project before words open its
+    /// next turn, so the session's own fetch sees what its human pushed.
+    /// A fetch that fails is let be: the turn goes on with what is here.
+    fn refresh(&self, intent: &str) {
+        let Some(task) = lock(&self.0.ledger).task(intent).cloned() else {
+            return;
+        };
+        if task.kind != Kind::Branch {
+            return;
+        }
+        match &self.0.switch.run_as {
+            Some(run) => {
+                let projects = registered(&self.0.dir);
+                if let Some(reg) = registered_as(&projects, &run.work, &task.project) {
+                    if let Err(e) = self.mirror(run, &task.project, &reg.url) {
+                        eprintln!("horadric node: bot: {} was not fetched: {e}", reg.url);
+                    }
+                }
+            }
+            None => {
+                if let Ok(dir) = self.project(&task.project) {
+                    let _ = git(&dir, &["fetch", "--quiet", "origin"], REMOTE);
+                }
+            }
+        }
     }
 
     /// A session's turn ended: what it left is looked at here, on the
@@ -2381,12 +2644,14 @@ mod tests {
         assert_eq!(command(&words("off")), Ok(Said::Off));
         assert_eq!(
             command(&words(
-                "task --project /home/me/widgets --intent i1 Fix the login"
+                "task --project /home/me/widgets --intent i1 --base feature/x Fix the login"
             )),
             Ok(Said::Task(TaskArgs {
                 intent: Some("i1".into()),
                 project: Some("/home/me/widgets".into()),
                 model: None,
+                base: Some("feature/x".into()),
+                context: None,
                 prompt: "Fix the login".into(),
             }))
         );
@@ -2747,6 +3012,7 @@ ExecStartPre=/bin/sh")), unit);
             project: project.into(),
             prompt: prompt.into(),
             model: None,
+            ..Ask::default()
         }
     }
 
@@ -2835,10 +3101,12 @@ ExecStartPre=/bin/sh")), unit);
         while lock(&fake.typed).len() < 2 && Instant::now() < end {
             thread::sleep(Duration::from_millis(20));
         }
+        let words = bot::said_text("Also the logout", &until(&bot, "i1", |_| true));
+        assert!(words.contains("git rebase origin/bot/fix-it"));
         assert_eq!(
             *lock(&fake.typed),
             [
-                ("s1".to_string(), b"Also the logout".to_vec()),
+                ("s1".to_string(), typed(&words)),
                 ("s1".to_string(), b"\r".to_vec())
             ]
         );
@@ -2862,6 +3130,116 @@ ExecStartPre=/bin/sh")), unit);
         }
         // What the disk holds is what the bot holds.
         assert_eq!(load(&state).unwrap(), *lock(&bot.0.ledger));
+    }
+
+    #[test]
+    fn a_task_from_a_base_shares_its_branch_and_a_push_the_human_got_ahead_of_is_behind() {
+        let root = scratch("cowork");
+        let (repo, remote, state) = (root.join("widgets"), root.join("remote.git"), root.join("state"));
+        let human = root.join("human");
+        fs::create_dir_all(&repo).unwrap();
+        sh(&root, &["init", "--quiet", "--bare", "remote.git"]);
+        sh(&repo, &["init", "--quiet", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "a").unwrap();
+        sh(&repo, &["add", "a.txt"]);
+        sh(&repo, &["commit", "--quiet", "-m", "first"]);
+        sh(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        sh(&repo, &["push", "--quiet", "origin", "main"]);
+        // The human's work in progress, on a branch only the remote has.
+        sh(&root, &["clone", "--quiet", &remote.to_string_lossy(), "human"]);
+        sh(&human, &["checkout", "--quiet", "-b", "feature/export"]);
+        fs::write(human.join("export.txt"), "csv").unwrap();
+        sh(&human, &["add", "export.txt"]);
+        sh(&human, &["commit", "--quiet", "-m", "csv"]);
+        sh(&human, &["push", "--quiet", "origin", "feature/export"]);
+        let feature = sh(&human, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let project = repo.to_string_lossy().into_owned();
+        let fake = Arc::new(Fake {
+            projects: vec![project.clone()],
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), String::new());
+        let mut a = ask("i1", &project, "Finish the export");
+        a.base = "feature/export".into();
+        a.context = "Goal: export to CSV and PDF.".into();
+        bot.task(&a, "pc").unwrap();
+        let task = until(&bot, "i1", |t| t.state == State::Working);
+        assert_eq!((task.branch.as_str(), task.base.as_str()), ("bot/finish-the-export", "feature/export"));
+        let tree = PathBuf::from(tree_folder(&project, "bot/finish-the-export"));
+        assert_eq!(sh(&tree, &["rev-parse", "HEAD"]).trim(), feature);
+        {
+            let started = lock(&fake.started);
+            let prompt = started[0].0.args.last().unwrap();
+            assert!(prompt.contains("Goal: export to CSV and PDF."));
+            assert!(prompt.contains("starts from `feature/export`"));
+        }
+
+        // The bot's turn ends with a commit while the human pushed one of
+        // their own to the same branch: the push is refused, the task is
+        // done and behind, and the human's commit is on the remote still.
+        sh(&human, &["checkout", "--quiet", "-b", "bot/finish-the-export"]);
+        fs::write(human.join("human.txt"), "h").unwrap();
+        sh(&human, &["add", "human.txt"]);
+        sh(&human, &["commit", "--quiet", "-m", "human"]);
+        sh(&human, &["push", "--quiet", "origin", "bot/finish-the-export"]);
+        let theirs = sh(&human, &["rev-parse", "HEAD"]).trim().to_string();
+        fs::write(tree.join("pdf.txt"), "pdf").unwrap();
+        sh(&tree, &["add", "pdf.txt"]);
+        sh(&tree, &["commit", "--quiet", "-m", "pdf"]);
+        bot.hear("s1", Heard::Stopped);
+        let behind = until(&bot, "i1", |t| t.state == State::Done);
+        assert!(behind.behind, "{}", behind.reply);
+        assert!(behind.reply.starts_with(bot::BEHIND));
+        let there = sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/bot/finish-the-export"]);
+        assert_eq!(there.trim(), theirs);
+        assert!(bot.tasks().list[0].behind);
+
+        // More words: the session rebases onto the human's commit, as its
+        // words tell it to, and that turn's push lands.
+        bot.say(&SayAsk { intent: "i1".into(), text: "Go on".into() }, "phone").unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while lock(&fake.typed).len() < 2 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let words = String::from_utf8_lossy(&lock(&fake.typed)[0].1).into_owned();
+        assert!(words.contains("Your last push was refused"), "{words}");
+        sh(&tree, &["fetch", "--quiet", "origin"]);
+        sh(&tree, &["rebase", "--quiet", "origin/bot/finish-the-export"]);
+        let head = sh(&tree, &["rev-parse", "HEAD"]).trim().to_string();
+        bot.hear("s1", Heard::Stopped);
+        let done = until(&bot, "i1", |t| t.state == State::Done && t.turn == 2);
+        assert_eq!((done.behind, done.pushed), (false, true), "{}", done.reply);
+        let there = sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/bot/finish-the-export"]);
+        assert_eq!(there.trim(), head);
+        // The human's commit is in what was pushed.
+        sh(&root, &["--git-dir", "remote.git", "merge-base", "--is-ancestor", &theirs, &head]);
+
+        // A base the remote has not is a launch that fails, saying so.
+        let mut gone = ask("i2", &project, "Fix it");
+        gone.base = "no/such".into();
+        bot.task(&gone, "pc").unwrap();
+        let failed = until(&bot, "i2", |t| t.state == State::Failed);
+        assert!(failed.reply.contains("`no/such` is not on the remote"), "{}", failed.reply);
+    }
+
+    #[test]
+    fn a_clone_without_access_says_what_to_give() {
+        let url = "https://github.com/acme/widgets.git";
+        for err in [
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "remote: Repository not found.",
+            "git@github.com: Permission denied (publickey).",
+        ] {
+            assert_eq!(
+                clone_failed(url, err),
+                "The bot has no access to https://github.com/acme/widgets.git: give its GitHub \
+                 token access to this repository."
+            );
+        }
+        assert!(clone_failed(url, "git clone was stopped after 600 seconds").contains("stopped"));
+        assert_eq!(project_path("/home/bot/work/", "widgets"), "/home/bot/work/widgets");
     }
 
     #[test]
