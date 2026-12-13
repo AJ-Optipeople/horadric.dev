@@ -125,6 +125,17 @@ slug that says what the task was. Nothing goes loose in this folder.
 This folder is a git repository with no remote: commit what is worth
 keeping.
 
+## Projects
+
+You work on code only in projects the human has registered for you.
+You cannot register one yourself. When a task asks you to, answer in
+two or three sentences: name the GitHub repository you believe is meant,
+as owner and name (look it up if you are unsure), and tell the human to
+add it with "Add a project" in the bot view on their phone or "Send to
+the bot…" on the project in Horadric on their PC. Your GitHub token
+covers only some repositories, so one outside it needs the token widened
+on GitHub first.
+
 ## The browser
 
 It is the human's own browser with their logins. Treat it that way.
