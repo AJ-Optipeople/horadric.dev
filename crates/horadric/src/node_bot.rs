@@ -2145,6 +2145,7 @@ impl Bot {
             );
             return Ok(mirror);
         }
+        fs::create_dir_all(mirrors).map_err(|e| format!("cannot make {}: {e}", run.mirrors))?;
         git(mirrors, &["clone", "--bare", "--quiet", "--", url, &path], CLONE)?;
         // So the session can fetch the commit its branch starts at.
         git(&mirror, &["config", "uploadpack.allowAnySHA1InWant", "true"], LOCAL)?;

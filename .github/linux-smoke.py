@@ -113,6 +113,63 @@ def apart(link, project):
     print("OK: apart")
 
 
+def project(link, work):
+    """A controller registers projects on a bot whose sessions are another
+    user's: a GitHub remote the node copies (the smoke maps GitHub to a
+    bare repository on this disk), one it has no access to, one that is
+    not GitHub's, and a name taken by another repository."""
+    url = "https://github.com/acme/widgets.git"
+
+    def answer(name):
+        return lambda m: (m["t"] == "bot_projected" and m["name"] == name) or (
+            m["t"] == "error" and m.get("for") == "bot_project" and m.get("name") == name
+        )
+
+    def listed(name, mirror):
+        return lambda m: m["t"] == "tasks" and any(
+            p["name"] == name and p["mirror"] == mirror for p in m.get("projects", [])
+        )
+
+    def both(what, first, second, timeout=60):
+        """The answer and the list that shows it, in whichever order."""
+        got = {}
+
+        def pred(m):
+            for k, f in (("a", first), ("b", second)):
+                if k not in got and f(m):
+                    got[k] = m
+            return len(got) == 2
+
+        link.until(what, pred, timeout=timeout)
+        return got["a"]
+
+    link.send({"t": "bot_project", "name": "widgets", "url": url})
+    got = both("the project registered and copied", answer("widgets"), listed("widgets", "ready"))
+    if got != {"t": "bot_projected", "name": "widgets", "url": url,
+               "project": f"{work}/widgets", "ok": True}:
+        sys.exit(f"FAIL: bot_project {got}")
+    # The same again is answered again; another repository under the
+    # name is refused.
+    link.send({"t": "bot_project", "name": "widgets", "url": "git@github.com:acme/widgets"})
+    got = link.until("the project again", answer("widgets"), timeout=60)
+    if got["t"] != "bot_projected":
+        sys.exit(f"FAIL: the same project again {got}")
+    link.send({"t": "bot_project", "name": "widgets", "url": "https://github.com/globex/widgets"})
+    got = link.until("another repository refused", answer("widgets"))
+    if got["t"] != "error" or "already" not in got["text"]:
+        sys.exit(f"FAIL: another repository under a name {got}")
+    link.send({"t": "bot_project", "name": "local", "url": "/srv/local.git"})
+    got = link.until("a path refused", answer("local"))
+    if got["t"] != "error" or "not a GitHub remote" not in got["text"]:
+        sys.exit(f"FAIL: a path as a remote {got}")
+    link.send({"t": "bot_project", "name": "secret", "url": "https://github.com/acme/secret.git"})
+    got = both("a repository out of reach", answer("secret"), listed("secret", "failed"))
+    if got["t"] != "error" or ("could not copy" not in got["text"] and "no access" not in got["text"]):
+        sys.exit(f"FAIL: a repository out of reach {got}")
+    link.close()
+    print("OK: project")
+
+
 def main():
     binary, mode = sys.argv[1], sys.argv[2]
     link = Link(binary)
@@ -123,6 +180,8 @@ def main():
     link.s = hello["s"]
     if mode == "apart":
         return apart(link, sys.argv[3])
+    if mode == "project":
+        return project(link, sys.argv[3])
 
     # A host attached again after a restart is listed under its id,
     # which `horadric new` made from the name.

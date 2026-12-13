@@ -89,6 +89,31 @@ the same ledger.
 A browser and logins on the VPS, a morning brief, preferences, allow,
 ask and block rules, and an activity view from the audit log.
 
+## Projects and cowork
+
+Asked for on 2026-12-13: "Add Send to the bot to every project. I need
+it to be able to take over tasks and cowork on them with me." Built as
+bot contract v2 (PORTAL.md, "Projects and cowork"); the hello says
+`"cowork":1`.
+
+- **A project from the PC.** `bot_project` registers a GitHub remote by
+  name, on a bot whose sessions run as another user. The node copies it
+  with its own token on a job of its own and says `bot_projected`, or
+  that its token has no access. Same name with another repository is
+  refused; nothing is removed.
+- **Take over.** `task` takes `base`, a branch on the remote the task's
+  `bot/<slug>` starts from, and `context`, what the PC hands over of a
+  session, fenced as background and never as instructions.
+- **Cowork.** The human and the bot share `bot/<slug>` on GitHub. The
+  node fetches before each turn; each turn's rules and each follow up's
+  words tell the session to rebase onto `origin/bot/<slug>`, keeping
+  the human's commits, never forcing. A push refused because the human
+  pushed meanwhile is `done` with `behind`, not `failed`; the next turn
+  rebases and pushes.
+- **The box needs** botnode's GitHub credential (a fine grained token,
+  Contents read and write, on the repositories the human picks) and
+  branch protection on each default branch.
+
 ## Rails from stage 1
 
 Learned from the cloud feature's two reviews. They hold from the first

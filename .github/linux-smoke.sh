@@ -137,6 +137,58 @@ got=$(status /horadric/new -H 'X-Horadric-Command: new' -H "X-Horadric-State: $S
 grep -q "not one this node offers" "$OUT/task-etc.log" ||
   fail "a task in /etc was not refused as it should: $(cat "$OUT/task-etc.log")"
 
+# Cowork: a task from a branch of the remote starts there, and a push
+# refused because the human pushed to the task's branch meanwhile leaves
+# the task done and behind, with the human's commit kept on the remote.
+GH_REMOTE="$OUT/remote.git"
+HUMAN="$OUT/human"
+as_human() { git -C "$HUMAN" -c user.name=Human -c user.email=human@example.invalid "$@"; }
+git init -q --bare "$GH_REMOTE"
+git -C "$REPO" remote add origin "$GH_REMOTE"
+git -C "$REPO" push -q origin main
+git clone -q "$GH_REMOTE" "$HUMAN"
+as_human checkout -q -b feature/export
+echo csv >"$HUMAN/export.txt"
+as_human add export.txt
+as_human commit -q -m csv
+as_human push -q origin feature/export
+FEATURE=$(as_human rev-parse HEAD)
+"$BIN" node bot task --project "$REPO" --intent smoke-4 --base feature/export \
+  --context "Goal: export to CSV" Finish the export >"$OUT/task-base.log" 2>&1 ||
+  fail "a task from a base: $(cat "$OUT/task-base.log")"
+TREE="$REPO.bot-finish-the-export"
+for _ in $(seq 1 150); do [ -d "$TREE" ] && break; sleep 0.2; done
+[ "$(git -C "$TREE" rev-parse HEAD 2>/dev/null)" = "$FEATURE" ] ||
+  fail "the task from a base did not start at its head"
+task_field() { # intent field
+  python3 -c 'import json,sys
+for t in json.load(open(sys.argv[1]))["tasks"]:
+    if t["intent"] == sys.argv[2]: print(t.get(sys.argv[3], ""))' "$STATE/bot.json" "$1" "$2"
+}
+for _ in $(seq 1 150); do [ "$(task_field smoke-4 state)" = working ] && break; sleep 0.2; done
+COWORK=$(task_field smoke-4 session)
+[ -n "$COWORK" ] || fail "the task from a base has no session: $(cat "$STATE/bot.json")"
+as_human checkout -q -b bot/finish-the-export
+echo human >"$HUMAN/human.txt"
+as_human add human.txt
+as_human commit -q -m human
+as_human push -q origin bot/finish-the-export
+THEIRS=$(as_human rev-parse HEAD)
+echo pdf >"$TREE/pdf.txt"
+git -C "$TREE" add pdf.txt
+git -C "$TREE" -c user.name=Bot -c user.email=bot@example.invalid commit -q -m pdf
+curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:$PORT/horadric/hook" \
+  -H "X-Horadric-Session: $COWORK" -H "X-Horadric-Token: $(token_of "session:$COWORK")" \
+  -H 'Content-Type: application/json' \
+  -d "{\"session_id\":\"c\",\"hook_event_name\":\"Stop\",\"cwd\":\"$TREE\"}"
+for _ in $(seq 1 150); do [ "$(task_field smoke-4 state)" = done ] && break; sleep 0.2; done
+cp "$STATE/bot.json" "$OUT/bot-cowork.json" 2>/dev/null
+[ "$(task_field smoke-4 behind)" = True ] ||
+  fail "a push the human got ahead of did not leave the task behind: $(cat "$STATE/bot.json")"
+[ "$(git --git-dir "$GH_REMOTE" rev-parse refs/heads/bot/finish-the-export)" = "$THEIRS" ] ||
+  fail "the human's commit is not what the remote's branch holds"
+grep -q '"outcome":"behind"' "$STATE/bot-audit.jsonl" || fail "the audit does not say behind"
+
 # A bot whose sessions run as another user (on CI the same user, through
 # sudo all the same) runs git and reads files in their folders only
 # through the wrappers, so nothing a repository there names runs as the
@@ -176,6 +228,16 @@ rm -f "$OUT/fsmonitor-ran"
   fail "the project is not listed"
 "$BIN" node bot project add ../x https://example.invalid/x.git >/dev/null 2>&1 &&
   fail "a project name that climbs was registered"
+# GitHub, for this run, is bare repositories on this disk: the node's
+# copies are made of them as of GitHub, and a project of the controller
+# is registered by its GitHub url.
+GH="$OUT/gh"
+mkdir -p "$GH/acme"
+git init -q --bare "$GH/acme/widgets.git"
+git -C "$F" push -q "$GH/acme/widgets.git" main
+export GIT_CONFIG_GLOBAL="$OUT/gitconfig"
+git config --global --add url."$GH/".insteadOf https://github.com/
+git config --global --add url."$GH/".insteadOf git@github.com:
 start_node apart
 SID=fsm-1
 curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:$PORT/horadric/hook" \
@@ -185,6 +247,11 @@ curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:$PORT/horadric/hook" \
 python3 .github/linux-smoke.py "$BIN" apart "$F" >"$OUT/stdio-apart.log" 2>&1 ||
   fail "a session of another user's over --stdio: $(tail -5 "$OUT/stdio-apart.log")"
 [ -e "$OUT/fsmonitor-ran" ] && fail "the node ran the repository's core.fsmonitor"
+python3 .github/linux-smoke.py "$BIN" project "$WORK" >"$OUT/stdio-project.log" 2>&1 ||
+  fail "a project from a controller: $(tail -5 "$OUT/stdio-project.log")"
+ls -d "$OUT"/mirrors/widgets-*.git >/dev/null 2>&1 || fail "the node made no copy of the project"
+"$BIN" node bot project list | grep -q "^widgets	https://github.com/acme/widgets.git$" ||
+  fail "the controller's project is not registered: $("$BIN" node bot project list)"
 # A task for a project nobody registered is refused.
 "$BIN" node bot task --project "$WORK/other" --intent smoke-3 Do it \
   >"$OUT/task-unregistered.log" 2>&1 && fail "a task in an unregistered project was taken"
