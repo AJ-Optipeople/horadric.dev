@@ -232,6 +232,9 @@ for e in /proc/[0-9]*/environ; do
 done
 [ -n "$keep" ] || fail "the first task's session has no host to keep"
 for h in $hosts; do [ "$h" = "$keep" ] || kill "$h" 2>/dev/null; done
+# Where that host listens: a bot whose sessions run as another user would
+# otherwise look in a folder of its own home and never see it.
+export HORADRIC_SOCKET_DIR="/tmp/horadric-$(id -u)"
 ME=$(id -un)
 WORK="$HOME/horadric-smoke-work"
 LIB=/usr/local/lib/horadric-bot
