@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ask::Ask;
+use crate::usage::{Limit, Status};
 use crate::{Phase, Session};
 
 /// The relay we host. Anyone can set their own.
@@ -718,6 +719,9 @@ pub fn session_entry(s: &Session, project: &str, paused: bool) -> Value {
     if s.worktree.is_some() {
         entry["worktree"] = json!(true);
     }
+    if let Some(model) = s.status.as_ref().and_then(Status::model_label) {
+        entry["model"] = json!(model);
+    }
     if !paused && s.phase.asks() {
         let ask = s
             .ask
@@ -726,6 +730,25 @@ pub fn session_entry(s: &Session, project: &str, paused: bool) -> Value {
         entry["ask"] = ask.to_json();
     }
     entry
+}
+
+/// The account's limits as the usage window lists them, for the
+/// `sessions` message: each row's name, how much of it is used at `now`
+/// in whole percent, and when it starts over. Whole percent, since every
+/// reply moves the fraction and each move sends the list again.
+pub fn limits_entry(rows: &[(String, Limit)], now: u64) -> Value {
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|(name, limit)| {
+            let (used, left) = limit.at(now);
+            let mut row = json!({"name": name, "used": used.round().max(0.0) as u64});
+            if let Some(left) = left {
+                row["resets_at"] = json!(now + left);
+            }
+            row
+        })
+        .collect();
+    Value::Array(list)
 }
 
 /// `t` as Unix seconds, 0 before 1970.
@@ -1271,6 +1294,36 @@ mod tests {
         assert_eq!(e["ask"]["options"], json!([]));
         s.phase = Phase::Waiting(WaitReason::Error("rate_limit".into()));
         assert!(session_entry(&s, "x", false).get("ask").is_none());
+    }
+
+    #[test]
+    fn a_session_names_its_model_once_known() {
+        let mut s = Session::new("a1", "fix", "C:/p/x");
+        assert!(session_entry(&s, "x", false).get("model").is_none());
+        s.status = Some(Status {
+            model: Some("Opus 5.5".into()),
+            effort: Some("high".into()),
+            ..Status::default()
+        });
+        assert_eq!(session_entry(&s, "x", false)["model"], "Opus 5.5 (high)");
+    }
+
+    #[test]
+    fn a_limit_past_its_reset_reads_empty_with_no_reset() {
+        let row = |used, resets_at| Limit {
+            used,
+            resets_at,
+            minutes: None,
+        };
+        let rows = [
+            ("Session".to_string(), row(61.6, Some(1_000))),
+            ("Week".to_string(), row(40.0, Some(100))),
+            ("Spend".to_string(), row(12.0, None)),
+        ];
+        let e = limits_entry(&rows, 500);
+        assert_eq!(e[0], json!({"name": "Session", "used": 62, "resets_at": 1_000}));
+        assert_eq!(e[1], json!({"name": "Week", "used": 0}));
+        assert_eq!(e[2], json!({"name": "Spend", "used": 12}));
     }
 
     #[test]

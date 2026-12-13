@@ -655,6 +655,20 @@ withdrawn), "not running" (no live CLI), "bad image", "too large",
 A PC before 0.45 ignores all seven; the page never sends them without
 `folio` agreed in hello.
 
+## Added in 0.46: model and budget
+
+What the PC's usage window shows, so the phone sees it too. Both are
+read only: the model is changed on the PC.
+
+- A session entry in `sessions` carries `"model"`, the model with what
+  it runs at as the status line last said it ("Opus 5.5 (high, fast)").
+  Missing until the session told it.
+- `sessions` carries `"limits"`, the usage window's rows in its order:
+  `[{"name":"Session","used":62,"resets_at":1765400000}, ...]`, `used`
+  in whole percent, `resets_at` in Unix seconds and missing when not
+  known. A limit whose reset has passed reads as empty. Missing while
+  the PC has heard no limits. A brother ignores it.
+
 ## Protocol v3: raw streams
 
 For another PC of the same human (a brother, see

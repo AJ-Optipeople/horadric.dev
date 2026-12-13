@@ -499,6 +499,13 @@ impl App {
             })
             .unwrap_or_default();
         let mut message = json!({"t": "sessions", "list": list});
+        // The usage window's own rows, so the phone shows the budget the
+        // desktop does, a town login's limits too. With the sessions, not
+        // a message of their own: phones are sent this list as it changes.
+        let rows = town::limit_rows(self.usage_of().as_ref());
+        if !rows.is_empty() {
+            message["limits"] = horadric_core::portal::limits_entry(&rows, unix_now());
+        }
         self.handing_takeable(&mut message);
         message
     }
