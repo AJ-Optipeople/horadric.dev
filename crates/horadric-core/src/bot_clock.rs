@@ -165,7 +165,10 @@ impl Zone {
                 if text.is_empty() {
                     None
                 } else {
-                    Some(parse_rule(text).ok_or_else(|| format!("a TZ rule it cannot read: {text}"))?)
+                    Some(
+                        parse_rule(text)
+                            .ok_or_else(|| format!("a TZ rule it cannot read: {text}"))?,
+                    )
                 }
             }
             _ => None,
@@ -269,10 +272,17 @@ fn header(bytes: &[u8], at: usize) -> Option<Counts> {
     // A file far larger than any zone is not one; this also keeps the
     // sums above from overflowing.
     let most = 1 << 20;
-    [counts.utc, counts.std, counts.leap, counts.time, counts.kind, counts.chars]
-        .iter()
-        .all(|&c| c < most)
-        .then_some(counts)
+    [
+        counts.utc,
+        counts.std,
+        counts.leap,
+        counts.time,
+        counts.kind,
+        counts.chars,
+    ]
+    .iter()
+    .all(|&c| c < most)
+    .then_some(counts)
 }
 
 impl Rule {
@@ -344,7 +354,11 @@ impl Scan<'_> {
             self.0 = &self.0[end + 1..];
             return Some(());
         }
-        let n = self.0.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+        let n = self
+            .0
+            .iter()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
         (n >= 3).then(|| self.0 = &self.0[n..])
     }
 
@@ -433,7 +447,11 @@ fn days_of(date: Date, year: i64) -> i64 {
         Date::Month(m, w, d) => {
             let first = days_from_civil(year, m, 1);
             let mut day = first + i64::from((d + 7 - weekday(first)) % 7) + 7 * i64::from(w - 1);
-            let (ny, nm) = if m == 12 { (year + 1, 1) } else { (year, m + 1) };
+            let (ny, nm) = if m == 12 {
+                (year + 1, 1)
+            } else {
+                (year, m + 1)
+            };
             let next = days_from_civil(ny, nm, 1);
             while day >= next {
                 day -= 7;
@@ -488,7 +506,9 @@ pub fn plain_zone(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('/')
-        && !name.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        && !name
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
@@ -499,7 +519,11 @@ pub fn shown(zone: &Zone, t: u64) -> String {
     let local = zone.local(t as i64);
     let (y, m, d) = civil(div(local, DAY));
     let secs = local.rem_euclid(DAY);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60
+    )
 }
 
 // When a schedule fires.
@@ -617,7 +641,10 @@ pub fn when_of(
             "at": need(at, "--at HH:MM")?}),
         "hours" => {
             let n = need(hours, "--hours N")?;
-            let n: u32 = n.trim().parse().map_err(|_| format!("--hours takes a number, not `{n}`"))?;
+            let n: u32 = n
+                .trim()
+                .parse()
+                .map_err(|_| format!("--hours takes a number, not `{n}`"))?;
             json!({"every": "hours", "hours": n})
         }
         _ => return Err(format!("`{every}` is not day, weekdays, week or hours")),
@@ -818,25 +845,36 @@ pub fn put(
         return Err("The schedule has no name.".into());
     }
     if name.chars().count() > NAME_MOST {
-        return Err(format!("The schedule's name is longer than {NAME_MOST} characters."));
+        return Err(format!(
+            "The schedule's name is longer than {NAME_MOST} characters."
+        ));
     }
     if ask.prompt.trim().is_empty() {
         return Err("The schedule says nothing to do.".into());
     }
     if ask.prompt.chars().count() > bot::PROMPT_MOST {
-        return Err(format!("The schedule's prompt is longer than {} characters.", bot::PROMPT_MOST));
+        return Err(format!(
+            "The schedule's prompt is longer than {} characters.",
+            bot::PROMPT_MOST
+        ));
     }
     let id = ask.id.trim();
     if id.is_empty() {
         if s.list.len() >= MOST {
-            return Err(format!("The bot has {MOST} schedules, its most. Remove one first."));
+            return Err(format!(
+                "The bot has {MOST} schedules, its most. Remove one first."
+            ));
         }
         let on = ask.on.unwrap_or(true);
         let id = new_id(&s.list, name, now);
         s.list.push(Schedule {
             id: id.clone(),
             name: name.to_string(),
-            next: if on { next_fire(&when, zone, now, now) } else { 0 },
+            next: if on {
+                next_fire(&when, zone, now, now)
+            } else {
+                0
+            },
             when,
             tz: tz.to_string(),
             prompt: ask.prompt.clone(),
@@ -917,7 +955,13 @@ pub fn bot_put(
 
 /// Schedule `id` turned on or off. Turned on, it fires next as its time
 /// next comes from `now`, never for the fires it missed while off.
-pub fn set_on(mut s: Schedules, id: &str, on: bool, zone: &Zone, now: u64) -> Result<Schedules, String> {
+pub fn set_on(
+    mut s: Schedules,
+    id: &str,
+    on: bool,
+    zone: &Zone,
+    now: u64,
+) -> Result<Schedules, String> {
     let i = s.at(id)?;
     let t = &mut s.list[i];
     if t.on == on {
@@ -1003,7 +1047,14 @@ pub fn run_now(s: &Schedules, ledger: &Ledger, id: &str, now: u64) -> Result<Str
 
 /// Schedule `id` started the run `intent` at `now`. A run of its own
 /// time moves it on to the next; a run asked for leaves `next` as it is.
-pub fn ran(mut s: Schedules, id: &str, intent: &str, zone: &Zone, now: u64, timed: bool) -> Schedules {
+pub fn ran(
+    mut s: Schedules,
+    id: &str,
+    intent: &str,
+    zone: &Zone,
+    now: u64,
+    timed: bool,
+) -> Schedules {
     if let Some(t) = s.list.iter_mut().find(|t| t.id == id) {
         t.last = now;
         t.last_intent = intent.to_string();
@@ -1196,11 +1247,20 @@ mod tests {
         let fri = at(2026, 12, 11, 9, 0) as u64;
         let w = When::Weekdays { at: "08:00".into() };
         assert_eq!(next_fire(&w, &z, 0, fri), at(2026, 12, 14, 8, 0) as u64);
-        let w = When::Week { day: "wed".into(), at: "17:45".into() };
+        let w = When::Week {
+            day: "wed".into(),
+            at: "17:45".into(),
+        };
         assert_eq!(next_fire(&w, &z, 0, fri), at(2026, 12, 16, 17, 45) as u64);
-        let w = When::Week { day: "fri".into(), at: "09:00".into() };
+        let w = When::Week {
+            day: "fri".into(),
+            at: "09:00".into(),
+        };
         assert_eq!(next_fire(&w, &z, 0, fri), at(2026, 12, 18, 9, 0) as u64);
-        let w = When::Week { day: "fri".into(), at: "09:01".into() };
+        let w = When::Week {
+            day: "fri".into(),
+            at: "09:01".into(),
+        };
         assert_eq!(next_fire(&w, &z, 0, fri), fri + 60);
     }
 
@@ -1211,7 +1271,10 @@ mod tests {
         let made = 1_000_000;
         assert_eq!(next_fire(&w, &z, made, made), made + 3 * 3600);
         assert_eq!(next_fire(&w, &z, made, made + 3 * 3600), made + 6 * 3600);
-        assert_eq!(next_fire(&w, &z, made, made + 7 * 3600 + 5), made + 9 * 3600);
+        assert_eq!(
+            next_fire(&w, &z, made, made + 7 * 3600 + 5),
+            made + 9 * 3600
+        );
         // Daylight saving changes nothing about hours.
         let dst = at(2026, 3, 29, 0, 0) as u64;
         assert_eq!(next_fire(&w, &z, dst, dst), dst + 3 * 3600);
@@ -1219,10 +1282,16 @@ mod tests {
 
     #[test]
     fn a_when_is_read_or_refused_with_why() {
-        assert_eq!(When::read(&json!({"every": "day", "at": "07:30"})), Ok(daily("07:30")));
+        assert_eq!(
+            When::read(&json!({"every": "day", "at": "07:30"})),
+            Ok(daily("07:30"))
+        );
         assert_eq!(
             When::read(&json!({"every": "week", "day": "Mon", "at": "7:30"})),
-            Ok(When::Week { day: "mon".into(), at: "7:30".into() })
+            Ok(When::Week {
+                day: "mon".into(),
+                at: "7:30".into()
+            })
         );
         for bad in [
             json!({"every": "day", "at": "24:00"}),
@@ -1240,10 +1309,20 @@ mod tests {
             when_of("week", Some("08:00"), Some("fri"), None),
             Ok(json!({"every": "week", "day": "fri", "at": "08:00"}))
         );
-        assert_eq!(when_of("hours", None, None, Some("4")), Ok(json!({"every": "hours", "hours": 4})));
+        assert_eq!(
+            when_of("hours", None, None, Some("4")),
+            Ok(json!({"every": "hours", "hours": 4}))
+        );
         assert!(when_of("day", None, None, None).is_err());
         assert_eq!(daily("08:00").text(), "every day at 08:00");
-        assert_eq!(When::Week { day: "mon".into(), at: "08:00".into() }.text(), "every Monday at 08:00");
+        assert_eq!(
+            When::Week {
+                day: "mon".into(),
+                at: "08:00".into()
+            }
+            .text(),
+            "every Monday at 08:00"
+        );
         assert!(plain_zone("Europe/Copenhagen"));
         assert!(plain_zone("Etc/GMT+1"));
         for bad in ["", "/etc/passwd", "../x", "Europe/../../x", "a b"] {
@@ -1265,7 +1344,15 @@ mod tests {
     #[test]
     fn a_schedule_is_made_replaced_turned_off_and_removed() {
         let z = Zone::utc();
-        let (s, id) = put(Schedules::default(), &ask("Brief", json!({"every": "day", "at": "07:00"})), "UTC", &z, "phone", NOW).unwrap();
+        let (s, id) = put(
+            Schedules::default(),
+            &ask("Brief", json!({"every": "day", "at": "07:00"})),
+            "UTC",
+            &z,
+            "phone",
+            NOW,
+        )
+        .unwrap();
         let t = s.get(&id).unwrap().clone();
         assert!(t.on);
         assert_eq!(t.next, next_fire(&daily("07:00"), &z, NOW, NOW));
@@ -1277,13 +1364,22 @@ mod tests {
         let (s, same) = put(s, &again, "UTC", &z, "pc", NOW + 10).unwrap();
         assert_eq!(same, id);
         let t2 = s.get(&id).unwrap();
-        assert_eq!((t2.next, t2.last, t2.name.as_str(), t2.by.as_str()), (t.next, NOW + 5, "Brief, longer", "pc"));
+        assert_eq!(
+            (t2.next, t2.last, t2.name.as_str(), t2.by.as_str()),
+            (t.next, NOW + 5, "Brief, longer", "pc")
+        );
         // A new time moves it.
         again.when = json!({"every": "day", "at": "09:00"});
         let (s, _) = put(s, &again, "UTC", &z, "pc", NOW + 10).unwrap();
-        assert_eq!(s.get(&id).unwrap().next, next_fire(&daily("09:00"), &z, NOW, NOW + 10));
+        assert_eq!(
+            s.get(&id).unwrap().next,
+            next_fire(&daily("09:00"), &z, NOW, NOW + 10)
+        );
         let s = set_on(s, &id, false, &z, NOW + 20).unwrap();
-        assert_eq!((s.get(&id).unwrap().on, s.get(&id).unwrap().next), (false, 0));
+        assert_eq!(
+            (s.get(&id).unwrap().on, s.get(&id).unwrap().next),
+            (false, 0)
+        );
         assert!(due(&s, &Ledger::default(), NOW + 10 * DAY as u64).is_empty());
         let s = set_on(s, &id, true, &z, NOW + 20).unwrap();
         assert!(s.get(&id).unwrap().next > NOW + 20);
@@ -1291,7 +1387,10 @@ mod tests {
         assert!(s.list.is_empty());
         assert_eq!(remove(s.clone(), &id), Err(NO_SUCH.to_string()));
         again.id = "nope".into();
-        assert_eq!(put(s, &again, "UTC", &z, "pc", NOW).map(|_| ()), Err(NO_SUCH.to_string()));
+        assert_eq!(
+            put(s, &again, "UTC", &z, "pc", NOW).map(|_| ()),
+            Err(NO_SUCH.to_string())
+        );
     }
 
     #[test]
@@ -1307,7 +1406,9 @@ mod tests {
         assert!(put(Schedules::default(), &a, "UTC", &z, "pc", NOW).is_err());
         let mut s = Schedules::default();
         for n in 0..MOST {
-            s = put(s, &ask(&format!("n{n}"), day.clone()), "UTC", &z, "pc", NOW).unwrap().0;
+            s = put(s, &ask(&format!("n{n}"), day.clone()), "UTC", &z, "pc", NOW)
+                .unwrap()
+                .0;
         }
         let ids: std::collections::HashSet<_> = s.list.iter().map(|t| t.id.clone()).collect();
         assert_eq!(ids.len(), MOST);
@@ -1350,36 +1451,70 @@ mod tests {
     #[test]
     fn a_due_schedule_fires_once_and_is_skipped_while_its_last_run_works_or_too_late() {
         let z = Zone::utc();
-        let (s, id) = put(Schedules::default(), &ask("Brief", json!({"every": "hours", "hours": 2})), "UTC", &z, "pc", NOW).unwrap();
+        let (s, id) = put(
+            Schedules::default(),
+            &ask("Brief", json!({"every": "hours", "hours": 2})),
+            "UTC",
+            &z,
+            "pc",
+            NOW,
+        )
+        .unwrap();
         let next = s.get(&id).unwrap().next;
         assert!(due(&s, &Ledger::default(), next - 1).is_empty());
         let intent = format!("sched-{id}-{next}");
         assert_eq!(
             due(&s, &Ledger::default(), next + 30),
-            [Due::Fire { id: id.clone(), intent: intent.clone() }]
+            [Due::Fire {
+                id: id.clone(),
+                intent: intent.clone()
+            }]
         );
         let s = ran(s, &id, &intent, &z, next + 30, true);
         let t = s.get(&id).unwrap();
-        assert_eq!((t.last, t.next, t.last_intent.as_str()), (next + 30, next + 2 * 3600, intent.as_str()));
+        assert_eq!(
+            (t.last, t.next, t.last_intent.as_str()),
+            (next + 30, next + 2 * 3600, intent.as_str())
+        );
         // Its run still works when the next time comes: skipped, `last` stays.
         let then = t.next;
-        for state in [State::Queued, State::Starting, State::Working, State::Waiting] {
+        for state in [
+            State::Queued,
+            State::Starting,
+            State::Working,
+            State::Waiting,
+        ] {
             let l = ledger_with(&intent, state);
-            assert!(matches!(&due(&s, &l, then)[..], [Due::Skip { .. }]), "{state:?}");
+            assert!(
+                matches!(&due(&s, &l, then)[..], [Due::Skip { .. }]),
+                "{state:?}"
+            );
             assert!(run_now(&s, &l, &id, then).is_err());
         }
         let l = ledger_with(&intent, State::Done);
         assert!(matches!(&due(&s, &l, then)[..], [Due::Fire { .. }]));
-        assert_eq!(run_now(&s, &l, &id, then), Ok(format!("sched-{id}-run{then}")));
+        assert_eq!(
+            run_now(&s, &l, &id, then),
+            Ok(format!("sched-{id}-run{then}"))
+        );
         let skipped_s = skipped(s.clone(), &id, &z, then);
         let t = skipped_s.get(&id).unwrap();
         assert_eq!((t.last, t.next), (next + 30, then + 2 * 3600));
         // A node down past a fire: less than six hours late runs once,
         // more is skipped, and either way the next is in the future.
-        assert!(matches!(&due(&s, &l, then + LATE_MOST)[..], [Due::Fire { .. }]));
-        assert!(matches!(&due(&s, &l, then + LATE_MOST + 1)[..], [Due::Skip { .. }]));
+        assert!(matches!(
+            &due(&s, &l, then + LATE_MOST)[..],
+            [Due::Fire { .. }]
+        ));
+        assert!(matches!(
+            &due(&s, &l, then + LATE_MOST + 1)[..],
+            [Due::Skip { .. }]
+        ));
         let late = then + 30 * 3600;
-        let after = ran(s.clone(), &id, "x", &z, late, true).get(&id).unwrap().next;
+        let after = ran(s.clone(), &id, "x", &z, late, true)
+            .get(&id)
+            .unwrap()
+            .next;
         assert!(after > late && after <= late + 2 * 3600);
     }
 
@@ -1402,19 +1537,30 @@ mod tests {
         for n in 0..bot::MOST_QUEUED {
             let (next, taken, effects) = bot::take_scheduled(l, &run(n), "schedule:a", &[], 1);
             taken.expect("queued");
-            assert!(!effects.iter().any(|e| matches!(e, bot::Effect::Launch { .. })));
+            assert!(!effects
+                .iter()
+                .any(|e| matches!(e, bot::Effect::Launch { .. })));
             l = next;
         }
         assert_eq!(l.queued(), bot::MOST_QUEUED);
         let (_, full, _) = bot::take_scheduled(l.clone(), &run(99), "schedule:a", &[], 1);
         assert_eq!(full, Err(bot::Refused::Full));
         // Freed, the oldest start.
-        let (l, _) = bot::step(l, &bot::Event::Hold { on: false, by: "pc".into() }, 2);
+        let (l, _) = bot::step(
+            l,
+            &bot::Event::Hold {
+                on: false,
+                by: "pc".into(),
+            },
+            2,
+        );
         assert_eq!(l.active(), bot::MOST_ACTIVE);
         assert_eq!(l.tasks[0].by, "schedule:a");
         // On a bot that is free, a run starts at once.
         let (_, _, effects) = bot::take_scheduled(Ledger::default(), &run(0), "schedule:a", &[], 1);
-        assert!(effects.iter().any(|e| matches!(e, bot::Effect::Launch { .. })));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, bot::Effect::Launch { .. })));
     }
 
     #[test]
@@ -1422,8 +1568,13 @@ mod tests {
         let msg = json!({"t": "bot_schedule", "name": "Brief", "when": {"every": "weekdays", "at": "07:00"},
             "tz": "Europe/Copenhagen", "prompt": "Brief me"});
         let heard = bot::Heard::read(&msg).expect("reads");
-        let bot::Heard::BotSchedule(a) = heard else { panic!("{heard:?}") };
-        assert_eq!((a.id.as_str(), a.tz.as_deref(), a.on), ("", Some("Europe/Copenhagen"), None));
+        let bot::Heard::BotSchedule(a) = heard else {
+            panic!("{heard:?}")
+        };
+        assert_eq!(
+            (a.id.as_str(), a.tz.as_deref(), a.on),
+            ("", Some("Europe/Copenhagen"), None)
+        );
         assert!(matches!(
             bot::Heard::read(&json!({"t": "bot_schedule_run", "id": "ab12"})),
             Some(bot::Heard::BotScheduleRun(IdAsk { .. }))

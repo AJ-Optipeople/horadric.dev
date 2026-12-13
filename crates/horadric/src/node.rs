@@ -2264,9 +2264,15 @@ fn bot_schedule(dir: &std::path::Path, said: node_bot::ScheduleSaid) -> Result<(
     let until = Instant::now() + TASK_ANSWER;
     loop {
         let m = talk.next(until)?;
+        // A `tasks` sent for another change may cross the message on its
+        // way: the answer is the first whose schedules moved, and every
+        // change here moves them.
         if m["t"] == "tasks" {
-            print_schedules(&schedules_of(&m)?);
-            return Ok(());
+            let after = schedules_of(&m)?;
+            if after != before {
+                print_schedules(&after);
+                return Ok(());
+            }
         }
         if m["t"] == "error" && m["for"] == word.as_str() {
             return Err(m["text"].as_str().unwrap_or("refused").to_string());
