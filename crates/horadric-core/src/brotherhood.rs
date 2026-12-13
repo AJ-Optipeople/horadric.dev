@@ -29,7 +29,7 @@ pub const VIEW_ONLY: &str = "view only";
 /// other machine's shells, end its sessions, fill its quest logs or its
 /// lore, or plant snapshots and owners. `attach` is one too when it
 /// carries a photo, since that writes a file; see [`needs_control`].
-pub const NEEDS_CONTROL: [&str; 28] = [
+pub const NEEDS_CONTROL: [&str; 31] = [
     "input",
     "start",
     "resume",
@@ -57,6 +57,9 @@ pub const NEEDS_CONTROL: [&str; 28] = [
     "bot_schedule",
     "bot_schedule_remove",
     "bot_schedule_run",
+    "bot_sensor",
+    "bot_sensor_remove",
+    "bot_sensor_run",
     "push_key",
 ];
 

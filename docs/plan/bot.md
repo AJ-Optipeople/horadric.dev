@@ -108,6 +108,35 @@ says `"schedules":1`.
 - **The command line:** `horadric node bot schedule
   list|add|remove|run|on|off|tz`.
 
+### 4b. Sensors
+
+Asked for on 2026-12-13. The human works on intuition: they check
+things, notice when something is off or when something expected has
+not happened, and find out why. The rounds on schedules look now and
+then; sensors cover the time in between, checked often and cheaply.
+Built as PORTAL.md, "Sensors"; the hello says `"sensors":1`.
+
+- **A sensor** is a script the bot writes itself under
+  `/home/bot/me/sensors/`. Exit 0 is fine, exit 1 is look at this with
+  a reason on stdout (4 KB read), anything else or a run past 60
+  seconds is an error. Kept in `bot-sensors.json`, 20 at most.
+- **The bot adds it** from a task (`horadric bot request sensor add`),
+  every 5 to 1440 minutes, with a cooldown (default 120 minutes), at
+  most 5 added or changed a day. Each is audited and pushed to the
+  human, since it is code that runs again and again. The bot may switch
+  one off, never remove one.
+- **The node runs it** on its clock tick when due, at most 2 at once,
+  as `bot` through the root owned `sensor-as-bot` wrapper (one more
+  sudo rule), in a systemd scope of its own killed after the run, from
+  `/home/bot/me` with no secrets, refusing a path or link out of the
+  sensors folder.
+- **A firing** is an ordinary task by `sensor:<id>`, attended, held to
+  the caps and holds, its prompt the sensor's words and then its output
+  fenced as material. Never while one it started is at work, nor within
+  its cooldown. Three errors in a row switch it off and tell the human.
+- **The command line:** `horadric node bot sensor
+  list|on|off|remove|run`. No `add`: the bot writes its own.
+
 ### 5. Later
 
 A browser and logins on the VPS, a morning brief, preferences, allow,

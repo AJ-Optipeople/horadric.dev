@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests git-as-bot and read-as-bot as the user running this, with a copy
+# Tests git-as-bot, read-as-bot and sensor-as-bot as the user running this, with a copy
 # of each told that this user is the bot and a scratch folder its home.
 # Run anywhere with git, GNU find and coreutils, CI's Linux job included:
 #
@@ -14,13 +14,14 @@ mkdir -p "$ROOT" "$T/bin" "$T/outside"
 ROOT=$(cd "$ROOT" && pwd -P)
 # git where this machine has it, should that be outside the wrapper's PATH.
 GITDIR=$(dirname "$(command -v git)")
-for w in git-as-bot read-as-bot; do
-  sed -e "s|^ME=bot\$|ME=$ME|" -e "s|^ROOT=/home/bot\$|ROOT=$ROOT|" \
+for w in git-as-bot read-as-bot sensor-as-bot; do
+  sed -e "s|^ME=bot\$|ME=$ME|" -e "s|^ROOT=/home/bot\$|ROOT=$ROOT|" -e "s|^LIMIT=60\$|LIMIT=2|" \
     -e "s|^PATH=/usr/local/bin|PATH=$GITDIR:/usr/local/bin|" "$HERE/$w" >"$T/bin/$w"
   chmod 755 "$T/bin/$w"
 done
 GIT_AS="$T/bin/git-as-bot"
 READ_AS="$T/bin/read-as-bot"
+SENSOR_AS="$T/bin/sensor-as-bot"
 failed=0
 fail() { echo "FAIL: $*"; failed=1; }
 pass() { echo "ok: $*"; }
@@ -114,6 +115,43 @@ echo "$listed" | grep -q '^6 r.txt$' || fail "the listing misses r.txt: $listed"
 echo "$listed" | grep -q 'leak.txt' && fail "the listing names a link: $listed"
 names=$("$READ_AS" --names "$ROOT/work" | tr '\0' '\n' | sort | tr '\n' ' ')
 [ "$names" = "evil link " ] && pass "a folder's names" || fail "names: $names"
+
+# Sensors: one in the folder runs from the bot's home and is heard, with
+# none of the caller's variables; one outside, a link out, a path that
+# climbs and a file that may not run are refused; one past its limit is
+# stopped.
+S="$ROOT/me/sensors"
+mkdir -p "$S"
+printf '#!/bin/sh\necho "off at $(pwd) [${SECRET:-}]"\nexit 1\n' >"$S/look.sh"
+printf '#!/bin/sh\nsleep 30\n' >"$S/slow.sh"
+printf '#!/bin/sh\necho outside\nexit 1\n' >"$T/outside/out.sh"
+printf 'not run\n' >"$S/plain.txt"
+chmod 755 "$S/look.sh" "$S/slow.sh" "$T/outside/out.sh"
+ln -s "$T/outside/out.sh" "$S/link.sh"
+got=$(SECRET=hush "$SENSOR_AS" "$S/look.sh")
+code=$?
+[ "$code" = 1 ] && [ "$got" = "off at $ROOT/me []" ] &&
+  pass "a sensor runs from the home, without the caller's variables" ||
+  fail "a sensor: exit $code, said $got"
+"$SENSOR_AS" "$T/outside/out.sh" >"$T/got" 2>/dev/null
+[ $? = 77 ] && ! grep -q outside "$T/got" && pass "a sensor outside the folder is refused" ||
+  fail "a sensor outside the folder ran"
+"$SENSOR_AS" "$S/link.sh" >"$T/got" 2>/dev/null
+[ $? = 77 ] && ! grep -q outside "$T/got" && pass "a link out of the folder is refused" ||
+  fail "a link out of the folder ran"
+"$SENSOR_AS" "$S/../../work/evil/r.txt" >/dev/null 2>&1
+[ $? = 77 ] && pass "a path that climbs out is refused" || fail "a path that climbs out ran"
+"$SENSOR_AS" "$S/plain.txt" >/dev/null 2>&1
+[ $? = 126 ] && pass "a file that may not be run is refused" || fail "a plain file was run"
+started=$(date +%s)
+"$SENSOR_AS" "$S/slow.sh" >/dev/null 2>&1
+code=$?
+took=$(($(date +%s) - started))
+[ "$code" = 124 ] && [ "$took" -lt 10 ] && pass "a sensor past its limit is stopped" ||
+  fail "a slow sensor: exit $code after ${took}s"
+sed -e "s|^ME=bot\$|ME=nobody-else|" "$HERE/sensor-as-bot" >"$T/bin/other-sensor"
+sh "$T/bin/other-sensor" "$S/look.sh" >/dev/null 2>&1
+[ $? = 64 ] && pass "a sensor runs as the bot only" || fail "a sensor ran as another user"
 
 [ "$failed" = 0 ] && echo "wrappers: all passed"
 exit "$failed"

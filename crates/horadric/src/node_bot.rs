@@ -34,6 +34,7 @@ use horadric_core::bot::{
     Tasked, Tasks,
 };
 use horadric_core::bot_clock::{self, Schedule, ScheduleAsk, Schedules, Zone};
+use horadric_core::bot_sensor::{self, Sensor, SensorAsk, Sensors};
 use horadric_core::serving::Job;
 use horadric_core::session::RATE_LIMIT;
 use horadric_core::worktree::{self, Worktree};
@@ -65,6 +66,9 @@ pub const GIT_AS: &str = "/usr/local/lib/horadric-bot/git-as-bot";
 
 /// The wrapper that reads that user's files and lists its folders.
 pub const READ_AS: &str = "/usr/local/lib/horadric-bot/read-as-bot";
+
+/// The wrapper that runs one of that user's sensors, as that user.
+pub const SENSOR_AS: &str = "/usr/local/lib/horadric-bot/sensor-as-bot";
 
 /// Where the node keeps its copies of the remotes when its sessions run
 /// as another user, unless `--mirrors` says another: a folder that user
@@ -100,6 +104,8 @@ pub struct RunAs {
     pub git_as: String,
     /// [`READ_AS`] unless the switch names another.
     pub read_as: String,
+    /// [`SENSOR_AS`] unless the switch names another.
+    pub sensor_as: String,
     /// The folder that user's projects are in, which is what a task may
     /// name. The node reads them and never runs git in them but to fetch.
     pub work: String,
@@ -154,6 +160,7 @@ impl Switch {
             launcher: text("launcher").unwrap_or_else(|| LAUNCHER.to_string()),
             git_as: text("git_as").unwrap_or_else(|| GIT_AS.to_string()),
             read_as: text("read_as").unwrap_or_else(|| READ_AS.to_string()),
+            sensor_as: text("sensor_as").unwrap_or_else(|| SENSOR_AS.to_string()),
             work: text("work").unwrap_or_else(|| format!("/home/{user}/work")),
             mirrors: text("mirrors").unwrap_or_else(|| MIRRORS.to_string()),
             user,
@@ -194,6 +201,7 @@ impl Switch {
             v["launcher"] = json!(r.launcher);
             v["git_as"] = json!(r.git_as);
             v["read_as"] = json!(r.read_as);
+            v["sensor_as"] = json!(r.sensor_as);
             v["work"] = json!(r.work);
             v["mirrors"] = json!(r.mirrors);
         }
@@ -292,6 +300,20 @@ pub enum Said {
     OwnersList,
     /// `schedule ...`: the bot's recurring tasks.
     Schedule(ScheduleSaid),
+    /// `sensor ...`: the bot's checks. None is added here: the bot writes
+    /// and adds its own (`horadric bot request sensor add`).
+    Sensor(SensorSaid),
+}
+
+/// What `horadric node bot sensor ...` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SensorSaid {
+    List,
+    /// `on <id>` and `off <id>`.
+    On(String, bool),
+    Remove(String),
+    /// `run <id>`: one run now.
+    Run(String),
 }
 
 /// What `horadric node bot schedule ...` asks for.
@@ -437,14 +459,63 @@ pub fn load_schedules(dir: &Path) -> Result<Schedules, String> {
 
 /// Keeps the schedules as the ledger is kept, whole or not at all.
 pub fn save_schedules(dir: &Path, s: &Schedules) -> io::Result<()> {
+    save_whole(dir, bot_clock::FILE, &s.write())
+}
+
+fn save_whole(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let path = dir.join(bot_clock::FILE);
+    let path = dir.join(name);
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
-    file.write_all(s.write().as_bytes())?;
+    file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, &path)
+}
+
+/// The sensors in state folder `dir`, none when none were kept. Err when
+/// the file is there and does not read.
+pub fn load_sensors(dir: &Path) -> Result<Sensors, String> {
+    match fs::read_to_string(dir.join(bot_sensor::FILE)) {
+        Ok(text) => Sensors::read(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Sensors::default()),
+        Err(e) => Err(format!("{} cannot be read: {e}", bot_sensor::FILE)),
+    }
+}
+
+pub fn save_sensors(dir: &Path, s: &Sensors) -> io::Result<()> {
+    save_whole(dir, bot_sensor::FILE, &s.write())
+}
+
+/// A sensor as `sensor list` prints it, from what `tasks` lists, its
+/// times on `zone`.
+pub fn sensor_row(v: &Value, zone: &Zone) -> String {
+    let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let at = |t: u64| {
+        if t == 0 {
+            "never".to_string()
+        } else {
+            bot_clock::shown(zone, t)
+        }
+    };
+    let last = match v["last_result"].as_str() {
+        Some(r) => format!("{r} at {}", at(n("last"))),
+        None => "never run".to_string(),
+    };
+    let project = v["project"].as_str().filter(|p| !p.is_empty()).unwrap_or("Me");
+    let reason = text("last_reason").replace(['\n', '\t'], " ");
+    format!(
+        "{}\t{}\t{}\tevery {} min\tcooldown {} min\t{}\tlast {last}\tfired {}\t{project}\t{}\t{reason}",
+        text("id"),
+        if v["on"] == json!(true) { "on" } else { "off" },
+        text("name"),
+        n("every"),
+        n("cooldown"),
+        text("path"),
+        at(n("fired_at")),
+        text("by"),
+    )
 }
 
 /// `horadric node bot task`: a task sent from a terminal on the node
@@ -468,7 +539,7 @@ pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run
      owners add <owner> | owners list | schedule list | \
      schedule add --name <name> --every day|weekdays|week|hours [--at HH:MM] [--day mon] \
      [--hours N] [--tz <zone>] [--project <name>] <what to do> | \
-     schedule remove|run|on|off <id> | schedule tz <zone>]";
+     schedule remove|run|on|off <id> | schedule tz <zone> | sensor list |      sensor on|off|remove|run <id>]";
 
 /// Reads the words after `horadric node bot`.
 pub fn command(args: &[String]) -> Result<Said, String> {
@@ -527,6 +598,21 @@ pub fn command(args: &[String]) -> Result<Said, String> {
         }
         Some("off") if rest.is_empty() => Ok(Said::Off),
         Some("schedule") => schedule_said(rest),
+        Some("sensor") => match rest {
+            [list] if list == "list" => Ok(Said::Sensor(SensorSaid::List)),
+            [verb, id] if !id.starts_with("--") => {
+                let id = id.clone();
+                let said = match verb.as_str() {
+                    "on" => SensorSaid::On(id, true),
+                    "off" => SensorSaid::On(id, false),
+                    "remove" => SensorSaid::Remove(id),
+                    "run" => SensorSaid::Run(id),
+                    _ => return Err(BOT_USAGE.to_string()),
+                };
+                Ok(Said::Sensor(said))
+            }
+            _ => Err(BOT_USAGE.to_string()),
+        },
         Some("project") => match rest {
             [add, name, url] if add == "add" => {
                 if !plain_name(name) {
@@ -978,6 +1064,38 @@ pub fn in_scope(unit: &str, program: &str, args: &[String]) -> Vec<String> {
     line
 }
 
+/// Kills every process in the systemd scope `unit` of the node's user
+/// manager, by its cgroup's `cgroup.kill`: the kernel kills each, whatever
+/// its user, and none can leave a cgroup the node's user manager made.
+/// When that cannot be done, what is still in it is said, to be killed by
+/// hand. Nothing when the unit is gone.
+pub fn kill_unit(unit: &str) {
+    let shown = Command::new("systemctl")
+        .args(["--user", "show", "--property=ControlGroup", "--value", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let group = shown
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    // Gone already, or not a path below the cgroup root.
+    if !group.starts_with('/') || group.split('/').any(|p| p == "..") {
+        return;
+    }
+    let dir = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+    if let Err(e) = fs::write(dir.join("cgroup.kill"), "1") {
+        let left = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        let pids: Vec<&str> = left.split_whitespace().collect();
+        if !pids.is_empty() {
+            eprintln!(
+                "horadric node: {unit} could not be killed whole ({e}); still in it: {}",
+                pids.join(" ")
+            );
+        }
+    }
+}
+
 /// What starts a session as another user.
 pub const SUDO: &str = "/usr/bin/sudo";
 
@@ -1144,6 +1262,8 @@ pub struct Ran {
     pub ok: bool,
     /// It was stopped at its limit.
     pub stopped: bool,
+    /// Its exit code, None when a signal ended it or it was stopped.
+    pub code: Option<i32>,
     pub out: String,
     pub err: String,
     /// What it printed, as it printed it: a bundle is no text.
@@ -1152,7 +1272,14 @@ pub struct Ran {
 
 /// Runs `cmd` to its end or to `limit`, where it is killed. Its outputs
 /// are read on threads of their own, so a full pipe never stops it.
-pub fn run(mut cmd: Command, limit: Duration) -> io::Result<Ran> {
+pub fn run(cmd: Command, limit: Duration) -> io::Result<Ran> {
+    run_most(cmd, limit, usize::MAX)
+}
+
+/// [`run`], keeping at most `most` bytes of each output: the rest is
+/// read and dropped, so a program that prints without end neither stops
+/// nor fills the node's memory.
+pub fn run_most(mut cmd: Command, limit: Duration, most: usize) -> io::Result<Ran> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1164,8 +1291,8 @@ pub fn run(mut cmd: Command, limit: Duration) -> io::Result<Ran> {
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
+    let out = drain(child.stdout.take(), most);
+    let err = drain(child.stderr.take(), most);
     let until = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -1189,18 +1316,30 @@ pub fn run(mut cmd: Command, limit: Duration) -> io::Result<Ran> {
     Ok(Ran {
         ok: status.is_some_and(|s| s.success()),
         stopped: status.is_none(),
+        code: status.and_then(|s| s.code()),
         out: String::from_utf8_lossy(&bytes).into_owned(),
         err: String::from_utf8_lossy(&read(err)).into_owned(),
         bytes,
     })
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+fn drain(pipe: Option<impl Read + Send + 'static>, most: usize) -> Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+            if most == usize::MAX {
+                let _ = pipe.read_to_end(&mut bytes);
+            } else {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = most.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
         }
         let _ = tx.send(bytes);
     });
@@ -1549,6 +1688,27 @@ pub fn last_reply(told: &Told) -> Option<String> {
         .filter(|reply| !reply.trim().is_empty())
 }
 
+/// The command that runs sensor `path` of a bot with home `home` as the
+/// node's own user, when no other runs its sessions: a link that leads
+/// out of the sensors' folder is refused, and the node's variables are
+/// not handed on, as none is to a session of another user.
+fn own_sensor(home: &str, path: &str) -> Result<Command, String> {
+    let dir = fs::canonicalize(bot_sensor::folder(home))
+        .map_err(|e| format!("the sensors' folder cannot be read: {e}"))?;
+    let real = fs::canonicalize(path).map_err(|e| format!("{path} cannot be run: {e}"))?;
+    if !real.starts_with(&dir) || real == dir {
+        return Err(format!("{path} leads out of {}", dir.display()));
+    }
+    let mut cmd = Command::new(&real);
+    cmd.current_dir(home).env_clear();
+    for key in ["HOME", "PATH", "USER", "LOGNAME", "LANG", "TZ"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    Ok(cmd)
+}
+
 /// Word to the human about a task, with what its push shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
@@ -1625,6 +1785,13 @@ struct Inner {
     clock_broken: Option<String>,
     /// The zones read so far, by name.
     zones: Mutex<HashMap<String, Zone>>,
+    /// The sensors, as kept in `bot_sensor::FILE`. Locked before the
+    /// ledger where both are, never after.
+    sensors: Mutex<Sensors>,
+    /// Why the sensors on disk did not read. None is changed or run then.
+    sensors_broken: Option<String>,
+    /// The sensors running now, by id.
+    sensing: Mutex<HashSet<String>>,
 }
 
 /// What waits for the bot's own thread, done in the order it came.
@@ -1734,6 +1901,13 @@ impl Bot {
                 (Schedules::default(), Some(why))
             }
         };
+        let (sensors, sensors_broken) = match load_sensors(&dir) {
+            Ok(s) => (s, None),
+            Err(why) => {
+                eprintln!("horadric node: bot: {why}. No sensor runs or changes until it reads.");
+                (Sensors::default(), Some(why))
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let bot = Bot(Arc::new(Inner {
             host,
@@ -1753,6 +1927,9 @@ impl Bot {
             clock: Mutex::new(clock),
             clock_broken,
             zones: Mutex::default(),
+            sensors: Mutex::new(sensors),
+            sensors_broken,
+            sensing: Mutex::default(),
         }));
         bot.projects_read();
         {
@@ -1906,8 +2083,11 @@ impl Bot {
                 self.request_schedule(session, ask)
             }
             Ok(bot::Request::ScheduleOff { id }) => self.request_schedule_off(session, &id),
+            Ok(bot::Request::Sensor(ask)) => self.request_sensor(session, ask),
+            Ok(bot::Request::SensorOff { id }) => self.request_sensor_off(session, &id),
             Err(_) => {
-                let why = "That is no request: ask for a project, a task or a schedule.".to_string();
+                let why = "That is no request: ask for a project, a task, a schedule or a sensor."
+                    .to_string();
                 self.audit_request(session, "request refused", "", &why);
                 Err(why)
             }
@@ -2307,6 +2487,284 @@ impl Bot {
         }
     }
 
+    // The sensors.
+
+    /// The sensors, as `tasks` lists them.
+    pub fn sensors(&self) -> Vec<Value> {
+        lock(&self.0.sensors).shown()
+    }
+
+    /// One change of the sensors: `f` decides, and what it decided is on
+    /// the disk before it is told.
+    fn sensed<T>(&self, f: impl FnOnce(Sensors) -> Result<(Sensors, T), String>) -> Result<T, String> {
+        if let Some(why) = &self.0.sensors_broken {
+            return Err(format!("The bot's sensors cannot change: {why}"));
+        }
+        let mut held = lock(&self.0.sensors);
+        let (next, answer) = f(held.clone())?;
+        if next != *held {
+            save_sensors(&self.0.dir, &next)
+                .map_err(|e| format!("the bot's sensors could not be written: {e}"))?;
+            *held = next;
+        }
+        Ok(answer)
+    }
+
+    fn sensor(&self, id: &str) -> Result<Sensor, String> {
+        lock(&self.0.sensors)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "The bot has no such sensor.".to_string())
+    }
+
+    /// A session's request for a sensor, see [`bot_sensor::add`]: held to
+    /// the bot's limits, and told to the human, since a sensor is code
+    /// that runs again and again.
+    fn request_sensor(&self, session: &str, ask: SensorAsk) -> Result<String, String> {
+        let asked = self.weigh_sensor(session, ask);
+        if let Err(why) = &asked {
+            self.audit_request(session, "request refused", "sensor", why);
+        }
+        asked
+    }
+
+    fn weigh_sensor(&self, session: &str, mut ask: SensorAsk) -> Result<String, String> {
+        self.whole()?;
+        let by = bot::asker(&lock(&self.0.ledger), session)?;
+        ask.project = self.requested_project(&ask.project)?;
+        if ask.project.is_empty() && self.home().trim().is_empty() {
+            return Err(Refused::NoHome.why());
+        }
+        let now = now();
+        let home = self.home().to_string();
+        let added = self.sensed(|s| bot_sensor::add(s, &ask, &home, &by, now))?;
+        let s = self.sensor(&added.id)?;
+        let outcome = "sensor set";
+        self.audit_line(&bot_sensor::line(now, &by, outcome, &s.id, &s.name, ""));
+        let verb = if added.replaced { "changed" } else { "added" };
+        let text = format!(
+            "The sensor \"{}\" is {verb} as {}: {} runs every {} minutes as the bot, and when it \
+             exits 1 a task starts with what it printed, at most once in {} minutes. The \
+             human was told; say so in your reply too.",
+            s.name, s.id, s.path, s.every, s.cooldown
+        );
+        let title = format!("The bot {verb} a sensor: {}, every {} min", s.name, s.every);
+        self.tell(&by, session, title, &s.project, &text);
+        Ok(text)
+    }
+
+    /// A session's request to switch sensor `id` off: any one, its own or
+    /// the human's, never removed, and told to the human.
+    fn request_sensor_off(&self, session: &str, id: &str) -> Result<String, String> {
+        let asked = (|| -> Result<String, String> {
+            self.whole()?;
+            let by = bot::asker(&lock(&self.0.ledger), session)?;
+            let s = self.sensor(id)?;
+            let now = now();
+            self.sensed(|c| bot_sensor::set_on(c, id, false).map(|c| (c, ())))?;
+            self.audit_line(&bot_sensor::line(now, &by, "sensor off", &s.id, &s.name, ""));
+            let text = format!(
+                "Switched off the sensor \"{}\" ({}). The human can switch it on again; say so \
+                 in your reply.",
+                s.name, s.id
+            );
+            let title = format!("The bot switched off a sensor: {}", s.name);
+            self.tell(&by, session, title, &s.project, &text);
+            Ok(text)
+        })();
+        if let Err(why) = &asked {
+            self.audit_request(session, "request refused", id.trim(), why);
+        }
+        asked
+    }
+
+    /// A controller's `bot_sensor`.
+    pub fn sensor_on(&self, id: &str, on: bool, by: &str) -> Result<(), String> {
+        self.whole()?;
+        let s = self.sensor(id)?;
+        self.sensed(|c| bot_sensor::set_on(c, id, on).map(|c| (c, ())))?;
+        let outcome = if on { "sensor on" } else { "sensor off" };
+        self.audit_line(&bot_sensor::line(now(), by, outcome, &s.id, &s.name, ""));
+        Ok(())
+    }
+
+    /// A controller's `bot_sensor_remove`. Only a controller removes one.
+    pub fn sensor_remove(&self, id: &str, by: &str) -> Result<(), String> {
+        self.whole()?;
+        let s = self.sensor(id)?;
+        self.sensed(|c| bot_sensor::remove(c, id).map(|c| (c, ())))?;
+        self.audit_line(&bot_sensor::line(now(), by, "sensor removed", &s.id, &s.name, ""));
+        Ok(())
+    }
+
+    /// A controller's `bot_sensor_run`: one run now, on a thread of its
+    /// own. What it said, and a task it started, the `tasks` that follow
+    /// show.
+    pub fn sensor_run(&self, id: &str, by: &str) -> Result<(), String> {
+        self.whole()?;
+        if let Some(why) = &self.0.sensors_broken {
+            return Err(format!("The bot's sensors cannot run: {why}"));
+        }
+        let s = {
+            let mut running = lock(&self.0.sensing);
+            bot_sensor::run_now(&lock(&self.0.sensors), id, &running)?;
+            let s = self.sensor(id)?;
+            running.insert(s.id.clone());
+            s
+        };
+        self.audit_line(&bot_sensor::line(now(), by, "sensor run", &s.id, &s.name, ""));
+        self.sense_apart(s.id);
+        Ok(())
+    }
+
+    /// The clock's tick for the sensors: those due run, as many as
+    /// [`bot_sensor::RUNNING_MOST`] leaves room for, each on a thread of
+    /// its own, so a slow check never holds up the bot.
+    fn tick_sensors(&self) {
+        if self.0.sensors_broken.is_some() || self.0.broken.is_some() {
+            return;
+        }
+        let now = now();
+        let mut running = lock(&self.0.sensing);
+        let room = bot_sensor::RUNNING_MOST.saturating_sub(running.len());
+        let due = bot_sensor::due(&lock(&self.0.sensors), now, &running);
+        for id in due.into_iter().take(room) {
+            running.insert(id.clone());
+            self.sense_apart(id);
+        }
+    }
+
+    /// Runs sensor `id`, marked running already, on a thread of its own,
+    /// and marks it no longer running when it is done, however it went.
+    fn sense_apart(&self, id: String) {
+        struct Done(Bot, String);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                lock(&self.0 .0.sensing).remove(&self.1);
+            }
+        }
+        let bot = self.clone();
+        thread::spawn(move || {
+            let done = Done(bot, id);
+            done.0.sense(&done.1);
+        });
+    }
+
+    /// Runs sensor `id` once and does what it said: nothing, a task, or
+    /// an error that may switch it off. Each but a fine run is audited.
+    fn sense(&self, id: &str) {
+        let Ok(s) = self.sensor(id) else {
+            return;
+        };
+        let said = self.run_sensor(&s);
+        let now = now();
+        let by = s.runs_by();
+        let off = self.sensed(|c| Ok(bot_sensor::heard(c, id, &said, now)));
+        let off = match off {
+            Ok(off) => off,
+            Err(why) => {
+                eprintln!("horadric node: bot: {why}");
+                return;
+            }
+        };
+        match said {
+            bot_sensor::Said::Ok => {}
+            bot_sensor::Said::Error(why) => {
+                self.audit_line(&bot_sensor::line(now, &by, "sensor error", id, &s.name, &why));
+                if off {
+                    let line = bot_sensor::line(now, &by, "sensor switched off", id, &s.name, &why);
+                    self.audit_line(&line);
+                    let text = format!(
+                        "The sensor \"{}\" ({}) failed {} times in a row and was switched off. \
+                         The last time {why}.",
+                        s.name,
+                        s.path,
+                        bot_sensor::ERRORS_OFF
+                    );
+                    let word = Word {
+                        kind: bot::Note::Failed,
+                        intent: by.clone(),
+                        session: String::new(),
+                        text: format!("{by}: switched off after {} errors", bot_sensor::ERRORS_OFF),
+                        title: format!("A sensor was switched off: {}", s.name),
+                        project: s.project.clone(),
+                        reply: text,
+                    };
+                    notify(&*self.0.host, &word);
+                }
+            }
+            bot_sensor::Said::Look(out) => {
+                let fired = self.fire_sensor(id, &out, now);
+                let (outcome, why) = match &fired {
+                    Ok(intent) => ("sensor fired", format!("task {intent}")),
+                    Err(why) => ("sensor skipped", why.clone()),
+                };
+                self.audit_line(&bot_sensor::line(now, &by, outcome, id, &s.name, &why));
+            }
+        }
+    }
+
+    /// Starts the task of sensor `id`, which said look with `out`, unless
+    /// one of its tasks is at work or it cools down. Its intent, or why
+    /// not.
+    fn fire_sensor(&self, id: &str, out: &str, now: u64) -> Result<String, String> {
+        let (s, intent) = {
+            let c = lock(&self.0.sensors);
+            let l = lock(&self.0.ledger);
+            let s = c.get(id).cloned().ok_or("it was removed")?;
+            let intent = bot_sensor::look(&s, &l, now)?;
+            (s, intent)
+        };
+        let ask = bot_sensor::ask(&s, &intent, out);
+        let taken = if ask.project.is_empty() {
+            lock(&self.0.outs).clone()
+        } else {
+            self.project(&ask.project)?;
+            Vec::new()
+        };
+        self.turn(|l| bot::take(l, &ask, &s.runs_by(), &taken, now))?
+            .map_err(Refused::why)?;
+        self.sensed(|c| Ok((bot_sensor::fired(c, id, &intent, now), ())))?;
+        Ok(intent)
+    }
+
+    /// Runs sensor `s` as the user the sessions run as, through its
+    /// wrapper in a scope of its own, or else as the node, from the bot's
+    /// home with none of the node's own variables. The scope is killed
+    /// whole after, so nothing it left running outlives the run.
+    fn run_sensor(&self, s: &Sensor) -> bot_sensor::Said {
+        let home = self.home().to_string();
+        let path = match bot_sensor::sensor_path(&home, &s.path) {
+            Ok(p) => p,
+            Err(why) => return bot_sensor::Said::Error(why),
+        };
+        let limit = Duration::from_secs(bot_sensor::RUN_LIMIT);
+        let (cmd, unit) = match &self.0.switch.run_as {
+            Some(run) => {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let unit = format!("horadric-sensor-{}-{nanos:x}.scope", s.id);
+                let args = ["-n".to_string(), "-u".into(), run.user.clone(), run.sensor_as.clone(), path];
+                let mut cmd = Command::new(SYSTEMD_RUN);
+                cmd.args(in_scope(&unit, SUDO, &args)).current_dir("/");
+                (cmd, Some(unit))
+            }
+            None => match own_sensor(&home, &path) {
+                Ok(cmd) => (cmd, None),
+                Err(why) => return bot_sensor::Said::Error(why),
+            },
+        };
+        let ran = run_most(cmd, limit, bot_sensor::OUT_MOST);
+        if let Some(unit) = &unit {
+            kill_unit(unit);
+        }
+        match ran {
+            Ok(r) => bot_sensor::said(r.code, r.stopped, &r.bytes, &r.err),
+            Err(e) => bot_sensor::Said::Error(format!("it could not be started: {e}")),
+        }
+    }
+
     /// Tells the human what a session did by itself: a project it added.
     fn tell(&self, by: &str, session: &str, title: String, project: &str, text: &str) {
         let word = Word {
@@ -2606,6 +3064,7 @@ impl Bot {
                     idle: self.0.switch.idle,
                 });
                 self.tick_clock();
+                self.tick_sensors();
             }
         }
     }
@@ -3226,6 +3685,7 @@ mod tests {
                 launcher: LAUNCHER.into(),
                 git_as: GIT_AS.into(),
                 read_as: READ_AS.into(),
+                sensor_as: SENSOR_AS.into(),
                 work: "/home/bot/work".into(),
                 mirrors: MIRRORS.into(),
             })
@@ -3268,6 +3728,7 @@ mod tests {
             launcher: LAUNCHER.into(),
             git_as: GIT_AS.into(),
             read_as: READ_AS.into(),
+            sensor_as: SENSOR_AS.into(),
             work: "/home/bot/work".into(),
             mirrors: MIRRORS.into(),
         };
@@ -3467,6 +3928,10 @@ mod tests {
 
     #[test]
     fn the_schedule_command_reads_its_words() {
+        assert_eq!(command(&words("sensor list")), Ok(Said::Sensor(SensorSaid::List)));
+        assert_eq!(command(&words("sensor off ab12")), Ok(Said::Sensor(SensorSaid::On("ab12".into(), false))));
+        assert_eq!(command(&words("sensor run ab12")), Ok(Said::Sensor(SensorSaid::Run("ab12".into()))));
+        assert_eq!(command(&words("sensor remove ab12")), Ok(Said::Sensor(SensorSaid::Remove("ab12".into()))));
         assert_eq!(command(&words("schedule list")), Ok(Said::Schedule(ScheduleSaid::List)));
         assert_eq!(
             command(&words("schedule off ab12")),
@@ -3493,6 +3958,10 @@ mod tests {
             "schedule add --every day --at 07:00 go",
             "schedule add --name B --every hours --hours 30 go",
             "schedule kick ab12",
+            "sensor",
+            "sensor add x",
+            "sensor kick ab12",
+            "sensor run --x",
         ] {
             assert!(command(&words(bad)).is_err(), "{bad}");
         }
@@ -4250,6 +4719,124 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(next.id, "");
         let second = until(&bot, "h2", |t| t.state == State::Working);
         assert_eq!(second.out, "out/find-a-dentist-2");
+    }
+
+    /// A sensor in `home` that prints `say` and exits `code`.
+    fn a_sensor(home: &Path, name: &str, code: i32, say: &str) -> String {
+        let dir = home.join(bot_sensor::DIR);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let (file, text) = (format!("{name}.cmd"), format!("@echo {say}\r\n@exit /b {code}\r\n"));
+        #[cfg(not(windows))]
+        let (file, text) = (name.to_string(), format!("#!/bin/sh\necho '{say}'\nexit {code}\n"));
+        let path = dir.join(&file);
+        fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        format!("{}/{}/{file}", home.to_string_lossy(), bot_sensor::DIR)
+    }
+
+    /// Waits for the run of sensor `id` asked for to be over.
+    fn ran(bot: &Bot, id: &str) -> Sensor {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let s = bot.sensor(id).unwrap();
+            if !lock(&bot.0.sensing).contains(id) {
+                return s;
+            }
+            assert!(Instant::now() < end, "never ran: {s:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_tasks_session_adds_a_sensor_that_fires_once_and_then_cools_down() {
+        let root = scratch("sensor");
+        let (home, state) = (root.join("me"), root.join("state"));
+        let fake = Arc::new(Fake {
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        bot.task(&ask("h1", "", "Watch the site"), "phone").unwrap();
+        until(&bot, "h1", |t| t.state == State::Working);
+        let path = a_sensor(&home, "errors", 1, "errors at 12 percent");
+        let asked = bot.request("s1", &json!({"kind": "sensor", "name": "Errors", "every": 5,
+            "path": path, "prompt": "Find out why"}));
+        assert_eq!(asked["ok"], json!(true), "{asked}");
+        let s = bot.sensors()[0].clone();
+        let id = s["id"].as_str().unwrap().to_string();
+        assert_eq!((&s["by"], &s["every"], &s["cooldown"]), (&json!("bot:h1"), &json!(5), &json!(120)));
+        let words = lock(&fake.words).clone();
+        assert!(words.iter().any(|w| w.title == "The bot added a sensor: Errors, every 5 min"), "{words:?}");
+        // Nothing outside the sensors' folder, and only a task's session.
+        let outside = bot.request("s1", &json!({"kind": "sensor", "name": "X", "every": 5,
+            "path": "/usr/bin/true", "prompt": "Go"}));
+        assert_eq!(outside["ok"], json!(false));
+        let stranger = bot.request("s9", &json!({"kind": "sensor", "name": "X", "every": 5,
+            "path": path, "prompt": "Go"}));
+        assert_eq!(stranger["ok"], json!(false));
+        // It says look: one task, by the sensor, with what it printed.
+        bot.sensor_run(&id, "phone").unwrap();
+        let s = ran(&bot, &id);
+        assert_eq!((s.last_result, s.last_reason.as_str()), (Some(bot_sensor::Outcome::Fired), "errors at 12 percent"));
+        let t = until(&bot, &s.last_intent, |t| t.state == State::Working);
+        assert_eq!(t.by, format!("sensor:{id}"));
+        assert!(t.prompt.contains("Find out why") && t.prompt.contains("errors at 12 percent"));
+        // Again while that task works: run, but no second task.
+        let fired_at = s.fired_at;
+        bot.sensor_run(&id, "phone").unwrap();
+        let again = ran(&bot, &id);
+        assert_eq!(again.fired_at, fired_at);
+        let by_it = |l: &Ledger| l.tasks.iter().filter(|t| t.by == format!("sensor:{id}")).count();
+        assert_eq!(by_it(&lock(&bot.0.ledger)), 1);
+        // The session switches it off, and the human removes it.
+        let off = bot.request("s1", &json!({"kind": "sensor_off", "id": id}));
+        assert_eq!(off["ok"], json!(true), "{off}");
+        assert_eq!(bot.sensors()[0]["on"], json!(false));
+        bot.sensor_remove(&id, "phone").unwrap();
+        assert!(bot.sensors().is_empty());
+        assert!(load_sensors(&state).unwrap().list.is_empty());
+        let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap();
+        for outcome in ["sensor set", "sensor run", "sensor fired", "sensor skipped", "sensor off", "sensor removed"] {
+            assert!(audit.contains(&format!("\"outcome\":\"{outcome}\"")), "{outcome}: {audit}");
+        }
+    }
+
+    #[test]
+    fn three_errors_switch_a_sensor_off_and_the_human_is_told() {
+        let root = scratch("sensor-errors");
+        let (home, state) = (root.join("me"), root.join("state"));
+        let fake = Arc::new(Fake {
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let path = a_sensor(&home, "broken", 3, "no");
+        let ask = SensorAsk {
+            name: "Broken".into(),
+            every: 5,
+            path,
+            prompt: "Look".into(),
+            ..SensorAsk::default()
+        };
+        let home_text = home.to_string_lossy().into_owned();
+        let id = bot.sensed(|s| bot_sensor::add(s, &ask, &home_text, "phone", 1)).unwrap().id;
+        for n in 1..=3 {
+            bot.sensor_run(&id, "phone").unwrap();
+            let s = ran(&bot, &id);
+            assert_eq!((s.last_result, s.errors), (Some(bot_sensor::Outcome::Error), n));
+            assert!(s.last_reason.contains("exited 3"), "{}", s.last_reason);
+        }
+        assert!(!bot.sensor(&id).unwrap().on);
+        let words = lock(&fake.words).clone();
+        assert!(words.iter().any(|w| w.title == "A sensor was switched off: Broken"), "{words:?}");
+        let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap();
+        assert_eq!(audit.matches("sensor error").count(), 3, "{audit}");
+        assert!(audit.contains("sensor switched off"), "{audit}");
     }
 
     #[test]

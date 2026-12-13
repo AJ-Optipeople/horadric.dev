@@ -30,10 +30,13 @@ never touches a firewall table but its own.
   Linger is on for `botnode` and off for `bot`: the bot runs nothing of
   its own between sessions.
 - **The sudo rules.** `/etc/sudoers.d/horadric-bot`, from `sudoers/`:
-  `botnode` may run three wrappers in `/usr/local/lib/horadric-bot/` as
+  `botnode` may run four wrappers in `/usr/local/lib/horadric-bot/` as
   `bot`, and nothing else. All are owned by root. `git-as-bot` and
   `read-as-bot` (from `wrappers/`, tested by `wrappers/test.sh`) are how
   the node runs git in the bot's folders and reads its files.
+  `sensor-as-bot` runs one of the bot's sensors, a check it wrote under
+  `/home/bot/me/sensors/`, as `bot`, for at most 60 seconds, refusing
+  any path outside that folder or a link that leads out of it.
   `claude-as-bot` starts the bot's Claude Code. The node starts a
   session with
 

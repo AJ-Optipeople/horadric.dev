@@ -317,6 +317,24 @@ pub trait Serve {
     fn bot_schedule_run(&mut self, _id: &str, _by: &str) -> Result<(), String> {
         Err(NOT_A_BOT.to_string())
     }
+    /// The bot's sensors (`crate::bot_sensor`), as the `sensors` of its
+    /// `tasks` list them. None on a machine that runs none.
+    fn sensors(&self) -> Option<Vec<Value>> {
+        None
+    }
+    /// A controller's `bot_sensor` from `by`: one switched on or off.
+    fn bot_sensor(&mut self, _id: &str, _on: bool, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `bot_sensor_remove` from `by`.
+    fn bot_sensor_remove(&mut self, _id: &str, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `bot_sensor_run` from `by`: one run now, whose
+    /// outcome the `tasks` that follow show.
+    fn bot_sensor_run(&mut self, _id: &str, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
 }
 
 /// What a machine that is not a bot answers whatever is asked of one.
@@ -729,7 +747,8 @@ impl Server {
             // One with a field missing reads as nothing and is dropped,
             // as any message this machine does not know.
             "task" | "task_say" | "task_stop" | "task_close" | "bot_hold" | "bot_project"
-            | "bot_schedule" | "bot_schedule_remove" | "bot_schedule_run" => {
+            | "bot_schedule" | "bot_schedule_remove" | "bot_schedule_run" | "bot_sensor"
+            | "bot_sensor_remove" | "bot_sensor_run" => {
                 if let Some(heard) = bot::Heard::read(msg) {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
@@ -1498,6 +1517,15 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
         bot::Heard::BotScheduleRun(ask) => {
             return schedule_answer(heard, &ask.id, serve.bot_schedule_run(&ask.id, who))
         }
+        bot::Heard::BotSensor(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_sensor(&ask.id, ask.on, who))
+        }
+        bot::Heard::BotSensorRemove(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_sensor_remove(&ask.id, who))
+        }
+        bot::Heard::BotSensorRun(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_sensor_run(&ask.id, who))
+        }
     };
     Some(match result {
         Ok(tasked) => bot::Told::Tasked(tasked).message(),
@@ -1505,17 +1533,22 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
     })
 }
 
-/// A schedule's message taken has no answer of its own, the `tasks`
-/// that follows shows it; one refused is an `error` naming the schedule.
+/// A schedule's or a sensor's message taken has no answer of its own,
+/// the `tasks` that follows shows it; one refused is an `error` naming
+/// the schedule or the sensor.
 fn schedule_answer(heard: &bot::Heard, id: &str, result: Result<(), String>) -> Option<Value> {
     result.err().map(|why| bot_clock::refused(heard.word(), id, &why))
 }
 
-/// The `tasks` message of a bot, with its schedules where it keeps them.
+/// The `tasks` message of a bot, with its schedules and sensors where it
+/// keeps them.
 fn tasks_message(serve: &impl Serve) -> Option<Value> {
     let mut msg = bot::Told::Tasks(serve.tasks()?).message();
     if let Some(list) = serve.schedules() {
         msg["schedules"] = serde_json::to_value(list).unwrap_or(Value::Null);
+    }
+    if let Some(list) = serve.sensors() {
+        msg["sensors"] = Value::Array(list);
     }
     Some(msg)
 }
@@ -1572,6 +1605,9 @@ mod tests {
         bot: Option<bot::Ledger>,
         /// The schedules of a bot that keeps them.
         clock: Option<bot_clock::Schedules>,
+        /// The sensors of a bot that runs them, and the runs asked for.
+        sensors: Option<crate::bot_sensor::Sensors>,
+        sensed: Vec<String>,
         /// The intents whose sessions were launched.
         launched: Vec<String>,
         /// It pushes for itself.
@@ -1843,6 +1879,25 @@ mod tests {
             let s = clock.get(id).cloned().ok_or(NOT_A_BOT)?;
             self.kept(bot::take_scheduled(ledger, &s.ask(&intent), &s.runs_by(), &[], 7))?;
             self.clock = Some(bot_clock::ran(clock, id, &intent, &bot_clock::Zone::utc(), 7, false));
+            Ok(())
+        }
+        fn sensors(&self) -> Option<Vec<Value>> {
+            self.sensors.as_ref().map(crate::bot_sensor::Sensors::shown)
+        }
+        fn bot_sensor(&mut self, id: &str, on: bool, _by: &str) -> Result<(), String> {
+            let s = self.sensors.clone().ok_or(NOT_A_BOT)?;
+            self.sensors = Some(crate::bot_sensor::set_on(s, id, on)?);
+            Ok(())
+        }
+        fn bot_sensor_remove(&mut self, id: &str, _by: &str) -> Result<(), String> {
+            let s = self.sensors.clone().ok_or(NOT_A_BOT)?;
+            self.sensors = Some(crate::bot_sensor::remove(s, id)?);
+            Ok(())
+        }
+        fn bot_sensor_run(&mut self, id: &str, _by: &str) -> Result<(), String> {
+            let s = self.sensors.as_ref().ok_or(NOT_A_BOT)?;
+            crate::bot_sensor::run_now(s, id, &HashSet::new())?;
+            self.sensed.push(id.to_string());
             Ok(())
         }
         fn keeping(&mut self, who: &str, msg: &Value) -> Option<Job> {
@@ -2944,6 +2999,44 @@ mod tests {
         assert_eq!(of(&msgs, "tasks")[0]["schedules"], json!([]));
         let msgs = say(&mut server, &mut serve, 6, remove, 0);
         assert_eq!(msgs, [bot_clock::refused("bot_schedule_remove", &id, "The bot has no such schedule.")]);
+    }
+
+    #[test]
+    fn a_sensor_is_switched_run_and_removed_and_the_tasks_that_follow_show_it() {
+        use crate::bot_sensor;
+        let ask = bot_sensor::SensorAsk {
+            name: "Errors".into(),
+            every: 5,
+            path: "/home/bot/sensors/errors.sh".into(),
+            prompt: "Find out why".into(),
+            ..bot_sensor::SensorAsk::default()
+        };
+        let (sensors, added) = bot_sensor::add(bot_sensor::Sensors::default(), &ask, "/home/bot", "bot:t1", 7).unwrap();
+        let id = added.id;
+        let mut serve = Fake {
+            sensors: Some(sensors),
+            ..Fake::clocked()
+        };
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert_eq!(msgs[0]["sensors"], 1);
+        let shown = &of(&msgs, "tasks")[0]["sensors"][0];
+        assert_eq!((&shown["id"], &shown["every"], &shown["cooldown"], &shown["on"]), (&json!(id), &json!(5), &json!(120), &json!(true)));
+        let off = json!({"t": "bot_sensor", "id": id, "on": false});
+        let msgs = say(&mut server, &mut serve, 1, off, 0);
+        assert_eq!(of(&msgs, "tasks")[0]["sensors"][0]["on"], false);
+        let run = json!({"t": "bot_sensor_run", "id": id});
+        say(&mut server, &mut serve, 2, run, 0);
+        assert_eq!(serve.sensed, [id.clone()]);
+        let remove = json!({"t": "bot_sensor_remove", "id": id});
+        let msgs = say(&mut server, &mut serve, 3, remove.clone(), 0);
+        assert_eq!(of(&msgs, "tasks")[0]["sensors"], json!([]));
+        let msgs = say(&mut server, &mut serve, 4, remove, 0);
+        assert_eq!(msgs, [json!({"t": "error", "for": "bot_sensor_remove", "id": id, "text": "The bot has no such sensor."})]);
+        // A view only link changes none.
+        let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
+        let msg = json!({"t": "bot_sensor_run", "id": "x", "s": "S", "n": 1});
+        let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
+        assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": "bot_sensor_run"})]);
     }
 
     #[test]

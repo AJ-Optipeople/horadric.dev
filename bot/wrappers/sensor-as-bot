@@ -1,0 +1,47 @@
+#!/bin/sh
+# Installed as /usr/local/lib/horadric-bot/sensor-as-bot (root, 0755). The
+# node, as botnode, runs one of the bot's sensors through it, in a systemd
+# scope of its own that it kills whole after the run:
+#
+#   sudo -n -u bot /usr/local/lib/horadric-bot/sensor-as-bot PATH
+#
+# A sensor is a program the bot wrote under its home's sensors folder.
+# Exit 0 is fine, exit 1 is "look at this" with a reason on stdout, and
+# anything else is an error, these refusals and a run past the limit
+# among them. It runs as the bot, from the bot's home, with the bot's own
+# variables and none of the node's, so it can do nothing a session of the
+# bot could not. A path outside the folder, or a link that leads out of
+# it, is refused: what the node runs is what the human sees listed.
+set -eu
+ME=bot
+ROOT=/home/bot
+WHERE=$ROOT/me
+SENSORS=$WHERE/sensors
+LIMIT=60
+if [ "$(id -un)" != "$ME" ]; then
+  echo "sensor-as-bot: runs as $ME, through sudo" >&2
+  exit 64
+fi
+if [ $# -ne 1 ]; then
+  echo "usage: sensor-as-bot PATH" >&2
+  exit 64
+fi
+case "$1" in
+  "$SENSORS"/?*) ;;
+  *) echo "sensor-as-bot: $1 is not under $SENSORS" >&2; exit 77 ;;
+esac
+dir=$(cd -- "$SENSORS" 2>/dev/null && pwd -P) || { echo "sensor-as-bot: no folder $SENSORS" >&2; exit 66; }
+real=$(realpath -e -- "$1" 2>/dev/null) || { echo "sensor-as-bot: no file $1" >&2; exit 66; }
+case "$real" in
+  "$dir"/?*) ;;
+  *) echo "sensor-as-bot: $1 leads out of $SENSORS" >&2; exit 77 ;;
+esac
+[ -f "$real" ] || { echo "sensor-as-bot: $1 is no file" >&2; exit 66; }
+[ -x "$real" ] || { echo "sensor-as-bot: $1 may not be run (chmod +x)" >&2; exit 126; }
+cd -- "$WHERE"
+HOME=$ROOT USER=$ME LOGNAME=$ME SHELL=/bin/bash
+PATH=$ROOT/.local/bin:/usr/local/bin:/usr/bin:/bin
+export HOME USER LOGNAME SHELL PATH
+# The node kills the scope at the same limit; this is so a run stopped
+# here says so with timeout's 124 rather than a bare kill.
+exec timeout -k 5 "$LIMIT" "$real" </dev/null

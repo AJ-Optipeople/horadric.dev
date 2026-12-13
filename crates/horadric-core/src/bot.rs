@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bot_clock;
+use crate::bot_sensor;
 use crate::lore;
 use crate::tasks;
 
@@ -258,6 +259,9 @@ pub enum Heard {
     BotSchedule(bot_clock::ScheduleAsk),
     BotScheduleRemove(bot_clock::IdAsk),
     BotScheduleRun(bot_clock::IdAsk),
+    BotSensor(bot_sensor::OnAsk),
+    BotSensorRemove(bot_clock::IdAsk),
+    BotSensorRun(bot_clock::IdAsk),
 }
 
 impl Heard {
@@ -279,6 +283,9 @@ impl Heard {
             Heard::BotSchedule(_) => "bot_schedule",
             Heard::BotScheduleRemove(_) => "bot_schedule_remove",
             Heard::BotScheduleRun(_) => "bot_schedule_run",
+            Heard::BotSensor(_) => "bot_sensor",
+            Heard::BotSensorRemove(_) => "bot_sensor_remove",
+            Heard::BotSensorRun(_) => "bot_sensor_run",
         }
     }
 }
@@ -432,6 +439,7 @@ pub fn hello(answer: &mut Value) {
     answer[HELLO] = json!(HELLO_VERSION);
     answer[COWORK] = json!(1);
     answer[bot_clock::HELLO] = json!(1);
+    answer[bot_sensor::HELLO] = json!(1);
 }
 
 /// The `error` that answers a `bot_project` not taken, or whose copy
@@ -2338,6 +2346,13 @@ pub enum Request {
     /// another set going, never remove it.
     #[serde(rename = "schedule_off")]
     ScheduleOff { id: String },
+    /// A sensor to add, see `crate::bot_sensor`, or to change by its
+    /// name.
+    Sensor(bot_sensor::SensorAsk),
+    /// A sensor switched off, any one: a session may stop a check, never
+    /// remove it.
+    #[serde(rename = "sensor_off")]
+    SensorOff { id: String },
 }
 
 /// What a request took.
@@ -3786,7 +3801,7 @@ mod tests {
         );
         let mut answer = json!({"t": "hello", "v": 3});
         hello(&mut answer);
-        assert_eq!(answer, json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1, "schedules": 1}));
+        assert_eq!(answer, json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1, "schedules": 1, "sensors": 1}));
         assert_eq!(
             Told::BotProjected(Projected {
                 name: "widgets".into(),

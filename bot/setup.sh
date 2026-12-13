@@ -49,7 +49,8 @@ fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
          units/bot-vnc.service units/bot-browser.service units/bot-novnc.service \
          apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot \
-         wrappers/git-as-bot wrappers/read-as-bot sbin/horadric-bot-token \n         sbin/git-credential-horadric-bot; do
+         wrappers/git-as-bot wrappers/read-as-bot wrappers/sensor-as-bot \
+         sbin/horadric-bot-token sbin/git-credential-horadric-bot; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
 done
 # Commands for the bot run from a folder it can read.
@@ -246,7 +247,8 @@ else
 fi
 # The node runs git in the bot's folders and reads its files only through
 # these, as bot, so nothing the bot left there runs or opens as botnode.
-for w in git-as-bot read-as-bot; do
+# Its sensors run through the third, as bot too.
+for w in git-as-bot read-as-bot sensor-as-bot; do
   if put "$HERE/wrappers/$w" "$WRAPPERS_DIR/$w" 755 root; then
     did "installed $WRAPPERS_DIR/$w"
   else
@@ -280,7 +282,7 @@ else
     rm -f "$SUDOERS"
     die "sudo's whole configuration failed its check with the rule, so it was taken out again"
   fi
-  did "wrote $SUDOERS: $NODE may run the three wrappers as $BOT, nothing else"
+  did "wrote $SUDOERS: $NODE may run the four wrappers as $BOT, nothing else"
 fi
 rm -f "$SU_TMP"
 
@@ -704,9 +706,10 @@ fi
 RULES="$(sudo -l -U "$NODE" | sed -n '/may run the following/,$p' | grep -vE 'may run the following|^$' \
   | awk '{ a = $2; b = $3; if (a > b) { t = a; a = b; b = t } print $1, a, b, $4 }' | sort)"
 WANT="$(printf '%s\n' "(bot) NOPASSWD: SETENV: $WRAPPER" "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/git-as-bot" \
-  "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/read-as-bot" | sort)"
+  "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/read-as-bot" "(bot) NOPASSWD: NOSETENV: $WRAPPERS_DIR/sensor-as-bot" \
+  | sort)"
 if [ "$RULES" = "$WANT" ]; then
-  pass "$NODE may run claude-as-bot, git-as-bot and read-as-bot as $BOT and nothing else"
+  pass "$NODE may run claude-as-bot, git-as-bot, read-as-bot and sensor-as-bot as $BOT and nothing else"
 else
   fail "the sudo rules of $NODE are: $(tr '\n' ';' <<<"$RULES")"
 fi
@@ -750,7 +753,7 @@ else
 fi
 WRITABLE=""
 for p in /etc/systemd/system/bot-*.service /etc/systemd/system/horadric-bot.slice "$WRAPPER" "$SUDOERS" \
-         "$WRAPPERS_DIR/git-as-bot" "$WRAPPERS_DIR/read-as-bot" \
+         "$WRAPPERS_DIR/git-as-bot" "$WRAPPERS_DIR/read-as-bot" "$WRAPPERS_DIR/sensor-as-bot" \
          /etc/apparmor.d/horadric-bot-chromium "$(chrome_path)"; do
   runuser -u "$BOT" -- test -w "$p" && WRITABLE="$WRITABLE $p"
 done

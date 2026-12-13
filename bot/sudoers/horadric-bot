@@ -2,7 +2,7 @@
 #
 # The node runs as botnode and starts each Claude Code session as bot, so
 # a session can never reach the node's keys, its ledger or its control
-# socket. These are the only things botnode may run as anyone else, three
+# socket. These are the only things botnode may run as anyone else, four
 # wrappers owned by root:
 #
 # claude-as-bot starts the bot's Claude Code. SETENV lets the node hand a
@@ -14,6 +14,10 @@
 # and links name runs or opens as bot and never as botnode. They take no
 # variables: a tag in sudoers carries on to the commands after it, so
 # each has its own line with NOSETENV.
+#
+# sensor-as-bot runs one of the bot's sensors, a check it wrote under
+# /home/bot/me/sensors, as bot, with none of the node's variables.
 botnode ALL=(bot) NOPASSWD:SETENV: /usr/local/lib/horadric-bot/claude-as-bot
 botnode ALL=(bot) NOPASSWD:NOSETENV: /usr/local/lib/horadric-bot/git-as-bot
 botnode ALL=(bot) NOPASSWD:NOSETENV: /usr/local/lib/horadric-bot/read-as-bot
+botnode ALL=(bot) NOPASSWD:NOSETENV: /usr/local/lib/horadric-bot/sensor-as-bot

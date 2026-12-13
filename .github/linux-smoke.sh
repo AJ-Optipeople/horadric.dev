@@ -238,6 +238,46 @@ request "$SESSION" schedule off "$BRIEF" >"$OUT/request-schedule-off.log" 2>&1 |
   fail "node bot schedule remove: $(cat "$OUT/schedule-remove.log")"
 "$BIN" node bot schedule list | grep -q "	Check	" && fail "a removed schedule is still listed"
 
+# Sensors: a task's session adds a check of its own, which the node runs
+# with no model. One that exits 1 starts one task by the sensor, with what
+# it printed; run again inside its cooldown it starts none.
+SENSORS="$OUT/me/sensors"
+mkdir -p "$SENSORS"
+printf '#!/bin/sh\necho "the smoke is off"\nexit 1\n' >"$SENSORS/smoke.sh"
+chmod 755 "$SENSORS/smoke.sh"
+request "$SESSION" sensor add --name Smoke --every 5 --cooldown 60 "$SENSORS/smoke.sh" \
+  Look at the smoke >"$OUT/request-sensor.log" 2>&1 ||
+  fail "a task's session could not add a sensor: $(cat "$OUT/request-sensor.log")"
+request "$SESSION" sensor add --name Out --every 5 /bin/true Go >"$OUT/request-sensor-out.log" 2>&1 &&
+  fail "a sensor outside the sensors folder was added"
+SENSOR=$("$BIN" node bot sensor list | awk -F'	' '$3 == "Smoke" {print $1}')
+[ -n "$SENSOR" ] || fail "the sensor is not listed: $("$BIN" node bot sensor list 2>&1)"
+sensor_run() { # id log: once now, waiting while the clock runs it itself
+  for _ in $(seq 1 90); do
+    "$BIN" node bot sensor run "$1" >"$2" 2>&1 && return 0
+    grep -q "running now" "$2" || return 1
+    sleep 1
+  done
+  return 1
+}
+by_sensor() { grep -c "\"by\": \"sensor:$SENSOR\"" "$STATE/bot.json"; }
+sensor_run "$SENSOR" "$OUT/sensor-run.log" || fail "node bot sensor run: $(cat "$OUT/sensor-run.log")"
+grep -q "	Smoke	.*last fired at " "$OUT/sensor-run.log" ||
+  fail "the sensor's run is not listed as fired: $(cat "$OUT/sensor-run.log")"
+[ "$(by_sensor)" = 1 ] || fail "the sensor did not start one task: $(cat "$STATE/bot.json")"
+grep -q "the smoke is off" "$STATE/bot.json" || fail "the sensor's task was not given what it printed"
+sensor_run "$SENSOR" "$OUT/sensor-again.log" || fail "node bot sensor run again: $(cat "$OUT/sensor-again.log")"
+[ "$(by_sensor)" = 1 ] || fail "a second fire inside the cooldown started a task: $(cat "$STATE/bot.json")"
+grep -q '"outcome":"sensor fired"' "$STATE/bot-audit.jsonl" || fail "the audit does not say sensor fired"
+grep -q '"outcome":"sensor skipped"' "$STATE/bot-audit.jsonl" || fail "the audit does not say sensor skipped"
+request "$SESSION" sensor off "$SENSOR" >"$OUT/request-sensor-off.log" 2>&1 ||
+  fail "a task's session could not switch a sensor off: $(cat "$OUT/request-sensor-off.log")"
+"$BIN" node bot sensor list | grep -q "^$SENSOR	off	Smoke	" ||
+  fail "the sensor is not off: $("$BIN" node bot sensor list)"
+"$BIN" node bot sensor remove "$SENSOR" >"$OUT/sensor-remove.log" 2>&1 ||
+  fail "node bot sensor remove: $(cat "$OUT/sensor-remove.log")"
+"$BIN" node bot sensor list | grep -q "	Smoke	" && fail "a removed sensor is still listed"
+
 # A bot whose sessions run as another user (on CI the same user, through
 # sudo all the same) runs git and reads files in their folders only
 # through the wrappers, so nothing a repository there names runs as the

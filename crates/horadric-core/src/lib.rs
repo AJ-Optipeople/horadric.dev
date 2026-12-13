@@ -17,6 +17,7 @@ pub mod asking;
 pub mod background;
 pub mod bot;
 pub mod bot_clock;
+pub mod bot_sensor;
 pub mod brotherhood;
 #[cfg(test)]
 mod brotherhood_sim;

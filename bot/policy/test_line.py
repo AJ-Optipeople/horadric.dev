@@ -351,6 +351,22 @@ class LineTest(unittest.TestCase):
             "horadric bot request project https://github.com/acme/widgets.git --name widgets",
             "horadric bot request task --project widgets \"Now do the same in widgets\"",
             "/usr/local/bin/horadric bot request task 'Write the summary'",
+            "horadric bot request sensor add --name Errors --every 5 --cooldown 60 sensors/errors.sh \"Find out why\"",
+            "horadric bot request sensor add --name Signups --every 60 /home/bot/me/sensors/signups.py 'Look into it'",
+            "horadric bot request sensor off ab12cd34",
+        ):
+            self.assertIsNone(self.bash(command), command)
+
+    def test_writing_a_sensor_is_normal_work(self):
+        # The bot writes its own sensors; the node holds what runs them.
+        for path in ("/home/bot/me/sensors/errors.sh", "/home/bot/me/sensors/lib/check.py"):
+            self.assertIsNone(self.decision("Write", {"file_path": path, "content": "#!/bin/sh\nexit 0\n"}, env=self.box), path)
+            self.assertIsNone(self.decision("Edit", {"file_path": path, "old_string": "0", "new_string": "1"}, env=self.box), path)
+        for command in (
+            "mkdir -p /home/bot/me/sensors",
+            "chmod +x /home/bot/me/sensors/errors.sh",
+            "/home/bot/me/sensors/errors.sh",
+            "cat > sensors/errors.sh <<'EOF'\n#!/bin/sh\nexit 0\nEOF",
         ):
             self.assertIsNone(self.bash(command), command)
 

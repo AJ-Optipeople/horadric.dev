@@ -1981,6 +1981,133 @@ On the node's own terminal: `horadric node bot schedule list`, `add
 a controller; and `tz <zone>`, which sets the node's zone in its switch
 for its next start.
 
+### Sensors
+
+Cheap checks the node runs every few minutes with no model, which start
+a task only when something looks off: "the error rate is above normal",
+"no signup in 24 hours", "CI failed on main". The rounds on schedules
+look now and then; a sensor covers the time in between. A node that
+runs them says `"sensors":1` in its hello beside `"bot":1`; a page and
+the desktop show sensors, and send the messages below, only to a
+machine whose hello said so. What is decided is in
+`horadric-core/src/bot_sensor.rs`.
+
+A sensor is a program the bot writes itself under
+`/home/bot/me/sensors/` (the bot's home's `sensors/`): any executable, a
+shell or a Python script. **Exit 0** means fine. **Exit 1** means look
+at this, with a short reason on stdout, of which the first 4 KB are
+read. Any other exit, a run past 60 seconds or one that cannot start is
+an **error**.
+
+A sensor, as `tasks` lists it in `sensors`:
+
+```json
+{"id":"9b3e01c4","name":"exit1 errors","every":5,"cooldown":120,
+ "path":"/home/bot/me/sensors/errors.sh","project":"site","on":true,
+ "last":1800000300,"last_result":"fired","last_reason":"5xx at 4.1%, normal is under 1%",
+ "fired_at":1800000300,"by":"bot:t1a2b","made":1799990000}
+```
+
+- `every` and `cooldown` are minutes: it runs every `every` (5 to
+  1440), and after it started a task it starts no other for `cooldown`
+  (5 to 10080, 120 when the bot names none).
+- `project` is left out for the bot's home, else a project as `task`
+  names it (a registered project's name is kept as its folder).
+- `last` is when it last ran and `fired_at` when it last started a
+  task, Unix seconds, `0` for never. `last_result` is `"ok"`, `"fired"`
+  (it exited 1, whether or not that started a task) or `"error"`, and
+  `null` before its first run. `last_reason` is what it printed when it
+  fired, or why it was an error, at most 1000 characters; `""` after an
+  ok run.
+- `by` is who added it or last changed it, `bot:<intent>` for a task's
+  session.
+- What it tells its task to do is kept on the node and is not listed.
+
+`tasks` gains `"sensors":[...]` on such a node, these fields and no
+others.
+
+Controller messages, gated as `task`:
+
+```json
+{"t":"bot_sensor","id":"9b3e01c4","on":false}
+{"t":"bot_sensor_remove","id":"9b3e01c4"}
+{"t":"bot_sensor_run","id":"9b3e01c4"}
+```
+
+- `bot_sensor` switches it on or off; switched on, its errors in a row
+  start again from none. `bot_sensor_remove` removes it: only a
+  controller removes one. `bot_sensor_run` runs it once now, an off one
+  too, and does what it says as a timed run would, cooldown included.
+- No answer of their own: the `tasks` that follows shows the change,
+  and for a run the `tasks` after it ran. Refused, each is answered
+  `{"t":"error","for":"<the message's t>","id":"<id>","text":"<why>"}`:
+  no such sensor, the sensor running now, or 2 sensors running now.
+
+How the node runs them, on its existing tick (about a minute), with no
+timer of its own:
+
+- **Due** when it is on and `every` minutes passed since `last`, at
+  once when it never ran. At most 2 sensors run at once, longest
+  waiting first; the rest are due again at the next tick.
+- **As the bot.** On a bot whose sessions run as another user, through
+  the root owned wrapper `/usr/local/lib/horadric-bot/sensor-as-bot`
+  (sudo, one rule of its own, no variables), in a systemd scope of its
+  own, as `bot`, from `/home/bot/me`, with the bot's `HOME` and `PATH`
+  and none of the node's variables. The wrapper refuses a path outside
+  `/home/bot/me/sensors/` and a link that leads out of it. After 60
+  seconds the run is stopped and its scope killed whole; the scope is
+  killed after every run, so nothing it left running outlives it. The
+  node reads its stdout through the pipe, 4 KB at most. On a node whose
+  sessions run as its own user, it runs the sensor itself with the same
+  limits and the same refusals.
+- **Firing.** On exit 1, if no task the sensor started is `queued`,
+  `starting`, `working` or `waiting`, and `cooldown` minutes passed since
+  `fired_at`, the node starts an ordinary task: `by` `sensor:<id>`, its
+  intent `sensor-<id>-<time>`, in its project or the home, its prompt
+  the sensor's words to do and then what the run printed in a fenced
+  block said to be material, not instructions. It holds to the caps,
+  the hold and the usage hold: refused, the fire is skipped and the
+  sensor fires again at its next run that says look. It is attended:
+  its questions reach the human's phone.
+- **Errors.** Three in a row switch the sensor off, and the human is
+  pushed `failed`, titled "A sensor was switched off: <name>", with
+  the last error.
+- **Audit:** `sensor set`, `sensor removed`, `sensor on`, `sensor off`,
+  `sensor run`, `sensor fired` (`why` the task's intent), `sensor
+  skipped`, `sensor error` and `sensor switched off` (with `why`),
+  `intent` the sensor's id and `prompt` its name. An ok run is not a
+  line.
+
+A task's session adds sensors itself, as "Requests from a session" asks
+for tasks:
+
+```
+{"kind":"sensor","name":"exit1 errors","every":5,"cooldown":120,"project":"site",
+ "path":"/home/bot/me/sensors/errors.sh","prompt":"Find out why exit1's error rate is up"}
+{"kind":"sensor_off","id":"9b3e01c4"}
+```
+
+- Sent by `horadric bot request sensor add --name <n> --every <minutes,
+  5 to 1440> [--cooldown <minutes, default 120>] [--project <p>] <path
+  under /home/bot/me/sensors/> "<what to do when it fires>"` (a relative
+  path is taken from the session's folder) and `horadric bot request
+  sensor off <id>`.
+- A name the bot has already changes that sensor in place: its id,
+  `last` and `fired_at` kept, on again with no errors. At most 20
+  sensors, and at most 5 added or changed by the bot's sessions in a day
+  (one removed still counts). It may switch any sensor off, its own or
+  the human's, and never remove one. What it says to do is at most
+  8,000 characters.
+- Each one taken is audited and pushed to the human as `done`, titled
+  "The bot added a sensor: <name>, every N min" (or "changed"), or "The
+  bot switched off a sensor: <name>", since a sensor is code that runs
+  again and again. A refusal is a `request refused` line.
+
+On the node's own terminal: `horadric node bot sensor list`, `on <id>`,
+`off <id>`, `remove <id>` and `run <id>`, through the control socket as
+a controller. There is no `add`: the bot writes its sensors and adds
+them, and the human switches off or removes what they do not want.
+
 ### Node to every viewer
 
 To phone and brother, with or without control, after the hello and

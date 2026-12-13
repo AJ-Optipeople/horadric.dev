@@ -533,6 +533,22 @@ impl Serve for Machine {
         the_bot()?.schedule_run(id, &self.shown(by))
     }
 
+    fn sensors(&self) -> Option<Vec<Value>> {
+        BOT.get().map(node_bot::Bot::sensors)
+    }
+
+    fn bot_sensor(&mut self, id: &str, on: bool, by: &str) -> Result<(), String> {
+        the_bot()?.sensor_on(id, on, &self.shown(by))
+    }
+
+    fn bot_sensor_remove(&mut self, id: &str, by: &str) -> Result<(), String> {
+        the_bot()?.sensor_remove(id, &self.shown(by))
+    }
+
+    fn bot_sensor_run(&mut self, id: &str, by: &str) -> Result<(), String> {
+        the_bot()?.sensor_run(id, &self.shown(by))
+    }
+
     fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
         if RUN_AS.get().is_some() {
             return Err(NO_HANDOFF.to_string());
@@ -728,37 +744,10 @@ fn end_session(node: &Shared, id: &str) -> Result<(), String> {
 }
 
 /// Kills every process in the systemd scope of another user's session
-/// (`node_bot::scope_unit`), by its cgroup's `cgroup.kill`: the kernel
-/// kills each, whatever its user, and none can leave a cgroup the node's
-/// user manager made. When that cannot be done, what is still in it is
-/// said, to be killed by hand.
+/// (`node_bot::scope_unit`), see `node_bot::kill_unit`.
 fn kill_scope(id: &str) {
-    let Some(unit) = node_bot::scope_unit(id) else {
-        return;
-    };
-    let shown = std::process::Command::new("systemctl")
-        .args(["--user", "show", "--property=ControlGroup", "--value", &unit])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let group = shown
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    // Gone already, or not a path below the cgroup root.
-    if !group.starts_with('/') || group.split('/').any(|p| p == "..") {
-        return;
-    }
-    let dir = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
-    if let Err(e) = std::fs::write(dir.join("cgroup.kill"), "1") {
-        let left = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
-        let pids: Vec<&str> = left.split_whitespace().collect();
-        if !pids.is_empty() {
-            eprintln!(
-                "horadric node: {unit} could not be killed whole ({e}); still in it: {}",
-                pids.join(" ")
-            );
-        }
+    if let Some(unit) = node_bot::scope_unit(id) {
+        node_bot::kill_unit(&unit);
     }
 }
 
@@ -1942,6 +1931,10 @@ fn bot_command(args: &[String]) -> Result<(), String> {
         }
         node_bot::Said::Task(task) => bot_task(&task),
         node_bot::Said::Schedule(said) => bot_schedule(&dir, said),
+        node_bot::Said::Sensor(said) => {
+            let tz = node_bot::switch(&dir, &fallback).map(|s| s.tz).unwrap_or_default();
+            bot_sensor(said, &tz)
+        }
         said @ (node_bot::Said::Say { .. } | node_bot::Said::Stop { .. }) => bot_follow(&said),
         said @ node_bot::Said::Close { .. } => bot_close(&said),
         node_bot::Said::ProjectAdd { name, url } => {
@@ -2271,6 +2264,85 @@ fn bot_schedule(dir: &std::path::Path, said: node_bot::ScheduleSaid) -> Result<(
             let after = schedules_of(&m)?;
             if after != before {
                 print_schedules(&after);
+                return Ok(());
+            }
+        }
+        if m["t"] == "error" && m["for"] == word.as_str() {
+            return Err(m["text"].as_str().unwrap_or("refused").to_string());
+        }
+    }
+}
+
+/// The sensors of a `tasks` message.
+fn sensors_of(tasks: &Value) -> Vec<Value> {
+    tasks["sensors"].as_array().cloned().unwrap_or_default()
+}
+
+/// How long `horadric node bot sensor run` waits for the run's outcome:
+/// a run may take a minute, and a tick may run two others first.
+const SENSOR_ANSWER: Duration = Duration::from_secs(150);
+
+/// `horadric node bot sensor ...`: through the running node, as the
+/// phone and the desktop manage them. A run is printed once it ran.
+fn bot_sensor(said: node_bot::SensorSaid, tz: &str) -> Result<(), String> {
+    use node_bot::SensorSaid;
+    let zone = node_bot::load_zone(tz).unwrap_or_else(|_| bot_clock::Zone::utc());
+    let print = |list: &[Value]| {
+        if list.is_empty() {
+            println!("No sensors.");
+        }
+        for v in list {
+            println!("{}", node_bot::sensor_row(v, &zone));
+        }
+    };
+    let mut talk = NodeTalk::open()?;
+    if talk.hello[horadric_core::bot_sensor::HELLO].is_null() {
+        return Err("this node runs no sensors: update it".into());
+    }
+    let before = sensors_of(&talk.tasks_message()?);
+    let find = |id: &str| before.iter().find(|v| v["id"] == id).cloned();
+    let (msg, wait) = match &said {
+        SensorSaid::List => {
+            print(&before);
+            return Ok(());
+        }
+        SensorSaid::On(id, on) => {
+            let v = find(id).ok_or("The bot has no such sensor.")?;
+            if v["on"] == json!(*on) {
+                print(&before);
+                return Ok(());
+            }
+            (json!({"t": "bot_sensor", "id": id, "on": on}), TASK_ANSWER)
+        }
+        SensorSaid::Remove(id) => (json!({"t": "bot_sensor_remove", "id": id}), TASK_ANSWER),
+        SensorSaid::Run(id) => {
+            // A run is seen by its `last`, in seconds: one in the second of
+            // the last would not move it.
+            let last = find(id).and_then(|v| v["last"].as_u64()).unwrap_or(0);
+            let secs = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            while secs() <= last {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            (json!({"t": "bot_sensor_run", "id": id}), SENSOR_ANSWER)
+        }
+    };
+    // A run is over when its `last` moves; any other change moves the list.
+    let moved = |after: &[Value]| match &said {
+        SensorSaid::Run(id) => {
+            let last = |l: &[Value]| l.iter().find(|v| v["id"] == id.as_str()).map(|v| v["last"].clone());
+            last(after) != last(&before)
+        }
+        _ => after != before.as_slice(),
+    };
+    let word = msg["t"].as_str().unwrap_or("").to_string();
+    talk.send(msg)?;
+    let until = Instant::now() + wait;
+    loop {
+        let m = talk.next(until)?;
+        if m["t"] == "tasks" {
+            let after = sensors_of(&m);
+            if moved(&after) {
+                print(&after);
                 return Ok(());
             }
         }

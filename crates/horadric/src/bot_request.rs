@@ -1,6 +1,7 @@
 //! `horadric bot request`: what a session of a bot's task asks its node
 //! for by itself, with no human in between. A project to register, a
-//! follow on task to queue, or a recurring task to schedule or turn off. The node holds both to its own limits
+//! follow on task to queue, a recurring task to schedule or turn off, or
+//! a sensor to add or switch off. The node holds each to its own limits
 //! (`horadric_core::bot`, "Requests from a session"); this only carries
 //! the words there with the session's token and prints the answer.
 //!
@@ -20,7 +21,11 @@ usage: horadric bot request project <owner/name or GitHub url> [--name <name>]
        horadric bot request task [--project <name>] \"<what to do>\"
        horadric bot request schedule --name <name> --every day|weekdays|week|hours [--at HH:MM]
            [--day mon] [--hours N] [--project <name>] \"<what to do>\"
-       horadric bot request schedule off <id>";
+       horadric bot request schedule off <id>
+       horadric bot request sensor add --name <name> --every <minutes, 5 to 1440>
+           [--cooldown <minutes, default 120>] [--project <name>] <path under ~/me/sensors/>
+           \"<what to do when it fires>\"
+       horadric bot request sensor off <id>";
 
 /// Reads the words after `horadric bot request` into the body the node
 /// takes.
@@ -28,6 +33,10 @@ fn body(args: &[String]) -> Result<Value, String> {
     let (what, rest) = args.split_first().ok_or(USAGE)?;
     if what == "schedule" {
         return schedule(rest);
+    }
+    if what == "sensor" {
+        let here = std::env::current_dir().unwrap_or_default();
+        return sensor(rest, &here);
     }
     let mut flag: Option<(&str, String)> = None;
     let mut words = Vec::new();
@@ -98,6 +107,55 @@ fn schedule(args: &[String]) -> Result<Value, String> {
     let when = bot_clock::when_of(every, of("--at"), of("--day"), of("--hours"))?;
     Ok(json!({"kind": "schedule", "name": name, "when": when,
         "project": of("--project").unwrap_or(""), "prompt": prompt}))
+}
+
+/// The body of `horadric bot request sensor ...`. A relative path is
+/// taken from `here`, the session's folder, as its shell would; the node
+/// checks where it leads.
+fn sensor(args: &[String], here: &std::path::Path) -> Result<Value, String> {
+    match args {
+        [off, id] if off == "off" && !id.starts_with("--") => {
+            return Ok(json!({"kind": "sensor_off", "id": id}));
+        }
+        [add, ..] if add == "add" => {}
+        _ => return Err(USAGE.to_string()),
+    }
+    let known = ["--name", "--every", "--cooldown", "--project"];
+    let mut flags: Vec<(&str, &str)> = Vec::new();
+    let mut words = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        if let Some(k) = known.iter().find(|k| **k == a) {
+            let v = it.next().ok_or_else(|| format!("{a} needs a value\n{USAGE}"))?;
+            flags.push((k, v));
+        } else if a.starts_with("--") {
+            return Err(format!("unknown `{a}`\n{USAGE}"));
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    let of = |k: &str| flags.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+    let minutes = |k: &str| -> Result<Option<u32>, String> {
+        of(k).map(|v| v.parse::<u32>().map_err(|_| format!("{k} takes minutes, not `{v}`")))
+            .transpose()
+    };
+    let (Some(name), Some(every)) = (of("--name"), minutes("--every")?) else {
+        return Err(format!("a sensor needs --name and --every\n{USAGE}"));
+    };
+    let Some((path, prompt)) = words.split_first() else {
+        return Err(USAGE.to_string());
+    };
+    let prompt = prompt.join(" ");
+    if prompt.trim().is_empty() {
+        return Err(format!("say what to do when it fires\n{USAGE}"));
+    }
+    let path = here.join(path).to_string_lossy().replace('\\', "/");
+    let mut body = json!({"kind": "sensor", "name": name, "every": every,
+        "project": of("--project").unwrap_or(""), "path": path, "prompt": prompt});
+    if let Some(c) = minutes("--cooldown")? {
+        body["cooldown"] = json!(c);
+    }
+    Ok(body)
 }
 
 /// The port the session's node listens on: the one its hooks post to.
@@ -182,6 +240,33 @@ mod tests {
             &[],
         ] {
             assert!(body(&words(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_sensor_is_read_from_its_words() {
+        let here = std::path::Path::new("/home/bot/me");
+        let read = |w: &[&str]| sensor(&words(w), here);
+        assert_eq!(
+            read(&["add", "--name", "Errors", "--every", "5", "/home/bot/me/sensors/e.sh", "Find", "out"]).unwrap(),
+            json!({"kind": "sensor", "name": "Errors", "every": 5, "project": "",
+                "path": "/home/bot/me/sensors/e.sh", "prompt": "Find out"})
+        );
+        let b = read(&["add", "--every", "10", "--cooldown", "60", "--project", "site", "--name", "Signups",
+            "sensors/s.py", "Look"]).unwrap();
+        assert_eq!((&b["cooldown"], &b["project"], &b["path"]), (&json!(60), &json!("site"), &json!("/home/bot/me/sensors/s.py")));
+        assert_eq!(read(&["off", "ab12cd34"]).unwrap(), json!({"kind": "sensor_off", "id": "ab12cd34"}));
+        for bad in [
+            &["add"][..],
+            &["add", "--name", "E", "/x.sh", "go"],
+            &["add", "--name", "E", "--every", "soon", "/x.sh", "go"],
+            &["add", "--name", "E", "--every", "5", "/x.sh"],
+            &["add", "--name", "E", "--every", "5", "--hours", "2", "/x.sh", "go"],
+            &["remove", "ab12"],
+            &["off"],
+            &[],
+        ] {
+            assert!(read(bad).is_err(), "{bad:?}");
         }
     }
 
