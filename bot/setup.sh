@@ -30,6 +30,7 @@ CHROMIUM=/opt/horadric-bot/chromium
 WRAPPER=/usr/local/lib/horadric-bot/claude-as-bot
 WRAPPERS_DIR=/usr/local/lib/horadric-bot
 SUDOERS=/etc/sudoers.d/horadric-bot
+TOKEN_TOOL=/usr/local/sbin/horadric-bot-token
 UNITS="bot-vnc.service bot-browser.service bot-novnc.service"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -46,7 +47,7 @@ fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
          units/bot-vnc.service units/bot-browser.service units/bot-novnc.service \
          apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot \
-         wrappers/git-as-bot wrappers/read-as-bot; do
+         wrappers/git-as-bot wrappers/read-as-bot sbin/horadric-bot-token; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
 done
 # Commands for the bot run from a folder it can read.
@@ -251,6 +252,12 @@ for w in git-as-bot read-as-bot; do
   fi
 done
 chmod 755 "$WRAPPERS_DIR"
+# The human gives the node its GitHub token with this, never in a chat.
+if put "$HERE/sbin/horadric-bot-token" "$TOKEN_TOOL" 755 root; then
+  did "installed $TOKEN_TOOL"
+else
+  ok "$TOKEN_TOOL is there"
+fi
 SU_TMP="$(mktemp)"
 install -m 440 "$HERE/sudoers/horadric-bot" "$SU_TMP"
 visudo -cqf "$SU_TMP" >/dev/null || { rm -f "$SU_TMP"; die "the sudo rule does not parse"; }
@@ -443,6 +450,18 @@ if [ "$(as_bot git config --global --get user.name || true)" = "Horadric bot" ];
 else
   as_bot git config --global user.name "Horadric bot"
   did "set user.name to Horadric bot (email and credentials are left unset)"
+fi
+# The node clones the mirrors and pushes bot/* branches with a token in
+# its own home, which bot cannot enter. horadric-bot-token writes it.
+if [ "$(runuser -u "$NODE" -- env HOME="$NODE_HOME" git config --global --get credential.helper || true)" = "store" ]; then
+  ok "$NODE keeps its GitHub token in $NODE_HOME/.git-credentials"
+else
+  runuser -u "$NODE" -- env HOME="$NODE_HOME" git config --global credential.helper store
+  did "$NODE keeps its GitHub token in $NODE_HOME/.git-credentials"
+fi
+if [ -f "$NODE_HOME/.git-credentials" ]; then
+  chown "$NODE:$NODE" "$NODE_HOME/.git-credentials"
+  chmod 600 "$NODE_HOME/.git-credentials"
 fi
 
 # ------------------------------------------------------- 10. node's folders
@@ -689,6 +708,11 @@ if runuser -u "$BOT" -- env XDG_RUNTIME_DIR="/run/user/$BOT_UID" timeout 10 syst
 else
   pass "$BOT cannot start units of its own"
 fi
+if [ -f "$NODE_HOME/.git-credentials" ] && runuser -u "$BOT" -- cat "$NODE_HOME/.git-credentials" >/dev/null 2>&1; then
+  fail "$BOT can read the node's GitHub token"
+else
+  pass "$BOT cannot read the node's GitHub token"
+fi
 if runuser -u "$BOT" -- cat "$ETC/vnc-password" >/dev/null 2>&1; then
   fail "$BOT can read the VNC password"
 else
@@ -757,8 +781,9 @@ cat <<EOF
        ssh -L $PORT_NOVNC:127.0.0.1:$PORT_NOVNC $VIEWER@<host>
        open http://localhost:$PORT_NOVNC/vnc.html?$VIEW_QUERY
        the password:  sudo cat $ETC/vnc-password
-  3. Not done here: the Horadric node (as $NODE, on 43100 to 43109), Claude
-     settings and hooks, the git email and credential, any sign in.
+  3. Give the node its GitHub token:   ssh -t <host> sudo horadric-bot-token
+  4. Not done here: the Horadric node (as $NODE, on 43100 to 43109), Claude
+     settings and hooks, the git email, any sign in.
 EOF
 
 if [ "$FAILED" = 1 ]; then

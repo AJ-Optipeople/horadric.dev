@@ -193,6 +193,27 @@ x11vnc in `bot-vnc`) is moved over by running `setup.sh` again: `bot-xvfb`
 is removed and the browser starts once on the new display, with its
 profile and logins as they were. The password stays the same.
 
+## GitHub token
+
+The node clones its mirrors and pushes the bot's `bot/*` branches with a
+GitHub token kept by git's store helper in `/home/botnode/.git-credentials`
+(0600, botnode's, out of the bot's reach). Give it one from your own
+terminal, never through a chat:
+
+```sh
+ssh -t <user>@<host> sudo horadric-bot-token
+```
+
+It asks for the token without showing it, saves it in place of any
+earlier one, and offers to test it on a repository you name (Enter
+skips). Run it again to replace the token.
+
+Make a fine grained token for just the repositories the bot works on,
+with **Contents: read and write** and, if the bot should open pull
+requests, **Pull requests: read and write**. Protect the default branch
+of each of those repositories, so the token can push `bot/*` branches
+but never the branch everyone builds on.
+
 ## Looking after it
 
 ```sh
@@ -210,6 +231,6 @@ sudo -l -U botnode
 
 - Log `claude` in: `sudo -u bot -i claude`, then `/login`.
 - The Horadric node (as `botnode`, on 43100 to 43109), Claude's settings
-  and hooks, the git email and credential come later and are not part of
+  and hooks and the git email come later and are not part of
   this script. `home/` and
   `policy/` in this folder are theirs.

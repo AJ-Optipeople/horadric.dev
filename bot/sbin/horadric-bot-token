@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Gives the bot's node a GitHub token, typed by the human at a terminal:
+#
+#   ssh -t <host> sudo horadric-bot-token
+#
+# The node clones its mirrors and pushes bot/* branches with it, through
+# git's store helper. The token is read without echo and goes only into
+# the store file, through a pipe: never an argument, an environment
+# variable or a log, so neither ps nor a chat ever sees it.
+set -euo pipefail
+
+NODE=botnode
+NODE_HOME=/home/botnode
+STORE="$NODE_HOME/.git-credentials"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run it with sudo"
+[ -r /dev/tty ] || die "no terminal: run it with ssh -t"
+id "$NODE" >/dev/null 2>&1 || die "no user $NODE on this machine"
+# Commands run as the node from a folder it can enter.
+cd /
+
+token=""
+IFS= read -rs -p "GitHub token for $NODE: " token </dev/tty
+printf '\n' >/dev/tty
+case "$token" in
+  github_pat_* | ghp_*) ;;
+  *) die "that does not look like a GitHub token (github_pat_ or ghp_)" ;;
+esac
+# The token goes into a URL, so it must not carry anything but its own
+# characters.
+[[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || die "the token has characters a GitHub token never has"
+
+# Every line for github.com goes, the new one comes in. The file is
+# written as the node with umask 077 and swapped in whole, so it is never
+# readable by anyone else, not even for a moment, and never half written.
+# printf is a builtin, so the token is in no process's arguments.
+{
+  runuser -u "$NODE" -- cat "$STORE" 2>/dev/null \
+    | grep -vE '^https?://([^@/]*@)?github\.com(:[0-9]+)?/?$' || true
+  printf 'https://x-access-token:%s@github.com\n' "$token"
+} | runuser -u "$NODE" -- sh -c 'umask 077; cat >"$1.new" && chmod 600 "$1.new" && mv -f "$1.new" "$1"' sh "$STORE"
+token=""
+echo "saved"
+
+read -r -p "Repository to test it on (owner/name, Enter to skip): " repo </dev/tty
+repo="${repo#https://github.com/}"
+repo="${repo%.git}"
+if [ -z "$repo" ]; then
+  echo "test: skipped"
+  exit 0
+fi
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "test: not an owner/name"
+if runuser -u "$NODE" -- env HOME="$NODE_HOME" GIT_TERMINAL_PROMPT=0 \
+     timeout 30 git ls-remote --heads "https://github.com/$repo.git" >/dev/null 2>&1; then
+  echo "test: ok, $NODE can read $repo"
+  exit 0
+fi
+# git drops a token from the store when GitHub refuses it outright.
+if runuser -u "$NODE" -- grep -qE '^https://[^@/]+@github\.com$' "$STORE"; then
+  echo "test: FAILED, $NODE cannot read $repo (the token is kept: check its repositories and permissions)"
+else
+  echo "test: FAILED, GitHub refused the token and git removed it: run this again with a working one"
+fi
+exit 1
