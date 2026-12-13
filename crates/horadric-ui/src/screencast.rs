@@ -580,7 +580,13 @@ impl Encoder {
             .chain(encoders(false).into_iter().map(|a| (a, false)));
         for (activate, hw) in tries {
             match Encoder::with(&activate, size, bitrate, hw) {
-                Ok(e) => return Ok(e),
+                Ok(e) => {
+                    if std::env::var_os("HORADRIC_DEBUG").is_some() {
+                        let kind = if hw { "a hardware" } else { "Windows' own" };
+                        eprintln!("portal: the screen encodes with {kind} H.264 encoder at {}x{}", size.0, size.1);
+                    }
+                    return Ok(e);
+                }
                 Err(e) => {
                     why = format!("the H.264 encoder did not start: {}", e.message());
                     let _ = activate.ShutdownObject();
@@ -867,4 +873,55 @@ pub fn works() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Streams this desktop for a few seconds into a list, as a phone
+    /// would hear it, with a hardware encoder where there is one and then
+    /// with Windows' own. Ignored: it needs a monitor and a GPU, so run it
+    /// at the desk with `cargo test -p horadric-ui screencast -- --ignored`.
+    /// `HORADRIC_CAST_OUT` names a file to write the H.264 to, for ffprobe.
+    #[test]
+    #[ignore]
+    fn the_desktop_streams_as_h264() {
+        streams();
+        HARDWARE_FAILED.store(true, Ordering::SeqCst);
+        streams();
+    }
+
+    fn streams() {
+        let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let into = heard.clone();
+        let sink: Sink = Arc::new(move |msg, _| lock(&into).push(msg.clone()));
+        let cast = Cast::start((1280, 1280), sink);
+        std::thread::sleep(Duration::from_secs(3));
+        cast.key();
+        std::thread::sleep(Duration::from_secs(1));
+        drop(cast);
+        let heard = lock(&heard).clone();
+        let first = &heard[0];
+        assert_eq!(first["state"], "on", "{first}");
+        eprintln!("told: {first}");
+        let frames: Vec<&Value> = heard.iter().filter(|m| m["t"] == "display_frame").collect();
+        assert!(frames[0]["key"] == true);
+        assert!(frames.iter().filter(|f| f["key"] == true).count() >= 2, "display_key gave no keyframe");
+        let mut stream = Vec::new();
+        for (n, f) in frames.iter().enumerate() {
+            assert_eq!(f["seq"], n as u64);
+            let au = horadric_core::portal::unb64url(f["b64"].as_str().unwrap()).unwrap();
+            assert!(au.len() <= display::MAX_FRAME);
+            if f["key"] == true {
+                assert!(display::codec(&au).is_some());
+            }
+            stream.extend(au);
+        }
+        let sizes: Vec<usize> = frames.iter().map(|f| f["b64"].as_str().unwrap().len() * 3 / 4).collect();
+        eprintln!("{} frames, bytes {:?}", frames.len(), sizes);
+        if let Some(path) = std::env::var_os("HORADRIC_CAST_OUT") {
+            std::fs::write(path, stream).unwrap();
+        }
+    }
 }
