@@ -324,7 +324,11 @@ mod tests {
                     by: "pc".into(),
                     at: 1_800_000_300,
                     ended: true,
+                    base: String::new(),
+                    behind: false,
+                    branch_url: String::new(),
                 }],
+                projects: Vec::new(),
             },
         };
         let text = board(&bot);

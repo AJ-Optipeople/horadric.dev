@@ -636,6 +636,17 @@ pub fn is_bot(hello: &Value) -> bool {
         .is_some_and(|v| v >= 1)
 }
 
+/// Whether a bot's hello says it takes projects and works on one branch
+/// with its human (bot contract v2): `bot_project`, and `task` with
+/// `base` or `context`, go only to a bot that said so.
+pub fn is_cowork(hello: &Value) -> bool {
+    is_bot(hello)
+        && hello
+            .get("cowork")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= 1)
+}
+
 /// What a home task's project is called, since it has none.
 pub const HOME: &str = "Me";
 
@@ -660,6 +671,29 @@ pub struct Task {
     pub at: u64,
     /// Its session is gone: nothing more can be said to it.
     pub ended: bool,
+    /// The branch it started from, empty for the default.
+    #[serde(default)]
+    pub base: String,
+    /// Its human pushed to its branch during the turn, so the bot's push
+    /// was refused: a follow up rebases.
+    #[serde(default)]
+    pub behind: bool,
+    /// Its branch on GitHub, empty when it has none there.
+    #[serde(default)]
+    pub branch_url: String,
+}
+
+/// A project registered on a bot with `bot_project`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotProject {
+    pub name: String,
+    pub url: String,
+    /// The path a `task` names to work there.
+    pub project: String,
+    /// The bot's copy of the remote: `none`, `cloning`, `ready` or
+    /// `failed`.
+    pub mirror: String,
+    pub why: String,
 }
 
 /// A bot's `tasks` as last heard.
@@ -668,6 +702,8 @@ pub struct Tasks {
     pub hold: bool,
     pub usage: bool,
     pub list: Vec<Task>,
+    #[serde(default)]
+    pub projects: Vec<BotProject>,
 }
 
 impl Tasks {
@@ -688,8 +724,16 @@ pub enum BotHeard {
         kind: bot::Kind,
         branch: String,
     },
+    /// A `bot_project` was taken and the bot has its copy: a task names
+    /// `project` to work there.
+    Projected {
+        name: String,
+        url: String,
+        project: String,
+    },
     /// One of the bot's messages was not taken. `what` is its `t`, and
-    /// `intent` is missing when the link may only watch.
+    /// `intent` is missing when the link may only watch. For a
+    /// `bot_project` it is the project's name.
     Refused {
         what: String,
         intent: Option<String>,
@@ -700,7 +744,7 @@ pub enum BotHeard {
 }
 
 /// The messages a bot answers a controller's with.
-const BOT_ASKS: [&str; 4] = ["task", "task_say", "task_stop", "bot_hold"];
+const BOT_ASKS: [&str; 5] = ["task", "task_say", "task_stop", "bot_hold", "bot_project"];
 
 /// Reads a bot's own message, None for any other. A task a newer bot
 /// tells in a way this build does not read is left out, not guessed at.
@@ -716,7 +760,17 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
                 .and_then(Value::as_array)
                 .map(|l| l.iter().filter_map(task).collect())
                 .unwrap_or_default(),
+            projects: msg
+                .get("projects")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().filter_map(bot_project).collect())
+                .unwrap_or_default(),
         })),
+        "bot_projected" => Some(BotHeard::Projected {
+            name: text("name").filter(|n| !n.is_empty())?,
+            url: text("url").unwrap_or_default(),
+            project: text("project").filter(|p| !p.is_empty())?,
+        }),
         "tasked" => Some(BotHeard::Tasked {
             intent: text("intent").filter(|i| !i.is_empty())?,
             id: text("id").unwrap_or_default(),
@@ -725,9 +779,10 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
         }),
         "error" => {
             let what = text("for").filter(|w| BOT_ASKS.contains(&w.as_str()))?;
+            let named = if what == "bot_project" { "name" } else { "intent" };
             Some(BotHeard::Refused {
                 what,
-                intent: text("intent").filter(|i| !i.is_empty()),
+                intent: text(named).filter(|i| !i.is_empty()),
                 text: text("text").unwrap_or_default(),
             })
         }
@@ -772,6 +827,24 @@ fn task(v: &Value) -> Option<Task> {
         by: text("by"),
         at: v.get("at").and_then(Value::as_u64).unwrap_or(0),
         ended: flag("ended"),
+        base: text("base"),
+        behind: flag("behind"),
+        branch_url: text("branch_url"),
+    })
+}
+
+fn bot_project(v: &Value) -> Option<BotProject> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let name = text("name");
+    if name.is_empty() {
+        return None;
+    }
+    Some(BotProject {
+        name,
+        url: text("url"),
+        project: text("project"),
+        mirror: text("mirror"),
+        why: text("why"),
     })
 }
 
@@ -788,6 +861,8 @@ pub fn task_message(intent: &str, project: Option<&str>, prompt: &str, model: Op
         project: project.unwrap_or("").to_string(),
         prompt: prompt.to_string(),
         model: model.map(str::to_string).filter(|m| !m.trim().is_empty()),
+        base: String::new(),
+        context: String::new(),
     }))
 }
 
@@ -813,6 +888,138 @@ pub fn hold_message(on: bool) -> Value {
 
 fn told(msg: bot::Heard) -> Value {
     serde_json::to_value(msg).unwrap_or(Value::Null)
+}
+
+// Bot contract v2 (`docs/PORTAL.md`, "Projects and cowork"): a project
+// of this PC sent to the bot, a session handed over to it, and its
+// branch pulled back to work on beside it.
+
+/// The most bytes of `context` a bot takes.
+pub const CONTEXT_MOST: usize = 32_768;
+
+/// `task` with what a handed over session adds: the branch its work
+/// starts from and the background of the session. Neither goes when
+/// empty, so a bot that does not know them reads a plain task.
+pub fn handed_message(task: Value, base: Option<&str>, context: Option<&str>) -> Value {
+    let mut msg = task;
+    if let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) {
+        msg["base"] = Value::from(base);
+    }
+    if let Some(context) = context.filter(|c| !c.trim().is_empty()) {
+        msg["context"] = Value::from(cut_bytes(context, CONTEXT_MOST));
+    }
+    msg
+}
+
+/// `bot_project`: registers the repository at `url` on the bot as `name`.
+pub fn project_message(name: &str, url: &str) -> Value {
+    json!({"t": "bot_project", "name": name, "url": url})
+}
+
+/// The GitHub repository among a project's remotes, `(name, url)`, as a
+/// bot takes it, and the name it goes by there: the repository's own,
+/// cut to what a bot's folder may be called. None for a project that is
+/// not on GitHub.
+pub fn bot_repo(remotes: &[(String, String)]) -> Option<(String, String)> {
+    let url = crate::cloud::repo_url(remotes)?;
+    let repo = url.rsplit('/').next()?;
+    let name: String = repo
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .skip_while(|c| !c.is_ascii_alphanumeric())
+        .take(100)
+        .collect();
+    (!name.is_empty()).then_some((name, url))
+}
+
+/// The project a bot has registered for the repository at `url`, when it
+/// can be worked in: one whose copy failed is registered again, which is
+/// how a bot given access since tries anew.
+pub fn registered<'a>(projects: &'a [BotProject], url: &str) -> Option<&'a BotProject> {
+    projects
+        .iter()
+        .find(|p| same_repo(&p.url, url) && !p.project.is_empty() && p.mirror != "failed")
+}
+
+/// Whether two GitHub URLs name one repository, as GitHub takes them:
+/// case, a trailing slash and `.git` aside.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    let plain = |u: &str| {
+        let u = u.trim().trim_end_matches('/');
+        u.strip_suffix(".git").unwrap_or(u).to_ascii_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
+/// Why a session's branch cannot be handed to the bot yet, None when it
+/// can: the bot starts from what GitHub has, so a branch with commits
+/// the remote lacks, or none there at all, is pushed first. `ahead` is
+/// how many commits the branch has that `origin`'s lacks, None when
+/// `origin` has no such branch.
+pub fn push_first(branch: &str, ahead: Option<u64>) -> Option<String> {
+    match ahead {
+        Some(0) => None,
+        Some(n) => {
+            let commits = if n == 1 { "commit" } else { "commits" };
+            Some(format!(
+                "Push {branch} first: it has {n} {commits} GitHub lacks, and the bot starts                  from what GitHub has."
+            ))
+        }
+        None => Some(format!(
+            "Push {branch} first: it is not on GitHub, and the bot starts from what GitHub has."
+        )),
+    }
+}
+
+/// The background a handed over session gives the bot: its goal, its
+/// branch and the last thing it said, at most [`CONTEXT_MOST`] bytes. The
+/// reply is cut, never the lines above it.
+pub fn handover(goal: &str, branch: &str, reply: &str) -> String {
+    let mut head = String::from("Handed over from a session on the human's PC.
+");
+    if !goal.trim().is_empty() {
+        head.push_str(&format!("Its goal: {}
+", goal.trim()));
+    }
+    if !branch.is_empty() {
+        head.push_str(&format!("Its branch: {branch}
+"));
+    }
+    let reply = reply.trim();
+    if reply.is_empty() {
+        return cut_bytes(&head, CONTEXT_MOST);
+    }
+    head.push_str("Its last reply:
+
+");
+    let room = CONTEXT_MOST.saturating_sub(head.len());
+    head.push_str(&cut_bytes(reply, room));
+    head
+}
+
+/// `text` cut to at most `most` bytes, on a whole character.
+fn cut_bytes(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let mut end = most;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Where a bot's branch is worked on beside the project whose main
+/// working tree is `main`: as a session's own worktree is placed, with
+/// the branch's slash made a hyphen so it is one folder, `app.bot-fix`.
+pub fn pull_folder(main: &str, branch: &str) -> String {
+    crate::worktree::folder(main, &branch.replace(['/', '\\'], "-"))
+}
+
+/// Whether a task's work can be pulled to this PC: it is on a branch of
+/// a project, not a home task's files.
+pub fn pullable(t: &Task) -> bool {
+    t.kind == bot::Kind::Branch && !t.branch.is_empty() && !t.project.is_empty() && t.turn > 0
 }
 
 /// How long a `task` not answered waits before it is sent again on a
@@ -1774,6 +1981,7 @@ mod tests {
         let node = bot::Told::Tasks(bot::Tasks {
             hold: true,
             usage: true,
+            projects: Vec::new(),
             list: Vec::new(),
         });
         assert_eq!(
@@ -1781,7 +1989,8 @@ mod tests {
             Some(BotHeard::Tasks(Tasks {
                 hold: true,
                 usage: true,
-                list: Vec::new()
+                list: Vec::new(),
+                projects: Vec::new(),
             }))
         );
         // A task without an intent, or in a state a newer bot made up, is
@@ -1874,6 +2083,136 @@ mod tests {
         let i = intent(1_800_000_000_000, 3);
         assert!(!i.is_empty() && i.len() <= bot::INTENT_MOST);
         assert_ne!(i, intent(1_800_000_000_000, 4));
+    }
+
+    #[test]
+    fn a_cowork_bot_says_so_and_tells_its_projects_and_branches() {
+        assert!(is_cowork(&json!({"t":"hello","v":3,"bot":1,"cowork":1})));
+        assert!(!is_cowork(&json!({"t":"hello","v":3,"bot":1})));
+        // Cowork means nothing on a machine that takes no tasks.
+        assert!(!is_cowork(&json!({"t":"hello","v":3,"cowork":1})));
+        // The example of "Projects and cowork".
+        let told = json!({"t":"tasks","hold":false,"usage":false,
+         "projects":[{"name":"widgets","url":"https://github.com/acme/widgets.git",
+           "project":"/home/bot/work/widgets","mirror":"ready","why":""}],
+         "list":[{"intent":"7f3a9e","id":"5d10","state":"done","project":"/home/bot/work/widgets",
+           "title":"Finish the export dialog","branch":"bot/finish-the-export-dialog",
+           "kind":"branch","files":[],"reply":"PDF export works.",
+           "reply_cut":false,"turn":1,"by":"pc","at":1800000600u64,"ended":false,
+           "base":"feature/export","behind":true,
+           "branch_url":"https://github.com/acme/widgets/tree/bot/finish-the-export-dialog"}]});
+        let Some(BotHeard::Tasks(t)) = hear_bot(&told) else {
+            panic!("not tasks");
+        };
+        assert_eq!(t.projects[0].project, "/home/bot/work/widgets");
+        assert_eq!(t.projects[0].mirror, "ready");
+        let task = &t.list[0];
+        assert_eq!((task.base.as_str(), task.behind), ("feature/export", true));
+        assert!(task.branch_url.ends_with("/tree/bot/finish-the-export-dialog"));
+        assert!(pullable(task));
+        // An older bot's tasks read as before.
+        assert!(tasks().projects.is_empty() && !tasks().list[0].behind);
+        assert_eq!(
+            hear_bot(&json!({"t":"bot_projected","name":"widgets",
+                "url":"https://github.com/acme/widgets.git","project":"/home/bot/work/widgets","ok":true})),
+            Some(BotHeard::Projected {
+                name: "widgets".into(),
+                url: "https://github.com/acme/widgets.git".into(),
+                project: "/home/bot/work/widgets".into()
+            })
+        );
+        // A refused project is named by its name, as it has no intent.
+        assert_eq!(
+            hear_bot(&json!({"t":"error","for":"bot_project","name":"widgets","text":"No access."})),
+            Some(BotHeard::Refused {
+                what: "bot_project".into(),
+                intent: Some("widgets".into()),
+                text: "No access.".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_project_goes_to_the_bot_only_from_github() {
+        let remotes = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect()
+        };
+        assert_eq!(
+            bot_repo(&remotes(&[("origin", "git@github.com:acme/widgets.git")])),
+            Some(("widgets".into(), "https://github.com/acme/widgets".into()))
+        );
+        assert_eq!(
+            bot_repo(&remotes(&[("origin", "https://gitlab.com/acme/widgets.git")])),
+            None
+        );
+        assert_eq!(bot_repo(&[]), None);
+        // A name a folder there may not start with is cut to one it may.
+        assert_eq!(
+            bot_repo(&remotes(&[("origin", "https://github.com/acme/.dotfiles")])).map(|r| r.0),
+            Some("dotfiles".into())
+        );
+        let project = |url: &str, mirror: &str| BotProject {
+            name: "widgets".into(),
+            url: url.into(),
+            project: "/home/bot/work/widgets".into(),
+            mirror: mirror.into(),
+            why: String::new(),
+        };
+        let url = "https://github.com/acme/widgets";
+        let known = [project("https://github.com/Acme/Widgets.git", "ready")];
+        assert_eq!(registered(&known, url), Some(&known[0]));
+        // Not yet copied is fine, the first task makes the copy; a failed
+        // copy is registered again.
+        assert!(registered(&[project(url, "none")], url).is_some());
+        assert!(registered(&[project(url, "failed")], url).is_none());
+        assert!(registered(&[project("https://github.com/acme/other", "ready")], url).is_none());
+    }
+
+    #[test]
+    fn a_handed_session_goes_with_its_branch_and_background() {
+        let task = task_message("i", Some("/home/bot/work/widgets"), "Take over: export", None);
+        assert_eq!(
+            handed_message(task.clone(), Some("feature/export"), Some("Goal: export.")),
+            json!({"t":"task","intent":"i","project":"/home/bot/work/widgets",
+                "prompt":"Take over: export","base":"feature/export","context":"Goal: export."})
+        );
+        assert_eq!(handed_message(task.clone(), Some(" "), Some("")), task);
+        assert_eq!(
+            project_message("widgets", "https://github.com/acme/widgets"),
+            json!({"t":"bot_project","name":"widgets","url":"https://github.com/acme/widgets"})
+        );
+        let text = handover("Export to PDF", "feature/export", "CSV works, PDF is next.");
+        assert!(text.contains("Its goal: Export to PDF\n"));
+        assert!(text.contains("Its branch: feature/export\n"));
+        assert!(text.ends_with("CSV works, PDF is next."));
+        // A long reply is cut to what the bot takes, on a whole character.
+        let long = "\u{e6}".repeat(CONTEXT_MOST);
+        let cut = handover("Goal", "main", &long);
+        assert!(cut.len() <= CONTEXT_MOST && cut.contains("Its goal: Goal"));
+        assert!(handed_message(task, None, Some(&long))["context"]
+            .as_str()
+            .is_some_and(|c| c.len() <= CONTEXT_MOST));
+        assert!(!handover("Goal", "", "").contains("reply"));
+    }
+
+    #[test]
+    fn a_branch_is_pushed_before_the_bot_takes_it_over() {
+        assert_eq!(push_first("feature/export", Some(0)), None);
+        assert!(push_first("feature/export", Some(2))
+            .is_some_and(|w| w.starts_with("Push feature/export first") && w.contains("2 commits")));
+        assert!(push_first("feature/export", None).is_some_and(|w| w.contains("not on GitHub")));
+    }
+
+    #[test]
+    fn the_bots_branch_is_worked_on_beside_the_project() {
+        assert_eq!(pull_folder("C:/code/app", "bot/fix-login"), "C:/code/app.bot-fix-login");
+        assert_eq!(pull_folder("C:\\code\\app\\", "bot/fix-login"), "C:/code/app.bot-fix-login");
+        let mut t = tasks().list.remove(0);
+        assert!(pullable(&t));
+        t.turn = 0;
+        assert!(!pullable(&t), "nothing is pushed before a turn ends");
+        // A home task's work is files, not a branch.
+        assert!(!pullable(&tasks().list[1]));
     }
 
     #[test]

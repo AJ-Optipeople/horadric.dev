@@ -11,7 +11,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -27,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MB_TOPMOST, WM_COMMAND,
 };
 
-use super::super::{ask_beside, unix_now, with_app, App};
+use super::super::{ask_beside, unix_now, with_app, App, Run};
 use crate::ask;
 use crate::menu::Item;
 use crate::toast::Kind;
@@ -37,6 +39,22 @@ const BOT_TASK: usize = 2460;
 const BOT_HOLD: usize = 2461;
 const TASK_SAY: usize = 2462;
 const TASK_STOP: usize = 2463;
+/// A local project's menu: send it to the bot.
+const SEND_BOT: usize = 2464;
+/// A local session's tile menu: hand it to the bot.
+const HAND_BOT: usize = 2465;
+/// A bot task's tile menu: pull its branch here.
+const PULL_BOT: usize = 2466;
+
+/// How long a fetch of the bot's branch may take, so a remote that hangs
+/// never leaves the pull waiting for ever.
+const FETCH_FOR: Duration = Duration::from_secs(90);
+
+/// How long a task waits for its project to be registered on the bot,
+/// which copies the repository for up to 10 minutes first.
+const PROJECT_FOR: u64 = 11 * 60;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How long a wish's answer is kept for `horadric bot` to read, and a
 /// wish's place waits for the bot's answer.
@@ -65,7 +83,88 @@ pub(super) struct Bots {
     replies: HashMap<(String, String), Shown>,
     /// The board as last written, so it is written only when it changes.
     board: String,
+    /// Tasks that wait for their project to be registered on a bot, by
+    /// the bot and the project's name there.
+    waiting: HashMap<(String, String), Vec<Waiting>>,
 }
+
+/// A task held back until the bot has a copy of its project.
+struct Waiting {
+    prompt: String,
+    base: Option<String>,
+    context: Option<String>,
+    at: u64,
+}
+
+/// A bot among the brothers, as far as sending it work goes.
+#[derive(Debug, Clone)]
+pub(super) struct Seen {
+    pub key: String,
+    pub name: String,
+    pub up: bool,
+    pub control: bool,
+    /// Its hello said it takes projects (bot contract v2).
+    pub cowork: bool,
+}
+
+/// The bot a project or session of this PC is sent to: one that answers,
+/// that this PC controls and that takes projects. The first by name when
+/// there are several, so the same one is picked each time.
+pub(super) fn sending_bot(bots: &[Seen]) -> Option<String> {
+    let mut able: Vec<&Seen> = bots.iter().filter(|b| b.up && b.control && b.cowork).collect();
+    able.sort_by(|a, b| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
+    able.first().map(|b| b.key.clone())
+}
+
+/// Whether a session can be handed to the bot: a Claude session of this
+/// PC, running here, with a conversation behind it to hand over.
+pub(super) fn hands(of_brother: bool, plain: bool, prompted: bool, runs_here: bool) -> bool {
+    !of_brother && !plain && prompted && runs_here
+}
+
+/// The lines a bot task's tile adds for its branch: pulling it here, and
+/// why a follow up is due when its human pushed to it meanwhile.
+pub(super) fn branch_lines(task: Option<&afar::Task>) -> Vec<Item> {
+    let Some(t) = task.filter(|t| afar::pullable(t)) else {
+        return Vec::new();
+    };
+    let mut items = vec![Item::action(PULL_BOT, "Pull the bot's work")];
+    if t.behind {
+        items.push(Item::Disabled(
+            "The branch moved on GitHub: Say more and the bot rebases onto it".into(),
+        ));
+    }
+    items
+}
+
+/// Which of this PC's projects a bot's project is, among `locals` as
+/// (GitHub URL, folder name): the one on the same repository when the
+/// bot says which, else the one whose folder has its name.
+pub(super) fn local_of(locals: &[(Option<String>, String)], url: Option<&str>, name: &str) -> Option<usize> {
+    match url.filter(|u| !u.is_empty()) {
+        Some(url) => locals
+            .iter()
+            .position(|(u, _)| u.as_deref().is_some_and(|u| afar::same_repo(u, url))),
+        None => locals.iter().position(|(_, n)| n.eq_ignore_ascii_case(name)),
+    }
+}
+
+/// What a pull of a bot's branch came to, from its thread.
+enum Pulled {
+    Ready {
+        folder: PathBuf,
+        branch: String,
+        /// Why the worktree there was left as it was, when it was.
+        note: Option<String>,
+    },
+    Failed {
+        branch: String,
+        why: String,
+    },
+}
+
+/// Pulls done on their threads, for the next check to show.
+static PULLED: Mutex<Vec<Pulled>> = Mutex::new(Vec::new());
 
 /// A reply on the stage whose whole text is on its way.
 struct Shown {
@@ -152,6 +251,8 @@ pub(super) fn own_tile(name: &str, o: &Offer, open: usize, hide: Item) -> Vec<It
     if o.task.is_some_and(|t| !t.reply.is_empty() || !t.files.is_empty()) {
         items.push(Item::action(open, "Show reply").default());
     }
+    // The branch is on GitHub, so it is pulled with the bot out of reach too.
+    items.extend(branch_lines(o.task));
     if !o.up {
         items.push(Item::Disabled(format!("{name} out of reach")));
     } else if !o.control {
@@ -166,7 +267,8 @@ pub(super) fn own_tile(name: &str, o: &Offer, open: usize, hide: Item) -> Vec<It
 
 /// A session's tile's menu with the bot's lines under it.
 pub(super) fn with_lines(mut items: Vec<Item>, o: &Offer) -> Vec<Item> {
-    let more = lines(o);
+    let mut more = branch_lines(o.task);
+    more.extend(lines(o));
     if !more.is_empty() {
         items.push(Item::Separator);
         items.extend(more);
@@ -256,6 +358,15 @@ enum Composer {
         project: Option<String>,
         /// What the project is called, for the question.
         named: String,
+        /// The project's (name, GitHub URL) to register on the bot first,
+        /// when it has no copy yet.
+        register: Option<(String, String)>,
+        /// The branch a handed over session's work is on.
+        base: Option<String>,
+        /// What a handed over session's background is.
+        context: Option<String>,
+        /// What the question starts with.
+        initial: String,
     },
     Say {
         cluster: String,
@@ -294,22 +405,36 @@ fn compose(c: Composer) {
             bot,
             project,
             named,
+            register,
+            base,
+            context,
+            initial,
         } => {
             let name = crate::project::brother_name(&bot);
-            let prompt = match &project {
-                Some(_) => format!(
+            let repo = project.is_some() || register.is_some();
+            let prompt = match (&base, repo) {
+                (Some(base), _) => format!(
+                    "{name} takes it over in {named} from the branch {base}, on a branch \
+                     of its own, and pushes that branch when its turn ends. The session \
+                     here is left as it is."
+                ),
+                (None, true) => format!(
                     "{name} works on it in {named}, on a branch of its own, and \
                      pushes that branch when its turn ends."
                 ),
-                None => format!(
+                (None, false) => format!(
                     "{name} works on it in its own home and sends back its reply \
                      and the files it wrote."
                 ),
             };
             let question = ask::Ask {
-                title: "Give the bot a task",
+                title: if base.is_some() {
+                    "Hand to the bot"
+                } else {
+                    "Give the bot a task"
+                },
                 prompt: &prompt,
-                initial: "",
+                initial: &initial,
                 placeholder: "What should be done?",
                 verb: "send it",
                 notes: true,
@@ -324,7 +449,25 @@ fn compose(c: Composer) {
                 return;
             }
             with_app(|app| {
-                match app.bot_give(&bot, project.as_deref(), &text, None, None) {
+                let given = match &register {
+                    Some((named, url)) => {
+                        let w = Waiting {
+                            prompt: text.clone(),
+                            base: base.clone(),
+                            context: context.clone(),
+                            at: unix_now(),
+                        };
+                        app.bot_register(&bot, named, url, w).map(|()| true)
+                    }
+                    None => app.bot_give_handed(
+                        &bot,
+                        project.as_deref(),
+                        &text,
+                        base.as_deref(),
+                        context.as_deref(),
+                    ),
+                };
+                match given {
                     Ok(true) => {}
                     Ok(false) => app.toasts.show(
                         Kind::Info,
@@ -366,6 +509,114 @@ fn compose(c: Composer) {
             });
         }
     }
+}
+
+/// What a session handed to the bot brings to its task.
+struct Handed {
+    /// The branch its work is on, which the bot's starts from.
+    base: String,
+    context: String,
+    /// What the composer starts with, for the human to edit.
+    initial: String,
+}
+
+/// The first line git printed in `dir`, None when it failed or printed
+/// nothing. Only for questions git answers from the disk at once.
+fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    (out.status.success() && !line.is_empty()).then(|| line.to_string())
+}
+
+/// Runs git in `dir` for at most `limit`, never asking for a password:
+/// what it printed, or what it said when it failed.
+fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut out);
+            }
+            String::from_utf8_lossy(&out).trim().to_string()
+        })
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("git {} took longer than {} seconds", args[0], limit.as_secs()));
+            }
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    if status.success() {
+        Ok(out)
+    } else {
+        Err(if err.is_empty() { out } else { err })
+    }
+}
+
+/// Fetches `branch` from `origin` into the repository at `dir` and puts
+/// it in a worktree beside the project: added when there is none, moved
+/// on when its work is all on the remote. Never forced, and the human's
+/// own checkout is never touched. The worktree's folder, and why it was
+/// left as it was when it was.
+fn pull_branch(dir: &Path, branch: &str) -> Result<(PathBuf, Option<String>), String> {
+    let place = crate::worktree::main_tree(dir).ok_or("The project is not a git repository here.")?;
+    let top = Path::new(&place.top);
+    git_for(top, &["fetch", "origin", branch], FETCH_FOR)?;
+    let remote = format!("refs/remotes/origin/{branch}");
+    let folder = PathBuf::from(afar::pull_folder(&place.top, branch));
+    if !folder.exists() {
+        let local = format!("refs/heads/{branch}");
+        let has = git_for(top, &["show-ref", "--verify", "--quiet", &local], FETCH_FOR).is_ok();
+        let path = folder.to_string_lossy();
+        let args: Vec<&str> = if has {
+            vec!["worktree", "add", &path, branch]
+        } else {
+            vec!["worktree", "add", "--track", "-b", branch, &path, &remote]
+        };
+        git_for(top, &args, FETCH_FOR)?;
+    }
+    // A folder of that name the human switched to another branch is
+    // theirs: moving it on would move that branch instead.
+    let held = git_line(&folder, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if held.as_deref() != Some(branch) {
+        let on = held.unwrap_or_else(|| "no branch".into());
+        return Ok((folder, Some(format!("It has {on} checked out, so it was left as it is."))));
+    }
+    // The branch here may hold commits of the human's not pushed yet, or
+    // changes not committed: then it is left for them to pull themselves.
+    let note = git_for(&folder, &["merge", "--ff-only", &remote], FETCH_FOR)
+        .err()
+        .map(|why| {
+            let why = why.lines().next().unwrap_or("").trim().to_string();
+            format!("It was not moved on to the bot's newest commit: {why}")
+        });
+    Ok((folder, note))
 }
 
 fn millis_now() -> u64 {
@@ -445,6 +696,29 @@ pub(super) fn asked_text(wish: &Wish) -> String {
         Wish::Hold { hold: false, .. } => "let the held bot work again".into(),
     };
     format!("A program on this PC wants to {wants}.\n\nSend it?")
+}
+
+/// What asking for a new session in a cluster comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fresh {
+    /// Not a bot's cluster: a session starts as anywhere else.
+    Plain,
+    /// A bot this PC controls: the task composer, as a bot refuses a
+    /// plain session and takes work only as tasks.
+    Task,
+    /// A bot this PC only watches: nothing it could be given.
+    Watched,
+}
+
+/// What a new session asked for in cluster `key` comes to. `bot` gives,
+/// for the brother a key names, whether this PC controls it when it is a
+/// bot, and None when it is no bot or not joined.
+pub(crate) fn fresh(key: &str, bot: impl Fn(&str) -> Option<bool>) -> Fresh {
+    match afar::split_key(key).and_then(|(brother, _)| bot(brother)) {
+        None => Fresh::Plain,
+        Some(true) => Fresh::Task,
+        Some(false) => Fresh::Watched,
+    }
 }
 
 /// Answers to the boxes, by token: yes or no.
@@ -582,7 +856,7 @@ impl App {
     /// Acts on a pick of the bot's lines on tile `id`; false for any
     /// other pick.
     pub(super) fn bot_picked(&mut self, id: &str, picked: usize) -> bool {
-        if !matches!(picked, BOT_TASK | BOT_HOLD | TASK_SAY | TASK_STOP) {
+        if !matches!(picked, BOT_TASK | BOT_HOLD | TASK_SAY | TASK_STOP | PULL_BOT) {
             return false;
         }
         let Some((key, task)) = self.bot_task_of(id) else {
@@ -605,6 +879,10 @@ impl App {
                 Ok(())
             }
             (TASK_STOP, Some(t)) => self.bot_tell(&key, afar::stop_message(&t.intent)),
+            (PULL_BOT, Some(t)) => {
+                self.bot_pull(&key, &t);
+                Ok(())
+            }
             _ => Ok(()),
         };
         if let Err(why) = told {
@@ -677,20 +955,34 @@ impl App {
             bot: key.to_string(),
             project: path,
             named: project.to_string(),
+            register: None,
+            base: None,
+            context: None,
+            initial: String::new(),
         });
         true
     }
 
-    /// Whether the + of cluster `cluster` gives the bot a task: a home
-    /// task's cluster has no folder there to start a session in.
-    pub(super) fn bot_adds(&mut self, cluster: &str) -> bool {
-        let home = afar::split_key(cluster).is_some_and(|(key, project)| {
-            project == afar::HOME
-                && self.far.peers.get(key).is_some_and(|p| {
-                    p.bot && p.control && afar::project_path(&p.projects, project).is_none()
-                })
-        });
-        home && self.bot_compose(cluster)
+    /// Takes a new session asked for in cluster `cluster` when it is a
+    /// bot's, which would refuse a plain one without a word: the task
+    /// composer when this PC controls it, else a toast saying why. False
+    /// when the cluster is no bot's, for the caller to start one.
+    pub(in crate::app) fn bot_new(&mut self, cluster: &str) -> bool {
+        let bot = |key: &str| self.far.peers.get(key).filter(|p| p.bot).map(|p| p.control);
+        match fresh(cluster, bot) {
+            Fresh::Plain => false,
+            Fresh::Task => self.bot_compose(cluster),
+            Fresh::Watched => {
+                let key = afar::split_key(cluster).map_or("", |(key, _)| key);
+                let name = self.bot_name(key);
+                self.toasts.show(
+                    Kind::Failed,
+                    &name,
+                    "It takes only tasks, and only from a machine that controls it.",
+                );
+                true
+            }
+        }
     }
 
     /// Gives bot `key` a task, under a fresh intent it is sent again
@@ -705,6 +997,35 @@ impl App {
         model: Option<&str>,
         wish: Option<&str>,
     ) -> Result<bool, String> {
+        self.bot_send(key, wish, &|intent| {
+            afar::task_message(intent, project, prompt, model)
+        })
+    }
+
+    /// Gives bot `key` a task as [`App::bot_give`] does, with what a
+    /// handed over session adds: the branch to start from and its
+    /// background.
+    fn bot_give_handed(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        prompt: &str,
+        base: Option<&str>,
+        context: Option<&str>,
+    ) -> Result<bool, String> {
+        self.bot_send(key, None, &|intent| {
+            afar::handed_message(afar::task_message(intent, project, prompt, None), base, context)
+        })
+    }
+
+    /// Sends bot `key` the task `message` makes of a fresh intent, kept
+    /// to be sent again until the bot answers.
+    fn bot_send(
+        &mut self,
+        key: &str,
+        wish: Option<&str>,
+        message: &dyn Fn(&str) -> serde_json::Value,
+    ) -> Result<bool, String> {
         if let Some(why) = self.bot_refusal(key) {
             return Err(why);
         }
@@ -715,7 +1036,7 @@ impl App {
         let now = unix_now();
         self.far.bot.count += 1;
         let intent = afar::intent(millis_now(), self.far.bot.count);
-        let msg = afar::task_message(&intent, project, prompt, model);
+        let msg = message(&intent);
         if let Some(p) = self.far.peers.get_mut(key) {
             p.asks.ask(&msg, now);
         }
@@ -791,12 +1112,38 @@ impl App {
                 self.bot_answer("task_stop", &intent, true, &format!("Stopped on {name}."));
                 Some(false)
             }
+            BotHeard::Projected { name, project, .. } => {
+                let due = self
+                    .far
+                    .bot
+                    .waiting
+                    .remove(&(key.to_string(), name))
+                    .unwrap_or_default();
+                for w in due {
+                    let given = self.bot_give_handed(
+                        key,
+                        Some(&project),
+                        &w.prompt,
+                        w.base.as_deref(),
+                        w.context.as_deref(),
+                    );
+                    if let Err(why) = given {
+                        let name = self.bot_name(key);
+                        self.toasts.show(Kind::Failed, &name, &why);
+                    }
+                }
+                Some(false)
+            }
             BotHeard::Refused { what, intent, text } => {
                 let intent = intent.unwrap_or_default();
                 if what == "task" {
                     if let Some(p) = self.far.peers.get_mut(key) {
                         p.asks.settle(&intent);
                     }
+                }
+                // The tasks held for the project go nowhere now.
+                if what == "bot_project" {
+                    self.far.bot.waiting.remove(&(key.to_string(), intent.clone()));
                 }
                 let name = self.bot_name(key);
                 let why = if text == "view only" {
@@ -912,6 +1259,8 @@ impl App {
             .bot
             .wishes
             .retain(|_, (_, at)| now.saturating_sub(*at) < ANSWER_FOR.as_secs());
+        self.bot_projects_lapse(now);
+        self.bot_pulled();
         self.bot_asked(now);
         self.bot_inbox();
         self.bot_board();
@@ -1069,11 +1418,15 @@ impl App {
                 let path = match project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
                     None => None,
                     Some(named) => {
-                        let projects = self
-                            .far
-                            .peers
-                            .get(&key)
-                            .map(|p| p.projects.clone())
+                        // The projects registered with `bot_project` are
+                        // the bot's too, by the name they were given.
+                        let projects: Vec<(String, String)> = (self.far.peers.get(&key))
+                            .map(|p| {
+                                let registered = (p.tasks.projects.iter())
+                                    .filter(|r| !r.project.is_empty())
+                                    .map(|r| (r.project.clone(), r.name.clone()));
+                                p.projects.iter().cloned().chain(registered).collect()
+                            })
                             .unwrap_or_default();
                         let path = projects
                             .iter()
@@ -1116,6 +1469,276 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The bots among the brothers, as [`sending_bot`] takes them.
+    fn bots_seen(&self) -> Vec<Seen> {
+        (self.far.peers.iter())
+            .filter(|(_, p)| p.bot)
+            .map(|(key, p)| Seen {
+                key: key.clone(),
+                name: p.name.clone(),
+                up: p.via.is_some() && p.client.ready(),
+                control: p.control,
+                cowork: p.cowork,
+            })
+            .collect()
+    }
+
+    /// "Send to the bot" on the menu of project `key`: only a project of
+    /// this PC's, and only while a bot that takes projects answers.
+    pub(in crate::app) fn bot_project_line(&self, key: &str) -> Option<Item> {
+        if afar::split_key(key).is_some() {
+            return None;
+        }
+        sending_bot(&self.bots_seen())?;
+        Some(Item::action(SEND_BOT, "Send to the bot\u{2026}"))
+    }
+
+    /// Acts on a pick of [`App::bot_project_line`]; false for any other.
+    pub(in crate::app) fn bot_project_picked(&mut self, key: &str, picked: usize) -> bool {
+        if picked != SEND_BOT {
+            return false;
+        }
+        if let Some(dir) = self.project_dir(key) {
+            self.bot_offer(key, &dir, None);
+        }
+        true
+    }
+
+    /// "Hand to the bot" on the tile menu of session `id`: a Claude
+    /// session running here, while a bot that takes projects answers.
+    pub(in crate::app) fn bot_hand_line(&self, id: &str) -> Option<Item> {
+        sending_bot(&self.bots_seen())?;
+        let able = {
+            let r = self.shared.registry.lock().ok()?;
+            let s = r.get(id)?;
+            let plain = s.shell || s.ssh.is_some() || s.background.is_some();
+            hands(s.brother.is_some(), plain, s.prompted, self.runs_here(id))
+        };
+        able.then(|| Item::action(HAND_BOT, "Hand to the bot\u{2026}"))
+    }
+
+    /// Acts on a pick of [`App::bot_hand_line`]; false for any other.
+    pub(in crate::app) fn bot_hand_picked(&mut self, id: &str, picked: usize) -> bool {
+        if picked != HAND_BOT {
+            return false;
+        }
+        if let Err(why) = self.bot_hand(id) {
+            self.toasts.show(Kind::Failed, "Hand to the bot", &why);
+        }
+        true
+    }
+
+    /// Hands session `id` to the bot: its branch, which must be on GitHub
+    /// as it is here, and what Horadric knows of it as background. The
+    /// session here is left as it is.
+    fn bot_hand(&mut self, id: &str) -> Result<(), String> {
+        let (dir, cwd, goal, said, claude) = {
+            let r = self.shared.registry.lock().map_err(|_| "busy")?;
+            let s = r.get(id).ok_or("The session is gone.")?;
+            let dir = s.worktree.as_ref().map_or(&s.cwd, |w| &w.path).clone();
+            (
+                PathBuf::from(dir),
+                s.cwd.clone(),
+                s.label().to_string(),
+                s.last_turn.clone(),
+                s.claude_session_id.clone(),
+            )
+        };
+        let cluster = self.project_of(id).ok_or("The session has no project.")?;
+        let branch = git_line(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .filter(|b| b != "HEAD")
+            .ok_or("It is on no branch, so GitHub has nothing for the bot to start from.")?;
+        let tracked = format!("refs/remotes/origin/{branch}");
+        let ahead = git_line(&dir, &["rev-parse", "--verify", "--quiet", &tracked]).and_then(|_| {
+            git_line(&dir, &["rev-list", "--count", &format!("{tracked}..HEAD")])?
+                .parse()
+                .ok()
+        });
+        if let Some(why) = afar::push_first(&branch, ahead) {
+            return Err(why);
+        }
+        let reply = said
+            .or_else(|| horadric_hooks::transcript::last_reply(&cwd, claude.as_deref()?))
+            .unwrap_or_default();
+        let handed = Handed {
+            initial: format!("Take over: {goal}"),
+            context: afar::handover(&goal, &branch, &reply),
+            base: branch,
+        };
+        self.bot_offer(&cluster, &dir, Some(handed));
+        Ok(())
+    }
+
+    /// Asks for a task for the bot in the project of this PC at `dir`,
+    /// shown beside cluster `cluster`: registered on the bot first when it
+    /// has no copy of it. `handed` is what a session handed over brings.
+    fn bot_offer(&mut self, cluster: &str, dir: &Path, handed: Option<Handed>) {
+        let title = if handed.is_some() {
+            "Hand to the bot"
+        } else {
+            "Send to the bot"
+        };
+        let Some(bot) = sending_bot(&self.bots_seen()) else {
+            self.toasts.show(Kind::Failed, title, "No bot that takes projects answers now.");
+            return;
+        };
+        let remotes = horadric_core::handoff::remote_urls(dir);
+        let Some((name, url)) = afar::bot_repo(&remotes) else {
+            self.toasts.show(
+                Kind::Failed,
+                title,
+                "The bot can only work on projects on GitHub, and this one has no GitHub remote.",
+            );
+            return;
+        };
+        let known = (self.far.peers.get(&bot))
+            .and_then(|p| afar::registered(&p.tasks.projects, &url))
+            .map(|r| r.project.clone());
+        let register = known.is_none().then(|| (name.clone(), url));
+        let (base, context, initial) = match handed {
+            Some(h) => (Some(h.base), Some(h.context), h.initial),
+            None => (None, None, String::new()),
+        };
+        ask_later(Composer::Task {
+            cluster: cluster.to_string(),
+            bot,
+            project: known,
+            named: name,
+            register,
+            base,
+            context,
+            initial,
+        });
+    }
+
+    /// Registers the repository at `url` on bot `key` as `name`, and holds
+    /// task `w` until the bot has its copy. A registration already asked
+    /// for is not asked again.
+    fn bot_register(&mut self, key: &str, name: &str, url: &str, w: Waiting) -> Result<(), String> {
+        let slot = (key.to_string(), name.to_string());
+        if !self.far.bot.waiting.contains_key(&slot) {
+            self.bot_tell(key, afar::project_message(name, url))?;
+        }
+        self.far.bot.waiting.entry(slot).or_default().push(w);
+        let bot = self.bot_name(key);
+        self.toasts.show(
+            Kind::Info,
+            &bot,
+            &format!("{bot} gets a copy of {name} first. The task goes once it has it."),
+        );
+        Ok(())
+    }
+
+    /// Gives up on the tasks whose project the bot never said it has.
+    fn bot_projects_lapse(&mut self, now: u64) {
+        let lapsed: Vec<(String, String)> = (self.far.bot.waiting.iter())
+            .filter(|(_, ws)| ws.iter().all(|w| now.saturating_sub(w.at) >= PROJECT_FOR))
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for (key, name) in lapsed {
+            self.far.bot.waiting.remove(&(key.clone(), name.clone()));
+            let bot = self.bot_name(&key);
+            self.toasts.show(
+                Kind::Failed,
+                &bot,
+                &format!("{bot} never said it had a copy of {name}, so the task was not given."),
+            );
+        }
+    }
+
+    /// Pulls the branch of bot `key`'s task `t` into a worktree beside
+    /// the project of this PC it is on, on a thread: a fetch may take a
+    /// while. The check after it opens a terminal there.
+    fn bot_pull(&mut self, key: &str, t: &afar::Task) {
+        let Some(p) = self.far.peers.get(key) else {
+            return;
+        };
+        let url = (p.tasks.projects.iter())
+            .find(|r| r.project == t.project)
+            .map(|r| r.url.clone());
+        let name_of = |path: &str| {
+            (p.projects.iter())
+                .find(|(at, _)| at == path)
+                .map(|(_, name)| name.clone())
+        };
+        let name = afar::task_project(&t.project, &name_of);
+        let dirs: Vec<PathBuf> = (self.project_keys().into_iter())
+            .filter(|k| afar::split_key(k).is_none())
+            .filter_map(|k| self.project_dir(&k))
+            .collect();
+        let branch = t.branch.clone();
+        std::thread::spawn(move || {
+            let locals: Vec<(Option<String>, String)> = (dirs.iter())
+                .map(|d| {
+                    let url = horadric_core::cloud::repo_url(&horadric_core::handoff::remote_urls(d));
+                    let folder = d.file_name().map(|n| n.to_string_lossy().into_owned());
+                    (url, folder.unwrap_or_default())
+                })
+                .collect();
+            let pulled = match local_of(&locals, url.as_deref(), &name) {
+                None => Pulled::Failed {
+                    why: format!("No project open here is {name}, so there is nowhere to pull it."),
+                    branch,
+                },
+                Some(i) => match pull_branch(&dirs[i], &branch) {
+                    Ok((folder, note)) => Pulled::Ready {
+                        folder,
+                        branch,
+                        note,
+                    },
+                    Err(why) => Pulled::Failed { branch, why },
+                },
+            };
+            PULLED.lock().unwrap_or_else(|e| e.into_inner()).push(pulled);
+        });
+    }
+
+    /// Shows the pulls done since the last check: a terminal in each
+    /// worktree, or why there is none.
+    fn bot_pulled(&mut self) {
+        let done = std::mem::take(&mut *PULLED.lock().unwrap_or_else(|e| e.into_inner()));
+        for pulled in done {
+            match pulled {
+                Pulled::Ready {
+                    folder,
+                    branch,
+                    note,
+                } => {
+                    let said = match note {
+                        Some(note) => format!("In {}. {note}", folder.display()),
+                        None => format!(
+                            "In {}. Commit and push there; the bot rebases onto your commits.",
+                            folder.display()
+                        ),
+                    };
+                    self.toasts.show(Kind::Done, &format!("Pulled {branch}"), &said);
+                    self.bot_terminal(&folder, &branch);
+                }
+                Pulled::Failed { branch, why } => {
+                    self.toasts
+                        .show(Kind::Failed, &format!("Cannot pull {branch}"), &why);
+                }
+            }
+        }
+    }
+
+    /// Opens a terminal in `folder` on the stage, in the project it is a
+    /// worktree of, named after the branch it has checked out.
+    fn bot_terminal(&mut self, folder: &Path, branch: &str) {
+        let id = self.unique_id("terminal");
+        let launched = self.launch(&id, branch, folder.to_path_buf(), Vec::new(), Run::Shell, false);
+        if let Err(e) = launched {
+            eprintln!("horadric: cannot open a terminal in {}: {e}", folder.display());
+            return;
+        }
+        let key = crate::project::folder_key(&folder.to_string_lossy());
+        if self.fill_stage(&key) {
+            if let Some(stage) = &self.stage {
+                stage.focus_session(&id);
+            }
+        }
     }
 
     /// Keeps every bot and its tasks in the state folder, for `horadric
@@ -1170,6 +1793,79 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_new_session_on_a_bot_is_a_task() {
+        // "bot" is a bot this PC controls, "seen" one it only watches,
+        // "pc" a brother that is no bot.
+        let bot = |key: &str| match key {
+            "bot" => Some(true),
+            "seen" => Some(false),
+            _ => None,
+        };
+        assert_eq!(fresh(&afar::key("bot", "widgets"), bot), Fresh::Task);
+        assert_eq!(fresh(&afar::key("bot", afar::HOME), bot), Fresh::Task);
+        assert_eq!(fresh(&afar::key("seen", "widgets"), bot), Fresh::Watched);
+        assert_eq!(fresh(&afar::key("pc", "widgets"), bot), Fresh::Plain);
+        // A folder of this PC's is never a bot's, even one named so.
+        assert_eq!(fresh("bot", bot), Fresh::Plain);
+        assert_eq!(fresh("c:/code/widgets", bot), Fresh::Plain);
+    }
+
+    #[test]
+    fn work_goes_to_a_bot_that_answers_controls_and_takes_projects() {
+        let seen = |key: &str, up, control, cowork| Seen {
+            key: key.into(),
+            name: key.to_uppercase(),
+            up,
+            control,
+            cowork,
+        };
+        assert_eq!(sending_bot(&[]), None);
+        assert_eq!(sending_bot(&[seen("a", false, true, true)]), None);
+        assert_eq!(sending_bot(&[seen("a", true, false, true)]), None);
+        // A bot from before contract v2 takes no project.
+        assert_eq!(sending_bot(&[seen("a", true, true, false)]), None);
+        let bots = [seen("zed", true, true, true), seen("amy", true, true, true)];
+        assert_eq!(sending_bot(&bots).as_deref(), Some("amy"));
+    }
+
+    #[test]
+    fn only_a_claude_session_running_here_is_handed_over() {
+        assert!(hands(false, false, true, true));
+        assert!(!hands(true, false, true, true), "a brother's runs there");
+        assert!(!hands(false, true, true, true), "a terminal has no conversation");
+        assert!(!hands(false, false, false, true), "nothing said yet");
+        assert!(!hands(false, false, true, false), "not running here");
+    }
+
+    #[test]
+    fn a_task_on_a_branch_can_be_pulled_and_says_when_it_moved() {
+        let mut t = task(State::Done, false);
+        t.kind = Delivery::Branch;
+        t.branch = "bot/fix-the-login-redirect".into();
+        t.project = "/home/bot/work/widgets".into();
+        t.turn = 1;
+        assert_eq!(labels(&branch_lines(Some(&t))), ["2466 Pull the bot's work"]);
+        t.behind = true;
+        assert_eq!(branch_lines(Some(&t)).len(), 2);
+        assert!(branch_lines(None).is_empty());
+        t.kind = Delivery::Files;
+        assert!(branch_lines(Some(&t)).is_empty());
+    }
+
+    #[test]
+    fn the_bots_project_is_found_here_by_its_repository() {
+        let locals = [
+            (Some("https://github.com/acme/widgets".to_string()), "widgets-pc".to_string()),
+            (None, "gadgets".to_string()),
+        ];
+        assert_eq!(local_of(&locals, Some("https://github.com/Acme/widgets.git"), "x"), Some(0));
+        assert_eq!(local_of(&locals, Some("https://github.com/acme/other"), "widgets-pc"), None);
+        // A project the bot was not told the repository of goes by name.
+        assert_eq!(local_of(&locals, None, "Gadgets"), Some(1));
+        assert_eq!(local_of(&locals, Some(""), "gadgets"), Some(1));
+    }
+
     fn task(state: State, ended: bool) -> afar::Task {
         afar::Task {
             intent: "7f3a9c".into(),
@@ -1186,6 +1882,9 @@ mod tests {
             by: "phone-1".into(),
             at: 1_800_000_000,
             ended,
+            base: String::new(),
+            behind: false,
+            branch_url: String::new(),
         }
     }
 
@@ -1285,6 +1984,7 @@ mod tests {
             labels(&own_tile("vps", &offer(Some(&done)), 1, hide())),
             [
                 "1 Show reply",
+                "2466 Pull the bot's work",
                 "2460 Give the bot a task\u{2026}",
                 "2461 Hold the bot",
                 "|",
@@ -1299,13 +1999,17 @@ mod tests {
             labels(&own_tile("vps", &watching, 1, hide())),
             [
                 "1 Show reply",
+                // The branch is GitHub's, so watching is enough to pull it.
+                "2466 Pull the bot's work",
                 "- View only: vps lets this PC watch",
                 "|",
                 "2401 Hide here"
             ]
         );
+        // Nothing is on its branch before a turn ends.
         let queued = afar::Task {
             reply: String::new(),
+            turn: 0,
             ..task(State::Queued, false)
         };
         let away = Offer {

@@ -2127,6 +2127,7 @@ fn tile_menu(id: &str) {
     if let Some(hand) = with_app(|app| app.handoff_far_menu(id)).flatten() {
         doing.push(hand);
     }
+    doing.extend(with_app(|app| app.bot_hand_line(id)).flatten());
     if with_app(|app| app.can_undo(id)) == Some(true) {
         doing.push(Item::action(UNDO, "Undo last turn"));
     }
@@ -2165,6 +2166,9 @@ fn tile_menu(id: &str) {
     }
     if let Some(i) = picked {
         if with_app(|app| app.handoff_picked(id, i)) == Some(true) {
+            return;
+        }
+        if with_app(|app| app.bot_hand_picked(id, i)) == Some(true) {
             return;
         }
         if with_app(|app| app.far_picked(id, i)) == Some(true) {
@@ -3065,7 +3069,8 @@ fn project_menu(key: &str) {
             items.push(Item::Submenu("Reopen closed session".into(), sub));
         }
     }
-    let bot = with_app(|app| app.bot_cluster_lines(key)).unwrap_or_default();
+    let mut bot = with_app(|app| app.bot_cluster_lines(key)).unwrap_or_default();
+    bot.extend(with_app(|app| app.bot_project_line(key)).flatten());
     if !bot.is_empty() {
         items.push(Item::Separator);
         items.extend(bot);
@@ -3160,6 +3165,12 @@ fn project_menu(key: &str) {
         (Some(SETTINGS), _) => return open_settings(Some(key.to_string())),
         (Some(i), _) if crate::vault::settings::menu_picked(key, IDENTITY, i) => return,
         (Some(i), _) if with_app(|app| app.bot_cluster_picked(key, i)) == Some(true) => return,
+        (Some(i), _) if with_app(|app| app.bot_project_picked(key, i)) == Some(true) => return,
+        (Some(ADD | ADD_CLI | ADD_TREE | START_BATCH), _)
+            if with_app(|app| app.bot_new(key)) == Some(true) =>
+        {
+            return
+        }
         (Some(TEAM_SHARE), _) => {
             if let Some((_, lore)) = &team_share {
                 crate::tray::flip_team_share(lore);
@@ -10427,7 +10438,11 @@ impl App {
                 Input::CloseSky(key) => self.close_sky(&key),
                 Input::OpenHireling(session, agent) => self.open_hireling(&session, &agent),
                 Input::CloseWatch(id) => self.close_watch(&id),
-                Input::Folio(key) => self.open_folio(&key),
+                Input::Folio(key) => {
+                    if !self.bot_new(&key) {
+                        self.open_folio(&key);
+                    }
+                }
                 Input::CloseFolio(id) => self.close_folio(&id),
                 Input::Limits(limits) => self.hear_limits(&limits),
                 Input::FolioState(id, state) => self.folio_state(&id, state),

@@ -97,6 +97,9 @@ struct Peer {
     lore_due: bool,
     /// Its hello said it takes tasks.
     bot: bool,
+    /// Its hello said it takes projects and works on one branch with
+    /// its human too (bot contract v2).
+    cowork: bool,
     /// A bot's tasks as last told, kept while its link is down so their
     /// tiles stay.
     tasks: afar::Tasks,
@@ -629,6 +632,7 @@ impl App {
             lore: HashMap::new(),
             lore_due: false,
             bot: false,
+            cowork: false,
             tasks: afar::Tasks::default(),
             asks: afar::Asks::default(),
         });
@@ -706,6 +710,7 @@ impl App {
                 lore: HashMap::new(),
                 lore_due: false,
                 bot: false,
+                cowork: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             });
@@ -864,6 +869,7 @@ impl App {
                 p.control = control;
                 p.heard.linked = true;
                 p.bot = afar::is_bot(msg);
+                p.cowork = afar::is_cowork(msg);
                 // Tasks sent on a link that dropped go again, as they went.
                 self.bot_linked(&name);
                 self.portal_brother_said(&name, matches!(via, Via::Channel(_)), msg);
@@ -950,6 +956,21 @@ impl App {
             }
             Heard::Started { id, .. } => {
                 self.far.showing.insert(afar::local_id(&name, &id));
+                false
+            }
+            // A refused start was asked for by a click, and the click
+            // would otherwise seem dead.
+            Heard::Error { text, .. } if matches!(msg["for"].as_str(), Some("start" | "create")) => {
+                let shown = self.far.peers.get(&name).map_or_else(
+                    || crate::project::brother_name(&name),
+                    |p| p.name.clone(),
+                );
+                let why = if text.is_empty() {
+                    "It would not start a session."
+                } else {
+                    text.as_str()
+                };
+                self.toasts.show(crate::toast::Kind::Failed, &shown, why);
                 false
             }
             Heard::Error { id, text } => {
@@ -1323,6 +1344,7 @@ impl App {
                 lore: HashMap::new(),
                 lore_due: false,
                 bot: false,
+                cowork: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             },
@@ -1455,7 +1477,7 @@ impl App {
         let Some((name, project)) = afar::split_key(key) else {
             return false;
         };
-        if self.bot_adds(key) {
+        if self.bot_new(key) {
             return true;
         }
         let path = self
