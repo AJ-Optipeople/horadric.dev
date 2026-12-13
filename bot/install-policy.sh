@@ -73,7 +73,8 @@ for tool in python3 git runuser sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "$tool is missing" >&2; exit 1; }
 done
 for file in "$POLICY_SRC/managed-settings.json" "$POLICY_SRC/line.py" "$POLICY_SRC/README.md" \
-    "$HOME_SRC/CLAUDE.md" "$HOME_SRC/PREFERENCES.md"; do
+    "$HOME_SRC/CLAUDE.md" "$HOME_SRC/PREFERENCES.md" "$HOME_SRC/WATCH.md" \
+    "$HOME_SRC/FOCUS.md" "$HOME_SRC/JOURNAL.md"; do
     [ -f "$file" ] || { echo "$file is missing" >&2; exit 1; }
 done
 
@@ -201,12 +202,15 @@ else
     did "$ME/CLAUDE.md was changed by hand and is kept. The new one is beside it as CLAUDE.md.new"
 fi
 
-if [ -e "$ME/PREFERENCES.md" ]; then
-    did "$ME/PREFERENCES.md exists and is kept"
-else
-    put "$HOME_SRC/PREFERENCES.md" "$ME/PREFERENCES.md"
-    did "$ME/PREFERENCES.md written"
-fi
+# The bot's memory files are the bot's and the human's once written.
+for memory in PREFERENCES.md WATCH.md FOCUS.md JOURNAL.md; do
+    if [ -e "$ME/$memory" ]; then
+        did "$ME/$memory exists and is kept"
+    else
+        put "$HOME_SRC/$memory" "$ME/$memory"
+        did "$ME/$memory written"
+    fi
+done
 
 # A session started in another folder, a code task in a worktree, never
 # reads ~/me/CLAUDE.md by itself. The user level file is read everywhere.
