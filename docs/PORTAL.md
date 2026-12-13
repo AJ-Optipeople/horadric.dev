@@ -698,7 +698,9 @@ PC's screen on the phone" in the Town Portal key's menu (kept as
   for constrained baseline, so every phone decodes it.
 - `{"t":"display","state":"off","why":"<a few words>"}` when the PC
   refuses a watch or stops the stream: "switched off", "watched from
-  another phone", or what failed, as "cannot capture the screen: ...".
+  another phone", "the screen changes too much to send at any
+  bitrate" (frames over the cap even at the lowest bitrate), or what
+  failed, as "cannot capture the screen: ...".
 - `{"t":"display_frame","seq":<n from 0>,"key":true|false,"ts":<microseconds>,"b64":"<access unit>"}`:
   one H.264 access unit, Annex B with start codes, b64url without
   padding. Every keyframe carries its SPS and PPS. `seq` counts only
@@ -715,7 +717,8 @@ PC's screen on the phone" in the Town Portal key's menu (kept as
   changes. Nothing queues: while a frame waits for the relay the screen
   is not captured, so what the phone sees is never late.
 - Desktop Duplication leaves the pointer out of the picture; the PC
-  draws it in as an arrow.
+  draws it in as an arrow. A turned (portrait) monitor is streamed
+  upright.
 
 A PC before 0.46 ignores all three; the page never sends them without
 `display` in hello.

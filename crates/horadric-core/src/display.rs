@@ -173,6 +173,9 @@ pub enum Fits {
     /// Too big to send: drop it, run the encoder at the new bitrate and
     /// start again from a keyframe, since what follows referred to it.
     No,
+    /// Too big even at the lowest bitrate: the stream cannot go on, and
+    /// the phone is told so rather than left with a frozen picture.
+    Never,
 }
 
 impl Rate {
@@ -191,6 +194,9 @@ impl Rate {
 
     /// Takes a frame of `len` bytes, and says what to do with it.
     pub fn took(&mut self, len: usize) -> Fits {
+        if len > MAX_FRAME && self.bitrate <= MIN_BITRATE {
+            return Fits::Never;
+        }
         if len > MAX_FRAME {
             self.bitrate = (self.bitrate / 2).max(MIN_BITRATE);
             self.calm = 0;
@@ -215,12 +221,76 @@ impl Rate {
     }
 }
 
+/// How a monitor is turned, as DXGI says: Desktop Duplication hands
+/// over the image as the monitor scans it out, so a portrait monitor's
+/// comes on its side and is turned upright here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Turn {
+    #[default]
+    None,
+    /// `DXGI_MODE_ROTATION_ROTATE90`.
+    Quarter,
+    /// `DXGI_MODE_ROTATION_ROTATE180`.
+    Half,
+    /// `DXGI_MODE_ROTATION_ROTATE270`.
+    ThreeQuarters,
+}
+
+impl Turn {
+    /// From `DXGI_MODE_ROTATION`'s value; unspecified reads as none.
+    pub fn of_dxgi(rotation: i32) -> Turn {
+        match rotation {
+            2 => Turn::Quarter,
+            3 => Turn::Half,
+            4 => Turn::ThreeQuarters,
+            _ => Turn::None,
+        }
+    }
+
+    /// The size the desktop shows at, from the size of the image as
+    /// scanned out.
+    pub fn upright(self, (w, h): (u32, u32)) -> (u32, u32) {
+        match self {
+            Turn::Quarter | Turn::ThreeQuarters => (h, w),
+            _ => (w, h),
+        }
+    }
+
+    /// The pixel of a scanned out image `src` pixels big that shows at
+    /// `(u, v)` upright. As the Desktop Duplication sample turns its
+    /// dirty rects.
+    pub fn source(self, (u, v): (usize, usize), (w, h): (usize, usize)) -> (usize, usize) {
+        match self {
+            Turn::None => (u, v),
+            Turn::Quarter => (v, h - 1 - u),
+            Turn::Half => (w - 1 - u, h - 1 - v),
+            Turn::ThreeQuarters => (w - 1 - v, u),
+        }
+    }
+}
+
+/// Where the pointer's tip lands on a `drawn` sized stream of a desktop
+/// `upright` pixels big. Desktop Duplication tells the pointer in the
+/// desktop's own upright space, so only the scale applies.
+pub fn pointer_at((x, y): (i32, i32), upright: (u32, u32), drawn: (u32, u32)) -> (i32, i32) {
+    let scale = |p: i32, from: u32, to: u32| (p as i64 * to as i64 / from.max(1) as i64) as i32;
+    (scale(x, upright.0, drawn.0), scale(y, upright.1, drawn.1))
+}
+
 /// Fills `out` with the NV12 picture of a `dst` sized copy of a BGRA
-/// image: `src` rows of `pitch` bytes, `src_size` pixels. Each pixel is
-/// the average of the 2 by 2 source pixels about its centre when
-/// shrinking, the nearest one otherwise; colour is BT.709 in video range,
-/// what a browser takes an H.264 stream without colour info to be.
-pub fn nv12(src: &[u8], src_size: (u32, u32), pitch: usize, dst: (u32, u32), out: &mut Vec<u8>) {
+/// image turned upright: `src` rows of `pitch` bytes, `src_size` pixels
+/// as scanned out. Each pixel is the average of the 2 by 2 source pixels
+/// about its centre when shrinking, the nearest one otherwise; colour is
+/// BT.709 in video range, what a browser takes an H.264 stream without
+/// colour info to be.
+pub fn nv12(
+    src: &[u8],
+    src_size: (u32, u32),
+    pitch: usize,
+    turn: Turn,
+    dst: (u32, u32),
+    out: &mut Vec<u8>,
+) {
     let (sw, sh) = (src_size.0 as usize, src_size.1 as usize);
     let (dw, dh) = (dst.0 as usize & !1, dst.1 as usize & !1);
     out.clear();
@@ -228,6 +298,8 @@ pub fn nv12(src: &[u8], src_size: (u32, u32), pitch: usize, dst: (u32, u32), out
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < pitch * (sh - 1) + sw * 4 {
         return;
     }
+    let (uw, uh) = turn.upright(src_size);
+    let (uw, uh) = (uw as usize, uh as usize);
     // Where each column and row samples, worked out once a frame.
     let taps = |d: usize, s: usize| -> Vec<(usize, usize)> {
         (0..d)
@@ -243,19 +315,19 @@ pub fn nv12(src: &[u8], src_size: (u32, u32), pitch: usize, dst: (u32, u32), out
             })
             .collect()
     };
-    let xs = taps(dw, sw);
-    let ys = taps(dh, sh);
+    let xs = taps(dw, uw);
+    let ys = taps(dh, uh);
     let (y_plane, uv_plane) = out.split_at_mut(dw * dh);
     let mut rgb = vec![[0i32; 3]; dw * 2];
     for row in (0..dh).step_by(2) {
         for k in 0..2 {
-            let (y0, y1) = ys[row + k];
-            let (r0, r1) = (&src[y0 * pitch..], &src[y1 * pitch..]);
-            for (col, &(x0, x1)) in xs.iter().enumerate() {
+            let (v0, v1) = ys[row + k];
+            for (col, &(u0, u1)) in xs.iter().enumerate() {
                 let mut sum = [0i32; 3];
-                for r in [r0, r1] {
-                    for x in [x0, x1] {
-                        let p = &r[x * 4..x * 4 + 3];
+                for v in [v0, v1] {
+                    for u in [u0, u1] {
+                        let (x, y) = turn.source((u, v), (sw, sh));
+                        let p = &src[y * pitch + x * 4..y * pitch + x * 4 + 3];
                         sum[0] += p[2] as i32;
                         sum[1] += p[1] as i32;
                         sum[2] += p[0] as i32;
@@ -438,6 +510,46 @@ mod tests {
             r.took(MAX_FRAME * 2);
         }
         assert_eq!(r.bitrate, MIN_BITRATE);
+        assert_eq!(r.took(MAX_FRAME + 1), Fits::Never);
+        assert_eq!(r.took(1000), Fits::Yes);
+    }
+
+    #[test]
+    fn a_turned_monitor_is_drawn_upright() {
+        // Scanned out 3 by 2, a portrait desktop 2 by 3. Each pixel's blue
+        // is its index, so where each lands shows.
+        let (w, h) = (3usize, 2usize);
+        let src: Vec<u8> = (0..w * h).flat_map(|i| [i as u8 * 40, 0, 0, 255]).collect();
+        assert_eq!(Turn::Quarter.upright((3, 2)), (2, 3));
+        assert_eq!(Turn::Half.upright((3, 2)), (3, 2));
+        // Each turn visits every source pixel once over the upright grid.
+        for turn in [Turn::None, Turn::Quarter, Turn::Half, Turn::ThreeQuarters] {
+            let (uw, uh) = turn.upright((3, 2));
+            let mut seen: Vec<(usize, usize)> = (0..uh as usize)
+                .flat_map(|v| (0..uw as usize).map(move |u| turn.source((u, v), (w, h))))
+                .collect();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), w * h, "{turn:?}");
+        }
+        // The upright corners, as the Desktop Duplication sample turns.
+        assert_eq!(Turn::Quarter.source((0, 0), (w, h)), (0, 1));
+        assert_eq!(Turn::Quarter.source((1, 0), (w, h)), (0, 0));
+        assert_eq!(Turn::Half.source((0, 0), (w, h)), (2, 1));
+        assert_eq!(Turn::ThreeQuarters.source((0, 0), (w, h)), (2, 0));
+        assert_eq!(Turn::of_dxgi(2), Turn::Quarter);
+        assert_eq!(Turn::of_dxgi(1), Turn::None);
+        assert_eq!(Turn::of_dxgi(0), Turn::None);
+        let mut out = Vec::new();
+        nv12(&src, (3, 2), w * 4, Turn::Quarter, (2, 2), &mut out);
+        assert_eq!(out.len(), 6);
+    }
+
+    #[test]
+    fn the_pointer_scales_from_the_desktop_to_the_stream() {
+        assert_eq!(pointer_at((1280, 720), (2560, 1440), (1280, 720)), (640, 360));
+        assert_eq!(pointer_at((100, 2000), (1440, 2560), (562, 1000)), (39, 781));
+        assert_eq!(pointer_at((5, 5), (0, 0), (10, 10)), (50, 50));
     }
 
     #[test]
@@ -464,14 +576,14 @@ mod tests {
     #[test]
     fn nv12_has_the_right_planes_and_colours() {
         let mut out = Vec::new();
-        nv12(&bgra(8, 6, [255, 255, 255, 255]), (8, 6), 32, (4, 2), &mut out);
+        nv12(&bgra(8, 6, [255, 255, 255, 255]), (8, 6), 32, Turn::None, (4, 2), &mut out);
         assert_eq!(out.len(), 4 * 2 * 3 / 2);
         assert!(out[..8].iter().all(|&y| y == 235));
         assert!(out[8..].iter().all(|&c| c == 128));
-        nv12(&bgra(4, 4, [0, 0, 0, 255]), (4, 4), 16, (4, 4), &mut out);
+        nv12(&bgra(4, 4, [0, 0, 0, 255]), (4, 4), 16, Turn::None, (4, 4), &mut out);
         assert!(out[..16].iter().all(|&y| y == 16));
         // Pure red: low luma, V high, U low.
-        nv12(&bgra(2, 2, [0, 0, 255, 255]), (2, 2), 8, (2, 2), &mut out);
+        nv12(&bgra(2, 2, [0, 0, 255, 255]), (2, 2), 8, Turn::None, (2, 2), &mut out);
         assert_eq!(out[0], 63);
         assert!(out[4] < 128 && out[5] > 200);
     }
@@ -488,10 +600,10 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        nv12(&src, (4, 2), pitch, (2, 2), &mut out);
+        nv12(&src, (4, 2), pitch, Turn::None, (2, 2), &mut out);
         assert_eq!(&out[..4], &[16, 235, 16, 235]);
         // A source too short for its size draws nothing rather than panic.
-        nv12(&src[..10], (4, 2), pitch, (2, 2), &mut out);
+        nv12(&src[..10], (4, 2), pitch, Turn::None, (2, 2), &mut out);
         assert_eq!(out.len(), 6);
     }
 

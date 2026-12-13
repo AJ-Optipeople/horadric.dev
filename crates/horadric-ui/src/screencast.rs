@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use horadric_core::display::{self, Fits, Rate, FPS};
+use horadric_core::display::{self, Fits, Rate, Turn, FPS};
 use serde_json::Value;
 use windows::core::{Error, Interface, HRESULT};
 use windows::Win32::Foundation::HMODULE;
@@ -256,10 +256,17 @@ fn cast(ctl: &Mutex<Ctl>) -> Result<(), String> {
             size = target;
             enc = None;
             rate = Rate::new(size.0, size.1);
-            clean.clear();
             st.need_key = true;
             want_key = true;
             dirty = true;
+            // A still screen sends no new image, so the last one is drawn
+            // again at the new size; without one, a new duplication hands
+            // over the screen as it is.
+            if !unsafe { d.redraw(size, &mut clean) }.unwrap_or(false) {
+                clean.clear();
+                dup = None;
+                continue;
+            }
         }
         if flight.load(Ordering::SeqCst) > 0 {
             if busy.get_or_insert_with(Instant::now).elapsed() > STUCK {
@@ -274,7 +281,9 @@ fn cast(ctl: &Mutex<Ctl>) -> Result<(), String> {
                 std::thread::sleep(wait);
             }
         }
-        let timeout = if dirty { 0 } else { 100 };
+        // Not 0 with nothing drawn yet: a still screen answers that with a
+        // timeout at once, and the loop would spin.
+        let timeout = if dirty && !clean.is_empty() { 0 } else { 100 };
         match unsafe { d.next(timeout, size, &mut clean) } {
             Ok(got) => {
                 dirty |= got.image;
@@ -298,10 +307,8 @@ fn cast(ctl: &Mutex<Ctl>) -> Result<(), String> {
             want_key = true;
         }
         shown.clone_from(&clean);
-        if let Some((x, y)) = pointer {
-            let sx = (x as i64 * size.0 as i64 / d.size.0.max(1) as i64) as i32;
-            let sy = (y as i64 * size.1 as i64 / d.size.1.max(1) as i64) as i32;
-            display::draw_pointer(&mut shown, size, (sx, sy));
+        if let Some(at) = pointer {
+            display::draw_pointer(&mut shown, size, display::pointer_at(at, d.size, size));
         }
         if enc.is_none() {
             enc = Some(unsafe { Encoder::new(size, rate.bitrate) }?);
@@ -336,6 +343,9 @@ fn cast(ctl: &Mutex<Ctl>) -> Result<(), String> {
                 want_key = false;
             }
             match rate.took(au.len()) {
+                Fits::Never => {
+                    return Err("the screen changes too much to send at any bitrate".into());
+                }
                 Fits::No => {
                     rebuild = true;
                     st.need_key = true;
@@ -388,7 +398,12 @@ struct Dup {
     ctx: ID3D11DeviceContext,
     device: ID3D11Device,
     dup: IDXGIOutputDuplication,
+    /// The desktop's size as it shows, upright.
     size: (u32, u32),
+    /// How the monitor is turned: the image comes as scanned out.
+    turn: Turn,
+    /// The last image copied off the GPU, kept to draw again at a new
+    /// size while the screen stands still.
     staging: Option<ID3D11Texture2D>,
 }
 
@@ -410,14 +425,17 @@ impl Dup {
         )?;
         let device = device.ok_or_else(Error::empty)?;
         let ctx = ctx.ok_or_else(Error::empty)?;
+        // The desktop's own rect is upright whatever the monitor's turn.
+        let r = output.GetDesc()?.DesktopCoordinates;
         let output: IDXGIOutput1 = output.cast()?;
         let dup = output.DuplicateOutput(&device)?;
-        let mode = dup.GetDesc().ModeDesc;
+        let turn = Turn::of_dxgi(dup.GetDesc().Rotation.0);
         Ok(Dup {
             ctx,
             device,
             dup,
-            size: (mode.Width, mode.Height),
+            size: ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32),
+            turn,
             staging: None,
         })
     }
@@ -478,13 +496,24 @@ impl Dup {
         }
         let staging = self.staging.as_ref().ok_or_else(Error::empty)?;
         self.ctx.CopyResource(staging, tex);
+        self.redraw(dst, nv12).map(|_| ())
+    }
+
+    /// Draws the last image copied off the GPU into `nv12` at `dst`,
+    /// false when there is none yet.
+    unsafe fn redraw(&self, dst: (u32, u32), nv12: &mut Vec<u8>) -> Result<bool, Error> {
+        let Some(staging) = &self.staging else {
+            return Ok(false);
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        staging.GetDesc(&mut desc);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pitch = map.RowPitch as usize;
         let src = std::slice::from_raw_parts(map.pData as *const u8, pitch * desc.Height as usize);
-        display::nv12(src, (desc.Width, desc.Height), pitch, dst, nv12);
+        display::nv12(src, (desc.Width, desc.Height), pitch, self.turn, dst, nv12);
         self.ctx.Unmap(staging, 0);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -888,8 +917,33 @@ mod tests {
     #[ignore]
     fn the_desktop_streams_as_h264() {
         streams();
+        resizes();
         HARDWARE_FAILED.store(true, Ordering::SeqCst);
         streams();
+        resizes();
+    }
+
+    /// A new watch at another size, as when the phone turns, is drawn
+    /// at once from the last image, still screen or not.
+    fn resizes() {
+        let list = || -> (Arc<Mutex<Vec<Value>>>, Sink) {
+            let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let into = heard.clone();
+            (heard, Arc::new(move |msg: &Value, _: Option<&Arc<AtomicUsize>>| lock(&into).push(msg.clone())))
+        };
+        let (_, sink) = list();
+        let cast = Cast::start((1280, 1280), sink);
+        std::thread::sleep(Duration::from_secs(1));
+        let (heard, sink) = list();
+        cast.watch((640, 640), sink);
+        std::thread::sleep(Duration::from_millis(500));
+        drop(cast);
+        let heard = lock(&heard).clone();
+        assert_eq!(heard[0]["state"], "on", "{heard:?}");
+        assert_eq!(heard[0]["w"], 640);
+        assert_eq!(heard[1]["key"], true);
+        assert_eq!(heard[1]["seq"], 0);
+        eprintln!("resized: {}", heard[0]);
     }
 
     fn streams() {
