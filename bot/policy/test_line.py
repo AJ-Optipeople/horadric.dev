@@ -344,6 +344,16 @@ class LineTest(unittest.TestCase):
 
     # Bash: git and GitHub
 
+    def test_asking_the_node_for_a_project_or_a_task_has_no_decision(self):
+        # The node holds these to its own limits; the hook leaves them be.
+        for command in (
+            "horadric bot request project acme/widgets",
+            "horadric bot request project https://github.com/acme/widgets.git --name widgets",
+            "horadric bot request task --project widgets \"Now do the same in widgets\"",
+            "/usr/local/bin/horadric bot request task 'Write the summary'",
+        ):
+            self.assertIsNone(self.bash(command), command)
+
     def test_only_the_exact_own_push_falls_through(self):
         self.assertIsNone(self.bash("git push origin bot/fix-login"))
         self.assertIsNone(self.bash("git push -u origin bot/fix-login"))

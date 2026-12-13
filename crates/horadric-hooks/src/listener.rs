@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 use crate::{
     checkpoint, client, otel, pace, transcript, BROWSER_PATH, COMMAND_HEADER, GLOW_PATH,
     HEAVY_PATH, HOOK_PATH, KNOW_PATH, NEW_PATH, OWNER_HEADER, RECALL_PATH, RELOAD_PATH,
-    SECRET_NAMES_PATH, SECRET_RUN_PATH, SECRET_SET_PATH, SESSION_HEADER, STATE_HEADER, STATUS_PATH,
-    TASKS_PATH,
+    BOT_REQUEST_PATH, SECRET_NAMES_PATH, SECRET_RUN_PATH, SECRET_SET_PATH, SESSION_HEADER,
+    STATE_HEADER, STATUS_PATH, TASKS_PATH,
 };
 
 /// A hook event together with the Horadric session id from the header.
@@ -217,6 +217,20 @@ pub struct SecretSet {
     /// `"project"`, `"everywhere"` or `"identity:<slug>"`.
     pub owner: String,
     /// Answer `{"text": "..."}` (printed, optional) or `{"error": "..."}`.
+    pub reply: Reply,
+}
+
+/// `horadric bot request`, from a session of a bot's task: a project to
+/// register or a task to queue. Never one of [`Command`]: only a bot's
+/// node takes it, on a channel of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotRequest {
+    /// The asking session, from its header and proven by its token: the
+    /// body never names who asks.
+    pub session: String,
+    /// What it asked, as `horadric bot request` wrote it.
+    pub body: Value,
+    /// Answer `{"ok": bool, "text": "..."}`.
     pub reply: Reply,
 }
 
@@ -514,6 +528,9 @@ const SECRET_SET_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else {
 /// this is not worth waiting on.
 const KNOW_WAIT: Duration = Duration::from_secs(2);
 
+/// A bot request may check a remote and wait for its first copy.
+pub const BOT_REQUEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 180 });
+
 /// A recall waits on the model, which may be embedding notes it has not
 /// seen. Past this the server answers by words itself.
 const RECALL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -650,6 +667,19 @@ pub fn serve_guarded(
     commands: Option<Sender<Command>>,
     guard: Option<Guard>,
 ) -> io::Result<()> {
+    serve_bot(port, tx, commands, guard, None)
+}
+
+/// [`serve_guarded`] for a bot, whose tasks' sessions may also ask it
+/// for a project or a follow on task, handed on `requests`. Taken only
+/// with a guard: without one no token says which session asks.
+pub fn serve_bot(
+    port: u16,
+    tx: Sender<Tagged>,
+    commands: Option<Sender<Command>>,
+    guard: Option<Guard>,
+    requests: Option<Sender<BotRequest>>,
+) -> io::Result<()> {
     let listener = bind(port)?;
     let guard = guard.map(Arc::new);
     for stream in listener.incoming() {
@@ -660,12 +690,20 @@ pub fn serve_guarded(
         let tx = tx.clone();
         let commands = commands.clone();
         let guard = guard.clone();
+        let requests = requests.clone();
         thread::spawn(move || {
             // Claude Code waits for the hook to finish. A slow reply is a
             // slow agent, so every path here answers fast and gives up fast.
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = handle(stream, port, &tx, commands.as_ref(), guard.as_deref());
+            let _ = handle(
+                stream,
+                port,
+                &tx,
+                commands.as_ref(),
+                guard.as_deref(),
+                requests.as_ref(),
+            );
         });
     }
     Ok(())
@@ -693,6 +731,7 @@ fn handle(
     tx: &Sender<Tagged>,
     commands: Option<&Sender<Command>>,
     guard: Option<&Guard>,
+    requests: Option<&Sender<BotRequest>>,
 ) -> io::Result<()> {
     // Read through a borrow, never a `try_clone`: on Windows the clone is
     // an inheritable handle, so a git or a session the app starts meanwhile
@@ -767,11 +806,17 @@ fn handle(
         SECRET_RUN_PATH,
         SECRET_SET_PATH,
         SECRET_NAMES_PATH,
+        BOT_REQUEST_PATH,
         otel::LOGS_PATH,
         otel::METRICS_PATH,
     ];
     if method != "POST" || !paths.contains(&path) {
         return respond(&stream, "404 Not Found");
+    }
+    // A request names no session in its body, so only a token can say
+    // which asks, and only a bot's port has tokens.
+    if path == BOT_REQUEST_PATH && guard.is_none() {
+        return respond(&stream, "403 Forbidden");
     }
     if let Some(guard) = guard {
         if !guarded(guard, path, &horadric_id, &token, &command, &state) {
@@ -826,6 +871,16 @@ fn handle(
             spent(&horadric_id, &body, tx);
         }
         return Ok(());
+    }
+
+    if path == BOT_REQUEST_PATH {
+        if command != "bot-request" {
+            return respond(&stream, "403 Forbidden");
+        }
+        let Some(requests) = requests else {
+            return respond(&stream, "503 Service Unavailable");
+        };
+        return bot_request(&stream, horadric_id, &body, requests);
     }
 
     if path == KNOW_PATH {
@@ -1017,9 +1072,8 @@ pub fn guarded(guard: &Guard, path: &str, id: &str, token: &str, command: &str, 
             && crate::same_state(&crate::state_header(), state)
     };
     match path {
-        HOOK_PATH | STATUS_PATH | KNOW_PATH | otel::LOGS_PATH | otel::METRICS_PATH => {
-            guard.session_ok(id, token)
-        }
+        HOOK_PATH | STATUS_PATH | KNOW_PATH | BOT_REQUEST_PATH | otel::LOGS_PATH
+        | otel::METRICS_PATH => guard.session_ok(id, token),
         NEW_PATH => command == "new" && by_node(),
         _ => by_node() || guard.session_ok(id, token),
     }
@@ -1349,6 +1403,35 @@ fn secret_names(
         KNOW_WAIT * 5,
         commands,
     )
+}
+
+/// Hands a session's request to the bot and answers with what it answers.
+fn bot_request(
+    stream: &TcpStream,
+    session: String,
+    body: &[u8],
+    requests: &Sender<BotRequest>,
+) -> io::Result<()> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return respond(stream, "400 Bad Request");
+    };
+    let (reply, rx) = Reply::new();
+    let call = BotRequest {
+        session,
+        body,
+        reply: reply.clone(),
+    };
+    if requests.send(call).is_err() {
+        return respond(stream, "503 Service Unavailable");
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    match rx.recv_timeout(BOT_REQUEST_WAIT) {
+        Ok(answer) => respond_with(stream, "200 OK", &answer),
+        Err(_) => {
+            reply.give_up();
+            respond(stream, "504 Gateway Timeout")
+        }
+    }
 }
 
 /// Sends a command carrying `reply` and answers the caller with what comes
@@ -1867,6 +1950,59 @@ mod tests {
                 Ok(Command::New(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_bot_request_is_taken_only_with_the_asking_sessions_own_token() {
+        let free = |guarded: bool| {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let (tx, _rx) = mpsc::channel();
+            let (req_tx, req_rx) = mpsc::channel::<BotRequest>();
+            let g = guarded.then(guard);
+            thread::spawn(move || serve_bot(port, tx, None, g, Some(req_tx)));
+            for _ in 0..50 {
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            (port, req_rx)
+        };
+        let (port, req_rx) = free(true);
+        let body = r#"{"kind":"task","prompt":"Now the same in the other repository"}"#;
+        let ask = |headers: &str| post_to(port, BOT_REQUEST_PATH, headers, body);
+        let token = |id: &str| guard().session_token(id);
+        let cmd = "X-Horadric-Command: bot-request\r\n";
+        // No token, another session's, the node's, or no command header.
+        assert!(ask(&format!("{cmd}X-Horadric-Session: s1\r\n")).starts_with("HTTP/1.1 403"));
+        let other = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s2"));
+        assert!(ask(&other).starts_with("HTTP/1.1 403"));
+        let node = format!(
+            "{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
+            guard().command_token()
+        );
+        assert!(ask(&node).starts_with("HTTP/1.1 403"));
+        let bare = format!("X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        assert!(ask(&bare).starts_with("HTTP/1.1 403"));
+        assert!(req_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        let answering = thread::spawn(move || {
+            let call = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(call.session, "s1");
+            assert_eq!(call.body["kind"], "task");
+            call.reply.send(json!({"ok": true, "text": "queued"}));
+        });
+        let own = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        let got = ask(&own);
+        answering.join().unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        assert!(got.ends_with(r#"{"ok":true,"text":"queued"}"#), "{got}");
+        // A port with no guard knows no session's token, so takes none.
+        let (port, _req_rx) = free(false);
+        let own = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        let got = post_to(port, BOT_REQUEST_PATH, &own, body);
+        assert!(got.starts_with("HTTP/1.1 403"), "{got}");
     }
 
     #[test]

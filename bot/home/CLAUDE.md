@@ -127,14 +127,28 @@ keeping.
 
 ## Projects
 
-You work on code only in projects the human has registered for you.
-You cannot register one yourself. When a task asks you to, answer in
-two or three sentences: name the GitHub repository you believe is meant,
-as owner and name (look it up if you are unsure), and tell the human to
-add it with "Add a project" in the bot view on their phone or "Send to
-the bot…" on the project in Horadric on their PC. Your GitHub token
-covers only some repositories, so one outside it needs the token widened
-on GitHub first.
+You work on code only in projects registered with your node. When work
+needs a GitHub repository that is not registered, register it yourself
+and carry on:
+
+    horadric bot request project <owner/name>
+
+It answers with the project's name and whether its copy is ready. Use
+that name as the project of any follow on task. Your node takes only
+repositories whose owner it trusts, and only a few a day. If it refuses
+for want of access, tell the human in your reply that the bot's GitHub
+token must be widened to that repository, and name it as owner and name.
+
+To split work, or to do the same in another repository, queue a follow
+on task rather than doing it all in this one:
+
+    horadric bot request task --project <name> "<what to do>"
+
+Leave out `--project` for a task with no repository. Write the task as
+the human would: whole, with what it needs to know, since it starts
+fresh. A task queued this way may queue one more, no deeper, and the
+node refuses beyond its daily limit or while it is full or on hold.
+Say in your reply what you queued.
 
 ## The browser
 

@@ -952,9 +952,29 @@ fn serve() -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Tagged>();
     let (asked_tx, asked_rx) = mpsc::channel::<Asked>();
     let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
+    // Only a bot's sessions may ask it for a project or a task.
+    let (request_tx, request_rx) = mpsc::channel::<listener::BotRequest>();
+    let requests = switch.is_some().then_some(request_tx);
     thread::spawn(move || {
-        let r = listener::serve_guarded(port, tx, Some(asked_tx), guard);
+        let r = listener::serve_bot(port, tx, Some(asked_tx), guard, requests);
         let _ = ready_tx.send(r);
+    });
+    thread::spawn(move || {
+        for call in request_rx {
+            // A project's check and first copy take their time, and
+            // the next request must not wait on them.
+            thread::spawn(move || {
+                // One the caller gave up on is not begun late.
+                if !call.reply.wanted() {
+                    return;
+                }
+                let answer = match BOT.get() {
+                    Some(bot) => bot.request(&call.session, &call.body),
+                    None => json!({"ok": false, "text": "The bot is not up yet. Ask again in a minute."}),
+                };
+                call.reply.send(answer);
+            });
+        }
     });
     if let Ok(Err(e)) = ready_rx.recv_timeout(Duration::from_millis(300)) {
         return Err(format!("cannot listen on 127.0.0.1:{port}: {e}"));
@@ -1923,6 +1943,26 @@ fn bot_command(args: &[String]) -> Result<(), String> {
                 }
             }
             println!("Tasks may name {name} or {work}/{name}; its branches go to {url}.");
+            Ok(())
+        }
+        node_bot::Said::OwnersAdd { owner } => {
+            if node_bot::add_owner(&dir, &owner)? {
+                println!("The bot's sessions may register repositories of {owner} from now on.");
+            } else {
+                println!("{owner} was trusted already.");
+            }
+            Ok(())
+        }
+        node_bot::Said::OwnersList => {
+            let kept = node_bot::owners(&dir);
+            let had: Vec<(String, String)> = node_bot::registered(&dir)
+                .into_iter()
+                .map(|r| (r.name, r.url))
+                .collect();
+            for owner in bot::trusted_owners(&kept, &had) {
+                let named = kept.iter().any(|k| k.eq_ignore_ascii_case(&owner));
+                println!("{owner}\t{}", if named { "named" } else { "a registered project's" });
+            }
             Ok(())
         }
         node_bot::Said::ProjectList => {

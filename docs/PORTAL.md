@@ -1744,6 +1744,62 @@ it, commit on it and push it whenever they like.
   node's fetch; the session's own fetch still sees the human's commits
   where its remote is GitHub itself.
 
+### Requests from a session
+
+A task's own session may ask its node, by itself and with no human in
+between, to register a project or to queue a follow on task. Not over
+the relay and not on the control socket, which a session cannot reach:
+on the node's hook port, as the session, with what its hooks carry.
+
+```
+POST /horadric/bot/request
+X-Horadric-Command: bot-request
+X-Horadric-Session: <session id>
+X-Horadric-Token: <the session's own token, HORADRIC_HOOK_TOKEN>
+
+{"kind":"project","repo":"acme/gadgets","name":""}
+{"kind":"task","project":"gadgets","prompt":"Now do the same in gadgets"}
+```
+
+- `horadric bot request project <owner/name or GitHub url> [--name <n>]`
+  and `horadric bot request task [--project <name>] "<prompt>"` send
+  it, from the session's environment, and print the answer:
+  `{"ok":true|false,"text":"<what the session can quote>"}`.
+- **Who may ask.** Only a bot's port takes it (a port with no guard
+  answers 403), only with the token the node made for the session named
+  in the header (403 otherwise; the node's own token is no session's),
+  and only from the session of a task that is not over, not stopped and
+  not asked to stop. The body never names who asks.
+- **A project** is a GitHub repository, given as `owner/name` or any
+  remote `bot_project` takes, and asked for by its https url. Its owner
+  must be trusted: one the human named with `horadric node bot owners
+  add <owner>` (kept in `bot-owners.json` in the state folder), or the
+  owner of a project registered already. The node checks with `git
+  ls-remote` on its own credential that it reaches the repository, so
+  the token's list of repositories is the real bound; a refusal for
+  want of access says the token must be given that repository. Then it
+  is registered as `bot_project` registers one and its copy made, which
+  the answer waits on for up to 45 seconds and names: ready, still
+  being copied, or failed and why. A repository registered already, by
+  any name, is answered as it is and its failed copy made again. A name
+  another repository has is refused. Nothing registered is changed or
+  removed. At most 5 new projects in a day.
+- **A task** names a registered project, by its name or its folder, or
+  none for the home. It is taken as `task` is, held to the hold, the
+  usage hold and the caps, with `by` `bot:<intent of the task that
+  asked>`. A task a controller sent is depth 0 and each one queued by a
+  task one deeper; a task at depth 2 may queue none. At most 10 in a
+  day. Its intent is made of what is asked, so the same request twice
+  is one task. It is attended like the task that asked: its questions
+  reach the human.
+- **Word.** A project or task taken is pushed as `done`, titled "The
+  bot added the project <name>" or "The bot queued: <title>". The
+  project is in `projects`, the task in `list`, as any other.
+- **Audit.** Every request is a line, taken or not: `outcome`
+  `requested project`, `requested task` or `request refused`, `by` the
+  asking task (`session:<id>` for a session of none), `session`, `intent`
+  what it was about, and for a refusal `why`.
+
 ### Node to every viewer
 
 To phone and brother, with or without control, after the hello and

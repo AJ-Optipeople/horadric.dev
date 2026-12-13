@@ -112,6 +112,11 @@ pub const SECRET_SET_PATH: &str = "/horadric/secret/set";
 /// Path `horadric secret list` posts to: the names a session may use.
 pub const SECRET_NAMES_PATH: &str = "/horadric/secret/names";
 
+/// Path `horadric bot request` posts to from a bot task's session: a
+/// project to register or a task to queue. Only a bot's guarded port
+/// takes it, and only with the asking session's own token.
+pub const BOT_REQUEST_PATH: &str = "/horadric/bot/request";
+
 /// Environment variable each session gets its secret key in. The app runs
 /// a program with secrets only for a live session's id and its key, since
 /// a web page may post to localhost too.

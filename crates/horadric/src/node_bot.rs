@@ -273,6 +273,10 @@ pub enum Said {
     /// `close <intent>`, or `close --finished` with no intent, as
     /// `task_close`.
     Close { intent: Option<String> },
+    /// `owners add <owner>`: a GitHub owner whose repositories the bot's
+    /// sessions may register themselves, see [`add_owner`].
+    OwnersAdd { owner: String },
+    OwnersList,
 }
 
 /// `horadric node bot task`: a task sent from a terminal on the node
@@ -292,7 +296,8 @@ pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run
      [--idle-minutes <n>] | off | \
      task [--project <name or path>] [--intent <id>] [--model <name>] [--base <branch>] \
      [--context <text>] <what to do> | say <intent> <words> | stop <intent> | \
-     close <intent> | close --finished | project add <name> <url> | project list]";
+     close <intent> | close --finished | project add <name> <url> | project list | \
+     owners add <owner> | owners list]";
 
 /// Reads the words after `horadric node bot`.
 pub fn command(args: &[String]) -> Result<Said, String> {
@@ -364,6 +369,18 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 })
             }
             [list] if list == "list" => Ok(Said::ProjectList),
+            _ => Err(BOT_USAGE.to_string()),
+        },
+        Some("owners") => match rest {
+            [add, owner] if add == "add" => {
+                if !bot::plain_owner(owner) {
+                    return Err(format!("`{owner}` is not a GitHub owner's name"));
+                }
+                Ok(Said::OwnersAdd {
+                    owner: owner.clone(),
+                })
+            }
+            [list] if list == "list" => Ok(Said::OwnersList),
             _ => Err(BOT_USAGE.to_string()),
         },
         Some("say") => match rest {
@@ -580,6 +597,40 @@ pub fn register(dir: &Path, name: &str, url: &str) -> Result<(), String> {
     fs::write(&tmp, json!({ "projects": list }).to_string())
         .and_then(|_| fs::rename(&tmp, &path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The owners the human trusts, from [`bot::OWNERS_FILE`] in state
+/// folder `dir`: none when it is not there or does not read.
+pub fn owners(dir: &Path) -> Vec<String> {
+    let text = fs::read_to_string(dir.join(bot::OWNERS_FILE)).unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v["owners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.as_str())
+        .filter(|o| bot::plain_owner(o))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Adds `owner` to those the human trusts. False when it was there.
+pub fn add_owner(dir: &Path, owner: &str) -> Result<bool, String> {
+    if !bot::plain_owner(owner) {
+        return Err(format!("`{owner}` is not a GitHub owner's name"));
+    }
+    let mut all = owners(dir);
+    if all.iter().any(|o| o.eq_ignore_ascii_case(owner)) {
+        return Ok(false);
+    }
+    all.push(owner.to_string());
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(bot::OWNERS_FILE);
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json!({ "owners": all }).to_string())
+        .and_then(|_| fs::rename(&tmp, &path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 /// The registered project `project` is, when it is the folder of one in
@@ -1389,6 +1440,9 @@ struct Inner {
     /// remote's branch back between a task's branch brought in and
     /// pushed.
     remote: Mutex<()>,
+    /// Held while a session's request for a project is weighed, so two
+    /// at once cannot both pass the day's limit.
+    asking: Mutex<()>,
 }
 
 /// What waits for the bot's own thread, done in the order it came.
@@ -1415,6 +1469,10 @@ const CLOCK_EVERY: Duration = Duration::from_secs(60);
 
 /// A first copy of a whole remote.
 const CLONE: Duration = Duration::from_secs(600);
+
+/// How long a session's request for a project waits on its first copy
+/// before it answers that the copy is still being made.
+const FIRST_COPY: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 45 });
 
 /// Fails a launch whose thread ends without saying how it went, by a
 /// panic or a return nobody wrote, so no task is left starting.
@@ -1501,6 +1559,7 @@ impl Bot {
             projects: Mutex::default(),
             mirrors: Mutex::default(),
             remote: Mutex::default(),
+            asking: Mutex::default(),
         }));
         bot.projects_read();
         {
@@ -1625,6 +1684,200 @@ impl Bot {
                 }
             }
         }))
+    }
+
+    /// A request from session `session`, as `horadric bot request` sent
+    /// it to the hook port with that session's token: a project to
+    /// register or a task to queue (`bot::Request`). Answers
+    /// `{"ok", "text"}`, the text one the session can quote. Called on a
+    /// thread of its own: a project's check and first copy take time.
+    pub fn request(&self, session: &str, body: &Value) -> Value {
+        let answer = match serde_json::from_value::<bot::Request>(body.clone()) {
+            Ok(bot::Request::Project { repo, name }) => self.request_project(session, &repo, &name),
+            Ok(bot::Request::Task { project, prompt }) => {
+                self.request_task(session, &project, &prompt)
+            }
+            Err(_) => {
+                let why = "That is no request: ask for a project or a task.".to_string();
+                self.audit_request(session, "request refused", "", &why);
+                Err(why)
+            }
+        };
+        match answer {
+            Ok(text) => json!({"ok": true, "text": text}),
+            Err(text) => json!({"ok": false, "text": text}),
+        }
+    }
+
+    /// Who a request of `session` is by, for the audit, also when it is
+    /// refused for being no task's.
+    fn by_of(&self, session: &str) -> String {
+        bot::asker(&lock(&self.0.ledger), session).unwrap_or_else(|_| format!("session:{session}"))
+    }
+
+    fn audit_request(&self, session: &str, outcome: &str, about: &str, why: &str) {
+        let line = bot::request_line(now(), &self.by_of(session), session, outcome, about, why);
+        if let Err(e) = audit(&self.0.dir, &line) {
+            eprintln!("horadric node: bot: the audit could not be written: {e}");
+        }
+    }
+
+    /// A session's request for a project, see [`bot::plan_project`]. A
+    /// new one is checked with `git ls-remote` on the node's own
+    /// credential first, so the repositories its token reaches are the
+    /// real bound, then registered as `bot_project` registers one, and
+    /// its first copy waited on for a while.
+    fn request_project(&self, session: &str, repo: &str, name: &str) -> Result<String, String> {
+        let _one = lock(&self.0.asking);
+        let asked = self.weigh_project(session, repo, name);
+        match &asked {
+            Ok((about, _)) => self.audit_request(session, "requested project", about, ""),
+            Err(why) => self.audit_request(session, "request refused", repo.trim(), why),
+        }
+        asked.map(|(_, text)| text)
+    }
+
+    /// [`Bot::request_project`] without its audit: what it is about and
+    /// the answer, or why it is refused.
+    fn weigh_project(&self, session: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+        self.whole()?;
+        let by = bot::asker(&lock(&self.0.ledger), session)?;
+        let run = self.0.switch.run_as.clone().ok_or(
+            "This bot works in the folders its node offers, so it registers no projects.",
+        )?;
+        let had: Vec<(String, String)> = self
+            .projects_read()
+            .into_iter()
+            .map(|r| (r.name, r.url))
+            .collect();
+        let plan = {
+            let l = lock(&self.0.ledger);
+            bot::plan_project(&l, &had, &owners(&self.0.dir), repo, name, now())?
+        };
+        let (name, url, new) = match plan {
+            bot::Plan::Known { name, url } => (name, url, false),
+            bot::Plan::New { name, url } => {
+                git(&self.0.dir, &["ls-remote", "--heads", &url], REMOTE)
+                    .map_err(|e| clone_failed(&url, &e))?;
+                self.turn(|l| (bot::count_request(l, bot::Took::Project, now()), (), Vec::new()))?;
+                (name, url, true)
+            }
+        };
+        let (mirror, why) = lock(&self.0.mirrors).get(&name).cloned().unwrap_or_default();
+        let (mirror, why) = if new || matches!(mirror, Mirror::None | Mirror::Failed) {
+            // A copy that is missing or failed is made again, as a
+            // controller's `bot_project` for the same project makes it.
+            let job = self.register_project(&ProjectAsk { name: name.clone(), url: url.clone() }, &by)?;
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(job());
+            });
+            let _ = rx.recv_timeout(FIRST_COPY);
+            lock(&self.0.mirrors).get(&name).cloned().unwrap_or_default()
+        } else {
+            (mirror, why)
+        };
+        let state = match mirror {
+            Mirror::Ready => "ready".to_string(),
+            Mirror::Cloning => "still being copied".to_string(),
+            Mirror::None => "not made yet".to_string(),
+            Mirror::Failed => format!("failed: {why}"),
+        };
+        let project = project_path(&run.work, &name);
+        let text = if new {
+            format!(
+                "Registered {name} ({url}). Its copy is {state}. Tasks name it as {name}, its \
+                 folder is {project}."
+            )
+        } else {
+            format!(
+                "{name} ({url}) is registered already. Its copy is {state}. Tasks name it as \
+                 {name}, its folder is {project}."
+            )
+        };
+        if new {
+            let title = format!("The bot added the project {name}");
+            self.tell(&by, session, title, &project, &text);
+        }
+        Ok((format!("{name} {url}"), text))
+    }
+
+    /// A session's request for a follow on task, see
+    /// [`bot::request_task`]: in a registered project, by its name or its
+    /// folder, or in none.
+    fn request_task(&self, session: &str, project: &str, prompt: &str) -> Result<String, String> {
+        let refused = |why: String| -> Result<String, String> {
+            self.audit_request(session, "request refused", "task", &why);
+            Err(why)
+        };
+        if let Err(why) = self.whole() {
+            return refused(why);
+        }
+        let project = project.trim();
+        let path = if project.is_empty() {
+            String::new()
+        } else {
+            let regs = self.projects_read();
+            let found = self.0.switch.run_as.as_ref().and_then(|run| {
+                project_named(&regs, &run.work, project).or_else(|| {
+                    registered_as(&regs, &run.work, project).map(|r| project_path(&run.work, &r.name))
+                })
+            });
+            match found {
+                Some(path) => path,
+                None => {
+                    return refused(format!(
+                        "`{project}` is not a registered project. Register it first with \
+                         `horadric bot request project <owner/name>`, or queue a task with \
+                         no project."
+                    ))
+                }
+            }
+        };
+        let taken = if path.is_empty() {
+            lock(&self.0.outs).clone()
+        } else {
+            Vec::new()
+        };
+        let tasked = self.turn(|l| bot::request_task(l, session, &path, prompt, &taken, now()))??;
+        let (title, state, by) = {
+            let l = lock(&self.0.ledger);
+            let t = l.task(&tasked.intent);
+            (
+                t.map(|t| bot::title(&t.prompt)).unwrap_or_default(),
+                t.map_or("queued", |t| t.state.word()),
+                t.map(|t| t.by.clone()).unwrap_or_default(),
+            )
+        };
+        let text = format!(
+            "Queued \"{title}\" as task {}, {state}. The human sees it with the others.",
+            tasked.intent
+        );
+        let word = Word {
+            kind: bot::Note::Done,
+            intent: tasked.intent.clone(),
+            session: String::new(),
+            text: format!("{by} queued a task"),
+            title: format!("The bot queued: {title}"),
+            project: path,
+            reply: text.clone(),
+        };
+        notify(&*self.0.host, &word);
+        Ok(text)
+    }
+
+    /// Tells the human what a session did by itself: a project it added.
+    fn tell(&self, by: &str, session: &str, title: String, project: &str, text: &str) {
+        let word = Word {
+            kind: bot::Note::Done,
+            intent: by.strip_prefix("bot:").unwrap_or(by).to_string(),
+            session: session.to_string(),
+            text: format!("{by}: {title}"),
+            title,
+            project: project.to_string(),
+            reply: text.to_string(),
+        };
+        notify(&*self.0.host, &word);
     }
 
     /// Whether `session` is a task's, so its hooks are the bot's to hear.
@@ -3456,6 +3709,71 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(next.id, "");
         let second = until(&bot, "h2", |t| t.state == State::Working);
         assert_eq!(second.out, "out/find-a-dentist-2");
+    }
+
+    #[test]
+    fn a_tasks_session_queues_a_follow_on_task_and_the_human_is_told() {
+        let root = scratch("request");
+        let (home, state) = (root.join("me"), root.join("state"));
+        let fake = Arc::new(Fake {
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        bot.task(&ask("h1", "", "Find a dentist"), "phone").unwrap();
+        until(&bot, "h1", |t| t.state == State::Working);
+        let asked = bot.request("s1", &json!({"kind": "task", "prompt": "Book the best one"}));
+        assert_eq!(asked["ok"], json!(true), "{asked}");
+        let text = asked["text"].as_str().unwrap();
+        assert!(text.contains("Book the best one"), "{text}");
+        let queued = lock(&bot.0.ledger)
+            .tasks
+            .iter()
+            .find(|t| t.by == "bot:h1")
+            .cloned()
+            .expect("queued by its task");
+        assert_eq!(queued.depth, 1);
+        let words = lock(&fake.words).clone();
+        assert!(words.iter().any(|w| w.title == "The bot queued: Book the best one"), "{words:?}");
+        // A project only on a bot whose sessions are another user's, a
+        // task only in a registered project, and nobody but a task's
+        // session.
+        let refused = bot.request("s1", &json!({"kind": "project", "repo": "acme/widgets"}));
+        assert_eq!(refused["ok"], json!(false));
+        let refused = bot.request("s1", &json!({"kind": "task", "project": "widgets", "prompt": "Go"}));
+        assert!(refused["text"].as_str().unwrap().contains("not a registered project"));
+        let refused = bot.request("s9", &json!({"kind": "task", "prompt": "Go"}));
+        assert_eq!(refused["ok"], json!(false));
+        let refused = bot.request("s1", &json!({"kind": "merge"}));
+        assert_eq!(refused["ok"], json!(false));
+        let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap_or_default();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut audit = audit;
+        while !audit.contains("requested task") && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+            audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap_or_default();
+        }
+        assert!(audit.contains("\"outcome\":\"requested task\""), "{audit}");
+        assert_eq!(audit.matches("\"outcome\":\"request refused\"").count(), 4, "{audit}");
+        assert!(audit.contains("session:s9"), "{audit}");
+    }
+
+    #[test]
+    fn the_owners_the_human_trusts_are_kept_once_each() {
+        let state = scratch("owners");
+        assert!(owners(&state).is_empty());
+        assert_eq!(add_owner(&state, "acme"), Ok(true));
+        assert_eq!(add_owner(&state, "ACME"), Ok(false));
+        assert_eq!(add_owner(&state, "globex"), Ok(true));
+        assert!(add_owner(&state, "a/b").is_err());
+        assert_eq!(owners(&state), vec!["acme", "globex"]);
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command(&words(&["owners", "add", "acme"])),
+            Ok(Said::OwnersAdd { owner: "acme".into() })
+        );
+        assert_eq!(command(&words(&["owners", "list"])), Ok(Said::OwnersList));
+        assert!(command(&words(&["owners", "add", "../x"])).is_err());
     }
 
     #[test]

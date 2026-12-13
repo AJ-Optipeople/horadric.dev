@@ -189,6 +189,26 @@ cp "$STATE/bot.json" "$OUT/bot-cowork.json" 2>/dev/null
   fail "the human's commit is not what the remote's branch holds"
 grep -q '"outcome":"behind"' "$STATE/bot-audit.jsonl" || fail "the audit does not say behind"
 
+# A task's session asks its node for a follow on task by itself, with the
+# token the node gave it, and nothing else may: not without that token,
+# and not a session of no task.
+request() { # session words... (as that session runs it)
+  HORADRIC_SESSION=$1 HORADRIC_HOOK_TOKEN=$(token_of "session:$1") HORADRIC_OWNER_PORT=$PORT \
+    "$BIN" bot request "${@:2}"
+}
+got=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/horadric/bot/request" \
+  -H 'X-Horadric-Command: bot-request' -H "X-Horadric-Session: $SESSION" \
+  -H 'Content-Type: application/json' -d '{"kind":"task","prompt":"Tidy up"}')
+[ "$got" = 403 ] || fail "a request without its session's token was answered $got, not 403"
+request other-1 task Tidy up >"$OUT/request-other.log" 2>&1 &&
+  fail "a session of no task queued a task: $(cat "$OUT/request-other.log")"
+request "$SESSION" task Tidy the notes >"$OUT/request-task.log" 2>&1 ||
+  fail "a task's session could not queue a task: $(cat "$OUT/request-task.log")"
+grep -q '"by": "bot:smoke-1"' "$STATE/bot.json" ||
+  fail "the queued task is not by the task that asked: $(cat "$STATE/bot.json")"
+grep -q '"outcome":"requested task"' "$STATE/bot-audit.jsonl" || fail "the audit does not say requested task"
+grep -q '"outcome":"request refused"' "$STATE/bot-audit.jsonl" || fail "the audit does not say request refused"
+
 # A bot whose sessions run as another user (on CI the same user, through
 # sudo all the same) runs git and reads files in their folders only
 # through the wrappers, so nothing a repository there names runs as the
@@ -196,7 +216,22 @@ grep -q '"outcome":"behind"' "$STATE/bot-audit.jsonl" || fail "the audit does no
 # a diff, its tree and a file, and leaves none.
 kill "$NODE"
 wait "$NODE" 2>/dev/null
-pkill -f "$BIN host" 2>/dev/null
+# Every host but the one of the first task's session, which the next node
+# adopts, so that session can ask it for a project.
+hosts=$(pgrep -f "$BIN host")
+keep=""
+for e in /proc/[0-9]*/environ; do
+  tr '\0' '\n' <"$e" 2>/dev/null | grep -qx "HORADRIC_SESSION=$SESSION" || continue
+  p=${e#/proc/}
+  p=${p%/environ}
+  while [ "${p:-0}" -gt 1 ]; do
+    if echo "$hosts" | grep -qx "$p"; then keep=$p; break; fi
+    p=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)
+  done
+  [ -n "$keep" ] && break
+done
+[ -n "$keep" ] || fail "the first task's session has no host to keep"
+for h in $hosts; do [ "$h" = "$keep" ] || kill "$h" 2>/dev/null; done
 ME=$(id -un)
 WORK="$HOME/horadric-smoke-work"
 LIB=/usr/local/lib/horadric-bot
@@ -252,6 +287,24 @@ python3 .github/linux-smoke.py "$BIN" project "$WORK" >"$OUT/stdio-project.log" 
 ls -d "$OUT"/mirrors/widgets-*.git >/dev/null 2>&1 || fail "the node made no copy of the project"
 "$BIN" node bot project list | grep -q "^widgets	ready	https://github.com/acme/widgets.git	" ||
   fail "the controller's project is not registered: $("$BIN" node bot project list)"
+# A task's session registers a repository by itself, of an owner the bot
+# trusts (acme, whose widgets is registered), and the node copies it; a
+# repository of another owner is refused.
+git init -q --bare "$GH/acme/gadgets.git"
+git -C "$F" push -q "$GH/acme/gadgets.git" main
+request "$SESSION" project acme/gadgets >"$OUT/request-project.log" 2>&1 ||
+  fail "a task's session could not register a project: $(cat "$OUT/request-project.log")"
+grep -q "Registered gadgets" "$OUT/request-project.log" ||
+  fail "the project request was not answered registered: $(cat "$OUT/request-project.log")"
+"$BIN" node bot project list | grep -q "^gadgets	ready	https://github.com/acme/gadgets.git	" ||
+  fail "the requested project is not registered and ready: $("$BIN" node bot project list)"
+request "$SESSION" project globex/gadgets >"$OUT/request-globex.log" 2>&1 &&
+  fail "a repository of an untrusted owner was registered"
+grep -q "owners add globex" "$OUT/request-globex.log" ||
+  fail "an untrusted owner was not refused as it should: $(cat "$OUT/request-globex.log")"
+"$BIN" node bot owners add globex >/dev/null 2>&1 || fail "node bot owners add"
+"$BIN" node bot owners list | grep -q "^globex	named" ||
+  fail "the owner added is not listed: $("$BIN" node bot owners list)"
 # A task for a project nobody registered is refused.
 "$BIN" node bot task --project "$WORK/other" --intent smoke-3 Do it \
   >"$OUT/task-unregistered.log" 2>&1 && fail "a task in an unregistered project was taken"

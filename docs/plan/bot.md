@@ -114,6 +114,24 @@ bot contract v2 (PORTAL.md, "Projects and cowork"); the hello says
   Contents read and write, on the repositories the human picks) and
   branch protection on each default branch.
 
+## Requests from a session
+
+Decided by the human on 2026-12-13: "It should definitely be able to
+add a project on its own, also without permission. I need the bot to be
+as self running and serving as possible." Built as a narrow path that
+is not control (PORTAL.md, "Requests from a session"):
+
+- A task's session runs `horadric bot request project <owner/name>` or
+  `horadric bot request task [--project <name>] "<prompt>"`. It posts to
+  the hook port with its own token; the control socket stays out of
+  reach of `bot`.
+- A project only of a trusted owner (`horadric node bot owners add`,
+  or a registered project's owner), only one the node's token reaches
+  (`git ls-remote`), 5 a day, never changing one registered.
+- A task held to the caps and holds, by `bot:<intent>`, 10 a day, and
+  no deeper than a task queued by a task queued by a human's.
+- Each one is an audit line and, when taken, a push to the human.
+
 ## Rails from stage 1
 
 Learned from the cloud feature's two reviews. They hold from the first

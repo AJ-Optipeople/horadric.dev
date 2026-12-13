@@ -17,6 +17,7 @@ mod applog;
 mod backup;
 #[cfg(windows)]
 mod bot_cli;
+mod bot_request;
 #[cfg(windows)]
 mod cloud;
 mod code;
@@ -274,6 +275,11 @@ fn main() -> ExitCode {
         Some("quest" | "task") => task::run(&args[1..]),
         #[cfg(windows)]
         Some("cloud") => cloud::run(&args[1..]),
+        // A bot task's session asking its own node, on any machine a bot
+        // runs on; the rest of `bot` is the PC's.
+        Some("bot") if args.get(1).is_some_and(|a| a == "request") => {
+            bot_request::run(&args[2..])
+        }
         #[cfg(windows)]
         Some("bot") => bot_cli::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
