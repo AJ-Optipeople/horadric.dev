@@ -704,6 +704,10 @@ pub struct Tasks {
     pub list: Vec<Task>,
     #[serde(default)]
     pub projects: Vec<BotProject>,
+    /// Its recurring tasks, `[]` from a bot whose hello did not say
+    /// `"schedules":1`.
+    #[serde(default)]
+    pub schedules: Vec<Schedule>,
 }
 
 impl Tasks {
@@ -733,7 +737,8 @@ pub enum BotHeard {
     },
     /// One of the bot's messages was not taken. `what` is its `t`, and
     /// `intent` is missing when the link may only watch. For a
-    /// `bot_project` it is the project's name.
+    /// `bot_project` it is the project's name, for a `bot_schedule` and
+    /// its kin the schedule's id.
     Refused {
         what: String,
         intent: Option<String>,
@@ -744,13 +749,16 @@ pub enum BotHeard {
 }
 
 /// The messages a bot answers a controller's with.
-const BOT_ASKS: [&str; 6] = [
+const BOT_ASKS: [&str; 9] = [
     "task",
     "task_say",
     "task_stop",
     "bot_hold",
     "bot_project",
     "task_close",
+    "bot_schedule",
+    "bot_schedule_remove",
+    "bot_schedule_run",
 ];
 
 /// Reads a bot's own message, None for any other. A task a newer bot
@@ -772,6 +780,17 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
                 .and_then(Value::as_array)
                 .map(|l| l.iter().filter_map(bot_project).collect())
                 .unwrap_or_default(),
+            // One a newer bot tells in a way this build does not read is
+            // left out, as a task is.
+            schedules: msg
+                .get("schedules")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    (l.iter())
+                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
         })),
         "bot_projected" => Some(BotHeard::Projected {
             name: text("name").filter(|n| !n.is_empty())?,
@@ -786,7 +805,11 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
         }),
         "error" => {
             let what = text("for").filter(|w| BOT_ASKS.contains(&w.as_str()))?;
-            let named = if what == "bot_project" { "name" } else { "intent" };
+            let named = match what.as_str() {
+                "bot_project" => "name",
+                w if w.starts_with("bot_schedule") => "id",
+                _ => "intent",
+            };
             Some(BotHeard::Refused {
                 what,
                 intent: text(named).filter(|i| !i.is_empty()),
@@ -916,6 +939,380 @@ pub fn finished(t: &Task) -> bool {
 /// its human, loses that work, while one that is over only leaves view.
 pub fn close_asks(t: &Task) -> bool {
     !finished(t)
+}
+
+// Schedules: tasks a bot starts by itself on a rhythm. Built by hand as
+// `task_close` is, so the PC's half does not wait on the node's: the
+// shape is the contract.
+
+/// Whether a bot's hello says it keeps schedules. None is shown for or
+/// sent to a bot that did not say so: it would ignore them without a word.
+pub fn is_schedules(hello: &Value) -> bool {
+    is_bot(hello)
+        && hello
+            .get("schedules")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= 1)
+}
+
+/// When a schedule runs, as a bot tells it. `at` is "HH:MM" in the
+/// schedule's own zone, `day` is "mon" to "sun".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "every", rename_all = "snake_case")]
+pub enum When {
+    Day { at: String },
+    Weekdays { at: String },
+    Week { day: String, at: String },
+    Hours { hours: u32 },
+}
+
+/// One recurring task of a bot's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub when: When,
+    /// The IANA zone `at` is in.
+    #[serde(default)]
+    pub tz: String,
+    pub prompt: String,
+    /// A path there, None or empty for a home task.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub on: bool,
+    /// The next run and the last, Unix seconds, 0 for none.
+    #[serde(default)]
+    pub next: u64,
+    #[serde(default)]
+    pub last: u64,
+    #[serde(default)]
+    pub last_intent: String,
+    /// A human, or `bot:<intent>` when a task of the bot's made it.
+    #[serde(default)]
+    pub by: String,
+}
+
+impl Schedule {
+    /// Whether a task of the bot's made it rather than a human.
+    pub fn by_bot(&self) -> bool {
+        self.by.starts_with("bot:")
+    }
+
+    /// The schedule as it would be sent again, to change one thing of it.
+    pub fn draft(&self) -> ScheduleDraft {
+        ScheduleDraft {
+            id: Some(self.id.clone()),
+            name: self.name.clone(),
+            when: self.when.clone(),
+            tz: self.tz.clone(),
+            prompt: self.prompt.clone(),
+            project: self.project.clone().filter(|p| !p.is_empty()),
+            on: Some(self.on),
+        }
+    }
+}
+
+/// A `bot_schedule` to send: a new schedule when `id` is None, else the
+/// whole of the one it names, replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDraft {
+    pub id: Option<String>,
+    pub name: String,
+    pub when: When,
+    /// Empty leaves the zone to the bot.
+    pub tz: String,
+    pub prompt: String,
+    pub project: Option<String>,
+    pub on: Option<bool>,
+}
+
+/// `bot_schedule`.
+pub fn schedule_message(d: &ScheduleDraft) -> Value {
+    let mut msg = json!({"t": "bot_schedule", "name": d.name, "when": d.when, "prompt": d.prompt});
+    if let Some(id) = d.id.as_deref().filter(|i| !i.is_empty()) {
+        msg["id"] = Value::from(id);
+    }
+    if !d.tz.is_empty() {
+        msg["tz"] = Value::from(d.tz.as_str());
+    }
+    if let Some(project) = d.project.as_deref().filter(|p| !p.is_empty()) {
+        msg["project"] = Value::from(project);
+    }
+    if let Some(on) = d.on {
+        msg["on"] = Value::from(on);
+    }
+    msg
+}
+
+/// `bot_schedule_remove`.
+pub fn schedule_remove_message(id: &str) -> Value {
+    json!({"t": "bot_schedule_remove", "id": id})
+}
+
+/// `bot_schedule_run`: runs it now, its rhythm kept.
+pub fn schedule_run_message(id: &str) -> Value {
+    json!({"t": "bot_schedule_run", "id": id})
+}
+
+const DAYS: [(&str, &str); 7] = [
+    ("mon", "Monday"),
+    ("tue", "Tuesday"),
+    ("wed", "Wednesday"),
+    ("thu", "Thursday"),
+    ("fri", "Friday"),
+    ("sat", "Saturday"),
+    ("sun", "Sunday"),
+];
+
+/// A rhythm in plain words: "Weekdays at 07:30".
+pub fn rhythm_words(w: &When) -> String {
+    match w {
+        When::Day { at } => format!("Every day at {at}"),
+        When::Weekdays { at } => format!("Weekdays at {at}"),
+        When::Week { day, at } => match DAYS.iter().find(|(d, _)| d == day) {
+            Some((_, name)) => format!("{name}s at {at}"),
+            None => format!("Every week on {day} at {at}"),
+        },
+        When::Hours { hours: 1 } => "Every hour".into(),
+        When::Hours { hours } => format!("Every {hours} hours"),
+    }
+}
+
+/// A rhythm as it is typed, which [`parse_rhythm`] reads back.
+pub fn rhythm_input(w: &When) -> String {
+    match w {
+        When::Day { at } => format!("every day {at}"),
+        When::Weekdays { at } => format!("weekdays {at}"),
+        When::Week { day, at } => {
+            let name = DAYS.iter().find(|(d, _)| d == day).map_or(day.as_str(), |(_, n)| n);
+            format!("{} {at}", name.to_lowercase())
+        }
+        When::Hours { hours: 1 } => "every hour".into(),
+        When::Hours { hours } => format!("every {hours} hours"),
+    }
+}
+
+/// What the rhythm field says when it cannot read what was typed.
+pub const RHYTHM_HELP: &str =
+    "Say when, like: every day 07:30, weekdays 07:30, monday 09:00 or every 4 hours.";
+
+/// A time of day typed as "7", "7:30", "07.30", "7pm" or "7:30 am", as
+/// "HH:MM".
+fn typed_clock(word: &str) -> Option<String> {
+    let (word, half) = match (word.strip_suffix("am"), word.strip_suffix("pm")) {
+        (Some(w), _) => (w, Some(false)),
+        (_, Some(w)) => (w, Some(true)),
+        _ => (word, None),
+    };
+    let (h, m) = match word.split_once([':', '.']) {
+        Some((h, m)) if m.len() == 2 => (h, m),
+        Some(_) => return None,
+        None => (word, "00"),
+    };
+    if h.is_empty() || h.len() > 2 {
+        return None;
+    }
+    let (mut h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    match half {
+        Some(_) if !(1..=12).contains(&h) => return None,
+        Some(pm) => h = h % 12 + if pm { 12 } else { 0 },
+        None => {}
+    }
+    (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
+}
+
+/// Reads a rhythm as the human types it, loosely: "every day 07:30",
+/// "daily 7:30", "weekdays 8am", "mon 09:00", "every 4 hours", "hourly".
+/// A time alone is every day.
+pub fn parse_rhythm(text: &str) -> Result<When, String> {
+    let lower = text.to_lowercase().replace(',', " ");
+    let mut words: Vec<String> = Vec::new();
+    for w in lower.split_whitespace() {
+        match (w, words.last_mut()) {
+            ("am" | "pm", Some(last)) => last.push_str(w),
+            ("every" | "each" | "at" | "on", _) => {}
+            _ => words.push(w.to_string()),
+        }
+    }
+    let hourly = |w: &str| matches!(w, "hour" | "hours" | "h" | "hourly");
+    match words.as_slice() {
+        [w] if hourly(w) => return Ok(When::Hours { hours: 1 }),
+        [n, w] if hourly(w) => {
+            let hours = n.parse().ok().filter(|h| (1..=24).contains(h)).ok_or(RHYTHM_HELP)?;
+            return Ok(When::Hours { hours });
+        }
+        [w] if w.ends_with('h') && w[..w.len() - 1].parse::<u32>().is_ok() => {
+            let hours = w[..w.len() - 1].parse().ok().filter(|h| (1..=24).contains(h));
+            return hours.map(|hours| When::Hours { hours }).ok_or_else(|| RHYTHM_HELP.into());
+        }
+        _ => {}
+    }
+    let mut at = None;
+    let mut kind = None;
+    for w in &words {
+        if let Some(c) = typed_clock(w) {
+            if at.replace(c).is_some() {
+                return Err(RHYTHM_HELP.into());
+            }
+            continue;
+        }
+        let k = match w.as_str() {
+            "day" | "days" | "daily" => "day",
+            "weekday" | "weekdays" | "workday" | "workdays" => "weekdays",
+            w if w.len() >= 3 => {
+                let day = DAYS.iter().find(|(d, name)| {
+                    let name = name.to_lowercase();
+                    w.starts_with(d) && (name.starts_with(w) || w.strip_suffix('s') == Some(name.as_str()))
+                });
+                day.map(|(d, _)| *d).ok_or(RHYTHM_HELP)?
+            }
+            _ => return Err(RHYTHM_HELP.into()),
+        };
+        if kind.replace(k).is_some() {
+            return Err(RHYTHM_HELP.into());
+        }
+    }
+    let at = at.ok_or(RHYTHM_HELP)?;
+    Ok(match kind.unwrap_or("day") {
+        "day" => When::Day { at },
+        "weekdays" => When::Weekdays { at },
+        day => When::Week {
+            day: day.to_string(),
+            at,
+        },
+    })
+}
+
+/// The schedule among `list` that `word` names: its id, else a name only
+/// one has, case aside.
+pub fn find_schedule<'a>(list: &'a [Schedule], word: &str) -> Result<&'a Schedule, String> {
+    let word = word.trim();
+    if let Some(s) = list.iter().find(|s| s.id == word) {
+        return Ok(s);
+    }
+    let named: Vec<&Schedule> = list.iter().filter(|s| s.name.eq_ignore_ascii_case(word)).collect();
+    match named.as_slice() {
+        [s] => Ok(s),
+        [] if list.is_empty() => Err("The bot has no schedules.".into()),
+        [] => Err(format!(
+            "No schedule is `{word}`. There is: {}.",
+            list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+        _ => Err(format!("Several schedules are called `{word}`. Say which by its id.")),
+    }
+}
+
+/// When `at` is, in local time `offset` seconds ahead of UTC, as seen at
+/// `now`: "today 07:30", "tomorrow 07:30", "Wed 07:30" within the week,
+/// else "14 Dec 07:30". Empty for 0, a time not set.
+pub fn local_when(at: u64, now: u64, offset: i64) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    let local = at as i64 + offset;
+    let (day, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let clock = format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60);
+    let today = (now as i64 + offset).div_euclid(86_400);
+    match day - today {
+        0 => format!("today {clock}"),
+        1 => format!("tomorrow {clock}"),
+        -1 => format!("yesterday {clock}"),
+        2..=6 => {
+            // 1 January 1970 was a Thursday.
+            let (_, name) = DAYS[(day + 3).rem_euclid(7) as usize];
+            format!("{} {clock}", &name[..3])
+        }
+        _ => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            // Days to a civil date, proleptic Gregorian.
+            let z = day + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let date = doy - (153 * mp + 2) / 5 + 1;
+            let month = if mp < 10 { mp + 3 } else { mp - 9 };
+            format!("{date} {} {clock}", MONTHS[month as usize - 1])
+        }
+    }
+}
+
+/// Windows' zone names to IANA's, for the zones most PCs are in. A bot
+/// runs on Linux, which knows only IANA's.
+const ZONES: [(&str, &str); 52] = [
+    ("Romance Standard Time", "Europe/Copenhagen"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("GMT Standard Time", "Europe/London"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("FLE Standard Time", "Europe/Kiev"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("US Eastern Standard Time", "America/Indianapolis"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Argentina Standard Time", "America/Buenos_Aires"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Morocco Standard Time", "Africa/Casablanca"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("UTC", "UTC"),
+];
+
+/// The IANA zone of a PC whose Windows zone is `windows`, `offset`
+/// seconds ahead of UTC now. A zone in the table gets its name, so a
+/// schedule follows summer time there. One not in it gets a fixed
+/// offset, right at least until the clocks change.
+pub fn pc_zone(windows: Option<&str>, offset: i64) -> String {
+    if let Some((_, iana)) = windows.and_then(|w| ZONES.iter().find(|(name, _)| *name == w)) {
+        return iana.to_string();
+    }
+    let hours = offset / 3600;
+    match hours {
+        _ if offset % 3600 != 0 || !(-12..=14).contains(&hours) => "UTC".into(),
+        0 => "UTC".into(),
+        // The Etc zones count the other way round: GMT-1 is an hour ahead.
+        h => format!("Etc/GMT{:+}", -h),
+    }
 }
 
 fn told(msg: bot::Heard) -> Value {
@@ -1383,6 +1780,36 @@ pub enum Wish {
         #[serde(default)]
         on: Option<String>,
     },
+    /// Makes a schedule. `rhythm` is as [`parse_rhythm`] reads it, and the
+    /// app adds the PC's zone.
+    ScheduleAdd {
+        #[serde(default)]
+        on: Option<String>,
+        name: String,
+        rhythm: String,
+        prompt: String,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    /// Removes a schedule, as [`find_schedule`] takes it.
+    ScheduleRemove {
+        #[serde(default)]
+        on: Option<String>,
+        schedule: String,
+    },
+    /// Runs a schedule now.
+    ScheduleRun {
+        #[serde(default)]
+        on: Option<String>,
+        schedule: String,
+    },
+    /// Switches a schedule on or off.
+    ScheduleSwitch {
+        #[serde(default)]
+        on: Option<String>,
+        schedule: String,
+        enable: bool,
+    },
 }
 
 impl Wish {
@@ -1393,16 +1820,25 @@ impl Wish {
             | Wish::Stop { on, .. }
             | Wish::Hold { on, .. }
             | Wish::Close { on, .. }
-            | Wish::CloseFinished { on } => on.as_deref(),
+            | Wish::CloseFinished { on }
+            | Wish::ScheduleAdd { on, .. }
+            | Wish::ScheduleRemove { on, .. }
+            | Wish::ScheduleRun { on, .. }
+            | Wish::ScheduleSwitch { on, .. } => on.as_deref(),
         }
     }
 
     /// Whether the app puts this wish to the human first. Any program of
     /// this user can write the inbox, and the bot acts in the human's
     /// name. Only what stops work or clears finished work from view goes
-    /// unasked: neither starts nor loses anything.
+    /// unasked, a schedule switched off too: none starts nor loses anything.
     pub fn asks_first(&self) -> bool {
-        !matches!(self, Wish::Hold { hold: true, .. } | Wish::CloseFinished { .. })
+        !matches!(
+            self,
+            Wish::Hold { hold: true, .. }
+                | Wish::CloseFinished { .. }
+                | Wish::ScheduleSwitch { enable: false, .. }
+        )
     }
 }
 
@@ -2044,6 +2480,7 @@ mod tests {
                 usage: true,
                 list: Vec::new(),
                 projects: Vec::new(),
+                schedules: Vec::new(),
             }))
         );
         // A task without an intent, or in a state a newer bot made up, is
@@ -2519,5 +2956,163 @@ mod tests {
         assert!(!all.asks_first());
         assert!(!Wish::Hold { on: None, hold: true }.asks_first());
         assert!(Wish::Hold { on: None, hold: false }.asks_first());
+    }
+    #[test]
+    fn a_bots_schedules_are_heard_and_said_as_the_contract_says() {
+        let hello = json!({"t":"hello","v":3,"bot":1,"schedules":1});
+        assert!(is_schedules(&hello));
+        assert!(!is_schedules(&json!({"t":"hello","v":3,"bot":1})));
+        assert!(!is_schedules(&json!({"t":"hello","v":3,"schedules":1})));
+        let told = json!({"t":"tasks","hold":false,"usage":false,"list":[],"schedules":[
+            {"id":"s1","name":"Morning brief","when":{"every":"weekdays","at":"07:30"},
+             "tz":"Europe/Copenhagen","prompt":"Brief me","on":true,"next":1800000000u64,
+             "last":0,"last_intent":"","by":"pc"},
+            {"id":"s2","name":"Tidy","when":{"every":"hours","hours":4},"tz":"UTC",
+             "prompt":"Tidy up","project":"/home/bot/work/widgets","on":false,"next":0,
+             "last":1799990000u64,"last_intent":"i9","by":"bot:7f3a9c"},
+            {"id":"s3","name":"Odd","when":{"every":"fortnight"},"prompt":"x"}]});
+        let Some(BotHeard::Tasks(t)) = hear_bot(&told) else {
+            panic!("not tasks");
+        };
+        assert_eq!(t.schedules.len(), 2, "one a newer bot made up is left out");
+        let (brief, tidy) = (&t.schedules[0], &t.schedules[1]);
+        assert_eq!(brief.when, When::Weekdays { at: "07:30".into() });
+        assert!(brief.on && !brief.by_bot() && brief.project.is_none());
+        assert!(tidy.by_bot() && !tidy.on);
+        assert_eq!(tidy.when, When::Hours { hours: 4 });
+        // Switching one off sends it whole, under its id.
+        let mut off = brief.draft();
+        off.on = Some(false);
+        assert_eq!(
+            schedule_message(&off),
+            json!({"t":"bot_schedule","id":"s1","name":"Morning brief",
+                   "when":{"every":"weekdays","at":"07:30"},"tz":"Europe/Copenhagen",
+                   "prompt":"Brief me","on":false})
+        );
+        let new = ScheduleDraft {
+            id: None,
+            name: "Weekly".into(),
+            when: When::Week {
+                day: "mon".into(),
+                at: "09:00".into(),
+            },
+            tz: String::new(),
+            prompt: "Plan the week".into(),
+            project: Some("/home/bot/work/widgets".into()),
+            on: None,
+        };
+        assert_eq!(
+            schedule_message(&new),
+            json!({"t":"bot_schedule","name":"Weekly","when":{"every":"week","day":"mon","at":"09:00"},
+                   "prompt":"Plan the week","project":"/home/bot/work/widgets"})
+        );
+        assert_eq!(schedule_remove_message("s1"), json!({"t":"bot_schedule_remove","id":"s1"}));
+        assert_eq!(schedule_run_message("s1"), json!({"t":"bot_schedule_run","id":"s1"}));
+        // A refusal names the schedule by its id.
+        assert_eq!(
+            hear_bot(&json!({"t":"error","for":"bot_schedule","id":"s1","text":"No such schedule."})),
+            Some(BotHeard::Refused {
+                what: "bot_schedule".into(),
+                intent: Some("s1".into()),
+                text: "No such schedule.".into(),
+            })
+        );
+        assert_eq!(find_schedule(&t.schedules, "tidy").map(|s| s.id.as_str()), Ok("s2"));
+        assert_eq!(find_schedule(&t.schedules, "s1").map(|s| s.id.as_str()), Ok("s1"));
+        assert!(find_schedule(&t.schedules, "nope").unwrap_err().contains("Morning brief, Tidy"));
+    }
+
+    #[test]
+    fn a_rhythm_reads_as_typed_and_says_itself_in_plain_words() {
+        let day = |at: &str| When::Day { at: at.into() };
+        let week = |d: &str, at: &str| When::Week {
+            day: d.into(),
+            at: at.into(),
+        };
+        for (typed, when) in [
+            ("every day 07:30", day("07:30")),
+            ("Daily at 7:30", day("07:30")),
+            ("7.30", day("07:30")),
+            ("every day at 7:30 pm", day("19:30")),
+            ("12am", day("00:00")),
+            ("weekdays 8am", When::Weekdays { at: "08:00".into() }),
+            ("Monday 09:00", week("mon", "09:00")),
+            ("on mondays at 9", week("mon", "09:00")),
+            ("tues 17:15", week("tue", "17:15")),
+            ("every 4 hours", When::Hours { hours: 4 }),
+            ("hourly", When::Hours { hours: 1 }),
+            ("every hour", When::Hours { hours: 1 }),
+            ("6h", When::Hours { hours: 6 }),
+        ] {
+            assert_eq!(parse_rhythm(typed), Ok(when.clone()), "{typed}");
+            assert_eq!(parse_rhythm(&rhythm_input(&when)), Ok(when), "{typed} round trip");
+        }
+        for bad in ["", "daily", "25:00", "7:3", "monday tuesday 9", "every 0 hours", "13pm", "soon 9"] {
+            assert_eq!(parse_rhythm(bad), Err(RHYTHM_HELP.into()), "{bad}");
+        }
+        assert_eq!(rhythm_words(&day("07:30")), "Every day at 07:30");
+        assert_eq!(rhythm_words(&When::Weekdays { at: "07:30".into() }), "Weekdays at 07:30");
+        assert_eq!(rhythm_words(&week("wed", "18:00")), "Wednesdays at 18:00");
+        assert_eq!(rhythm_words(&When::Hours { hours: 1 }), "Every hour");
+        assert_eq!(rhythm_words(&When::Hours { hours: 3 }), "Every 3 hours");
+    }
+
+    #[test]
+    fn a_run_is_told_in_local_time() {
+        // Sunday 13 December 2026, 12:00 UTC; an hour ahead in Copenhagen.
+        let now = 1_797_163_200;
+        let cph = 3600;
+        assert_eq!(local_when(now + 2 * 3600, now, cph), "today 15:00");
+        assert_eq!(local_when(now + 19 * 3600 + 30 * 60, now, cph), "tomorrow 08:30");
+        assert_eq!(local_when(now + 3 * 86_400, now, cph), "Wed 13:00");
+        assert_eq!(local_when(now + 20 * 86_400, now, cph), "2 Jan 13:00");
+        assert_eq!(local_when(now - 86_400, now, cph), "yesterday 13:00");
+        assert_eq!(local_when(0, now, cph), "");
+    }
+
+    #[test]
+    fn the_pcs_zone_is_named_as_a_bot_on_linux_knows_it() {
+        assert_eq!(pc_zone(Some("Romance Standard Time"), 3600), "Europe/Copenhagen");
+        assert_eq!(pc_zone(Some("Eastern Standard Time"), -5 * 3600), "America/New_York");
+        assert_eq!(pc_zone(Some("Nowhere Standard Time"), 2 * 3600), "Etc/GMT-2");
+        assert_eq!(pc_zone(None, -3 * 3600), "Etc/GMT+3");
+        assert_eq!(pc_zone(None, 0), "UTC");
+        assert_eq!(pc_zone(None, 5 * 3600 + 1800), "UTC");
+    }
+
+    #[test]
+    fn a_schedule_wish_asks_first_unless_it_switches_one_off() {
+        let off = Wish::ScheduleSwitch {
+            on: None,
+            schedule: "s1".into(),
+            enable: false,
+        };
+        assert!(!off.asks_first());
+        let text = serde_json::to_string(&off).unwrap();
+        assert_eq!(serde_json::from_str::<Wish>(&text).unwrap(), off);
+        for asks in [
+            Wish::ScheduleSwitch {
+                on: None,
+                schedule: "s1".into(),
+                enable: true,
+            },
+            Wish::ScheduleRun {
+                on: None,
+                schedule: "s1".into(),
+            },
+            Wish::ScheduleRemove {
+                on: Some("vps".into()),
+                schedule: "s1".into(),
+            },
+            Wish::ScheduleAdd {
+                on: None,
+                name: "Brief".into(),
+                rhythm: "weekdays 07:30".into(),
+                prompt: "Brief me".into(),
+                project: None,
+            },
+        ] {
+            assert!(asks.asks_first(), "{asks:?}");
+        }
     }
 }

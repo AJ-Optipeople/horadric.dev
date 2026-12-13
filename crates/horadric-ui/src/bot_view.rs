@@ -50,6 +50,17 @@ const PULL_BOT: usize = 2466;
 const TASK_CLOSE: usize = 2467;
 /// A bot's cluster menu: close every task that is over.
 const CLOSE_DONE: usize = 2468;
+/// A bot's cluster menu: a new schedule there.
+const NEW_SCHEDULE: usize = 2469;
+/// A local project's menu: a new schedule of the bot's in it.
+const SCHEDULE_HERE: usize = 2470;
+/// A bot's cluster menu: the rows of its schedules, each
+/// [`SCHEDULE_ACTS`] ids from here.
+const SCHEDULE_ROWS: usize = 2500;
+const SCHEDULE_ACTS: usize = 4;
+/// How many schedules the menu lists; `horadric bot schedule list` has
+/// the rest.
+const SCHEDULES_SHOWN: usize = 40;
 
 /// How long a fetch of the bot's branch may take, so a remote that hangs
 /// never leaves the pull waiting for ever.
@@ -91,6 +102,8 @@ pub(super) struct Bots {
     /// Tasks that wait for their project to be registered on a bot, by
     /// the bot and the project's name there.
     waiting: HashMap<(String, String), Vec<Waiting>>,
+    /// Schedule wishes of `horadric bot` waiting for the bot's answer.
+    scheduled: Vec<SchedWish>,
 }
 
 /// A task held back until the bot has a copy of its project.
@@ -99,6 +112,50 @@ struct Waiting {
     base: Option<String>,
     context: Option<String>,
     at: u64,
+    /// A schedule to make there instead of a task.
+    schedule: Option<afar::ScheduleDraft>,
+}
+
+/// A schedule wish of `horadric bot` sent on to the bot. The bot answers
+/// one with its next `tasks` alone, so what it should show is kept.
+struct SchedWish {
+    bot: String,
+    /// The message sent, as the bot's `error` names it.
+    what: &'static str,
+    /// The schedule's id, empty for a new one.
+    id: String,
+    want: SchedWant,
+    wish: String,
+    at: u64,
+}
+
+/// What a bot's `tasks` shows once a schedule wish is carried out.
+enum SchedWant {
+    Named(String),
+    Gone(String),
+    Switched(String, bool),
+    Ran,
+}
+
+impl SchedWant {
+    fn shown(&self, list: &[afar::Schedule]) -> bool {
+        match self {
+            SchedWant::Named(name) => list.iter().any(|s| &s.name == name),
+            SchedWant::Gone(id) => !list.iter().any(|s| &s.id == id),
+            SchedWant::Switched(id, on) => list.iter().any(|s| &s.id == id && s.on == *on),
+            SchedWant::Ran => true,
+        }
+    }
+
+    fn said(&self, bot: &str) -> String {
+        match self {
+            SchedWant::Named(name) => format!("{bot} keeps the schedule \"{name}\"."),
+            SchedWant::Gone(_) => format!("Removed on {bot}."),
+            SchedWant::Switched(_, true) => format!("Switched on, on {bot}."),
+            SchedWant::Switched(_, false) => format!("Switched off on {bot}."),
+            SchedWant::Ran => format!("{bot} runs it now."),
+        }
+    }
 }
 
 /// A bot among the brothers, as far as sending it work goes.
@@ -280,6 +337,146 @@ pub(super) fn close_dialog_text(title: Option<&str>, count: usize, bot: &str) ->
     }
 }
 
+/// What can be done with a schedule from its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SchedAct {
+    Switch,
+    Run,
+    Edit,
+    Remove,
+}
+
+const SCHED_ACTS: [SchedAct; SCHEDULE_ACTS] =
+    [SchedAct::Switch, SchedAct::Run, SchedAct::Edit, SchedAct::Remove];
+
+/// The menu id of `act` on the schedule in row `row`.
+pub(super) fn schedule_id(row: usize, act: SchedAct) -> usize {
+    SCHEDULE_ROWS + row * SCHEDULE_ACTS + SCHED_ACTS.iter().position(|a| *a == act).unwrap_or(0)
+}
+
+/// The row and the act a menu id is, None for any other id.
+pub(super) fn schedule_pick(picked: usize) -> Option<(usize, SchedAct)> {
+    let i = picked.checked_sub(SCHEDULE_ROWS)?;
+    (i < SCHEDULES_SHOWN * SCHEDULE_ACTS).then(|| (i / SCHEDULE_ACTS, SCHED_ACTS[i % SCHEDULE_ACTS]))
+}
+
+/// Whether this PC may change a bot's schedules now: one that answers,
+/// that it controls, and that said it keeps them.
+pub(super) fn schedules_change(o: &Offer, keeps: bool) -> bool {
+    keeps && o.up && o.control
+}
+
+/// One schedule's row: its name and rhythm, and beside it how it stands
+/// and, when this PC may change it, what can be done. `offset` is the
+/// PC's seconds ahead of UTC, as the next run is shown in its time.
+pub(super) fn schedule_row(row: usize, s: &afar::Schedule, change: bool, now: u64, offset: i64) -> Item {
+    let rhythm = afar::rhythm_words(&s.when);
+    let mut lines = vec![Item::Disabled(rhythm.clone())];
+    let next = afar::local_when(s.next, now, offset);
+    lines.push(Item::Disabled(match (s.on, next.is_empty()) {
+        (false, _) => "Off: it runs only when told to".into(),
+        (true, true) => "Next run not set yet".into(),
+        (true, false) => format!("Next run {next}"),
+    }));
+    if s.last != 0 {
+        lines.push(Item::Disabled(format!("Last ran {}", afar::local_when(s.last, now, offset))));
+    }
+    if s.by_bot() {
+        lines.push(Item::Disabled("Made by the bot".into()));
+    }
+    if change {
+        lines.push(Item::Separator);
+        lines.push(Item::Action {
+            id: schedule_id(row, SchedAct::Switch),
+            label: "On".into(),
+            checked: s.on,
+            bold: false,
+        });
+        lines.push(Item::action(schedule_id(row, SchedAct::Run), "Run now"));
+        lines.push(Item::action(schedule_id(row, SchedAct::Edit), "Edit\u{2026}"));
+        lines.push(Item::action(schedule_id(row, SchedAct::Remove), "Remove\u{2026}"));
+    }
+    // The bot's own mark and the switch stand on the row itself, so the
+    // list reads at a glance without opening each.
+    let mut name = s.name.clone();
+    if s.by_bot() {
+        name.push_str(" \u{2022} bot");
+    }
+    if !s.on {
+        name.push_str(" (off)");
+    }
+    let when = match (s.on, next.is_empty()) {
+        (true, false) => format!("{rhythm}, next {next}"),
+        _ => rhythm,
+    };
+    Item::Submenu(format!("{name}\t{when}"), lines)
+}
+
+/// "Schedules" on a bot's cluster menu: its schedules, each a row with
+/// what can be done with it. None for a bot that keeps none.
+pub(super) fn schedules_line(list: &[afar::Schedule], change: bool, keeps: bool, now: u64, offset: i64) -> Option<Item> {
+    if !keeps {
+        return None;
+    }
+    let mut rows: Vec<Item> = (list.iter().take(SCHEDULES_SHOWN).enumerate())
+        .map(|(i, s)| schedule_row(i, s, change, now, offset))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Item::Disabled("No schedules yet".into()));
+    }
+    if list.len() > SCHEDULES_SHOWN {
+        rows.push(Item::Disabled(format!(
+            "{} more: horadric bot schedule list",
+            list.len() - SCHEDULES_SHOWN
+        )));
+    }
+    if !change {
+        rows.push(Item::Disabled("View only".into()));
+    }
+    Some(Item::Submenu("Schedules".into(), rows))
+}
+
+/// A schedule's name and prompt from the form's line and notes: the
+/// line names it and the notes say what to do. Either alone is both, the
+/// name cut to a line that fits a menu. None when nothing was written.
+pub(super) fn schedule_words(line: &str, notes: &str) -> Option<(String, String)> {
+    let cut = |text: &str| -> String {
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let mut name: String = first.chars().take(60).collect();
+        if first.chars().count() > 60 {
+            name.push_str("...");
+        }
+        name
+    };
+    match (line.trim(), notes.trim()) {
+        ("", "") => None,
+        (l, "") => Some((cut(l), l.to_string())),
+        ("", n) => Some((cut(n), n.to_string())),
+        (l, n) => Some((cut(l), n.to_string())),
+    }
+}
+
+/// The question before a schedule is removed.
+pub(super) fn unschedule_text(name: &str, bot: &str) -> String {
+    format!("\"{name}\" stops running on {bot}. The tasks it started stay.")
+}
+
+/// What the rhythm field offers as it is typed: what was typed in its
+/// plain form once it reads, the examples while nothing is typed, else
+/// nothing, so Enter never swaps a time typed for an example's.
+pub(super) fn rhythm_suggestions(typed: &str) -> Vec<(String, String)> {
+    if typed.trim().is_empty() {
+        return ["every day 07:30", "weekdays 07:30", "monday 09:00", "every 4 hours"]
+            .iter()
+            .filter_map(|t| afar::parse_rhythm(t).ok())
+            .map(|w| (afar::rhythm_words(&w), afar::rhythm_input(&w)))
+            .collect();
+    }
+    afar::parse_rhythm(typed)
+        .map(|w| vec![(afar::rhythm_words(&w), afar::rhythm_input(&w))])
+        .unwrap_or_default()
+}
+
 /// The menu of a task's own tile, one with no session behind it: its
 /// reply, the bot's lines, and hiding, which is this PC's own.
 pub(super) fn own_tile(name: &str, o: &Offer, open: usize, hide: Item) -> Vec<Item> {
@@ -410,6 +607,19 @@ enum Composer {
         intent: String,
         title: String,
     },
+    /// The schedule form: a new one, or `editing` changed.
+    Schedule {
+        cluster: Option<String>,
+        bot: String,
+        /// The project's path there, None for the bot's home.
+        project: Option<String>,
+        named: String,
+        /// The project's (name, GitHub URL) to register on the bot first.
+        register: Option<(String, String)>,
+        editing: Option<afar::Schedule>,
+    },
+    /// Asks before a schedule is removed.
+    Unschedule { bot: String, id: String, name: String },
     /// Asks before closing a task still at work, or every finished one
     /// when `intent` is None.
     Close {
@@ -500,6 +710,7 @@ fn compose(c: Composer) {
                             base: base.clone(),
                             context: context.clone(),
                             at: unix_now(),
+                            schedule: None,
                         };
                         app.bot_register(&bot, named, url, w).map(|()| true)
                     }
@@ -552,6 +763,33 @@ fn compose(c: Composer) {
                 }
             });
         }
+        Composer::Schedule {
+            cluster,
+            bot,
+            project,
+            named,
+            register,
+            editing,
+        } => compose_schedule(cluster, bot, project, named, register, editing),
+        Composer::Unschedule { bot, id, name } => {
+            let shown = with_app(|app| app.bot_name(&bot)).unwrap_or_default();
+            let pressed = super::super::ask(&Dialog {
+                tone: Tone::Warning,
+                title: "Remove this schedule?",
+                text: &unschedule_text(&name, &shown),
+                buttons: &["Remove", "Keep"],
+                default: 1,
+                check: None,
+            });
+            if pressed != Some(0) {
+                return;
+            }
+            with_app(|app| {
+                if let Err(why) = app.bot_schedule_tell(&bot, afar::schedule_remove_message(&id)) {
+                    app.toasts.show(Kind::Failed, &shown, &why);
+                }
+            });
+        }
         Composer::Close {
             bot,
             intent,
@@ -586,6 +824,149 @@ fn compose(c: Composer) {
             });
         }
     }
+}
+
+/// Asks beside cluster `key` as the app's own questions do, with the
+/// notes filled in.
+fn ask_noted(key: Option<&str>, question: &ask::Ask, notes: &str) -> Option<ask::Answer> {
+    let (shared, beside) = with_app(|app| {
+        let beside = (key.and_then(|k| app.clusters.iter().find(|c| c.key == k))).map(|c| c.hwnd);
+        (std::rc::Rc::clone(&app.shared), beside)
+    })?;
+    ask::ask_with_notes(shared, beside, question, notes)
+}
+
+/// The schedule form, in two questions as the task composer asks: its
+/// name and what to do, then when.
+fn compose_schedule(
+    cluster: Option<String>,
+    bot: String,
+    project: Option<String>,
+    named: String,
+    register: Option<(String, String)>,
+    editing: Option<afar::Schedule>,
+) {
+    let name = crate::project::brother_name(&bot);
+    let place = if project.is_some() || register.is_some() {
+        format!("in {named}")
+    } else {
+        "in its own home".to_string()
+    };
+    let what = ask::Ask {
+        title: if editing.is_some() {
+            "Edit schedule"
+        } else {
+            "New schedule"
+        },
+        prompt: &format!(
+            "{name} starts this as a task by itself, {place}, on the rhythm you give next. \
+             Name it, and say in the notes what to do."
+        ),
+        initial: editing.as_ref().map_or("", |s| s.name.as_str()),
+        placeholder: "Name it",
+        verb: "next",
+        notes: true,
+        secret: false,
+        pick: None,
+    };
+    let notes = editing.as_ref().map_or("", |s| s.prompt.as_str());
+    let Some(a) = ask_noted(cluster.as_deref(), &what, notes) else {
+        return;
+    };
+    let Some((title, prompt)) = schedule_words(&a.text, &a.notes) else {
+        return;
+    };
+    let tz = match &editing {
+        Some(s) if !s.tz.is_empty() => s.tz.clone(),
+        _ => pc_zone(),
+    };
+    let suggest = |typed: &str| {
+        (rhythm_suggestions(typed).into_iter())
+            .map(|(label, value)| ask::Suggestion {
+                label,
+                detail: String::new(),
+                value,
+            })
+            .collect()
+    };
+    let check = |typed: &str| afar::parse_rhythm(typed).err();
+    let pick = ask::Pick {
+        suggest: &suggest,
+        check: &check,
+        browse: false,
+        glyph: '\u{E823}',
+        paths: false,
+    };
+    let initial = editing.as_ref().map(|s| afar::rhythm_input(&s.when));
+    let when = ask::Ask {
+        title: "When",
+        prompt: &format!("When {name} starts \"{title}\", in the time of {tz}."),
+        initial: initial.as_deref().unwrap_or(""),
+        placeholder: "weekdays 07:30",
+        verb: "save it",
+        notes: false,
+        secret: false,
+        pick: Some(&pick),
+    };
+    let Some(a) = ask_noted(cluster.as_deref(), &when, "") else {
+        return;
+    };
+    let draft = afar::ScheduleDraft {
+        id: editing.as_ref().map(|s| s.id.clone()),
+        name: title,
+        when: match afar::parse_rhythm(&a.text) {
+            Ok(w) => w,
+            Err(why) => {
+                with_app(|app| app.toasts.show(Kind::Failed, &name, &why));
+                return;
+            }
+        },
+        tz,
+        prompt,
+        project: project.clone(),
+        on: editing.as_ref().map(|s| s.on),
+    };
+    with_app(|app| {
+        let sent = match &register {
+            Some((named, url)) => {
+                let w = Waiting {
+                    prompt: String::new(),
+                    base: None,
+                    context: None,
+                    at: unix_now(),
+                    schedule: Some(draft),
+                };
+                app.bot_register(&bot, named, url, w)
+            }
+            None => app.bot_schedule_tell(&bot, afar::schedule_message(&draft)),
+        };
+        if let Err(why) = sent {
+            app.toasts.show(Kind::Failed, &name, &why);
+        }
+    });
+}
+
+/// This PC's time zone as a bot on Linux names it.
+fn pc_zone() -> String {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 128];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from("SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation"),
+            &HSTRING::from("TimeZoneKeyName"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let windows = (read.is_ok()).then(|| {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    });
+    afar::pc_zone(windows.as_deref(), crate::questlog::utc_offset(unix_now()))
 }
 
 /// What a session handed to the bot brings to its task.
@@ -772,6 +1153,27 @@ pub(super) fn asked_text(wish: &Wish) -> String {
             format!("close the bot's task \"{}\", stopping it if it works", cut(task))
         }
         Wish::CloseFinished { .. } => "close the bot's finished tasks".into(),
+        Wish::ScheduleAdd {
+            name, rhythm, prompt, ..
+        } => format!(
+            "make the bot a schedule \"{}\" ({}): {}",
+            cut(name),
+            cut(rhythm),
+            cut(prompt)
+        ),
+        Wish::ScheduleRemove { schedule, .. } => {
+            format!("remove the bot's schedule \"{}\"", cut(schedule))
+        }
+        Wish::ScheduleRun { schedule, .. } => {
+            format!("run the bot's schedule \"{}\" now", cut(schedule))
+        }
+        Wish::ScheduleSwitch {
+            schedule, enable, ..
+        } => format!(
+            "switch the bot's schedule \"{}\" {}",
+            cut(schedule),
+            if *enable { "on" } else { "off" }
+        ),
     };
     format!("A program on this PC wants to {wants}.\n\nSend it?")
 }
@@ -1008,6 +1410,13 @@ impl App {
         };
         let mut items = lines(&offer);
         items.extend(close_done_line(&offer, &p.tasks.list));
+        let change = schedules_change(&offer, p.schedules);
+        let now = unix_now();
+        let offset = crate::questlog::utc_offset(now);
+        items.extend(schedules_line(&p.tasks.schedules, change, p.schedules, now, offset));
+        if change {
+            items.push(Item::action(NEW_SCHEDULE, "New schedule\u{2026}"));
+        }
         items
     }
 
@@ -1023,6 +1432,25 @@ impl App {
                 Ok(())
             }
             BOT_HOLD => self.bot_flip_hold(&key),
+            NEW_SCHEDULE => {
+                let project = afar::split_key(cluster).map_or("", |(_, project)| project);
+                let path = (self.far.peers.get(&key))
+                    .and_then(|p| afar::project_path(&p.projects, project))
+                    .map(str::to_string);
+                ask_later(Composer::Schedule {
+                    cluster: Some(cluster.to_string()),
+                    bot: key.clone(),
+                    project: path,
+                    named: project.to_string(),
+                    register: None,
+                    editing: None,
+                });
+                Ok(())
+            }
+            picked if schedule_pick(picked).is_some() => {
+                let (row, act) = schedule_pick(picked).unwrap_or((0, SchedAct::Run));
+                self.bot_schedule_act(cluster, &key, row, act)
+            }
             CLOSE_DONE => {
                 let count = (self.far.peers.get(&key))
                     .map_or(0, |p| p.tasks.list.iter().filter(|t| afar::finished(t)).count());
@@ -1041,6 +1469,53 @@ impl App {
             self.toasts.show(Kind::Failed, &name, &why);
         }
         true
+    }
+
+    /// Does `act` to the schedule in row `row` of bot `key`'s list.
+    fn bot_schedule_act(&mut self, cluster: &str, key: &str, row: usize, act: SchedAct) -> Result<(), String> {
+        let p = self.far.peers.get(key).ok_or("The bot is gone.")?;
+        let s = p.tasks.schedules.get(row).cloned().ok_or("The schedule is gone.")?;
+        match act {
+            SchedAct::Switch => {
+                let mut d = s.draft();
+                d.on = Some(!s.on);
+                self.bot_schedule_tell(key, afar::schedule_message(&d))
+            }
+            SchedAct::Run => self.bot_schedule_tell(key, afar::schedule_run_message(&s.id)),
+            SchedAct::Edit => {
+                let project = s.project.clone().filter(|p| !p.is_empty());
+                let name_of = |path: &str| {
+                    (p.projects.iter().find(|(at, _)| at == path)).map(|(_, name)| name.clone())
+                };
+                let named = afar::task_project(project.as_deref().unwrap_or(""), &name_of);
+                ask_later(Composer::Schedule {
+                    cluster: Some(cluster.to_string()),
+                    bot: key.to_string(),
+                    project,
+                    named,
+                    register: None,
+                    editing: Some(s),
+                });
+                Ok(())
+            }
+            SchedAct::Remove => {
+                ask_later(Composer::Unschedule {
+                    bot: key.to_string(),
+                    id: s.id,
+                    name: s.name,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends bot `key` one of the schedule messages, only when its hello
+    /// said it keeps them: an older bot would ignore it without a word.
+    fn bot_schedule_tell(&mut self, key: &str, msg: serde_json::Value) -> Result<(), String> {
+        if !self.far.peers.get(key).is_some_and(|p| p.schedules) {
+            return Err(format!("{} keeps no schedules: it needs a newer Horadric.", self.bot_name(key)));
+        }
+        self.bot_tell(key, msg)
     }
 
     /// Asks for a task for the bot whose cluster `cluster` is: in that
@@ -1222,6 +1697,14 @@ impl App {
                 for intent in closed {
                     self.bot_answer("task_close", &intent, true, &format!("Closed on {name}."));
                 }
+                let schedules = (self.far.peers.get(key)).map(|p| p.tasks.schedules.clone()).unwrap_or_default();
+                let (done, left): (Vec<SchedWish>, Vec<SchedWish>) = std::mem::take(&mut self.far.bot.scheduled)
+                    .into_iter()
+                    .partition(|w| w.bot == key && w.want.shown(&schedules));
+                self.far.bot.scheduled = left;
+                for w in done {
+                    answer(&w.wish, true, &w.want.said(&name));
+                }
                 Some(self.far_sessions(key, &list))
             }
             BotHeard::Tasked {
@@ -1247,6 +1730,14 @@ impl App {
                     .remove(&(key.to_string(), name))
                     .unwrap_or_default();
                 for w in due {
+                    if let Some(mut d) = w.schedule {
+                        d.project = Some(project.clone());
+                        if let Err(why) = self.bot_schedule_tell(key, afar::schedule_message(&d)) {
+                            let name = self.bot_name(key);
+                            self.toasts.show(Kind::Failed, &name, &why);
+                        }
+                        continue;
+                    }
                     let given = self.bot_give_handed(
                         key,
                         Some(&project),
@@ -1280,10 +1771,17 @@ impl App {
                 };
                 // A wish is answered where it was made; the human's own
                 // press is answered where they look.
-                let wished = ["task", "task_say", "task_stop", "task_close"]
+                let mut wished = ["task", "task_say", "task_stop", "task_close"]
                     .into_iter()
                     .find(|w| *w == what)
                     .is_some_and(|w| self.bot_answer(w, &intent, false, &why));
+                let scheduled = (self.far.bot.scheduled.iter())
+                    .position(|w| w.bot == key && w.what == what && w.id == intent);
+                if let Some(i) = scheduled {
+                    let w = self.far.bot.scheduled.remove(i);
+                    answer(&w.wish, false, &why);
+                    wished = true;
+                }
                 if !wished {
                     self.toasts.show(Kind::Failed, &name, &why);
                 }
@@ -1386,6 +1884,7 @@ impl App {
             .bot
             .wishes
             .retain(|_, (_, at)| now.saturating_sub(*at) < ANSWER_FOR.as_secs());
+        (self.far.bot.scheduled).retain(|w| now.saturating_sub(w.at) < ANSWER_FOR.as_secs());
         self.bot_projects_lapse(now);
         self.bot_pulled();
         self.bot_asked(now);
@@ -1542,35 +2041,49 @@ impl App {
                 model,
                 ..
             } => {
-                let path = match project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                    None => None,
-                    Some(named) => {
-                        // The projects registered with `bot_project` are
-                        // the bot's too, by the name they were given.
-                        let projects: Vec<(String, String)> = (self.far.peers.get(&key))
-                            .map(|p| {
-                                let registered = (p.tasks.projects.iter())
-                                    .filter(|r| !r.project.is_empty())
-                                    .map(|r| (r.project.clone(), r.name.clone()));
-                                p.projects.iter().cloned().chain(registered).collect()
-                            })
-                            .unwrap_or_default();
-                        let path = projects
-                            .iter()
-                            .find(|(at, _)| at == named)
-                            .map(|(at, _)| at.as_str())
-                            .or_else(|| afar::project_path(&projects, named))
-                            .map(str::to_string);
-                        Some(path.ok_or_else(|| {
-                            let has: Vec<&str> = projects.iter().map(|(_, n)| n.as_str()).collect();
-                            format!(
-                                "{name} lists no one project `{named}`. It has: {}.",
-                                has.join(", ")
-                            )
-                        })?)
-                    }
-                };
+                let path = self.bot_project_path(&key, project.as_deref())?;
                 self.bot_give(&key, path.as_deref(), &prompt, model.as_deref(), Some(id))?;
+            }
+            Wish::ScheduleAdd {
+                name: title,
+                rhythm,
+                prompt,
+                project,
+                ..
+            } => {
+                let when = afar::parse_rhythm(&rhythm)?;
+                let project = self.bot_project_path(&key, project.as_deref())?;
+                let (title, prompt) = schedule_words(&title, &prompt).ok_or("The schedule says nothing.")?;
+                let draft = afar::ScheduleDraft {
+                    id: None,
+                    name: title.clone(),
+                    when,
+                    tz: pc_zone(),
+                    prompt,
+                    project,
+                    on: None,
+                };
+                self.bot_schedule_tell(&key, afar::schedule_message(&draft))?;
+                self.bot_scheduled(&key, "bot_schedule", "", SchedWant::Named(title), id);
+            }
+            Wish::ScheduleRemove { schedule, .. } => {
+                let s = self.bot_schedule_of(&key, &schedule)?;
+                self.bot_schedule_tell(&key, afar::schedule_remove_message(&s.id))?;
+                let want = SchedWant::Gone(s.id.clone());
+                self.bot_scheduled(&key, "bot_schedule_remove", &s.id, want, id);
+            }
+            Wish::ScheduleRun { schedule, .. } => {
+                let s = self.bot_schedule_of(&key, &schedule)?;
+                self.bot_schedule_tell(&key, afar::schedule_run_message(&s.id))?;
+                self.bot_scheduled(&key, "bot_schedule_run", &s.id, SchedWant::Ran, id);
+            }
+            Wish::ScheduleSwitch { schedule, enable, .. } => {
+                let s = self.bot_schedule_of(&key, &schedule)?;
+                let mut d = s.draft();
+                d.on = Some(enable);
+                self.bot_schedule_tell(&key, afar::schedule_message(&d))?;
+                let want = SchedWant::Switched(s.id.clone(), enable);
+                self.bot_scheduled(&key, "bot_schedule", &s.id, want, id);
             }
             Wish::Say { task, text, .. } => {
                 let intent = find(self, &task)?;
@@ -1612,6 +2125,56 @@ impl App {
         Ok(())
     }
 
+    /// The path on bot `key` of the project `named`, by its path or its
+    /// name, the ones registered with `bot_project` too. None for none
+    /// named, the bot's home.
+    fn bot_project_path(&self, key: &str, named: Option<&str>) -> Result<Option<String>, String> {
+        let Some(named) = named.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        // The projects registered with `bot_project` are the bot's too, by
+        // the name they were given.
+        let projects: Vec<(String, String)> = (self.far.peers.get(key))
+            .map(|p| {
+                let registered = (p.tasks.projects.iter())
+                    .filter(|r| !r.project.is_empty())
+                    .map(|r| (r.project.clone(), r.name.clone()));
+                p.projects.iter().cloned().chain(registered).collect()
+            })
+            .unwrap_or_default();
+        let path = (projects.iter())
+            .find(|(at, _)| at == named)
+            .map(|(at, _)| at.as_str())
+            .or_else(|| afar::project_path(&projects, named))
+            .map(str::to_string);
+        path.map(Some).ok_or_else(|| {
+            let has: Vec<&str> = projects.iter().map(|(_, n)| n.as_str()).collect();
+            format!(
+                "{} lists no one project `{named}`. It has: {}.",
+                self.bot_name(key),
+                has.join(", ")
+            )
+        })
+    }
+
+    /// The schedule of bot `key` that `word` names.
+    fn bot_schedule_of(&self, key: &str, word: &str) -> Result<afar::Schedule, String> {
+        let p = self.far.peers.get(key).ok_or("The bot is gone.")?;
+        afar::find_schedule(&p.tasks.schedules, word).cloned()
+    }
+
+    /// Keeps wish `wish` until bot `key` shows `want` or refuses `what`.
+    fn bot_scheduled(&mut self, key: &str, what: &'static str, id: &str, want: SchedWant, wish: &str) {
+        self.far.bot.scheduled.push(SchedWish {
+            bot: key.to_string(),
+            what,
+            id: id.to_string(),
+            want,
+            wish: wish.to_string(),
+            at: unix_now(),
+        });
+    }
+
     /// The bots among the brothers, as [`sending_bot`] takes them.
     fn bots_seen(&self) -> Vec<Seen> {
         (self.far.peers.iter())
@@ -1626,25 +2189,68 @@ impl App {
             .collect()
     }
 
-    /// "Send to the bot" on the menu of project `key`: only a project of
-    /// this PC's, and only while a bot that takes projects answers.
-    pub(in crate::app) fn bot_project_line(&self, key: &str) -> Option<Item> {
+    /// "Send to the bot" on the menu of project `key`, and "New
+    /// schedule" beside it when that bot keeps schedules: only a project
+    /// of this PC's, and only while a bot that takes projects answers.
+    pub(in crate::app) fn bot_project_lines(&self, key: &str) -> Vec<Item> {
         if afar::split_key(key).is_some() {
-            return None;
+            return Vec::new();
         }
-        sending_bot(&self.bots_seen())?;
-        Some(Item::action(SEND_BOT, "Send to the bot\u{2026}"))
+        let Some(bot) = sending_bot(&self.bots_seen()) else {
+            return Vec::new();
+        };
+        let mut items = vec![Item::action(SEND_BOT, "Send to the bot\u{2026}")];
+        if self.far.peers.get(&bot).is_some_and(|p| p.schedules) {
+            items.push(Item::action(SCHEDULE_HERE, "New schedule\u{2026}"));
+        }
+        items
     }
 
-    /// Acts on a pick of [`App::bot_project_line`]; false for any other.
+    /// Acts on a pick of [`App::bot_project_lines`]; false for any other.
     pub(in crate::app) fn bot_project_picked(&mut self, key: &str, picked: usize) -> bool {
-        if picked != SEND_BOT {
+        if !matches!(picked, SEND_BOT | SCHEDULE_HERE) {
             return false;
         }
-        if let Some(dir) = self.project_dir(key) {
+        let Some(dir) = self.project_dir(key) else {
+            return true;
+        };
+        if picked == SEND_BOT {
             self.bot_offer(key, &dir, None);
+        } else {
+            self.bot_schedule_offer(key, &dir);
         }
         true
+    }
+
+    /// Asks for a schedule of the bot's in the project of this PC at
+    /// `dir`, registered on the bot first when it has no copy of it.
+    fn bot_schedule_offer(&mut self, cluster: &str, dir: &Path) {
+        let title = "New schedule";
+        let Some(bot) = sending_bot(&self.bots_seen()) else {
+            self.toasts.show(Kind::Failed, title, "No bot that takes projects answers now.");
+            return;
+        };
+        let remotes = horadric_core::handoff::remote_urls(dir);
+        let Some((name, url)) = afar::bot_repo(&remotes) else {
+            self.toasts.show(
+                Kind::Failed,
+                title,
+                "The bot can only work on projects on GitHub, and this one has no GitHub remote.",
+            );
+            return;
+        };
+        let known = (self.far.peers.get(&bot))
+            .and_then(|p| afar::registered(&p.tasks.projects, &url))
+            .map(|r| r.project.clone());
+        let register = known.is_none().then(|| (name.clone(), url));
+        ask_later(Composer::Schedule {
+            cluster: Some(cluster.to_string()),
+            bot,
+            project: known,
+            named: name,
+            register,
+            editing: None,
+        });
     }
 
     /// "Hand to the bot" on the tile menu of session `id`: a Claude
@@ -1762,12 +2368,17 @@ impl App {
         if !self.far.bot.waiting.contains_key(&slot) {
             self.bot_tell(key, afar::project_message(name, url))?;
         }
+        let what = if w.schedule.is_some() {
+            "The schedule"
+        } else {
+            "The task"
+        };
         self.far.bot.waiting.entry(slot).or_default().push(w);
         let bot = self.bot_name(key);
         self.toasts.show(
             Kind::Info,
             &bot,
-            &format!("{bot} gets a copy of {name} first. The task goes once it has it."),
+            &format!("{bot} gets a copy of {name} first. {what} goes once it has it."),
         );
         Ok(())
     }
@@ -2326,5 +2937,131 @@ mod tests {
         assert!(!text.contains(&"x".repeat(201)));
         assert!(text.ends_with("Send it?"));
         assert!(asked_text(&say).contains("Also mail Acme"));
+    }
+
+    fn schedule(id: &str, on: bool, by: &str) -> afar::Schedule {
+        afar::Schedule {
+            id: id.into(),
+            name: "Morning brief".into(),
+            when: afar::When::Weekdays { at: "07:30".into() },
+            tz: "Europe/Copenhagen".into(),
+            prompt: "Brief me".into(),
+            project: None,
+            on,
+            // Monday 14 December 2026, 07:30 in Copenhagen.
+            next: if on { 1_797_229_800 } else { 0 },
+            last: 0,
+            last_intent: String::new(),
+            by: by.into(),
+        }
+    }
+
+    #[test]
+    fn a_schedules_row_says_when_it_runs_and_offers_what_this_pc_may_do() {
+        // Sunday 13 December 2026, 12:00 UTC, an hour ahead in Copenhagen.
+        let (now, cph) = (1_797_163_200, 3600);
+        let Item::Submenu(label, lines) = schedule_row(0, &schedule("s1", true, "pc"), true, now, cph)
+        else {
+            panic!("not a row");
+        };
+        assert_eq!(label, "Morning brief\tWeekdays at 07:30, next tomorrow 07:30");
+        assert_eq!(
+            labels(&lines),
+            [
+                "- Weekdays at 07:30",
+                "- Next run tomorrow 07:30",
+                "|",
+                "2500 On [x]",
+                "2501 Run now",
+                "2502 Edit\u{2026}",
+                "2503 Remove\u{2026}",
+            ]
+        );
+        // One the bot made and switched off, seen from a link that watches.
+        let off = schedule("s2", false, "bot:7f3a9c");
+        let Item::Submenu(label, lines) = schedule_row(2, &off, false, now, cph) else {
+            panic!("not a row");
+        };
+        assert_eq!(label, "Morning brief \u{2022} bot (off)\tWeekdays at 07:30");
+        assert_eq!(
+            labels(&lines),
+            ["- Weekdays at 07:30", "- Off: it runs only when told to", "- Made by the bot"]
+        );
+        assert_eq!(schedule_id(2, SchedAct::Remove), 2511);
+        assert_eq!(schedule_pick(2511), Some((2, SchedAct::Remove)));
+        assert_eq!(schedule_pick(2500), Some((0, SchedAct::Switch)));
+        assert_eq!(schedule_pick(CLOSE_DONE), None);
+        assert_eq!(schedule_pick(SCHEDULE_ROWS + SCHEDULES_SHOWN * SCHEDULE_ACTS), None);
+    }
+
+    #[test]
+    fn the_list_shows_only_for_a_bot_that_keeps_schedules() {
+        let (now, cph) = (1_797_163_200, 3600);
+        assert!(schedules_line(&[], true, false, now, cph).is_none());
+        let Some(Item::Submenu(title, rows)) = schedules_line(&[], true, true, now, cph) else {
+            panic!("no list");
+        };
+        assert_eq!(title, "Schedules");
+        assert_eq!(labels(&rows), ["- No schedules yet"]);
+        let list = [schedule("s1", true, "pc")];
+        let Some(Item::Submenu(_, rows)) = schedules_line(&list, false, true, now, cph) else {
+            panic!("no list");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(labels(&rows[1..]), ["- View only"]);
+        let o = offer(None);
+        assert!(schedules_change(&o, true));
+        assert!(!schedules_change(&o, false));
+        assert!(!schedules_change(&Offer { control: false, ..o }, true));
+        assert!(!schedules_change(&Offer { up: false, ..o }, true));
+    }
+
+    #[test]
+    fn a_schedules_form_reads_its_name_and_prompt() {
+        assert_eq!(schedule_words("", "  "), None);
+        assert_eq!(
+            schedule_words("Morning brief", "Read my mail and brief me"),
+            Some(("Morning brief".into(), "Read my mail and brief me".into()))
+        );
+        assert_eq!(
+            schedule_words("Tidy the downloads", ""),
+            Some(("Tidy the downloads".into(), "Tidy the downloads".into()))
+        );
+        let long = "x".repeat(70);
+        let (name, prompt) = schedule_words("", &format!("\n{long}\nmore")).unwrap();
+        assert_eq!(name, format!("{}...", "x".repeat(60)));
+        assert_eq!(prompt, format!("{long}\nmore"));
+    }
+
+    #[test]
+    fn the_rhythm_field_offers_examples_then_what_was_typed() {
+        let empty = rhythm_suggestions("");
+        assert_eq!(empty.len(), 4);
+        assert_eq!(empty[1], ("Weekdays at 07:30".into(), "weekdays 07:30".into()));
+        assert_eq!(
+            rhythm_suggestions("mon 9"),
+            [("Mondays at 09:00".to_string(), "monday 09:00".to_string())]
+        );
+        assert!(rhythm_suggestions("mon").is_empty());
+        assert_eq!(
+            unschedule_text("Morning brief", "vps"),
+            "\"Morning brief\" stops running on vps. The tasks it started stay."
+        );
+    }
+
+    #[test]
+    fn a_schedule_wish_is_told_plainly_and_settles_when_the_list_shows_it() {
+        let wish = Wish::ScheduleSwitch {
+            on: None,
+            schedule: "Morning brief".into(),
+            enable: true,
+        };
+        assert!(asked_text(&wish).contains("switch the bot's schedule \"Morning brief\" on"));
+        let list = [schedule("s1", false, "pc")];
+        assert!(!SchedWant::Switched("s1".into(), true).shown(&list));
+        assert!(SchedWant::Switched("s1".into(), false).shown(&list));
+        assert!(SchedWant::Named("Morning brief".into()).shown(&list));
+        assert!(!SchedWant::Gone("s1".into()).shown(&list));
+        assert!(SchedWant::Gone("s9".into()).shown(&list));
     }
 }

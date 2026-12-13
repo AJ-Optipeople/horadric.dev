@@ -100,6 +100,8 @@ struct Peer {
     /// Its hello said it takes projects and works on one branch with
     /// its human too (bot contract v2).
     cowork: bool,
+    /// Its hello said it keeps schedules: tasks it starts by itself.
+    schedules: bool,
     /// A bot's tasks as last told, kept while its link is down so their
     /// tiles stay.
     tasks: afar::Tasks,
@@ -633,6 +635,7 @@ impl App {
             lore_due: false,
             bot: false,
             cowork: false,
+            schedules: false,
             tasks: afar::Tasks::default(),
             asks: afar::Asks::default(),
         });
@@ -711,6 +714,7 @@ impl App {
                 lore_due: false,
                 bot: false,
                 cowork: false,
+                schedules: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             });
@@ -870,6 +874,7 @@ impl App {
                 p.heard.linked = true;
                 p.bot = afar::is_bot(msg);
                 p.cowork = afar::is_cowork(msg);
+                p.schedules = afar::is_schedules(msg);
                 // Tasks sent on a link that dropped go again, as they went.
                 self.bot_linked(&name);
                 self.portal_brother_said(&name, matches!(via, Via::Channel(_)), msg);
@@ -1345,6 +1350,7 @@ impl App {
                 lore_due: false,
                 bot: false,
                 cowork: false,
+                schedules: false,
                 tasks: afar::Tasks::default(),
                 asks: afar::Asks::default(),
             },

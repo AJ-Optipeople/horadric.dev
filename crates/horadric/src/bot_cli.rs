@@ -17,7 +17,11 @@ usage: horadric bot task \"<prompt>\" [--project <p>] [--on <machine>] [--model 
        horadric bot stop <intent or title> [--on <machine>]
        horadric bot hold on|off [--on <machine>]
        horadric bot close <intent or title> [--on <machine>]
-       horadric bot close --finished [--on <machine>]";
+       horadric bot close --finished [--on <machine>]
+       horadric bot schedule list [--on <machine>]
+       horadric bot schedule add \"<name>\" --when \"<rhythm>\" \"<prompt>\" [--project <p>] [--on <machine>]
+       horadric bot schedule remove|run|on|off <id or name> [--on <machine>]
+a rhythm is like: every day 07:30, weekdays 07:30, monday 09:00, every 4 hours";
 
 /// How long the app is waited on: it looks every two seconds, and the
 /// bot's answer comes over a link that may cross the relay.
@@ -34,6 +38,7 @@ struct Typed {
     on: Option<String>,
     project: Option<String>,
     model: Option<String>,
+    when: Option<String>,
     finished: bool,
 }
 
@@ -43,6 +48,7 @@ fn typed(args: &[String]) -> Result<Typed, String> {
         on: None,
         project: None,
         model: None,
+        when: None,
         finished: false,
     };
     let mut args = args.iter();
@@ -51,6 +57,7 @@ fn typed(args: &[String]) -> Result<Typed, String> {
             "--on" => &mut t.on,
             "--project" => &mut t.project,
             "--model" => &mut t.model,
+            "--when" => &mut t.when,
             "--finished" => {
                 t.finished = true;
                 continue;
@@ -65,12 +72,55 @@ fn typed(args: &[String]) -> Result<Typed, String> {
     Ok(t)
 }
 
-/// The wish a command line asks for, None for `list`.
+/// What a command line lists: the board's tasks or its schedules.
+#[derive(Debug, PartialEq, Eq)]
+enum Listed {
+    Tasks,
+    Schedules,
+}
+
+fn listed(t: &Typed) -> Option<Listed> {
+    match t.words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["list"] => Some(Listed::Tasks),
+        ["schedule", "list"] => Some(Listed::Schedules),
+        _ => None,
+    }
+}
+
+/// The wish a command line asks for, None for a list.
 fn wish(t: Typed) -> Result<Option<Wish>, String> {
+    if listed(&t).is_some() {
+        return Ok(None);
+    }
     let words: Vec<&str> = t.words.iter().map(String::as_str).collect();
     let on = t.on;
+    let named = |words: &[&str]| words.join(" ");
     Ok(Some(match words.as_slice() {
-        ["list"] => return Ok(None),
+        ["schedule", "add", name, prompt @ ..] if !prompt.is_empty() => {
+            let rhythm = t.when.ok_or(format!("a schedule needs --when\n{USAGE}"))?;
+            // Read here too, so a rhythm that does not read is told at once.
+            afar::parse_rhythm(&rhythm)?;
+            Wish::ScheduleAdd {
+                on,
+                name: name.to_string(),
+                rhythm,
+                prompt: prompt.join(" "),
+                project: t.project,
+            }
+        }
+        ["schedule", "remove", s @ ..] if !s.is_empty() => Wish::ScheduleRemove {
+            on,
+            schedule: named(s),
+        },
+        ["schedule", "run", s @ ..] if !s.is_empty() => Wish::ScheduleRun {
+            on,
+            schedule: named(s),
+        },
+        ["schedule", switch @ ("on" | "off"), s @ ..] if !s.is_empty() => Wish::ScheduleSwitch {
+            on,
+            schedule: named(s),
+            enable: *switch == "on",
+        },
         ["task", prompt @ ..] if !prompt.is_empty() => Wish::Task {
             on,
             project: t.project,
@@ -102,12 +152,13 @@ fn wish(t: Typed) -> Result<Option<Wish>, String> {
 pub fn run(args: &[String]) -> Result<(), String> {
     let typed = typed(args)?;
     let on = typed.on.clone();
+    let lists = listed(&typed);
     let dir = horadric_hooks::state_dir().ok_or("there is no state folder")?;
     if !crate::running() {
         return Err("Horadric is not running, and it holds the link to the bot".into());
     }
     match wish(typed)? {
-        None => list(&dir, on.as_deref()),
+        None => list(&dir, on.as_deref(), lists == Some(Listed::Schedules)),
         Some(wish) => ask(&dir, &wish),
     }
 }
@@ -167,7 +218,7 @@ fn ask(dir: &Path, wish: &Wish) -> Result<(), String> {
     })
 }
 
-fn list(dir: &Path, on: Option<&str>) -> Result<(), String> {
+fn list(dir: &Path, on: Option<&str>, schedules: bool) -> Result<(), String> {
     let text = std::fs::read_to_string(dir.join(afar::BOARD)).unwrap_or_default();
     let bots: Vec<BoardBot> = if text.trim().is_empty() {
         Vec::new()
@@ -185,10 +236,48 @@ fn list(dir: &Path, on: Option<&str>) -> Result<(), String> {
     if bots.is_empty() {
         println!("No bot is joined to this PC.");
     }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let offset = utc_offset(now);
     for b in bots.iter().filter(|b| only.as_ref().is_none_or(|k| k == &b.key)) {
-        print!("{}", board(b));
+        if schedules {
+            print!("{}", board_schedules(b, now, offset));
+        } else {
+            print!("{}{}", board(b), board_schedules(b, now, offset));
+        }
     }
     Ok(())
+}
+
+/// Seconds local time is ahead of UTC, rounded to the quarter hour as
+/// the app's own clock does.
+fn utc_offset(now: u64) -> i64 {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let local = i64::from(t.wHour) * 3600 + i64::from(t.wMinute) * 60 + i64::from(t.wSecond);
+    let d = (local - (now % 86_400) as i64 + 12 * 3600).rem_euclid(86_400) - 12 * 3600;
+    (d as f64 / 900.0).round() as i64 * 900
+}
+
+/// A bot's schedules, as `list` prints them under its tasks.
+fn board_schedules(b: &BoardBot, now: u64, offset: i64) -> String {
+    let list = &b.tasks.schedules;
+    if list.is_empty() {
+        return format!("{}: no schedules\n", b.name);
+    }
+    let mut out = format!("{} schedules\n", b.name);
+    for s in list {
+        let state = if s.on { "on" } else { "off" };
+        let mut line = format!("  {state:<4} {}  [{}]", s.name, afar::rhythm_words(&s.when));
+        if s.on && s.next != 0 {
+            line.push_str(&format!("  next {}", afar::local_when(s.next, now, offset)));
+        }
+        if s.by_bot() {
+            line.push_str("  made by the bot");
+        }
+        out.push_str(&format!("{line}  {}\n", s.id));
+    }
+    out
 }
 
 /// One bot on the board, as `list` prints it.
@@ -357,6 +446,7 @@ mod tests {
                     branch_url: String::new(),
                 }],
                 projects: Vec::new(),
+                schedules: Vec::new(),
             },
         };
         let text = board(&bot);
@@ -364,5 +454,67 @@ mod tests {
         assert!(text.contains("  done     Find three dentists  [Me]  7f3a9d\n"));
         assert!(text.contains("Three compared, see dentists.md.\n"));
         assert!(text.contains("file dentists.md (2140 bytes)\n"));
+    }
+
+    #[test]
+    fn a_schedule_is_typed_and_listed() {
+        assert_eq!(
+            line(&["schedule", "add", "Morning brief", "--when", "weekdays 07:30", "Brief", "me"]),
+            Ok(Some(Wish::ScheduleAdd {
+                on: None,
+                name: "Morning brief".into(),
+                rhythm: "weekdays 07:30".into(),
+                prompt: "Brief me".into(),
+                project: None,
+            }))
+        );
+        assert!(line(&["schedule", "add", "x", "Brief me"]).unwrap_err().contains("--when"));
+        assert!(line(&["schedule", "add", "x", "--when", "soon", "y"]).is_err());
+        assert_eq!(
+            line(&["schedule", "off", "Morning", "brief", "--on", "vps"]),
+            Ok(Some(Wish::ScheduleSwitch {
+                on: Some("vps".into()),
+                schedule: "Morning brief".into(),
+                enable: false,
+            }))
+        );
+        assert_eq!(
+            line(&["schedule", "run", "s1"]),
+            Ok(Some(Wish::ScheduleRun {
+                on: None,
+                schedule: "s1".into(),
+            }))
+        );
+        assert_eq!(line(&["schedule", "list"]), Ok(None));
+        assert!(line(&["schedule", "remove"]).is_err());
+        assert!(line(&["schedule"]).is_err());
+        let typed = typed(&["schedule".to_string(), "list".to_string()]).unwrap();
+        assert_eq!(listed(&typed), Some(Listed::Schedules));
+        let bot = BoardBot {
+            key: "node-vps".into(),
+            name: "vps".into(),
+            linked: true,
+            control: true,
+            tasks: afar::Tasks {
+                schedules: vec![afar::Schedule {
+                    id: "s1".into(),
+                    name: "Morning brief".into(),
+                    when: afar::When::Weekdays { at: "07:30".into() },
+                    tz: "Europe/Copenhagen".into(),
+                    prompt: "Brief me".into(),
+                    project: None,
+                    on: true,
+                    next: 1_797_229_800,
+                    last: 0,
+                    last_intent: String::new(),
+                    by: "bot:7f3a9c".into(),
+                }],
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            board_schedules(&bot, 1_797_163_200, 3600),
+            "vps schedules\n  on   Morning brief  [Weekdays at 07:30]  next tomorrow 07:30  made by the bot  s1\n"
+        );
     }
 }

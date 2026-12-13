@@ -3070,7 +3070,7 @@ fn project_menu(key: &str) {
         }
     }
     let mut bot = with_app(|app| app.bot_cluster_lines(key)).unwrap_or_default();
-    bot.extend(with_app(|app| app.bot_project_line(key)).flatten());
+    bot.extend(with_app(|app| app.bot_project_lines(key)).unwrap_or_default());
     if !bot.is_empty() {
         items.push(Item::Separator);
         items.extend(bot);
