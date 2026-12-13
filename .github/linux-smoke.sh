@@ -224,7 +224,7 @@ rm -f "$OUT/fsmonitor-ran"
   >"$OUT/bot-apart.log" 2>&1 || fail "node bot on --run-as: $(cat "$OUT/bot-apart.log")"
 "$BIN" node bot project add fsm https://example.invalid/acme/fsm.git >>"$OUT/bot-apart.log" 2>&1 ||
   fail "node bot project add: $(cat "$OUT/bot-apart.log")"
-"$BIN" node bot project list | grep -q "^fsm	https://example.invalid/acme/fsm.git$" ||
+"$BIN" node bot project list | grep -qE "^fsm	[^	]+	https://example.invalid/acme/fsm.git(	|$)" ||
   fail "the project is not listed"
 "$BIN" node bot project add ../x https://example.invalid/x.git >/dev/null 2>&1 &&
   fail "a project name that climbs was registered"
@@ -250,7 +250,7 @@ python3 .github/linux-smoke.py "$BIN" apart "$F" >"$OUT/stdio-apart.log" 2>&1 ||
 python3 .github/linux-smoke.py "$BIN" project "$WORK" >"$OUT/stdio-project.log" 2>&1 ||
   fail "a project from a controller: $(tail -5 "$OUT/stdio-project.log")"
 ls -d "$OUT"/mirrors/widgets-*.git >/dev/null 2>&1 || fail "the node made no copy of the project"
-"$BIN" node bot project list | grep -q "^widgets	https://github.com/acme/widgets.git$" ||
+"$BIN" node bot project list | grep -q "^widgets	ready	https://github.com/acme/widgets.git	" ||
   fail "the controller's project is not registered: $("$BIN" node bot project list)"
 # A task for a project nobody registered is refused.
 "$BIN" node bot task --project "$WORK/other" --intent smoke-3 Do it \
