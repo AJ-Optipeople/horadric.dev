@@ -15,7 +15,9 @@ usage: horadric bot task \"<prompt>\" [--project <p>] [--on <machine>] [--model 
        horadric bot list [--on <machine>]
        horadric bot say <intent or title> \"<text>\" [--on <machine>]
        horadric bot stop <intent or title> [--on <machine>]
-       horadric bot hold on|off [--on <machine>]";
+       horadric bot hold on|off [--on <machine>]
+       horadric bot close <intent or title> [--on <machine>]
+       horadric bot close --finished [--on <machine>]";
 
 /// How long the app is waited on: it looks every two seconds, and the
 /// bot's answer comes over a link that may cross the relay.
@@ -25,13 +27,6 @@ const WAIT: Duration = Duration::from_secs(20);
 /// (`bot_view.rs`, `ASK_FOR`) gives them.
 const ASK_FOR: Duration = Duration::from_secs(600);
 
-/// Whether the app puts `wish` to the human before sending it, the rule
-/// of `asks_first` in `bot_view.rs`: only a hold, which stops work, goes
-/// unasked.
-fn asks_first(wish: &Wish) -> bool {
-    !matches!(wish, Wish::Hold { hold: true, .. })
-}
-
 /// What was typed after `horadric bot`, the options taken out.
 #[derive(Debug, PartialEq, Eq)]
 struct Typed {
@@ -39,6 +34,7 @@ struct Typed {
     on: Option<String>,
     project: Option<String>,
     model: Option<String>,
+    finished: bool,
 }
 
 fn typed(args: &[String]) -> Result<Typed, String> {
@@ -47,6 +43,7 @@ fn typed(args: &[String]) -> Result<Typed, String> {
         on: None,
         project: None,
         model: None,
+        finished: false,
     };
     let mut args = args.iter();
     while let Some(a) = args.next() {
@@ -54,6 +51,10 @@ fn typed(args: &[String]) -> Result<Typed, String> {
             "--on" => &mut t.on,
             "--project" => &mut t.project,
             "--model" => &mut t.model,
+            "--finished" => {
+                t.finished = true;
+                continue;
+            }
             _ => {
                 t.words.push(a.clone());
                 continue;
@@ -88,6 +89,12 @@ fn wish(t: Typed) -> Result<Option<Wish>, String> {
         },
         ["hold", "on"] => Wish::Hold { on, hold: true },
         ["hold", "off"] => Wish::Hold { on, hold: false },
+        ["close"] if t.finished => Wish::CloseFinished { on },
+        ["close", task @ ..] if !task.is_empty() && !t.finished => Wish::Close {
+            on,
+            // A title typed without quotes is one title too.
+            task: task.join(" "),
+        },
         _ => return Err(USAGE.into()),
     }))
 }
@@ -122,7 +129,7 @@ fn ask(dir: &Path, wish: &Wish) -> Result<(), String> {
         .and_then(|_| std::fs::rename(&partial, &path))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let answer = inbox.join(format!("{id}{}", afar::ANSWER));
-    let wait = if asks_first(wish) {
+    let wait = if wish.asks_first() {
         println!("The wish waits for a yes on the PC (up to 10 minutes).");
         ASK_FOR + WAIT
     } else {
@@ -291,7 +298,28 @@ mod tests {
                 hold: false
             }))
         );
-        for bad in [&["say", "7f3a9c"][..], &["hold"], &["hold", "maybe"], &[], &["dance"]] {
+        assert_eq!(
+            line(&["close", "Fix", "the", "login"]),
+            Ok(Some(Wish::Close {
+                on: None,
+                task: "Fix the login".into(),
+            }))
+        );
+        assert_eq!(
+            line(&["close", "--finished", "--on", "vps"]),
+            Ok(Some(Wish::CloseFinished {
+                on: Some("vps".into())
+            }))
+        );
+        for bad in [
+            &["say", "7f3a9c"][..],
+            &["hold"],
+            &["hold", "maybe"],
+            &[],
+            &["dance"],
+            &["close"],
+            &["close", "x", "--finished"],
+        ] {
             assert!(line(bad).is_err(), "{bad:?}");
         }
     }

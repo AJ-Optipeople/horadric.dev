@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::super::{ask_beside, unix_now, with_app, App, Run};
 use crate::ask;
+use crate::dialog::{Dialog, Tone};
 use crate::menu::Item;
 use crate::toast::Kind;
 
@@ -45,6 +46,10 @@ const SEND_BOT: usize = 2464;
 const HAND_BOT: usize = 2465;
 /// A bot task's tile menu: pull its branch here.
 const PULL_BOT: usize = 2466;
+/// A bot task's tile menu: close the task.
+const TASK_CLOSE: usize = 2467;
+/// A bot's cluster menu: close every task that is over.
+const CLOSE_DONE: usize = 2468;
 
 /// How long a fetch of the bot's branch may take, so a remote that hangs
 /// never leaves the pull waiting for ever.
@@ -183,6 +188,9 @@ pub(super) struct Offer<'a> {
     pub control: bool,
     pub hold: bool,
     pub usage: bool,
+    /// Its hello said it takes projects (bot contract v2), and with them
+    /// `task_close`.
+    pub cowork: bool,
     /// The task the tile stands for, if it does.
     pub task: Option<&'a afar::Task>,
 }
@@ -224,6 +232,9 @@ pub(super) fn lines(o: &Offer) -> Vec<Item> {
         if stops(t) {
             items.push(Item::action(TASK_STOP, "Stop task"));
         }
+        if o.cowork {
+            items.push(Item::action(TASK_CLOSE, "Close task"));
+        }
     }
     // A held bot refuses a task, so the line says why instead of asking
     // for words that go nowhere.
@@ -242,6 +253,31 @@ pub(super) fn lines(o: &Offer) -> Vec<Item> {
         bold: false,
     });
     items
+}
+
+/// "Close finished tasks" on the bot's cluster menu, while there is one
+/// to close and this PC may act on a bot that takes it.
+pub(super) fn close_done_line(o: &Offer, list: &[afar::Task]) -> Option<Item> {
+    let able = o.up && o.control && o.cowork && list.iter().any(afar::finished);
+    able.then(|| Item::action(CLOSE_DONE, "Close finished tasks"))
+}
+
+/// The question before a close: one task still at work by its title,
+/// else every finished one, how many. A whole list at once is asked about
+/// even though each alone would go at once, as one stray click clears it.
+pub(super) fn close_dialog_text(title: Option<&str>, count: usize, bot: &str) -> String {
+    match title {
+        Some(title) => format!(
+            "\"{title}\" is still at work on {bot}. Closing it stops it and ends its session."
+        ),
+        None if count == 1 => format!(
+            "1 finished task on {bot} leaves view and its session ends. What it delivered stays."
+        ),
+        None => format!(
+            "{count} finished tasks on {bot} leave view and their sessions end. What they \
+             delivered stays."
+        ),
+    }
 }
 
 /// The menu of a task's own tile, one with no session behind it: its
@@ -374,6 +410,14 @@ enum Composer {
         intent: String,
         title: String,
     },
+    /// Asks before closing a task still at work, or every finished one
+    /// when `intent` is None.
+    Close {
+        bot: String,
+        intent: Option<String>,
+        title: String,
+        count: usize,
+    },
 }
 
 thread_local! {
@@ -504,6 +548,39 @@ fn compose(c: Composer) {
             with_app(|app| {
                 if let Err(why) = app.bot_tell(&bot, afar::say_message(&intent, &text)) {
                     let name = crate::project::brother_name(&bot);
+                    app.toasts.show(Kind::Failed, &name, &why);
+                }
+            });
+        }
+        Composer::Close {
+            bot,
+            intent,
+            title,
+            count,
+        } => {
+            let name = with_app(|app| app.bot_name(&bot)).unwrap_or_default();
+            let text = close_dialog_text(intent.as_ref().map(|_| title.as_str()), count, &name);
+            let pressed = super::super::ask(&Dialog {
+                tone: Tone::Warning,
+                title: if intent.is_some() {
+                    "Stop and close this task?"
+                } else {
+                    "Close finished tasks?"
+                },
+                text: &text,
+                buttons: &["Close", "Keep"],
+                default: 1,
+                check: None,
+            });
+            if pressed != Some(0) {
+                return;
+            }
+            let msg = match &intent {
+                Some(intent) => afar::close_message(intent),
+                None => afar::close_finished_message(),
+            };
+            with_app(|app| {
+                if let Err(why) = app.bot_close(&bot, msg) {
                     app.toasts.show(Kind::Failed, &name, &why);
                 }
             });
@@ -668,13 +745,10 @@ pub(super) struct Asked {
     thread: Arc<AtomicU32>,
 }
 
-/// Whether a wish from the inbox waits for the human's yes. Any program
-/// of this user can write the inbox, a coding session in someone else's
-/// repository too, and the bot acts in the human's name with their mail
-/// and browser. Only a hold goes unasked: it stops work, never starts it.
-/// `bot_cli.rs` keeps the same rule to tell the typer it waits.
+/// Whether a wish from the inbox waits for the human's yes: the rule is
+/// [`Wish::asks_first`], shared with `bot_cli.rs` so the typer is told.
 pub(super) fn asks_first(wish: &Wish) -> bool {
-    !matches!(wish, Wish::Hold { hold: true, .. })
+    wish.asks_first()
 }
 
 /// What the box says of `wish`, its text cut to what can be read at once.
@@ -694,6 +768,10 @@ pub(super) fn asked_text(wish: &Wish) -> String {
         Wish::Stop { task, .. } => format!("stop the bot's task \"{}\"", cut(task)),
         Wish::Hold { hold: true, .. } => "hold the bot".into(),
         Wish::Hold { hold: false, .. } => "let the held bot work again".into(),
+        Wish::Close { task, .. } => {
+            format!("close the bot's task \"{}\", stopping it if it works", cut(task))
+        }
+        Wish::CloseFinished { .. } => "close the bot's finished tasks".into(),
     };
     format!("A program on this PC wants to {wants}.\n\nSend it?")
 }
@@ -843,6 +921,7 @@ impl App {
             control: p.control,
             hold: p.tasks.hold,
             usage: p.tasks.usage,
+            cowork: p.cowork,
             task: task.as_ref(),
         };
         let own = afar::remote_id(id, &key).is_some_and(afar::is_task_tile);
@@ -856,7 +935,7 @@ impl App {
     /// Acts on a pick of the bot's lines on tile `id`; false for any
     /// other pick.
     pub(super) fn bot_picked(&mut self, id: &str, picked: usize) -> bool {
-        if !matches!(picked, BOT_TASK | BOT_HOLD | TASK_SAY | TASK_STOP | PULL_BOT) {
+        if !matches!(picked, BOT_TASK | BOT_HOLD | TASK_SAY | TASK_STOP | PULL_BOT | TASK_CLOSE) {
             return false;
         }
         let Some((key, task)) = self.bot_task_of(id) else {
@@ -879,6 +958,16 @@ impl App {
                 Ok(())
             }
             (TASK_STOP, Some(t)) => self.bot_tell(&key, afar::stop_message(&t.intent)),
+            (TASK_CLOSE, Some(t)) if afar::close_asks(&t) => {
+                ask_later(Composer::Close {
+                    bot: key.clone(),
+                    intent: Some(t.intent),
+                    title: t.title,
+                    count: 1,
+                });
+                Ok(())
+            }
+            (TASK_CLOSE, Some(t)) => self.bot_close(&key, afar::close_message(&t.intent)),
             (PULL_BOT, Some(t)) => {
                 self.bot_pull(&key, &t);
                 Ok(())
@@ -909,13 +998,17 @@ impl App {
         let Some(p) = self.far.peers.get(key).filter(|p| p.bot) else {
             return Vec::new();
         };
-        lines(&Offer {
+        let offer = Offer {
             up: self.bot_up(key),
             control: p.control,
             hold: p.tasks.hold,
             usage: p.tasks.usage,
+            cowork: p.cowork,
             task: None,
-        })
+        };
+        let mut items = lines(&offer);
+        items.extend(close_done_line(&offer, &p.tasks.list));
+        items
     }
 
     /// Acts on a pick of [`App::bot_cluster_lines`]; false for any other.
@@ -930,6 +1023,17 @@ impl App {
                 Ok(())
             }
             BOT_HOLD => self.bot_flip_hold(&key),
+            CLOSE_DONE => {
+                let count = (self.far.peers.get(&key))
+                    .map_or(0, |p| p.tasks.list.iter().filter(|t| afar::finished(t)).count());
+                ask_later(Composer::Close {
+                    bot: key.clone(),
+                    intent: None,
+                    title: String::new(),
+                    count,
+                });
+                Ok(())
+            }
             _ => return false,
         };
         if let Err(why) = told {
@@ -1065,6 +1169,15 @@ impl App {
         Ok(())
     }
 
+    /// Sends bot `key` a `task_close`, only when its hello said it takes
+    /// one: an older bot would ignore it without a word.
+    fn bot_close(&mut self, key: &str, msg: serde_json::Value) -> Result<(), String> {
+        if !self.far.peers.get(key).is_some_and(|p| p.cowork) {
+            return Err(format!("{} cannot close tasks: it needs a newer Horadric.", self.bot_name(key)));
+        }
+        self.bot_tell(key, msg)
+    }
+
     /// The link to bot `key` came up: every task it has not answered
     /// goes again, under the intent it went with.
     pub(super) fn bot_linked(&mut self, key: &str) {
@@ -1094,6 +1207,20 @@ impl App {
                 let name = self.bot_name(key);
                 for intent in taken {
                     self.bot_answer("task", &intent, true, &format!("{name} took it."));
+                }
+                // A close has no answer of its own: the task gone from the
+                // list is the answer. A wish does not say its bot, so it is
+                // answered once no bot lists the task.
+                let listed = |intent: &str| {
+                    (self.far.peers.values())
+                        .any(|p| p.tasks.list.iter().any(|t| t.intent == intent))
+                };
+                let closed: Vec<String> = (self.far.bot.wishes.keys())
+                    .filter(|(what, intent)| *what == "task_close" && !listed(intent))
+                    .map(|(_, intent)| intent.clone())
+                    .collect();
+                for intent in closed {
+                    self.bot_answer("task_close", &intent, true, &format!("Closed on {name}."));
                 }
                 Some(self.far_sessions(key, &list))
             }
@@ -1153,7 +1280,7 @@ impl App {
                 };
                 // A wish is answered where it was made; the human's own
                 // press is answered where they look.
-                let wished = ["task", "task_say", "task_stop"]
+                let wished = ["task", "task_say", "task_stop", "task_close"]
                     .into_iter()
                     .find(|w| *w == what)
                     .is_some_and(|w| self.bot_answer(w, &intent, false, &why));
@@ -1460,6 +1587,20 @@ impl App {
                     .bot
                     .wishes
                     .insert(("task_stop", intent), (id.to_string(), now));
+            }
+            Wish::Close { task, .. } => {
+                let intent = find(self, &task)?;
+                self.bot_close(&key, afar::close_message(&intent))?;
+                self.far
+                    .bot
+                    .wishes
+                    .insert(("task_close", intent), (id.to_string(), now));
+            }
+            Wish::CloseFinished { .. } => {
+                self.bot_close(&key, afar::close_finished_message())?;
+                // The bot answers with its tasks alone, which a wish that
+                // names no task cannot be matched to.
+                answer(id, true, &format!("Asked {name} to close its finished tasks."));
             }
             Wish::Hold { hold, .. } => {
                 self.bot_tell(&key, afar::hold_message(hold))?;
@@ -1894,8 +2035,72 @@ mod tests {
             control: true,
             hold: false,
             usage: false,
+            cowork: false,
             task,
         }
+    }
+
+    #[test]
+    fn a_cowork_bot_closes_any_task_and_the_cluster_its_finished_ones() {
+        fn cowork(t: Option<&afar::Task>) -> Offer<'_> {
+            Offer {
+                cowork: true,
+                ..offer(t)
+            }
+        }
+        for state in [State::Queued, State::Working, State::Waiting, State::Done, State::Stopped] {
+            let t = task(state, state == State::Stopped);
+            assert!(
+                labels(&lines(&cowork(Some(&t)))).contains(&"2467 Close task".to_string()),
+                "{state:?}"
+            );
+            // A bot from before it knows nothing of closing.
+            assert!(!labels(&lines(&offer(Some(&t)))).iter().any(|l| l.starts_with("2467")));
+        }
+        assert!(!labels(&lines(&cowork(None))).iter().any(|l| l.starts_with("2467")));
+        let working = task(State::Working, false);
+        let done = task(State::Done, false);
+        let line = |o: &Offer, list: &[afar::Task]| close_done_line(o, list).map(|i| labels(&[i]));
+        assert_eq!(line(&cowork(None), &[]), None);
+        assert_eq!(line(&cowork(None), std::slice::from_ref(&working)), None);
+        assert_eq!(
+            line(&cowork(None), &[working.clone(), done.clone()]),
+            Some(vec!["2468 Close finished tasks".to_string()])
+        );
+        let both = [working, done];
+        assert_eq!(line(&offer(None), &both), None);
+        let watching = Offer {
+            control: false,
+            ..cowork(None)
+        };
+        assert_eq!(line(&watching, &both), None);
+        let away = Offer {
+            up: false,
+            ..cowork(None)
+        };
+        assert_eq!(line(&away, &both), None);
+        let watching_task = Offer {
+            control: false,
+            ..cowork(Some(&both[1]))
+        };
+        assert!(lines(&watching_task).is_empty());
+    }
+
+    #[test]
+    fn closing_says_what_goes() {
+        let one = close_dialog_text(Some("Fix it"), 1, "vps");
+        assert!(one.starts_with("\"Fix it\" is still at work on vps."));
+        assert!(close_dialog_text(None, 1, "vps").starts_with("1 finished task on vps leaves"));
+        assert!(close_dialog_text(None, 3, "vps").starts_with("3 finished tasks on vps leave"));
+        let all = Wish::CloseFinished { on: None };
+        assert!(!asks_first(&all));
+        assert!(asked_text(&all).contains("close the bot's finished tasks"));
+        let close = Wish::Close {
+            on: None,
+            task: "Fix it".into(),
+        };
+        assert!(asks_first(&close));
+        assert!(asked_text(&close).contains("\"Fix it\""));
     }
 
     #[test]

@@ -744,7 +744,14 @@ pub enum BotHeard {
 }
 
 /// The messages a bot answers a controller's with.
-const BOT_ASKS: [&str; 5] = ["task", "task_say", "task_stop", "bot_hold", "bot_project"];
+const BOT_ASKS: [&str; 6] = [
+    "task",
+    "task_say",
+    "task_stop",
+    "bot_hold",
+    "bot_project",
+    "task_close",
+];
 
 /// Reads a bot's own message, None for any other. A task a newer bot
 /// tells in a way this build does not read is left out, not guessed at.
@@ -884,6 +891,31 @@ pub fn stop_message(intent: &str) -> Value {
 /// `bot_hold`.
 pub fn hold_message(on: bool) -> Value {
     told(bot::Heard::BotHold(bot::HoldAsk { on }))
+}
+
+// `task_close` is built by hand rather than through `bot::Heard`, so the
+// PC's half does not wait on the node's: the shape is the contract.
+
+/// `task_close` for one task: stopped first when it runs, its session
+/// ended when it is over, and gone from the next `tasks`.
+pub fn close_message(intent: &str) -> Value {
+    serde_json::json!({"t": "task_close", "intent": intent})
+}
+
+/// `task_close` for every task that is over.
+pub fn close_finished_message() -> Value {
+    serde_json::json!({"t": "task_close", "finished": true})
+}
+
+/// Whether a task is over: what "Close finished tasks" takes.
+pub fn finished(t: &Task) -> bool {
+    matches!(t.state, bot::State::Done | bot::State::Failed | bot::State::Stopped)
+}
+
+/// Whether closing a task asks first: one still at work, or waiting on
+/// its human, loses that work, while one that is over only leaves view.
+pub fn close_asks(t: &Task) -> bool {
+    !finished(t)
 }
 
 fn told(msg: bot::Heard) -> Value {
@@ -1340,6 +1372,17 @@ pub enum Wish {
         on: Option<String>,
         hold: bool,
     },
+    /// Closes one task, as [`find_task`] takes it.
+    Close {
+        #[serde(default)]
+        on: Option<String>,
+        task: String,
+    },
+    /// Closes every task that is over.
+    CloseFinished {
+        #[serde(default)]
+        on: Option<String>,
+    },
 }
 
 impl Wish {
@@ -1348,8 +1391,18 @@ impl Wish {
             Wish::Task { on, .. }
             | Wish::Say { on, .. }
             | Wish::Stop { on, .. }
-            | Wish::Hold { on, .. } => on.as_deref(),
+            | Wish::Hold { on, .. }
+            | Wish::Close { on, .. }
+            | Wish::CloseFinished { on } => on.as_deref(),
         }
+    }
+
+    /// Whether the app puts this wish to the human first. Any program of
+    /// this user can write the inbox, and the bot acts in the human's
+    /// name. Only what stops work or clears finished work from view goes
+    /// unasked: neither starts nor loses anything.
+    pub fn asks_first(&self) -> bool {
+        !matches!(self, Wish::Hold { hold: true, .. } | Wish::CloseFinished { .. })
     }
 }
 
@@ -2400,5 +2453,71 @@ mod tests {
         assert!(wished_bot(&two, None).unwrap_err().contains("--on"));
         assert!(wished_bot(&two, Some("laptop")).unwrap_err().contains("vps, Desk"));
         assert!(wished_bot(&[], None).unwrap_err().contains("No bot"));
+    }
+
+    #[test]
+    fn closing_a_task_asks_only_while_it_works() {
+        assert_eq!(close_message("7f3a9c"), json!({"t":"task_close","intent":"7f3a9c"}));
+        assert_eq!(close_finished_message(), json!({"t":"task_close","finished":true}));
+        let t = |state| Task {
+            intent: "i".into(),
+            id: String::new(),
+            state,
+            project: String::new(),
+            title: "x".into(),
+            branch: String::new(),
+            kind: bot::Kind::None,
+            files: Vec::new(),
+            reply: String::new(),
+            reply_cut: false,
+            turn: 0,
+            by: String::new(),
+            at: 0,
+            ended: false,
+            base: String::new(),
+            behind: false,
+            branch_url: String::new(),
+        };
+        for state in [bot::State::Done, bot::State::Failed, bot::State::Stopped] {
+            assert!(finished(&t(state)) && !close_asks(&t(state)), "{state:?}");
+        }
+        for state in [
+            bot::State::Queued,
+            bot::State::Starting,
+            bot::State::Working,
+            bot::State::Waiting,
+        ] {
+            assert!(!finished(&t(state)) && close_asks(&t(state)), "{state:?}");
+        }
+        // A refusal names what it refused, the intent when it had one.
+        let one = json!({"t":"error","for":"task_close","intent":"i","text":"No task is i."});
+        assert_eq!(
+            hear_bot(&one),
+            Some(BotHeard::Refused {
+                what: "task_close".into(),
+                intent: Some("i".into()),
+                text: "No task is i.".into(),
+            })
+        );
+        let all = json!({"t":"error","for":"task_close","text":"busy"});
+        assert!(matches!(hear_bot(&all), Some(BotHeard::Refused { intent: None, .. })));
+    }
+
+    #[test]
+    fn a_close_wish_reads_back_and_only_one_asks() {
+        let one = Wish::Close {
+            on: Some("vps".into()),
+            task: "Fix it".into(),
+        };
+        let text = serde_json::to_string(&one).unwrap();
+        assert!(text.contains("\"do\":\"close\""));
+        assert_eq!(serde_json::from_str::<Wish>(&text).unwrap(), one);
+        let all: Wish = serde_json::from_str(r#"{"do":"close_finished"}"#).unwrap();
+        assert_eq!(all, Wish::CloseFinished { on: None });
+        assert_eq!(one.on(), Some("vps"));
+        assert!(one.asks_first());
+        assert!(!all.asks_first());
+        assert!(!Wish::Hold { on: None, hold: true }.asks_first());
+        assert!(Wish::Hold { on: None, hold: false }.asks_first());
     }
 }
