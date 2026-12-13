@@ -483,8 +483,41 @@ class LineTest(unittest.TestCase):
             "echo 'export PYTHONPATH=/tmp' >> ~/.bashrc",
             "cp evil.service ~/.config/systemd/user/",
             "rm ~/.local/state/horadric-bot/line-audit.jsonl",
+            "echo x > /etc/horadric-bot/node.json",
+            "cp evil /usr/local/lib/horadric-bot/claude-as-bot",
+            "echo '{}' > /home/bot/.claude.json",
+            "python3 -c 'open(\"/home/bot/.claude.json\",\"w\")'",
+            "echo x >> ~/.profile",
+            "echo x >> /home/bot/.zshenv",
+            "cp evil.service /etc/systemd/system/",
+            "ln -s /tmp/x /usr/lib/systemd/system/evil.service",
+            "echo x > /home/botnode/.ssh/authorized_keys",
+            "sed -i s/deny/x/ /etc/claude-code/line.py",
         ):
             self.assertEqual(self.bash(command), "deny", command)
+
+    def test_a_task_sessions_first_step_has_no_decision(self):
+        # Exactly what tree_prompt in crates/horadric-core/src/bot.rs tells
+        # the session to run first, in the bot's own clone.
+        first = (
+            "git fetch --quiet --no-tags '/srv/horadric-bot/mirror/horadric.dev.git' 'abc123' && "
+            "git worktree add --quiet -b 'bot/fix-it' '.horadric-bot/fix-it' 'abc123' && "
+            "{ grep -qxF '/.horadric-bot/' .git/info/exclude || echo '/.horadric-bot/' >> .git/info/exclude; }"
+        )
+        self.assertIsNone(self.bash(first, cwd="/home/bot/work/horadric.dev"))
+        for command in (
+            "git fetch --quiet --no-tags '/srv/horadric-bot/mirror/horadric.dev.git' 'abc123'",
+            "git worktree add --quiet -b 'bot/fix-it' '.horadric-bot/fix-it' 'abc123'",
+            "grep -qxF '/.horadric-bot/' .git/info/exclude || echo '/.horadric-bot/' >> .git/info/exclude",
+            "git -C /srv/horadric-bot/mirror/horadric.dev.git log --oneline -1",
+            "cat /srv/horadric-bot/mirror/horadric.dev.git/HEAD",
+            "echo hi > .horadric-bot/fix-it/notes.txt",
+            "cp a.txt /home/bot/work/horadric.dev/.horadric-bot/fix-it/b.txt",
+            "rm -rf /home/bot/work/horadric.dev/.horadric-bot/old",
+            "echo x >> /home/bot/me/notes.md",
+            "mv draft.md /home/bot/me/out/draft.md",
+        ):
+            self.assertIsNone(self.bash(command, cwd="/home/bot/work/horadric.dev"), command)
 
     # Edits
 

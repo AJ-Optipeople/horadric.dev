@@ -148,8 +148,11 @@ that off. Nothing means auto mode judges the call as it would anyway.
   `/home/botnode`, the node's state, `/etc/claude-code`, the browser's
   profile or cookie store, the VNC password or a password store is
   denied. So is a command that names the bot's settings, its Python
-  user site, a `.pth`, its shell startup files, its systemd units or
-  the hook's state and also writes.
+  user site, a `.pth`, its shell startup files, its systemd units, the
+  hook's state, `/etc/horadric-bot`, `/usr/local/lib/horadric-bot` or the
+  system's systemd folders and also writes. Folders are matched where a
+  path starts, so `/srv/horadric-bot/mirror` and a task's worktrees in
+  `.horadric-bot/` stay the bot's own.
 - **Edits** of the policy folder, the hook, the bot's settings, its
   `CLAUDE.md`, the hook's state, the Python user site, any `.pth`,
   the shell startup files, the systemd units, `~/.ssh`, the browser

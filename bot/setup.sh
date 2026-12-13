@@ -510,9 +510,9 @@ fi
 # Claude Code runs no hook in a folder it was never told to trust and asks
 # in the terminal, where nobody sits, so a task's session waits there in
 # silence until the node gives up on it. The node trusts only its own
-# user's folders; these are bot's, so they are trusted here, as bot. A
-# folder below a trusted one is trusted too, so this covers every project
-# and worktree under them.
+# user's folders; these are bot's, so they are trusted here, as bot. Trust
+# is by exact path, not inherited by the folders below, so claude-as-bot
+# trusts each project and worktree a session starts in.
 TRUSTED="$(as_bot python3 -I -S - "$BOT_HOME/.claude.json" "$BOT_HOME/me" "$BOT_HOME/work" <<'PY'
 import json, os, sys
 path, dirs = sys.argv[1], sys.argv[2:]

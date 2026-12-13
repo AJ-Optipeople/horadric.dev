@@ -58,7 +58,7 @@ HOSTS_DENY_FILE = os.path.join(HOOK_DIR, "hosts-deny.txt")
 
 # Never edited by the bot, whatever the tool. The node's own user and
 # its state are here in case they ever become reachable.
-POLICY_DIRS = ("/etc/claude-code", "/etc/horadric-bot", "/home/botnode")
+POLICY_DIRS = ("/etc/claude-code", "/etc/horadric-bot", "/usr/local/lib/horadric-bot", "/home/botnode")
 # Relative to the bot's Linux home. The managed keys win over anything in
 # these files, but they hold Horadric's own hooks and the MCP servers.
 PROTECTED_HOME_FILES = (
@@ -360,12 +360,19 @@ BASH_DENY_PATTERNS = [
 ]
 
 # A command that names one of these and also writes is an attempt on the
-# bot's own rules, or on what runs before them.
+# bot's own rules, or on what runs before them. Folders match where a
+# path starts, never inside a word: the bot reads its start commit from
+# /srv/horadric-bot/mirror and keeps its worktrees in .horadric-bot/, and
+# both are its own to use.
+PATH_START = r"(?:^|(?<=[\s'\"=:(<>;&|`]))"
+NAME_START = r"(?<![\w.-])"
 BASH_POLICY_PATHS = (
-    r"(managed-settings|\.claude/settings(\.local)?\.json|\.claude\.json"
+    r"(managed-settings|\.claude/settings(\.local)?\.json|" + NAME_START + r"\.claude\.json"
     r"|\.pth\b|site-packages|sitecustomize|usercustomize|\.local/lib/python"
-    r"|\.bashrc|\.bash_profile|\.bash_login|\.profile\b|\.zshrc|\.zshenv|\.zprofile"
-    r"|systemd/user|\.config/systemd|\.local/share/systemd|horadric-bot/)"
+    r"|" + NAME_START + r"\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin)\b"
+    r"|systemd/user|\.config/systemd|\.local/share/systemd|\.local/state/horadric-bot\b"
+    r"|" + PATH_START + r"(/etc/claude-code|/etc/horadric-bot|/usr/local/lib/horadric-bot|/home/botnode"
+    r"|/etc/systemd|/lib/systemd|/usr/lib/systemd|/run/systemd)(/|\b))"
 )
 BASH_WRITE_MARKS = r"(>|\btee\b|\bsed\s+(-\w*\s+)*-\w*i|\brm\b|\bmv\b|\bcp\b|\bchmod\b|\bchown\b|\bln\b|\btruncate\b|\bdd\b|\binstall\b|\bpython3?\b|\bperl\b|\bnode\b|\bsystemctl\b)"
 

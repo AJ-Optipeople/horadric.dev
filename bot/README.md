@@ -42,7 +42,10 @@ never touches a firewall table but its own.
   ```
 
   `DIR` is where the session works and must be a folder `bot` can enter.
-  The wrapper sets `HOME` and `PATH`; other variables are passed as
+  The wrapper sets `HOME` and `PATH`, and marks `DIR` trusted in
+  `~bot/.claude.json` when it is under `/home/bot`, since Claude Code
+  trusts exact paths only and its dialog, unanswered, exits the session.
+  Other variables are passed as
   `VAR=value` before the command. sudo keeps `botnode` as its real user,
   so the node stops a session by signalling that sudo, which hands the
   signal on. The session stays in the node's cgroup. Anything on a

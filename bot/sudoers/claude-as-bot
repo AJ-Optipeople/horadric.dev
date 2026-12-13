@@ -22,4 +22,37 @@ shift
 HOME=/home/bot USER=bot LOGNAME=bot SHELL=/bin/bash
 PATH=/home/bot/.local/bin:/usr/local/bin:/usr/bin:/bin
 export HOME USER LOGNAME SHELL PATH
+
+# Claude Code trusts a folder by its exact path, not by a trusted parent,
+# and asks in a dialog whose default is to exit. Nobody answers it, so a
+# task in a new clone or worktree would end before it began. The folder is
+# marked trusted here, outside the model's reach: the hook still refuses
+# the model any write to this file. Only the bot's own folders, and two
+# sessions starting together take turns on the lock. A failure here is
+# left to the dialog rather than stopping the start.
+CONFIG=/home/bot/.claude.json
+DIR="$(pwd -P)"
+case "$DIR" in
+  /home/bot/?*)
+    (
+      umask 077
+      exec 9>>"$CONFIG.horadric-lock"
+      flock -w 10 9 || exit 0
+      if [ -f "$CONFIG" ] && jq -e --arg d "$DIR" '.projects[$d].hasTrustDialogAccepted == true' \
+        "$CONFIG" >/dev/null 2>&1; then
+        exit 0
+      fi
+      tmp="$CONFIG.horadric-new.$$"
+      # Claude Code rewrites the file while it runs; a rename never leaves
+      # it half written for a session reading it meanwhile.
+      if { cat "$CONFIG" 2>/dev/null || echo '{}'; } |
+        jq --arg d "$DIR" '.projects[$d].hasTrustDialogAccepted = true' >"$tmp"; then
+        mv -f "$tmp" "$CONFIG"
+      else
+        rm -f "$tmp"
+      fi
+    ) || true
+    ;;
+esac
+
 exec /home/bot/.local/bin/claude "$@"
