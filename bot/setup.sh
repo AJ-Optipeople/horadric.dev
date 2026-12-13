@@ -475,6 +475,40 @@ if as_git "$NODE" config --global --get-all safe.directory 2>/dev/null | grep -q
 else
   ok "git trusts no other user's folder for $NODE"
 fi
+# Claude Code runs no hook in a folder it was never told to trust and asks
+# in the terminal, where nobody sits, so a task's session waits there in
+# silence until the node gives up on it. The node trusts only its own
+# user's folders; these are bot's, so they are trusted here, as bot. A
+# folder below a trusted one is trusted too, so this covers every project
+# and worktree under them.
+TRUSTED="$(as_bot python3 -I -S - "$BOT_HOME/.claude.json" "$BOT_HOME/me" "$BOT_HOME/work" <<'PY'
+import json, os, sys
+path, dirs = sys.argv[1], sys.argv[2:]
+try:
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+except FileNotFoundError:
+    config = {}
+projects = config.setdefault("projects", {})
+missing = [d for d in dirs if not projects.get(d, {}).get("hasTrustDialogAccepted")]
+for d in missing:
+    projects.setdefault(d, {})["hasTrustDialogAccepted"] = True
+if missing:
+    # Claude Code rewrites the file while it runs; a rename never leaves
+    # it half written for a session starting meanwhile.
+    tmp = path + ".horadric-new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+print(" ".join(missing))
+PY
+)"
+if [ -n "$TRUSTED" ]; then
+  did "Claude Code trusts $TRUSTED for $BOT"
+else
+  ok "Claude Code trusts $BOT_HOME/me and $BOT_HOME/work for $BOT"
+fi
 
 # ------------------------------------------------------------ 11. cron, at
 step "11. No jobs of the bot's own"

@@ -79,6 +79,7 @@
   "allowManagedPermissionRulesOnly": true,
   "disableAllHooks": false,
   "autoMemoryEnabled": false,
+  "tui": "default",
   "hooks": {
     "PreToolUse": [
       {

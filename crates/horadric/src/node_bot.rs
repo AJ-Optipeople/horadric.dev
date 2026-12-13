@@ -740,7 +740,8 @@ pub fn typed(text: &str) -> Vec<u8> {
 const ENTER: &[u8] = b"\r";
 const ENTER_AFTER: Duration = Duration::from_millis(300);
 
-/// How long after a session's first hook its first words are typed.
+/// How long after a session first draws (or speaks, if sooner) its first
+/// words are typed. Keys typed before its input box is up are kept for it.
 const FIRST_AFTER: Duration = Duration::from_secs(3);
 
 // What the hooks say.
@@ -1238,10 +1239,13 @@ struct Inner {
     broken: Option<String>,
     work: Mutex<Sender<Work>>,
     /// The first words of sessions started without them, typed in once
-    /// each says anything, see [`Bot::alive`].
+    /// each is up, see [`Bot::drawn`].
     first: Mutex<HashMap<String, String>>,
     /// The sessions that said anything since the node started.
     heard: Mutex<HashSet<String>>,
+    /// The sessions up since the node started: drawn on their terminal
+    /// or heard.
+    up: Mutex<HashSet<String>>,
     /// The folders in the home's `out`, as last listed off the serving
     /// thread, which a new home task's must not meet.
     outs: Mutex<Vec<String>>,
@@ -1352,6 +1356,7 @@ impl Bot {
             work: Mutex::new(tx),
             first: Mutex::default(),
             heard: Mutex::default(),
+            up: Mutex::default(),
             outs: Mutex::default(),
         }));
         {
@@ -1463,17 +1468,28 @@ impl Bot {
                 session: id.to_string(),
             }));
         }
+        self.drawn(id);
+    }
+
+    /// Session `id` drew on its terminal: words it was started without
+    /// are typed in. Claude Code posts no hook until it is told something
+    /// (never `SessionStart` to an http hook), so waiting on one would wait
+    /// for ever. Its task is not told it started: only a hook says that,
+    /// and a session stuck on a screen nobody answers still fails after
+    /// [`bot::START_LIMIT`].
+    pub fn drawn(&self, id: &str) {
+        lock(&self.0.up).insert(id.to_string());
         if let Some(text) = lock(&self.0.first).remove(id) {
             self.later(Work::First(id.to_string(), text));
         }
     }
 
     /// Keeps `text` to type into session `id` once it is up, or types it
-    /// now when it said something already.
+    /// now when it is up already.
     fn first_words(&self, id: &str, text: String) {
         lock(&self.0.first).insert(id.to_string(), text);
-        if lock(&self.0.heard).contains(id) {
-            self.alive(id);
+        if lock(&self.0.up).contains(id) {
+            self.drawn(id);
         }
     }
 
@@ -1610,7 +1626,7 @@ impl Bot {
                 Ok(Work::First(session, text)) => {
                     let bot = self.clone();
                     thread::spawn(move || {
-                        // The first hook comes as the program starts, a
+                        // Its first output comes as the program starts, a
                         // moment before its input box takes keys.
                         thread::sleep(FIRST_AFTER);
                         bot.type_words(session, &text);
@@ -2896,6 +2912,35 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(next.id, "");
         let second = until(&bot, "h2", |t| t.state == State::Working);
         assert_eq!(second.out, "out/find-a-dentist-2");
+    }
+
+    #[test]
+    fn first_words_wait_for_the_session_to_draw_not_for_a_hook() {
+        let root = scratch("drawn");
+        let state = root.join("state");
+        let fake = Arc::new(Fake {
+            state: state.clone(),
+            ..Fake::default()
+        });
+        let bot = Bot::start(Box::new(Arc::clone(&fake)), state, String::new());
+        // Kept before it draws, typed once it does.
+        bot.first_words("s1", "Hello".into());
+        // Drawn before its words were kept, typed at once.
+        bot.drawn("s2");
+        bot.first_words("s2", "There".into());
+        bot.drawn("s1");
+        let end = Instant::now() + FIRST_AFTER + Duration::from_secs(10);
+        while lock(&fake.typed).len() < 4 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let typed = lock(&fake.typed).clone();
+        let to = |s: &str| -> Vec<Vec<u8>> {
+            typed.iter().filter(|t| t.0 == s).map(|t| t.1.clone()).collect()
+        };
+        assert_eq!(to("s1"), [b"Hello".to_vec(), b"\r".to_vec()]);
+        assert_eq!(to("s2"), [b"There".to_vec(), b"\r".to_vec()]);
+        // Drawing is not hearing: a session that never speaks still fails.
+        assert!(lock(&bot.0.heard).is_empty());
     }
 
     #[test]

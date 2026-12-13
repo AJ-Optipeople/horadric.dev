@@ -1379,7 +1379,14 @@ fn hold(node: &Shared, id: String, attached: Attached) {
     };
     let node = Arc::clone(node);
     thread::spawn(move || {
+        let mut drawn = false;
         while let Some(m) = incoming.recv() {
+            if !drawn && matches!(m, Message::Output(_)) {
+                drawn = true;
+                if let Some(bot) = BOT.get() {
+                    bot.drawn(&id);
+                }
+            }
             let mut n = lock(&node);
             let Some(h) = n.hosted.get_mut(&id).filter(|h| h.console == console) else {
                 break;

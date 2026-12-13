@@ -62,6 +62,9 @@ can be talked out of something.
   switched off from the bot's own settings.
 - `autoMemoryEnabled: false`. The bot's memory is `PREFERENCES.md`, a
   file the human can read and that git keeps the history of.
+- `tui: default`. With no renderer chosen, Claude Code offers a new one
+  in a dialog at start, which nobody answers on a server and which would
+  take the task's prompt, typed in once the session has drawn.
 - Read deny rules for credentials: ssh and gpg keys, cloud and git
   credentials, Claude's own login, password stores, the browser's
   profile with its logins and cookies, the VNC password, the Horadric
