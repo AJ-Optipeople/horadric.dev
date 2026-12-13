@@ -38,18 +38,31 @@ pub fn sessions<'a>(all: impl Iterator<Item = (&'a Session, bool)>) -> Value {
 }
 
 /// The `projects` message: every folder a session here works in or worked
-/// in lately (`recent`), which is where `start` may put another.
-pub fn projects<'a>(all: impl Iterator<Item = &'a Session>, recent: &'a [String]) -> Value {
+/// in lately (`recent`), which is where `start` may put another. On a bot
+/// its home (`bot_home`) is left out with all under it: home tasks run
+/// there, and a client already lists home as its own entry.
+pub fn projects<'a>(
+    all: impl Iterator<Item = &'a Session>,
+    recent: &'a [String],
+    bot_home: Option<&str>,
+) -> Value {
     let dirs: BTreeSet<&str> = all
         .map(|s| s.cwd.as_str())
         .chain(recent.iter().map(String::as_str))
-        .filter(|c| !c.is_empty())
+        .filter(|c| !c.is_empty() && !bot_home.is_some_and(|h| within(c, h)))
         .collect();
     let list: Vec<(String, String)> = dirs
         .into_iter()
         .map(|d| (d.to_string(), project_name(d).to_string()))
         .collect();
     projects_message(&list)
+}
+
+/// Whether `dir` is `root` or a folder under it. `/home/a/meadow` is not
+/// under `/home/a/me`.
+fn within(dir: &str, root: &str) -> bool {
+    let (dir, root) = (dir.trim_end_matches('/'), root.trim_end_matches('/'));
+    !root.is_empty() && dir.strip_prefix(root).is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// The folders a new session may be started in or a project made in: the
@@ -285,14 +298,29 @@ mod tests {
         let a = Session::new("a", "a", "/srv/app");
         let b = Session::new("b", "b", "/srv/app");
         let c = Session::new("c", "c", "");
-        let m = projects([&a, &b, &c].into_iter(), &[]);
+        let m = projects([&a, &b, &c].into_iter(), &[], None);
         assert_eq!(m["t"], "projects");
         assert_eq!(m["list"].as_array().unwrap().len(), 1);
         let recent = vec!["/srv/old".to_string(), "/srv/app".to_string()];
-        let m = projects([&a].into_iter(), &recent);
+        let m = projects([&a].into_iter(), &recent, None);
         assert_eq!(m["list"].as_array().unwrap().len(), 2);
         assert_eq!(m["list"][0]["path"], "/srv/app");
         assert_eq!(m["list"][0]["name"], "app");
+    }
+
+    #[test]
+    fn projects_leave_out_the_bot_home_and_all_under_it() {
+        let home = Session::new("h", "h", "/home/b/me");
+        let sub = Session::new("s", "s", "/home/b/me/notes");
+        let meadow = Session::new("m", "m", "/home/b/meadow");
+        let all = || [&home, &sub, &meadow].into_iter();
+        let recent = vec!["/home/b/me/".to_string()];
+        let paths = |m: Value| -> Vec<String> {
+            let list = m["list"].as_array().unwrap().iter();
+            list.map(|p| p["path"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(paths(projects(all(), &recent, Some("/home/b/me"))), vec!["/home/b/meadow"]);
+        assert_eq!(paths(projects(all(), &recent, None)).len(), 4);
     }
 
     #[test]
