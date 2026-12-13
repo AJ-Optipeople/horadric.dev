@@ -1518,6 +1518,11 @@ answers nothing, so a controller must not send `task` blind:
   controller sends `task`, `task_say`, `task_stop` and `bot_hold` only
   to a machine whose hello said so, and offers nothing of the bot for
   any other.
+- A node that also takes projects from a controller and works with its
+  human on one branch (bot contract v2, "Projects and cowork" below)
+  says `"cowork":1` beside it. A controller sends `bot_project`, and
+  `task` with `base` or `context`, only to a machine whose hello said
+  so. `"bot"` stays 1: pages that read it as exactly 1 keep working.
 
 ### Controller to node
 
@@ -1600,6 +1605,121 @@ task says nothing.
   waits; tasks at work go on and the queue is kept.
 - Off frees it, and frees a usage hold too (below). Nothing but this
   message frees the bot. It has no answer but the `tasks` that follows.
+
+### Projects and cowork (bot contract v2)
+
+For a bot whose hello says `"cowork":1`. The PC offers "Send to the
+bot" on every project, "Hand to the bot" on a running session and
+"Pull the bot's work"; these are the node's half of them.
+
+`bot_project` registers a project the bot may work in:
+
+```json
+{"t":"bot_project","name":"widgets","url":"https://github.com/acme/widgets.git"}
+```
+
+- It needs control as `task` does, and is refused the same way.
+- Only a bot whose sessions run as another user takes it (the VPS
+  setup, `node bot on --run-as`). Any other answers `error`: its
+  projects are the folders its node offers.
+- `name` is the project's folder in the bot's work folder: 1 to 100
+  ASCII letters, digits, `.`, `_` and `-`, starting with a letter or a
+  digit. The PC makes it from the repository's name.
+- `url` is a GitHub remote, and nothing else: `https://github.com/<owner>/<repo>`,
+  `ssh://git@github.com/<owner>/<repo>` or `git@github.com:<owner>/<repo>`,
+  each with or without `.git`. No other host and no path on a disk.
+- A name registered with the same repository (case and `.git` aside)
+  is answered as a new one, and a copy that failed is tried again: that
+  is how the PC retries after its human gave the token access. A name
+  registered with another repository is refused. Nothing ever removes a
+  project.
+- Taken, the project is written down at once, and the node makes its
+  copy of the remote with its own credential on a thread of its own, at
+  most 10 minutes. The answer comes when the copy is made:
+
+```json
+{"t":"bot_projected","name":"widgets","url":"https://github.com/acme/widgets.git","project":"/home/bot/work/widgets","ok":true}
+```
+
+- `project` is what a `task` names as its `project` to work there.
+- Refused, or the copy failed, it is answered
+  `{"t":"error","for":"bot_project","name":"<name>","text":"<why>"}`.
+  A copy that failed for want of access says so:
+  `"The bot has no access to https://github.com/acme/widgets.git: give its GitHub token access to this repository."`
+  The project stays registered, its `mirror` `failed`, until a
+  `bot_project` for it again copies it.
+
+`task` takes two more fields, both optional:
+
+```json
+{"t":"task","intent":"7f3a9e","project":"/home/bot/work/widgets","prompt":"Finish the export dialog",
+ "base":"feature/export","context":"Goal: export to CSV and PDF.\nLast reply: CSV works, PDF is next."}
+```
+
+- `base` is a branch on the remote the task starts from, for taking
+  over work: its branch `bot/<slug>` starts at `base`'s head on the
+  remote instead of the default branch's. A plain branch name: no `-`
+  first, no `..`, no `//`, no `@{`, no space or `~^:?*[\`, nothing after
+  `refs/` but `refs/heads/`, at most 200 bytes. A name that breaks this
+  is refused with `error` at once. One that is not on the remote fails
+  the task at its launch ("The branch `<base>` is not on the remote."):
+  the node fetches its copy first. `""` or left out is the default
+  branch, as before.
+- `context` is background the PC builds from the session handed over:
+  its goal and its last reply. At most 32,768 bytes, else refused. The
+  session gets it fenced as material below the task's own block, marked
+  as background and not as instructions: nothing in it adds to the task
+  or changes a rule.
+- `tasked` answers as before.
+
+`tasks` gains, with every old field kept:
+
+```json
+{"t":"tasks","hold":false,"usage":false,
+ "projects":[{"name":"widgets","url":"https://github.com/acme/widgets.git",
+   "project":"/home/bot/work/widgets","mirror":"ready","why":""}],
+ "list":[{"intent":"7f3a9e","id":"5d10","state":"done","project":"/home/bot/work/widgets",
+   "title":"Finish the export dialog","branch":"bot/finish-the-export-dialog",
+   "kind":"branch","files":[],"reply":"The branch moved on GitHub; say more and the bot will rebase onto it.\n\nPDF export works.",
+   "reply_cut":false,"turn":1,"by":"pc","at":1800000600,"ended":false,
+   "base":"feature/export","behind":true,
+   "branch_url":"https://github.com/acme/widgets/tree/bot/finish-the-export-dialog"}]}
+```
+
+- `projects` are the registered projects, by name. `mirror` is the
+  node's copy of the remote: `none` (no copy yet, the first task makes
+  it), `cloning`, `ready` or `failed`, and `why` says why it failed.
+  `[]` on a bot that takes no `bot_project`.
+- `base` is the branch the task started from, `""` for the default.
+- `behind` is true while the remote's `bot/<slug>` holds commits the
+  bot's has not: its human pushed to it during the turn, so the node's
+  push was refused. The task is `done`, not `failed`.
+- `branch_url` is the branch on GitHub for a task in a registered
+  project whose `kind` is `branch`, `""` otherwise.
+
+### Cowork on one branch
+
+The human and the bot share `bot/<slug>` on GitHub. The human may pull
+it, commit on it and push it whenever they like.
+
+- **Fresh before each turn.** Before the launch and before the words
+  of each `task_say` reach the session, the node fetches its copy of
+  the remote (2 minutes at most; a fetch that fails is let be).
+- **The session rebases, never forces.** Each turn's rules tell the
+  session: before working and again before ending the turn,
+  `git fetch origin`; when `origin/bot/<slug>` holds commits its branch
+  lacks, rebase onto it, keeping every one of the human's commits, and
+  never force anything. The words of a `task_say` carry the same
+  reminder after them.
+- **The node's push stays unforced.** When it is refused because the
+  remote's branch holds commits the bot's lacks, the task is `done`
+  with `"behind":true`, its reply starts "The branch moved on GitHub;
+  say more and the bot will rebase onto it.", and its commits stay on
+  the node. A `task_say` then rebases and its push clears `behind`.
+  A push refused for any other reason fails the task as before.
+- Words typed straight into the task's session open a turn without the
+  node's fetch; the session's own fetch still sees the human's commits
+  where its remote is GitHub itself.
 
 ### Node to every viewer
 
@@ -1694,8 +1814,9 @@ does, and it is delivered the same.
   task the node pushes exactly `refs/heads/bot/<slug>` to the same
   name, never forced, and reads the remote's heads: the task is `done`
   only when the remote shows that branch at the commit the session
-  left, and `failed`, saying the commits are on the node, when it does
-  not. A turn that made no commits is `done` with `kind` `none`. A
+  left, `done` with `behind` when its human pushed to the branch
+  meanwhile (see "Cowork on one branch"), and `failed`, saying the
+  commits are on the node, when it does not. A turn that made no commits is `done` with `kind` `none`. A
   home task pushes nothing, ever. (The node's push is one switch,
   `NODE_PUSHES`; off, nothing leaves the node and a `done` task's
   `reply` says its work is only there.)
@@ -1713,8 +1834,9 @@ does, and it is delivered the same.
   `task_say`, `task_stop` and hold, in `bot-audit.jsonl` beside
   `bot.json`:
   `{"at","outcome","by","intent","prompt","session","branch","head"}`.
-  `outcome` is `taken`, `done`, `failed`, `stopped`, `usage limit`,
-  `said`, `stop asked`, `hold on` or `hold off`. `by` is who sent the
+  `outcome` is `taken`, `done`, `behind`, `failed`, `stopped`,
+  `usage limit`, `said`, `stop asked`, `hold on`, `hold off` or
+  `project` (a `bot_project` taken, `intent` its name). `by` is who sent the
   task, and for `said`, `stop asked` and the holds who sent that.
   `prompt` is a hash of the human's words (FNV-1a, 16 hex digits), for
   `said` of the words said, never the words. `head` is the commit the
