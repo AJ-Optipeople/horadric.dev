@@ -203,24 +203,43 @@ profile and logins as they were. The password stays the same.
 
 ## GitHub token
 
-The node clones its mirrors and pushes the bot's `bot/*` branches with a
-GitHub token kept by git's store helper in `/home/botnode/.git-credentials`
-(0600, botnode's, out of the bot's reach). Give it one from your own
-terminal, never through a chat:
+The node clones its mirrors and pushes the bot's `bot/*` branches with
+one GitHub token per owner (an account or an organisation). They are in
+`/home/botnode/.config/horadric-bot/tokens` (0600, botnode's, out of the
+bot's reach), one line per owner:
+
+```
+<owner> <token>
+```
+
+botnode's git asks only `git-credential-horadric-bot` for them (setup.sh
+installs it and sets `credential.useHttpPath`), which hands each
+repository the token of the owner in its path. git's store helper cannot
+do this, as it matches the whole path. Give the node a token from your
+own terminal, never through a chat:
 
 ```sh
 ssh -t <user>@<host> sudo horadric-bot-token
 ```
 
-It asks for the token without showing it, saves it in place of any
-earlier one, and offers to test it on a repository you name (Enter
-skips). Run it again to replace the token.
+It asks for the owner and the token, without showing the token, saves it
+in place of that owner's earlier one, and offers to test it on a
+repository of that owner (Enter skips). Run it again to replace a token.
 
-Make a fine grained token for just the repositories the bot works on,
-with **Contents: read and write** and, if the bot should open pull
-requests, **Pull requests: read and write**. Protect the default branch
-of each of those repositories, so the token can push `bot/*` branches
-but never the branch everyone builds on.
+To add an owner, make a token for it and run the above, then let the
+node register its projects:
+
+```sh
+cd /tmp && sudo -u botnode env XDG_RUNTIME_DIR=/run/user/$(id -u botnode)   HORADRIC_PORT=43100 horadric node bot owners add <owner>
+```
+
+Make each token fine grained, with that owner as its resource owner, for
+the repositories the bot works on, with **Contents: read and write** and,
+if the bot should open pull requests, **Pull requests: read and write**.
+An organisation may need an owner to approve the token (its settings,
+Personal access tokens, Pending requests). Protect the default branch of
+each of those repositories, so the token can push `bot/*` branches but
+never the branch everyone builds on.
 
 ## Looking after it
 

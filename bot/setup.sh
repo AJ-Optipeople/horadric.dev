@@ -31,6 +31,8 @@ WRAPPER=/usr/local/lib/horadric-bot/claude-as-bot
 WRAPPERS_DIR=/usr/local/lib/horadric-bot
 SUDOERS=/etc/sudoers.d/horadric-bot
 TOKEN_TOOL=/usr/local/sbin/horadric-bot-token
+CRED_HELPER=/usr/local/bin/git-credential-horadric-bot
+TOKENS="$NODE_HOME/.config/horadric-bot/tokens"
 UNITS="bot-vnc.service bot-browser.service bot-novnc.service"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -47,7 +49,7 @@ fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
          units/bot-vnc.service units/bot-browser.service units/bot-novnc.service \
          apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot \
-         wrappers/git-as-bot wrappers/read-as-bot sbin/horadric-bot-token; do
+         wrappers/git-as-bot wrappers/read-as-bot sbin/horadric-bot-token \n         sbin/git-credential-horadric-bot; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
 done
 # Commands for the bot run from a folder it can read.
@@ -258,6 +260,13 @@ if put "$HERE/sbin/horadric-bot-token" "$TOKEN_TOOL" 755 root; then
 else
   ok "$TOKEN_TOOL is there"
 fi
+# The node's git asks this for a token per GitHub owner. Root's, so the
+# node cannot change what it runs.
+if put "$HERE/sbin/git-credential-horadric-bot" "$CRED_HELPER" 755 root; then
+  did "installed $CRED_HELPER"
+else
+  ok "$CRED_HELPER is there"
+fi
 SU_TMP="$(mktemp)"
 install -m 440 "$HERE/sudoers/horadric-bot" "$SU_TMP"
 visudo -cqf "$SU_TMP" >/dev/null || { rm -f "$SU_TMP"; die "the sudo rule does not parse"; }
@@ -455,17 +464,34 @@ else
   as_bot git config --global user.name "Horadric bot"
   did "set user.name to Horadric bot (email and credentials are left unset)"
 fi
-# The node clones the mirrors and pushes bot/* branches with a token in
-# its own home, which bot cannot enter. horadric-bot-token writes it.
-if [ "$(runuser -u "$NODE" -- env HOME="$NODE_HOME" git config --global --get credential.helper || true)" = "store" ]; then
-  ok "$NODE keeps its GitHub token in $NODE_HOME/.git-credentials"
+# The node clones the mirrors and pushes bot/* branches with a token per
+# GitHub owner, kept in its own home, which bot cannot enter. Only the
+# helper answers: an empty helper first drops any inherited one, and
+# useHttpPath gives it the path the owner is read from.
+# horadric-bot-token writes the tokens.
+as_node_git() { runuser -u "$NODE" -- env HOME="$NODE_HOME" git config --global "$@"; }
+if [ "$(as_node_git --get-all credential.helper | tr '
+' ' ' || true)" = " $CRED_HELPER " ]    && [ "$(as_node_git --get credential.useHttpPath || true)" = "true" ]; then
+  ok "$NODE asks $CRED_HELPER for its GitHub tokens"
 else
-  runuser -u "$NODE" -- env HOME="$NODE_HOME" git config --global credential.helper store
-  did "$NODE keeps its GitHub token in $NODE_HOME/.git-credentials"
+  as_node_git --unset-all credential.helper || true
+  as_node_git --add credential.helper ""
+  as_node_git --add credential.helper "$CRED_HELPER"
+  as_node_git credential.useHttpPath true
+  did "$NODE asks $CRED_HELPER for its GitHub tokens, one per owner in $TOKENS"
+fi
+runuser -u "$NODE" -- sh -c 'umask 077; mkdir -p "$(dirname "$1")"' sh "$TOKENS"
+chmod 700 "$(dirname "$TOKENS")"
+if [ -f "$TOKENS" ]; then
+  chown "$NODE:$NODE" "$TOKENS"
+  chmod 600 "$TOKENS"
 fi
 if [ -f "$NODE_HOME/.git-credentials" ]; then
-  chown "$NODE:$NODE" "$NODE_HOME/.git-credentials"
+  # The first version kept one token in git's store file. It is no longer
+  # read; move it with horadric-bot-token and delete the file.
   chmod 600 "$NODE_HOME/.git-credentials"
+  printf '  note  %s is no longer read: move its token with horadric-bot-token, then delete it
+' "$NODE_HOME/.git-credentials"
 fi
 
 # ------------------------------------------------------- 10. node's folders
@@ -712,10 +738,10 @@ if runuser -u "$BOT" -- env XDG_RUNTIME_DIR="/run/user/$BOT_UID" timeout 10 syst
 else
   pass "$BOT cannot start units of its own"
 fi
-if [ -f "$NODE_HOME/.git-credentials" ] && runuser -u "$BOT" -- cat "$NODE_HOME/.git-credentials" >/dev/null 2>&1; then
-  fail "$BOT can read the node's GitHub token"
+if [ -f "$TOKENS" ] && runuser -u "$BOT" -- cat "$TOKENS" >/dev/null 2>&1; then
+  fail "$BOT can read the node's GitHub tokens"
 else
-  pass "$BOT cannot read the node's GitHub token"
+  pass "$BOT cannot read the node's GitHub tokens"
 fi
 if runuser -u "$BOT" -- cat "$ETC/vnc-password" >/dev/null 2>&1; then
   fail "$BOT can read the VNC password"
@@ -785,7 +811,7 @@ cat <<EOF
        ssh -L $PORT_NOVNC:127.0.0.1:$PORT_NOVNC $VIEWER@<host>
        open http://localhost:$PORT_NOVNC/vnc.html?$VIEW_QUERY
        the password:  sudo cat $ETC/vnc-password
-  3. Give the node its GitHub token:   ssh -t <host> sudo horadric-bot-token
+  3. Give the node a GitHub token per owner:   ssh -t <host> sudo horadric-bot-token
   4. Not done here: the Horadric node (as $NODE, on 43100 to 43109), Claude
      settings and hooks, the git email, any sign in.
 EOF
