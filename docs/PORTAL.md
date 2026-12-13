@@ -669,6 +669,57 @@ read only: the model is changed on the PC.
   known. A limit whose reset has passed reads as empty. Missing while
   the PC has heard no limits. A brother ignores it.
 
+## Added in 0.46: the PC's screen
+
+The phone watches the PC's desktop, view only: nothing it sends moves
+the mouse or types. The PC captures the primary monitor with DXGI
+Desktop Duplication, encodes it to H.264 with Media Foundation (a
+hardware encoder when one starts, Windows' own otherwise) and the page
+decodes it with WebCodecs. Off unless the human switched on "Show this
+PC's screen on the phone" in the Town Portal key's menu (kept as
+`phones_see_screen` in `standing.json`).
+
+- The hello answer gains `"display":true` when this PC offers its
+  screen: switched on, and capture works. The page shows nothing of the
+  feature otherwise. Only a phone hears it; a brother never watches.
+- `{"t":"display_watch","w":<max width px>,"h":<max height px>}`
+  starts the stream, or replaces it and starts it over. The PC draws
+  the primary monitor to fit within `w` by `h` keeping its aspect, both
+  sides even, never larger than the screen and never past 1920 on a
+  side.
+- `{"t":"display_unwatch"}` stops it. A new hello or the phone leaving
+  stops it too.
+- `{"t":"display_key"}` asks for a keyframe now; the page sends it
+  after a decode error, at most once a second.
+- `{"t":"display","state":"on","w","h","codec":"avc1.42E01F"}` comes
+  before the first frame and again whenever the size changes, then a
+  keyframe follows. `codec` is read from the stream's own SPS
+  (`avc1.PPCCLL`: profile, constraint flags, level, in hex). The PC asks
+  for constrained baseline, so every phone decodes it.
+- `{"t":"display","state":"off","why":"<a few words>"}` when the PC
+  refuses a watch or stops the stream: "switched off", "watched from
+  another phone", or what failed, as "cannot capture the screen: ...".
+- `{"t":"display_frame","seq":<n from 0>,"key":true|false,"ts":<microseconds>,"b64":"<access unit>"}`:
+  one H.264 access unit, Annex B with start codes, b64url without
+  padding. Every keyframe carries its SPS and PPS. `seq` counts only
+  frames sent, from 0 at each watch, so a gap is a frame lost. `ts` is
+  microseconds since the watch. The first frame is always a keyframe.
+- Each frame is under 256 KB raw. The encoder runs at a constant
+  bitrate (about a tenth of a bit a pixel at 15 a second, at most
+  4 Mbit/s) held to a buffer of half the cap; a frame that still comes
+  out too big is dropped, the bitrate halves and a keyframe follows.
+- Sent only to the phone that asked. One stream at a time: a second
+  phone's watch takes it, and the first hears off "watched from another
+  phone". At most 15 frames a second, only when the screen or the
+  pointer changed, with a keyframe at least every 10 seconds while it
+  changes. Nothing queues: while a frame waits for the relay the screen
+  is not captured, so what the phone sees is never late.
+- Desktop Duplication leaves the pointer out of the picture; the PC
+  draws it in as an arrow.
+
+A PC before 0.46 ignores all three; the page never sends them without
+`display` in hello.
+
 ## Protocol v3: raw streams
 
 For another PC of the same human (a brother, see
