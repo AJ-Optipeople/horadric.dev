@@ -8,7 +8,7 @@
 //! The protocol is in `docs/PORTAL.md`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,7 +55,9 @@ pub enum Incoming {
 const MAX_FRAME: usize = 1 << 20;
 
 /// A frame for the writer: (is text, bytes).
-type Out = (bool, Vec<u8>);
+/// A frame for the writer: whether it is text, its bytes, and what counts
+/// it while it waits, so a sender can tell when it went.
+type Out = (bool, Vec<u8>, Option<Arc<AtomicUsize>>);
 
 /// A WinHTTP handle that may cross threads. Whoever takes it out of the
 /// shared slot closes it, so it is closed exactly once.
@@ -126,7 +128,7 @@ impl Link {
             crate::brothers::start(
                 secret,
                 Box::new(move |text, bytes| {
-                    let _ = out.send((text, bytes));
+                    let _ = out.send((text, bytes, None));
                 }),
             )
         };
@@ -215,14 +217,14 @@ impl Link {
     /// handshake, before there is a key.
     pub fn plain(&self, ch: u32, msg: &serde_json::Value) {
         if let Some(out) = &self.out {
-            let _ = out.send((false, frame(ch, msg.to_string().as_bytes())));
+            let _ = out.send((false, frame(ch, msg.to_string().as_bytes()), None));
         }
     }
 
     /// Sends the relay itself `msg`, as text.
     pub fn text(&self, msg: &serde_json::Value) {
         if let Some(out) = &self.out {
-            let _ = out.send((true, msg.to_string().into_bytes()));
+            let _ = out.send((true, msg.to_string().into_bytes(), None));
         }
     }
 
@@ -240,7 +242,28 @@ impl Outbox {
     pub fn send(&self, ch: u32, key: &[u8; 32], msg: &serde_json::Value) {
         let sealed = seal(key, msg.to_string().as_bytes());
         if let Some(out) = &self.0 {
-            let _ = out.send((false, frame(ch, &sealed)));
+            let _ = out.send((false, frame(ch, &sealed), None));
+        }
+    }
+
+    /// Sends as [`Outbox::send`] does, with `flight` one higher until the
+    /// frame was written or dropped: a stream that must not queue skips
+    /// its next frame while this one waits.
+    pub fn send_counted(
+        &self,
+        ch: u32,
+        key: &[u8; 32],
+        msg: &serde_json::Value,
+        flight: &Arc<AtomicUsize>,
+    ) {
+        let sealed = seal(key, msg.to_string().as_bytes());
+        flight.fetch_add(1, Ordering::SeqCst);
+        let sent = self
+            .0
+            .as_ref()
+            .is_some_and(|out| out.send((false, frame(ch, &sealed), Some(flight.clone()))).is_ok());
+        if !sent {
+            flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -273,7 +296,7 @@ fn ms(origin: Instant) -> u64 {
 }
 
 fn write_loop(rx: Receiver<Out>, slot: Slot) {
-    for (text, frame) in rx {
+    for (text, frame, flight) in rx {
         let socket = slot.lock().unwrap().clone();
         if let Some(s) = socket.filter(|s| !s.closed.load(Ordering::SeqCst)) {
             let kind = if text {
@@ -284,6 +307,9 @@ fn write_loop(rx: Receiver<Out>, slot: Slot) {
             unsafe {
                 WinHttpWebSocketSend(s.ws, kind, Some(&frame));
             }
+        }
+        if let Some(flight) = flight {
+            flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -310,7 +336,7 @@ fn ping_loop(
         since_ping += 1;
         if since_ping >= PING_SECS {
             since_ping = 0;
-            let _ = out.send((true, br#"{"ping":1}"#.to_vec()));
+            let _ = out.send((true, br#"{"ping":1}"#.to_vec(), None));
         }
         // A fresh token while the old one lasts; the link's expiry moves
         // when the relay answers ok (see `read_loop`).
@@ -322,7 +348,7 @@ fn ping_loop(
                 .filter(|t| horadric_core::workos::expiry(t).is_some_and(|e| e > due.exp));
             if let Some(token) = fresh {
                 refresh.lock().unwrap().sent(now);
-                let _ = out.send((true, refresh_message(&token)));
+                let _ = out.send((true, refresh_message(&token), None));
             }
         }
         let renewed = dialed.load(Ordering::SeqCst) != SIGNED.load(Ordering::SeqCst);

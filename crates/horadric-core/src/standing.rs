@@ -45,6 +45,11 @@ pub struct Standing {
     /// watch only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phones_watch_only: bool,
+    /// "Show this PC's screen on the phone": paired phones may watch the
+    /// desktop, view only. Off by default, since a screen shows more than
+    /// the sessions do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phones_see_screen: bool,
 }
 
 impl Standing {

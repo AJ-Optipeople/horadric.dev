@@ -177,9 +177,11 @@ pub enum Fits {
 
 impl Rate {
     /// A start for `w` by `h`: about a tenth of a bit a pixel at
-    /// [`FPS`], which reads text well on a screen that mostly stands still.
+    /// [`FPS`], which reads text well on a screen that mostly stands still,
+    /// and never past 4 Mbit/s, so a busy 1920 wide screen's frames stay
+    /// well under the cap.
     pub fn new(w: u32, h: u32) -> Rate {
-        let bits = (w as u64 * h as u64 * FPS as u64 / 10).clamp(500_000, 6_000_000) as u32;
+        let bits = (w as u64 * h as u64 * FPS as u64 / 10).clamp(500_000, 4_000_000) as u32;
         Rate {
             bitrate: bits,
             start: bits,

@@ -134,3 +134,18 @@ pub fn set_phones_type(dir: &Path, on: bool) -> Result<(), String> {
     s.save(dir)
         .map_err(|e| format!("cannot keep the switch: {e}"))
 }
+
+/// "Show this PC's screen on the phone": whether paired phones may watch
+/// the desktop.
+pub fn phones_see_screen(dir: &Path) -> bool {
+    horadric_core::standing::Standing::load(dir).phones_see_screen
+}
+
+/// Switches "Show this PC's screen on the phone". Off stops a stream
+/// within seconds; on is offered at a phone's next hello.
+pub fn set_phones_see_screen(dir: &Path, on: bool) -> Result<(), String> {
+    let mut s = horadric_core::standing::Standing::load(dir);
+    s.phones_see_screen = on;
+    s.save(dir)
+        .map_err(|e| format!("cannot keep the switch: {e}"))
+}

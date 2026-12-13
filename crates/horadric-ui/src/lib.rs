@@ -233,6 +233,8 @@ pub mod sanctuary;
 #[cfg(windows)]
 mod screen_share;
 #[cfg(windows)]
+mod screencast;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod snapping;

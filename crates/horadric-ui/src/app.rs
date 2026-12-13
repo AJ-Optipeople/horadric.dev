@@ -3605,6 +3605,7 @@ fn portal_key() {
     const PAIR: usize = 1;
     const CLOSE: usize = 2;
     const TYPE: usize = 3;
+    const SCREEN: usize = 4;
     const FORGET: usize = 9900;
     const PHONES: usize = 99;
     let Some(dir) = horadric_hooks::state_dir() else {
@@ -3651,12 +3652,24 @@ fn portal_key() {
         checked: crate::portal_pair::phones_type(&dir),
         bold: false,
     });
+    items.push(Item::Action {
+        id: SCREEN,
+        label: "Show this PC's screen on the phone".into(),
+        checked: crate::portal_pair::phones_see_screen(&dir),
+        bold: false,
+    });
     items.push(Item::action(CLOSE, "Close the portal"));
     match menu::popup(&items) {
         Some(PAIR) => portal_pair(&dir),
         Some(TYPE) => {
             let on = !crate::portal_pair::phones_type(&dir);
             if let Err(e) = crate::portal_pair::set_phones_type(&dir, on) {
+                eprintln!("horadric: {e}");
+            }
+        }
+        Some(SCREEN) => {
+            let on = !crate::portal_pair::phones_see_screen(&dir);
+            if let Err(e) = crate::portal_pair::set_phones_see_screen(&dir, on) {
                 eprintln!("horadric: {e}");
             }
         }

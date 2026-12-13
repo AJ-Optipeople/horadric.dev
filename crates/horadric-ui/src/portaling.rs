@@ -97,6 +97,11 @@ pub(super) struct Portal {
     /// The channels phones signed in as this PC's human ask on (pairing
     /// v4), whose frames are plain and never a paired phone's.
     asks: Asks,
+    /// Whether phones are offered this PC's screen: switched on, and
+    /// capture works. Read with the config, every [`CHECK_EVERY`].
+    display: bool,
+    /// The screen streaming to the phone that watches it.
+    cast: Option<crate::screencast::Cast>,
 }
 
 /// What this PC tells its brothers it is doing, as Windows says: one of
@@ -161,8 +166,10 @@ impl App {
         // A phone with a key pair not seen for so long is forgotten by
         // word, so the brothers that serve it stop too.
         forget_by_word(&dir, &config, &stale, now);
+        let display = crate::portal_pair::phones_see_screen(&dir) && crate::screencast::works();
         if let Some(p) = self.portal.as_mut() {
             if p.config.relay == config.relay && p.config.secret == config.secret {
+                p.display = display;
                 p.config = config;
                 p.look_at_word();
                 p.unpair_forgotten();
@@ -203,6 +210,8 @@ impl App {
             served: Vec::new(),
             told: HashMap::new(),
             asks: Asks::tokens_from(micros(SystemTime::now())),
+            display,
+            cast: None,
         });
         if let Some(p) = self.portal.as_mut() {
             p.look_at_word();
@@ -1393,6 +1402,42 @@ impl Serve for Here<'_> {
     fn hello(&self, answer: &mut Value) {
         if let Some(p) = &self.0.portal {
             answer["vapid"] = json!(p.config.vapid_pub);
+        }
+    }
+
+    fn display_offered(&self) -> bool {
+        self.0.portal.as_ref().is_some_and(|p| p.display)
+    }
+
+    /// Only a paired phone's channel has a key to seal frames with; the
+    /// server lets no brother watch.
+    fn display_watch(&mut self, ch: u32, max: (u32, u32)) {
+        let Some(p) = self.0.portal.as_mut() else {
+            return;
+        };
+        let Some(Some((_, key))) = p.phones.get(&ch) else {
+            return;
+        };
+        let (key, outbox) = (*key, p.link.outbox());
+        let sink: crate::screencast::Sink = Arc::new(move |msg, flight| match flight {
+            Some(flight) => outbox.send_counted(ch, &key, msg, flight),
+            None => outbox.send(ch, &key, msg),
+        });
+        match p.cast.as_ref().filter(|c| c.running()) {
+            Some(cast) => cast.watch(max, sink),
+            None => p.cast = Some(crate::screencast::Cast::start(max, sink)),
+        }
+    }
+
+    fn display_key(&mut self) {
+        if let Some(cast) = self.0.portal.as_ref().and_then(|p| p.cast.as_ref()) {
+            cast.key();
+        }
+    }
+
+    fn display_stop(&mut self) {
+        if let Some(p) = self.0.portal.as_mut() {
+            p.cast = None;
         }
     }
 
