@@ -1900,75 +1900,203 @@ fn bot_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         node_bot::Said::Task(task) => bot_task(&task),
+        said @ (node_bot::Said::Say { .. } | node_bot::Said::Stop { .. }) => bot_follow(&said),
         node_bot::Said::ProjectAdd { name, url } => {
-            node_bot::register(&dir, &name, &url)?;
             let work = node_bot::switch(&dir, &fallback)
                 .and_then(|s| s.run_as)
                 .map_or_else(|| "<work>".to_string(), |r| r.work);
-            println!("Tasks may name {}/{name}; its branches go to {url}.", work.trim_end_matches('/'));
+            let work = work.trim_end_matches('/');
+            // Through the running node, so it copies the remote now and
+            // its `tasks` lists the project; written here only when no
+            // bot node runs to take it.
+            match NodeTalk::open() {
+                Ok(mut talk) => bot_project_add(&mut talk, &name, &url)?,
+                Err(why) => {
+                    node_bot::register(&dir, &name, &url)?;
+                    println!("{name}\tnone\t{url}\t{work}/{name}");
+                    println!("  The node was not asked ({why}): it copies the remote at the first task.");
+                }
+            }
+            println!("Tasks may name {name} or {work}/{name}; its branches go to {url}.");
             Ok(())
         }
         node_bot::Said::ProjectList => {
-            for r in node_bot::registered(&dir) {
-                println!("{}\t{}", r.name, r.url);
+            // The copies' state is the running node's, as its `tasks`
+            // carries it; the file alone says only what is registered.
+            match NodeTalk::open().and_then(|mut t| t.tasks()) {
+                Ok(tasks) => {
+                    for p in &tasks.projects {
+                        println!("{}", node_bot::project_row(p));
+                    }
+                }
+                Err(why) => {
+                    println!("The copies' state is not known: {why}.");
+                    for r in node_bot::registered(&dir) {
+                        println!("{}\t?\t{}", r.name, r.url);
+                    }
+                }
             }
             Ok(())
         }
     }
 }
 
+/// A talk with the running node over the viewers' socket, as a
+/// controller's. The human at the node's own terminal controls it, as
+/// whoever reaches it over `ssh` does.
+struct NodeTalk {
+    pipe: Arc<Pipe>,
+    rx: mpsc::Receiver<Value>,
+    hello: Value,
+    n: u64,
+}
+
+impl NodeTalk {
+    /// Says hello to a node that takes tasks. Err when none runs here or
+    /// it is no bot.
+    fn open() -> Result<NodeTalk, String> {
+        let pipe = Pipe::connect(&socket_name())
+            .map_err(|e| format!("no node runs here (start `horadric node`): {e}"))?;
+        let pipe = Arc::new(pipe);
+        let (tx, rx) = mpsc::channel::<Value>();
+        {
+            let pipe = Arc::clone(&pipe);
+            thread::spawn(move || {
+                let mut decoder = Decoder::node();
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    decoder.push(&buf[..n]);
+                    while let Ok(Some(frame)) = decoder.next_frame() {
+                        if let Ok(msg) = serde_json::from_slice::<Value>(&frame) {
+                            let _ = tx.send(msg);
+                        }
+                    }
+                }
+            });
+        }
+        let mut talk = NodeTalk {
+            pipe,
+            rx,
+            hello: Value::Null,
+            n: 0,
+        };
+        talk.write(&json!({"t": "hello", "v": 3, "kind": "brother", "name": "terminal"}))?;
+        let until = Instant::now() + TASK_ANSWER;
+        talk.hello = loop {
+            let msg = talk.next(until)?;
+            if msg["t"] == "hello" {
+                break msg;
+            }
+        };
+        if talk.hello[bot::HELLO].is_null() {
+            return Err("this node is not a bot: `horadric node bot on`, then restart it \
+                 (`systemctl --user restart horadric`)"
+                .into());
+        }
+        Ok(talk)
+    }
+
+    fn write(&self, msg: &Value) -> Result<(), String> {
+        self.pipe
+            .write_all(&framing::encode(msg.to_string().as_bytes()))
+            .map_err(|e| format!("the node went away: {e}"))
+    }
+
+    /// Sends a controller's message, numbered as the session's next.
+    fn send(&mut self, mut msg: Value) -> Result<(), String> {
+        self.n += 1;
+        msg["s"] = self.hello["s"].clone();
+        msg["n"] = json!(self.n);
+        self.write(&msg)
+    }
+
+    fn next(&self, until: Instant) -> Result<Value, String> {
+        self.rx
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|_| "the node did not answer".to_string())
+    }
+
+    /// The bot's `tasks`, which the node streams to a viewer after its
+    /// hello.
+    fn tasks(&mut self) -> Result<bot::Tasks, String> {
+        let until = Instant::now() + TASK_ANSWER;
+        loop {
+            let msg = self.next(until)?;
+            if msg["t"] == "tasks" {
+                return serde_json::from_value(msg).map_err(|e| format!("its tasks do not read: {e}"));
+            }
+        }
+    }
+
+    /// Sends `msg`, a `task`, `task_say` or `task_stop` for `intent`, and
+    /// prints the `tasked` that answers it.
+    fn tasked(&mut self, msg: Value, intent: &str) -> Result<(), String> {
+        let word = msg["t"].as_str().unwrap_or("").to_string();
+        self.send(msg)?;
+        let until = Instant::now() + TASK_ANSWER;
+        loop {
+            let msg = self.next(until)?;
+            if msg["t"] == "tasked" && msg["intent"] == intent {
+                println!("{msg}");
+                return Ok(());
+            }
+            if msg["t"] == "error" && msg["for"] == word.as_str() {
+                return Err(msg["text"].as_str().unwrap_or("refused").to_string());
+            }
+        }
+    }
+}
+
+/// How long `horadric node bot project add` waits for the node's copy of
+/// the remote: the node gives a clone ten minutes.
+const PROJECT_ANSWER: Duration = Duration::from_secs(11 * 60);
+
+/// Registers a project with the running node as a controller's
+/// `bot_project` does, and prints its row once the node's copy of the
+/// remote is made or failed.
+fn bot_project_add(talk: &mut NodeTalk, name: &str, url: &str) -> Result<(), String> {
+    talk.send(json!({"t": "bot_project", "name": name, "url": url}))?;
+    eprintln!("The node is copying {url}; this can take a while.");
+    let until = Instant::now() + PROJECT_ANSWER;
+    loop {
+        let msg = talk.next(until)?;
+        if msg["t"] == "bot_projected" && msg["name"] == name {
+            let project = bot::Project {
+                name: name.to_string(),
+                url: msg["url"].as_str().unwrap_or(url).to_string(),
+                project: msg["project"].as_str().unwrap_or("").to_string(),
+                mirror: bot::Mirror::Ready,
+                why: String::new(),
+            };
+            println!("{}", node_bot::project_row(&project));
+            return Ok(());
+        }
+        if msg["t"] == "error" && msg["for"] == "bot_project" {
+            let why = msg["text"].as_str().unwrap_or("refused");
+            println!("{name}\tfailed: {why}\t{url}");
+            return Err(why.to_string());
+        }
+    }
+}
+
+/// `horadric node bot say` and `stop`, sent as the PC's `task_say` and
+/// `task_stop` are.
+fn bot_follow(said: &node_bot::Said) -> Result<(), String> {
+    let msg = node_bot::follow_message(said).ok_or("not a follow up")?;
+    let intent = msg["intent"].as_str().unwrap_or("").to_string();
+    NodeTalk::open()?.tasked(msg, &intent)
+}
+
 /// How long `horadric node bot task` waits for the node's answer.
 const TASK_ANSWER: Duration = Duration::from_secs(20);
 
 /// Sends the running node a task as a controller does, over the viewers'
-/// socket, and prints its `tasked`. The human at the node's own terminal
-/// controls it, as whoever reaches it over `ssh` does.
+/// socket, and prints its `tasked`.
 fn bot_task(task: &node_bot::TaskArgs) -> Result<(), String> {
-    let pipe = Pipe::connect(&socket_name())
-        .map_err(|e| format!("no node runs here (start `horadric node`): {e}"))?;
-    let pipe = Arc::new(pipe);
-    let (tx, rx) = mpsc::channel::<Value>();
-    {
-        let pipe = Arc::clone(&pipe);
-        thread::spawn(move || {
-            let mut decoder = Decoder::node();
-            let mut buf = vec![0u8; 64 * 1024];
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                decoder.push(&buf[..n]);
-                while let Ok(Some(frame)) = decoder.next_frame() {
-                    if let Ok(msg) = serde_json::from_slice::<Value>(&frame) {
-                        let _ = tx.send(msg);
-                    }
-                }
-            }
-        });
-    }
-    let say = |msg: &Value| {
-        pipe.write_all(&framing::encode(msg.to_string().as_bytes()))
-            .map_err(|e| format!("the node went away: {e}"))
-    };
-    let until = Instant::now() + TASK_ANSWER;
-    let next = || {
-        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
-            .map_err(|_| "the node did not answer".to_string())
-    };
-    say(&json!({"t": "hello", "v": 3, "kind": "brother", "name": "terminal"}))?;
-    let hello = loop {
-        let msg = next()?;
-        if msg["t"] == "hello" {
-            break msg;
-        }
-    };
-    if hello[bot::HELLO].is_null() {
-        return Err(
-            "this node is not a bot: `horadric node bot on`, then restart it \
-             (`systemctl --user restart horadric`)"
-                .into(),
-        );
-    }
+    let mut talk = NodeTalk::open()?;
     // Made once for this run of the command, which is one press.
     let intent = task.intent.clone().unwrap_or_else(|| {
         let nanos = SystemTime::now()
@@ -1976,18 +2104,6 @@ fn bot_task(task: &node_bot::TaskArgs) -> Result<(), String> {
             .map_or(0, |d| d.as_nanos());
         format!("t{nanos:x}")
     });
-    let mut msg = node_bot::task_message(task, &intent);
-    msg["s"] = hello["s"].clone();
-    msg["n"] = json!(1);
-    say(&msg)?;
-    loop {
-        let msg = next()?;
-        if msg["t"] == "tasked" && msg["intent"] == intent.as_str() {
-            println!("{msg}");
-            return Ok(());
-        }
-        if msg["t"] == "error" && msg["for"] == "task" {
-            return Err(msg["text"].as_str().unwrap_or("refused").to_string());
-        }
-    }
+    let msg = node_bot::task_message(task, &intent);
+    talk.tasked(msg, &intent)
 }

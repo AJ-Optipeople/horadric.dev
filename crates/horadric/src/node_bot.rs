@@ -266,6 +266,10 @@ pub enum Said {
     /// [`register`].
     ProjectAdd { name: String, url: String },
     ProjectList,
+    /// `say <intent> <words>`: more words for a task, as `task_say`.
+    Say { intent: String, text: String },
+    /// `stop <intent>`, as `task_stop`.
+    Stop { intent: String },
 }
 
 /// `horadric node bot task`: a task sent from a terminal on the node
@@ -283,8 +287,8 @@ pub struct TaskArgs {
 pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
      [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] \
      [--idle-minutes <n>] | off | \
-     task [--project <path>] [--intent <id>] [--model <name>] [--base <branch>] \
-     [--context <text>] <what to do> | \
+     task [--project <name or path>] [--intent <id>] [--model <name>] [--base <branch>] \
+     [--context <text>] <what to do> | say <intent> <words> | stop <intent> | \
      project add <name> <url> | project list]";
 
 /// Reads the words after `horadric node bot`.
@@ -359,6 +363,21 @@ pub fn command(args: &[String]) -> Result<Said, String> {
             [list] if list == "list" => Ok(Said::ProjectList),
             _ => Err(BOT_USAGE.to_string()),
         },
+        Some("say") => match rest {
+            [intent, words @ ..] if !intent.starts_with("--") && !words.join(" ").trim().is_empty() => {
+                Ok(Said::Say {
+                    intent: intent.clone(),
+                    text: words.join(" "),
+                })
+            }
+            _ => Err(BOT_USAGE.to_string()),
+        },
+        Some("stop") => match rest {
+            [intent] if !intent.starts_with("--") => Ok(Said::Stop {
+                intent: intent.clone(),
+            }),
+            _ => Err(BOT_USAGE.to_string()),
+        },
         Some("task") => {
             let names = ["--project", "--intent", "--model", "--base", "--context"];
             let (flags, words) = parse_flags(rest, &names)?;
@@ -416,6 +435,34 @@ pub fn task_message(task: &TaskArgs, intent: &str) -> Value {
         context: task.context.clone().unwrap_or_default(),
     };
     serde_json::to_value(bot::Heard::Task(ask)).unwrap_or(Value::Null)
+}
+
+/// The `task_say` or `task_stop` message of `said`, None for any other.
+pub fn follow_message(said: &Said) -> Option<Value> {
+    let heard = match said {
+        Said::Say { intent, text } => bot::Heard::TaskSay(SayAsk {
+            intent: intent.clone(),
+            text: text.clone(),
+        }),
+        Said::Stop { intent } => bot::Heard::TaskStop(StopAsk {
+            intent: intent.clone(),
+        }),
+        _ => return None,
+    };
+    serde_json::to_value(heard).ok()
+}
+
+/// A registered project as `project list` prints it: its name, the state
+/// of the node's copy of its remote (and why, when that failed), its
+/// remote, and the folder a task works in.
+pub fn project_row(p: &bot::Project) -> String {
+    let mirror = match p.mirror {
+        Mirror::None => "none".to_string(),
+        Mirror::Cloning => "cloning".to_string(),
+        Mirror::Ready => "ready".to_string(),
+        Mirror::Failed => format!("failed: {}", p.why),
+    };
+    format!("{}\t{mirror}\t{}\t{}", p.name, p.url, p.project)
 }
 
 // The projects a bot works on.
@@ -530,6 +577,17 @@ pub fn registered_as<'a>(
     let work = work.trim_end_matches('/');
     let name = project.trim_end_matches('/').strip_prefix(work)?.strip_prefix('/')?;
     projects.iter().find(|r| r.name == name)
+}
+
+/// The folder in `work` that `project` names when it is a registered
+/// project's name. A human types the name `project list` shows, a
+/// controller sends the folder; both reach the same task.
+pub fn project_named(projects: &[Registered], work: &str, project: &str) -> Option<String> {
+    let name = project.trim();
+    projects
+        .iter()
+        .any(|r| r.name == name)
+        .then(|| project_path(work, name))
 }
 
 // The ledger on disk.
@@ -1565,6 +1623,7 @@ impl Bot {
     /// done on the bot's own thread and the launch's.
     pub fn task(&self, ask: &Ask, by: &str) -> Result<Tasked, String> {
         self.whole()?;
+        let ask = &self.named(ask);
         // A resend is answered from the ledger alone: its project may be
         // gone by now and its answer is owed all the same.
         let intent = ask.intent.trim();
@@ -1586,6 +1645,18 @@ impl Bot {
         };
         self.turn(|l| bot::take(l, ask, by, &taken, now()))?
             .map_err(Refused::why)
+    }
+
+    /// `ask` with a registered project's name put as its folder, which
+    /// is what the ledger, the mirrors and the PC know it by.
+    fn named(&self, ask: &Ask) -> Ask {
+        let mut ask = ask.clone();
+        if let Some(run) = &self.0.switch.run_as {
+            if let Some(path) = project_named(&registered(&self.0.dir), &run.work, &ask.project) {
+                ask.project = path;
+            }
+        }
+        ask
     }
 
     /// A controller's `task_say`.
@@ -2674,6 +2745,69 @@ mod tests {
             task_message(&said, "i9"),
             json!({"t": "task", "intent": "i9", "prompt": "Find a dentist"})
         );
+    }
+
+    #[test]
+    fn a_task_is_followed_up_and_stopped_from_a_terminal() {
+        let say = command(&words("say i1 Also fix the logout")).unwrap();
+        assert_eq!(
+            say,
+            Said::Say {
+                intent: "i1".into(),
+                text: "Also fix the logout".into()
+            }
+        );
+        assert_eq!(
+            follow_message(&say),
+            Some(json!({"t": "task_say", "intent": "i1", "text": "Also fix the logout"}))
+        );
+        let stop = command(&words("stop i1")).unwrap();
+        assert_eq!(stop, Said::Stop { intent: "i1".into() });
+        assert_eq!(follow_message(&stop), Some(json!({"t": "task_stop", "intent": "i1"})));
+        assert_eq!(follow_message(&Said::Show), None);
+        for bad in ["say", "say i1", "say --intent i1 go", "stop", "stop i1 now", "stop --x"] {
+            assert!(command(&words(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_by_its_name_or_its_folder() {
+        let all = [Registered {
+            name: "horadric.dev".into(),
+            url: "https://github.com/acme/horadric.dev".into(),
+        }];
+        let work = "/home/bot/work/";
+        assert_eq!(
+            project_named(&all, work, "horadric.dev").as_deref(),
+            Some("/home/bot/work/horadric.dev")
+        );
+        let named = project_named(&all, work, " horadric.dev ").unwrap();
+        assert!(registered_as(&all, work, &named).is_some());
+        for not in ["/home/bot/work/horadric.dev", "other", "", "../horadric.dev"] {
+            assert_eq!(project_named(&all, work, not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_project_row_says_where_its_copy_is() {
+        let mut p = bot::Project {
+            name: "widgets".into(),
+            url: "https://github.com/acme/widgets".into(),
+            project: "/home/bot/work/widgets".into(),
+            mirror: Mirror::Ready,
+            why: String::new(),
+        };
+        assert_eq!(
+            project_row(&p),
+            "widgets\tready\thttps://github.com/acme/widgets\t/home/bot/work/widgets"
+        );
+        p.mirror = Mirror::None;
+        assert!(project_row(&p).starts_with("widgets\tnone\t"));
+        p.mirror = Mirror::Cloning;
+        assert!(project_row(&p).starts_with("widgets\tcloning\t"));
+        p.mirror = Mirror::Failed;
+        p.why = "no access".into();
+        assert!(project_row(&p).starts_with("widgets\tfailed: no access\t"));
     }
 
     #[test]
