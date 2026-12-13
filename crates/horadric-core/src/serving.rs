@@ -3026,7 +3026,7 @@ mod tests {
         assert_eq!(of(&msgs, "tasks")[0]["sensors"][0]["on"], false);
         let run = json!({"t": "bot_sensor_run", "id": id});
         say(&mut server, &mut serve, 2, run, 0);
-        assert_eq!(serve.sensed, [id.clone()]);
+        assert_eq!(serve.sensed, std::slice::from_ref(&id));
         let remove = json!({"t": "bot_sensor_remove", "id": id});
         let msgs = say(&mut server, &mut serve, 3, remove.clone(), 0);
         assert_eq!(of(&msgs, "tasks")[0]["sensors"], json!([]));

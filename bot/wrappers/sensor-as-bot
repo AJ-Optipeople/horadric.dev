@@ -39,9 +39,10 @@ esac
 [ -f "$real" ] || { echo "sensor-as-bot: $1 is no file" >&2; exit 66; }
 [ -x "$real" ] || { echo "sensor-as-bot: $1 may not be run (chmod +x)" >&2; exit 126; }
 cd -- "$WHERE"
-HOME=$ROOT USER=$ME LOGNAME=$ME SHELL=/bin/bash
-PATH=$ROOT/.local/bin:/usr/local/bin:/usr/bin:/bin
-export HOME USER LOGNAME SHELL PATH
-# The node kills the scope at the same limit; this is so a run stopped
-# here says so with timeout's 124 rather than a bare kill.
-exec timeout -k 5 "$LIMIT" "$real" </dev/null
+# Only these variables: sudo resets the rest, and a sensor started any
+# other way gets nothing of its caller's either. The node kills the scope
+# at the same limit; this is so a run stopped here says so with
+# timeout's 124 rather than a bare kill.
+exec env -i HOME="$ROOT" USER="$ME" LOGNAME="$ME" SHELL=/bin/bash LANG=C.UTF-8 \
+  PATH="$ROOT/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  timeout -k 5 "$LIMIT" "$real" </dev/null
