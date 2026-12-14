@@ -71,6 +71,9 @@ never touches a firewall table but its own.
   a packet to loopback or to any address of the machine is refused unless
   it goes to a port of the range it is let into, or to DNS, so the bot
   cannot call the admin or control port of another service on the box.
+  It may reach TCP 80 and 443 at the machine's public (non loopback)
+  addresses, which serve the world anyway, so it can open public sites
+  hosted on the same box by name; loopback 80 and 443 stay shut.
   Stopping the unit deletes that one table. It is not `nftables.service`
   and must never be replaced by it.
 - **Tools.** git, curl, tmux, jq, unzip, TigerVNC's X server, noVNC and fonts.

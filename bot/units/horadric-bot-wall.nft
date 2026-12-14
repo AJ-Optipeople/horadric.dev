@@ -17,7 +17,8 @@
 # /etc/horadric-bot/wall-viewer.nft.
 #
 # The bot itself stays fenced in: to loopback or this host, it reaches
-# nothing but the lines above and DNS. So it cannot call the admin or
+# nothing but the lines above, DNS, and the public web ports (80, 443) at
+# the host's own non loopback addresses. So it cannot call the admin or
 # control port of another service on the box.
 #
 # Loaded by horadric-bot-wall.service. This file owns one table and nothing
@@ -50,6 +51,11 @@ table inet horadric_bot {
 
 	chain bot_fence {
 		meta l4proto { tcp, udp } th dport 53 accept
+		# The public sites this box serves on 80 and 443 are open to the
+		# world, so the bot may reach them by name too, but only at the
+		# box's public addresses. Loopback 80 and 443 stay shut to it.
+		tcp dport { 80, 443 } ip daddr != 127.0.0.0/8 fib daddr type local accept
+		tcp dport { 80, 443 } ip6 daddr != ::1 fib daddr type local accept
 		jump refuse
 	}
 
