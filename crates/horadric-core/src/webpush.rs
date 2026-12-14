@@ -152,18 +152,35 @@ pub fn wait_text(s: &Session, project: &str, machine: Option<&str>) -> (String, 
         .waits_on
         .as_deref()
         .map(|t| waiting_on(t).trim_start_matches("waiting on ").to_string());
+    // What the session's ask says it is about (the question, the command)
+    // is what the human needs to answer from the lock screen.
+    let ask = s
+        .ask
+        .as_ref()
+        .filter(|a| matches!(s.phase, Phase::Waiting(_)) && !a.detail.trim().is_empty());
+    let asked = ask.map_or("", |a| a.detail.trim());
+    let question = ask.is_some_and(|a| a.kind == Kind::Question)
+        || s.waits_on.as_deref() == Some("AskUserQuestion");
     let (title, line) = match (&s.phase, tool) {
-        (Phase::Waiting(WaitReason::Permission), Some(t)) => (format!("Allow {t}?"), ""),
-        (Phase::Waiting(WaitReason::Permission), None) => {
-            ("Allow a tool?".to_string(), s.last_line.as_str())
-        }
+        (Phase::Waiting(_), _) if question => (
+            "A question waits".to_string(),
+            if asked.is_empty() { s.last_line.as_str() } else { asked },
+        ),
+        (Phase::Waiting(WaitReason::Permission), Some(t)) => (format!("Allow {t}?"), asked),
+        (Phase::Waiting(WaitReason::Permission), None) => (
+            "Allow a tool?".to_string(),
+            if asked.is_empty() { s.last_line.as_str() } else { asked },
+        ),
         (Phase::Waiting(WaitReason::Error(_)), _) => {
             ("The turn failed".to_string(), s.last_line.as_str())
         }
         (Phase::Waiting(WaitReason::Dialog), _) => {
             ("A dialog waits".to_string(), s.last_line.as_str())
         }
-        _ => ("Waiting for you".to_string(), s.last_line.as_str()),
+        _ => (
+            "Waiting for you".to_string(),
+            if asked.is_empty() { s.last_line.as_str() } else { asked },
+        ),
     };
     let body = if line.is_empty() || line.starts_with("waiting on ") {
         who
@@ -467,6 +484,45 @@ mod tests {
             wait_text(&s, "fix the tiles", None),
             ("The turn failed".into(), "fix the tiles".into())
         );
+    }
+
+    #[test]
+    fn a_question_or_a_command_from_the_ask_is_in_the_push() {
+        let mut s = session(
+            Phase::Waiting(WaitReason::Permission),
+            Some("AskUserQuestion"),
+            "waiting on AskUserQuestion",
+        );
+        let mut q = asking(Kind::Question, &["Postgres", "SQLite"]);
+        q.detail = "Which database should the export use?".into();
+        s.ask = Some(q);
+        assert_eq!(
+            wait_text(&s, "horadric", None),
+            (
+                "A question waits".into(),
+                "horadric · fix the tiles
+Which database should the export use?".into()
+            )
+        );
+        let p = payload(&here(), &s, "horadric", 1);
+        assert_eq!(p["options"][0], json!({"label": "Postgres", "keys": "1"}));
+
+        // A question whose ask was not read still says it is one.
+        s.ask = None;
+        assert_eq!(wait_text(&s, "horadric", None).0, "A question waits");
+
+        let mut s = session(Phase::Waiting(WaitReason::Permission), Some("Bash"), "");
+        let mut a = asking(Kind::Permission, &["Yes", "No"]);
+        a.detail = "git push origin main".into();
+        s.ask = Some(a);
+        assert_eq!(
+            wait_text(&s, "horadric", None),
+            ("Allow Bash?".into(), "horadric · fix the tiles
+git push origin main".into())
+        );
+        // An ask left over from a wait that is over says nothing.
+        s.phase = Phase::Working;
+        assert_eq!(wait_text(&s, "horadric", None).1, "horadric · fix the tiles");
     }
 
     fn here() -> Target<'static> {

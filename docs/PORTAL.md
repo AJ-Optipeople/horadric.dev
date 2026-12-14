@@ -2293,6 +2293,17 @@ VAPID public key, the PC's, so the bot signs with that same pair.
     turn of the same task replaces it, and a tap opens
     `/#t=<intent>&pc=<pc>`.
 - **One try.** Each word is pushed once to each subscription, on a
-  thread of its own with 30 seconds for all of them, never retried. A
-  failure is logged. A subscription the service answers 404 or 410 for
-  is dropped.
+  thread of its own with 30 seconds for all of them, never retried.
+  Every send is logged on the node's stderr (its journal), one line
+  with the push's kind and title, the phone and the status the service
+  answered; a 400 or 403 (a bad VAPID token or payload) or any other
+  refusal adds the reason the service gave. A push that goes to no
+  phone says why (no key, no subscription, no phone let in). A
+  subscription the service answers 404 or 410 for is dropped.
+- **Test.** `horadric node push-test [<text>]`, run as the node's user,
+  pushes `text` ("Test from the bot" when none) to every subscription
+  held and prints each service's answer. It is shown as a wait that
+  opens nothing.
+- **A question.** A wait on `AskUserQuestion` is titled "A question
+  waits" with the question in the body, and a permission's body carries
+  what it is about (the command, the path), from the session's `ask`.

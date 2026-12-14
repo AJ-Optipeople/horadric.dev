@@ -192,49 +192,52 @@ impl Push {
 
     /// Pushes `payload` to every subscription whose phone `keep` still
     /// lets in, on a thread of its own: the caller never waits on a push
-    /// service. One try each; a failure is logged and not tried again,
-    /// and a subscription the service says is gone is dropped.
-    pub fn send(&self, payload: Vec<u8>, keep: impl Fn(&PushSub) -> bool) {
-        let (key, subs) = {
+    /// service. One try each; every send is logged with what the service
+    /// answered, a push that goes nowhere says why, and a subscription the
+    /// service says is gone is dropped. `what` names the push in the log.
+    pub fn send(&self, what: &str, payload: Vec<u8>, keep: impl Fn(&PushSub) -> bool) {
+        let (key, all, subs) = {
             let held = lock(&self.held);
             let subs: Vec<PushSub> = held.subs.iter().filter(|s| keep(s)).cloned().collect();
-            (held.key.clone(), subs)
+            (held.key.clone(), held.subs.len(), subs)
         };
-        if let (Some(key), false) = (key, subs.is_empty()) {
-            self.post(key, subs, payload);
+        let Some(key) = key else {
+            eprintln!("horadric node: push: {what} not sent: this node holds no push key");
+            return;
+        };
+        if subs.is_empty() {
+            eprintln!("horadric node: push: {what} not sent: {}", nobody(all));
+            return;
         }
+        self.post(key, subs, payload, what.to_string());
+    }
+
+    /// Pushes `payload` to every subscription held, let in or not, and
+    /// waits for each answer: `horadric node push-test`, which says what
+    /// each push service answered. The lines it logs, one per send.
+    pub fn test(&self, payload: &[u8]) -> Vec<String> {
+        let (key, subs) = {
+            let held = lock(&self.held);
+            (held.key.clone(), held.subs.clone())
+        };
+        let Some(key) = key else {
+            return vec!["this node holds no push key".into()];
+        };
+        if subs.is_empty() {
+            return vec![nobody(0)];
+        }
+        self.post_now(&key, &subs, payload, "a test", None)
     }
 
     #[cfg(target_os = "linux")]
-    fn post(&self, key: Key, subs: Vec<PushSub>, payload: Vec<u8>) {
-        let Some(vapid) = push::vapid_key(&key.vapid_pub, &key.vapid_d) else {
-            return;
-        };
+    fn post(&self, key: Key, subs: Vec<PushSub>, payload: Vec<u8>, what: String) {
         let this = self.clone();
         let spawned = thread::Builder::new()
             .name("node-push".into())
             .spawn(move || {
                 let until = Instant::now() + LIMIT;
-                let mut gone = Vec::new();
-                for sub in &subs {
-                    if Instant::now() >= until {
-                        eprintln!("horadric node: push: out of time, the rest wait for the next");
-                        break;
-                    }
-                    let Some(request) = push::request(sub, &vapid, &payload, TTL) else {
-                        continue;
-                    };
-                    match push::send(&request) {
-                        Ok(status) if push::gone(status) => gone.push(sub.endpoint.clone()),
-                        Ok(status) if !(200..300).contains(&status) => {
-                            eprintln!("horadric node: push: the service answered {status}")
-                        }
-                        Ok(_) => {}
-                        Err(e) => eprintln!("horadric node: push: {e}"),
-                    }
-                }
-                for endpoint in gone {
-                    this.unsubscribe(&endpoint);
+                for line in this.post_now(&key, &subs, &payload, &what, Some(until)) {
+                    eprintln!("horadric node: push: {line}");
                 }
             });
         if let Err(e) = spawned {
@@ -242,9 +245,111 @@ impl Push {
         }
     }
 
+    /// Sends one push to each of `subs` in turn, until `until` where
+    /// given, and drops the subscriptions the services say are gone.
+    #[cfg(target_os = "linux")]
+    fn post_now(
+        &self,
+        key: &Key,
+        subs: &[PushSub],
+        payload: &[u8],
+        what: &str,
+        until: Option<Instant>,
+    ) -> Vec<String> {
+        let Some(vapid) = push::vapid_key(&key.vapid_pub, &key.vapid_d) else {
+            return vec![format!("{what} not sent: the push key is not a whole pair")];
+        };
+        let mut lines = Vec::new();
+        for (i, sub) in subs.iter().enumerate() {
+            if until.is_some_and(|u| Instant::now() >= u) {
+                lines.push(format!(
+                    "{what}: out of time, {} not tried, the next push tries them",
+                    subs.len() - i
+                ));
+                break;
+            }
+            let sent = match push::request(sub, &vapid, payload, TTL) {
+                Some(request) => push::send(&request).map(|a| (a.status, a.reason)),
+                None => Err("the request could not be built".into()),
+            };
+            let answer = sent.as_ref().map(|(status, reason)| (*status, reason.as_str()));
+            lines.push(line(what, &sub.phone, answer.map_err(String::as_str)));
+            if matches!(sent, Ok((status, _)) if push::gone(status)) {
+                self.unsubscribe(&sub.endpoint);
+            }
+        }
+        lines
+    }
+
     /// Only the Linux node pushes.
     #[cfg(not(target_os = "linux"))]
-    fn post(&self, _key: Key, _subs: Vec<PushSub>, _payload: Vec<u8>) {}
+    fn post(&self, _key: Key, _subs: Vec<PushSub>, _payload: Vec<u8>, _what: String) {}
+
+    #[cfg(not(target_os = "linux"))]
+    fn post_now(
+        &self,
+        _key: &Key,
+        _subs: &[PushSub],
+        _payload: &[u8],
+        _what: &str,
+        _until: Option<()>,
+    ) -> Vec<String> {
+        vec!["only the Linux node pushes".into()]
+    }
+}
+
+/// Why a push went to no phone, of `all` subscriptions held.
+fn nobody(all: usize) -> String {
+    match all {
+        0 => "no phone has handed this node a subscription; open the portal on the phone once".into(),
+        n => format!("none of the {n} phones subscribed is let in here any more"),
+    }
+}
+
+/// The log line of one push about `what` to `phone`: what the service
+/// answered and, when it refused, the reason it gave and what that means.
+pub fn line(what: &str, phone: &str, sent: Result<(u32, &str), &str>) -> String {
+    let (status, reason) = match sent {
+        Ok(answer) => answer,
+        Err(e) => return format!("{what} to {phone} not sent: {e}"),
+    };
+    let said = if reason.is_empty() {
+        "no reason given".to_string()
+    } else {
+        reason.to_string()
+    };
+    match status {
+        200..=299 => format!("{what} to {phone}: {status}, accepted"),
+        404 | 410 => format!("{what} to {phone}: {status}, the subscription is gone and is dropped"),
+        400 | 403 => format!(
+            "{what} to {phone}: {status}, refused, the VAPID token or the payload is bad: {said}"
+        ),
+        _ => format!("{what} to {phone}: {status}, refused: {said}"),
+    }
+}
+
+/// How a push is named in the log: its kind, a wait where it has none,
+/// and its title.
+pub fn what(payload: &Value) -> String {
+    let kind = payload["kind"].as_str().unwrap_or("wait");
+    let title = payload["title"].as_str().unwrap_or("");
+    let short: String = title.chars().take(60).collect();
+    let more = if short.len() < title.len() { "…" } else { "" };
+    format!("{kind} \"{short}{more}\"")
+}
+
+/// The push `horadric node push-test` sends: one the page shows as any
+/// waiting session's, with `text` for its title, opening nothing.
+pub fn test_payload(text: &str) -> Value {
+    json!({
+        "id": "",
+        "project": "",
+        "title": text,
+        "body": "",
+        "waiting": 0,
+        "options": [],
+        "since": 0,
+    })
 }
 
 /// What a push of `word` says, from the bot `pc` (its relay id) called
@@ -408,17 +513,50 @@ mod tests {
         let dir = scratch("send");
         let push = Push::open(&dir);
         // Returns at once: there is nothing to push with.
-        push.send(b"{}".to_vec(), |_| true);
+        push.send("a test", b"{}".to_vec(), |_| true);
         push.take_key(AS.0, AS.1).unwrap();
         push.subscribe("phone:1", &sub("https://push.example/a"));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
-        push.send(b"{}".to_vec(), move |s| {
+        push.send("a test", b"{}".to_vec(), move |s| {
             seen.lock().unwrap().push(s.phone.clone());
             false
         });
         assert_eq!(*asked.lock().unwrap(), ["phone:1"]);
         assert!(push.pushes());
+    }
+
+    #[test]
+    fn every_send_says_what_the_service_answered() {
+        let what = what(&json!({"kind": "done", "title": "Fix the login"}));
+        assert_eq!(what, "done \"Fix the login\"");
+        assert_eq!(super::what(&json!({"title": "Allow Bash?"})), "wait \"Allow Bash?\"");
+        let long = super::what(&json!({"title": "é".repeat(80)}));
+        assert!(long.ends_with("…\""), "{long}");
+
+        let ok = line(&what, "phone:1", Ok((201, "")));
+        assert_eq!(ok, "done \"Fix the login\" to phone:1: 201, accepted");
+        let bad = line(&what, "phone:1", Ok((403, "{\"reason\":\"BadJwtToken\"}")));
+        assert!(bad.contains("403, refused") && bad.ends_with("BadJwtToken\"}"), "{bad}");
+        assert!(line(&what, "phone:1", Ok((400, ""))).ends_with("no reason given"));
+        assert!(line(&what, "phone:1", Ok((410, ""))).contains("gone and is dropped"));
+        assert!(line(&what, "phone:1", Ok((413, "too big"))).ends_with("413, refused: too big"));
+        assert!(line(&what, "phone:1", Err("timed out")).ends_with("not sent: timed out"));
+    }
+
+    #[test]
+    fn a_test_push_is_shown_as_a_wait_that_opens_nothing() {
+        let p = test_payload("Test from the bot");
+        assert_eq!(p["title"], "Test from the bot");
+        assert_eq!(p["id"], "");
+        assert!(p.get("kind").is_none());
+        assert!(p.to_string().len() <= webpush::MAX_PLAIN);
+
+        let dir = scratch("test");
+        let push = Push::open(&dir);
+        assert_eq!(push.test(b"{}"), ["this node holds no push key"]);
+        push.take_key(AS.0, AS.1).unwrap();
+        assert!(push.test(b"{}")[0].contains("open the portal"));
     }
 
     fn word(kind: Note, reply: &str) -> Word {

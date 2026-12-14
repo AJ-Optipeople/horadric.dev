@@ -92,7 +92,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// How a node's commands are written, for a word it does not know.
 const USAGE: &str = "usage: horadric node [install | --stdio | signin [--to <name>] | signout | \
                      let-in | brothers | cast-out <name> | leave | view-only <name> [on|off] | \
-                     keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task|project]]";
+                     keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task|project] | \
+                     push-test [<text>]]";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     place_sockets();
@@ -110,8 +111,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("view-only") => control::view_only_command(rest),
         Some("keeper") => control::keeper_command(rest),
         Some("bot") => bot_command(rest),
+        Some("push-test") => push_test(rest),
         Some(other) => Err(format!("unknown `node {other}`\n{USAGE}")),
     }
+}
+
+/// `horadric node push-test [<text>]`: sends one push with `text` to every
+/// phone's subscription the node holds and says what each push service
+/// answered, so a push that never shows can be told from one never sent.
+fn push_test(args: &[String]) -> Result<(), String> {
+    let dir = horadric_hooks::state_dir().ok_or("no state folder")?;
+    let text = match args.join(" ").trim() {
+        "" => "Test from the bot".to_string(),
+        t => t.to_string(),
+    };
+    let payload = node_push::test_payload(&text).to_string();
+    for line in node_push::Push::open(&dir).test(payload.as_bytes()) {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// Set by SIGTERM: the node tells its brothers it is leaving, then goes.
@@ -235,8 +253,14 @@ static PUSH: OnceLock<node_push::Push> = OnceLock::new();
 /// Pushes `payload` to the subscriptions of the phones still let in here,
 /// as the PC pushes only to phones still paired. Never waits on it.
 fn push_out(payload: &Value) {
-    let (Some(push), Some(dir), Some(me)) = (PUSH.get(), horadric_hooks::state_dir(), relay::me())
-    else {
+    let Some(push) = PUSH.get() else {
+        return;
+    };
+    let (Some(dir), Some(me)) = (horadric_hooks::state_dir(), relay::me()) else {
+        eprintln!(
+            "horadric node: push: {} not sent: this node has no relay id yet",
+            node_push::what(payload)
+        );
         return;
     };
     let keep = |sub: &PushSub| {
@@ -244,7 +268,7 @@ fn push_out(payload: &Value) {
             horadric_core::mesh::phone_controls(&dir, &me, &relay::LinkCrypto, phone, false)
         })
     };
-    push.send(payload.to_string().into_bytes(), keep);
+    push.send(&node_push::what(payload), payload.to_string().into_bytes(), keep);
 }
 
 /// The name a session's project goes by in a push: its checkout's

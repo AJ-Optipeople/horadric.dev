@@ -150,10 +150,21 @@ pub fn request_with(
     })
 }
 
-/// Sends a push and gives the service's status, whatever it is. Blocks
+/// What a push service answered: its status and, when it refused, the
+/// reason it gave (Apple and Mozilla say it in the body), cut short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u32,
+    pub reason: String,
+}
+
+/// The most of a reason worth a log line.
+const REASON_LIMIT: usize = 300;
+
+/// Sends a push and gives the service's answer, whatever it is. Blocks
 /// for as long as the service takes, so call it off any thread that must
 /// not wait.
-pub fn send(request: &Request) -> Result<u32, String> {
+pub fn send(request: &Request) -> Result<Answer, String> {
     // The token names its holder to the push service; it never goes out
     // in the clear, whatever built the request.
     if !request.url.starts_with("https://") {
@@ -164,7 +175,20 @@ pub fn send(request: &Request) -> Result<u32, String> {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    http::request("POST", &request.url, &headers, &request.body, ANSWER_LIMIT).map(|a| a.status)
+    http::request("POST", &request.url, &headers, &request.body, ANSWER_LIMIT).map(|a| Answer {
+        status: a.status,
+        reason: reason(&a.body),
+    })
+}
+
+/// A service's body as one short line: what it said, never a page.
+fn reason(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(REASON_LIMIT) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line,
+    }
 }
 
 /// Whether a status says the subscription is no more, so the caller
@@ -399,7 +423,8 @@ mod tests {
 
     /// Posts to a real push service, by hand: `PUSH_ENDPOINT=https://...
     /// PUSH_P256DH=... PUSH_AUTH=... VAPID_PUB=... VAPID_D=... cargo test
-    /// -p horadric-link posts_to_a_push_service -- --ignored --nocapture`.
+    /// -p horadric-link posts_to_a_push_service -- --ignored --nocapture`,
+    /// and `PUSH_PAYLOAD` for a payload of your own.
     /// The VAPID pair must be the one the subscription was made with.
     #[test]
     #[ignore]
@@ -414,7 +439,8 @@ mod tests {
             auth: var("PUSH_AUTH"),
             phone: String::new(),
         };
-        let request = request(&sub, &vapid, TEST_PAYLOAD.as_bytes(), 3600).unwrap();
+        let payload = std::env::var("PUSH_PAYLOAD").unwrap_or_else(|_| TEST_PAYLOAD.into());
+        let request = request(&sub, &vapid, payload.as_bytes(), 3600).unwrap();
         println!("STATUS {:?}", send(&request));
     }
 }
