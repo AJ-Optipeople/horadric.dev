@@ -100,6 +100,20 @@ pub const CLOSE_AFTER: u64 = 3 * 24 * 3600;
 /// when it began: a session that never stops is stopped then, and fails.
 pub const WORK_LIMIT: u64 = 2 * 3600;
 
+/// How long a session may wait on its human's answer by default, in
+/// seconds. The wait does not count toward [`WORK_LIMIT`]: a human asleep
+/// is no runaway turn. Past it the one action asked about is a no
+/// ([`Effect::Decline`]) and the session carries on without it.
+pub const ASK_LIMIT: u64 = 12 * 3600;
+
+/// What a session is told after [`ASK_LIMIT`]: why its action did not
+/// happen, and that its task goes on, so it neither retries the action
+/// another way nor stops.
+pub const UNANSWERED: &str = "Your human did not answer your question in time, so what you \
+asked about is a no. Do not try it another way. Carry on without it: note in JOURNAL.md and \
+in your reply what you wanted to do and why it needs the human, then finish the rest of your \
+task.";
+
 /// How long a launched session has to say anything at all, in seconds. A
 /// `claude` that is not logged in, or stuck before its first turn, sits
 /// at a screen and sends no hook, and would hold its place to
@@ -557,6 +571,11 @@ pub struct Task {
     /// words that opened the turn. What [`WORK_LIMIT`] is measured from.
     #[serde(default)]
     pub began: u64,
+    /// How many seconds of its current turn it waited on its human, which
+    /// [`WORK_LIMIT`] does not count. A wait still going is not in it yet:
+    /// that one runs from [`Task::at`].
+    #[serde(default, skip_serializing_if = "is_zero_secs")]
+    pub waited: u64,
     /// Its session said something since its launch ([`Event::Heard`]),
     /// so it did start. A task kept before this was known had.
     #[serde(default = "yes")]
@@ -593,6 +612,10 @@ fn yes() -> bool {
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_secs(n: &u64) -> bool {
     *n == 0
 }
 
@@ -914,6 +937,8 @@ pub enum Effect {
         base: String,
         /// Handed over background, for a prompt built again.
         context: String,
+        /// No human sent it, see [`unattended`].
+        unattended: bool,
     },
     /// Push `branch` with [`refspec`], never forced, then read the
     /// remote's heads and feed [`Event::Pushed`] back, or
@@ -928,6 +953,14 @@ pub enum Effect {
     /// controller's input reaches a session. When that cannot be done,
     /// feed [`Event::Failed`] back so the task does not stay at work.
     Say {
+        intent: String,
+        session: String,
+        text: String,
+    },
+    /// Answer the question `session` waits on with a no (Esc, which no
+    /// prompt takes for a yes), then give it `text` as [`Effect::Say`]
+    /// does, so it knows why and goes on.
+    Decline {
         intent: String,
         session: String,
         text: String,
@@ -971,11 +1004,13 @@ pub enum Event {
     /// The launch found the task's branch taken since the task was taken,
     /// and works on `branch` instead, a free name [`branch`] would give.
     Renamed { intent: String, branch: String },
-    /// The bot's clock, looked at now and then: a turn that has held its
-    /// place for longer than `limit` seconds is stopped and fails, and the
-    /// session of a task whose turn ended more than `idle` seconds ago is
-    /// closed. An `idle` of 0 keeps them.
-    Clock { limit: u64, idle: u64 },
+    /// The bot's clock, looked at now and then: a turn that has worked
+    /// for longer than `limit` seconds, its waits on its human left out,
+    /// is stopped and fails; a question unanswered for longer than `ask`
+    /// seconds is a no and the turn goes on; and the session of a task
+    /// whose turn ended more than `idle` seconds ago is closed. An `idle`
+    /// of 0 keeps them.
+    Clock { limit: u64, idle: u64, ask: u64 },
     LaunchFailed { intent: String, why: String },
     /// The session said something, any hook at all: it did start, see
     /// [`START_LIMIT`].
@@ -1145,6 +1180,7 @@ fn take_full(
         open: false,
         halt: false,
         began: 0,
+        waited: 0,
         heard: false,
         limited: false,
         base: plain_branch(&ask.base).unwrap_or_default(),
@@ -1192,6 +1228,7 @@ pub fn say(
     t.state = State::Working;
     t.at = now;
     t.began = now;
+    t.waited = 0;
     let effects = vec![
         Effect::Audit(line_by(t, "said", by, &prompt_hash(&ask.text), now)),
         Effect::Say {
@@ -1369,6 +1406,7 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 t.open = true;
                 t.at = now;
                 t.began = now;
+                t.waited = 0;
                 t.heard = false;
                 if t.halt {
                     out.push(Effect::Stop {
@@ -1394,13 +1432,27 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 }
             }
         }
-        Event::Clock { limit, idle } => {
+        Event::Clock { limit, idle, ask } => {
             close_resting(&mut l, *idle, now, &mut out);
             close_aged(&mut l, CLOSE_AFTER, now, &mut out);
             for t in l.tasks.iter_mut().filter(|t| t.state.active()) {
+                if t.state == State::Waiting && t.open {
+                    // A usage limit is no question: "go on" ends it, and
+                    // an Esc would only cut the turn it waits to resume.
+                    if !t.limited && now.saturating_sub(t.at) > *ask {
+                        wait_over(t, now);
+                        out.push(Effect::Audit(audit_line(t, "unanswered, a no", now)));
+                        out.push(Effect::Decline {
+                            intent: t.intent.clone(),
+                            session: t.session.clone(),
+                            text: UNANSWERED.to_string(),
+                        });
+                    }
+                    continue;
+                }
                 let from = if t.began > 0 { t.began } else { t.at };
                 let silent = t.open && !t.heard && now.saturating_sub(from) > START_LIMIT;
-                if now.saturating_sub(from) <= *limit && !silent {
+                if worked(t, now) <= *limit && !silent {
                     continue;
                 }
                 let reply = if silent {
@@ -1455,14 +1507,12 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
                 t.limited = false;
             }
             match t {
-                Some(t) if t.state == State::Waiting => {
-                    t.state = State::Working;
-                    t.at = now;
-                }
+                Some(t) if t.state == State::Waiting => wait_over(t, now),
                 Some(t) if t.says() && room => {
                     t.state = State::Working;
                     t.at = now;
                     t.began = now;
+                    t.waited = 0;
                 }
                 Some(t) if t.says() => {
                     t.open = false;
@@ -1704,6 +1754,7 @@ fn boot(l: &mut Ledger, live: &[String], now: u64, pushes: bool, out: &mut Vec<E
         t.open = true;
         t.at = now;
         t.began = now;
+        t.waited = 0;
         // Whether it started before the node went is not known: it says
         // so soon, or is stopped as one that never did.
         t.heard = false;
@@ -1756,6 +1807,22 @@ fn end(t: &mut Task, state: State, now: u64, out: &mut Vec<Effect>) {
 }
 
 /// Ends a task's turn with `reply` in place of its session's words.
+/// A waiting task works again: its wait, since [`Task::at`], is put by
+/// as time its turn did not work.
+fn wait_over(t: &mut Task, now: u64) {
+    t.waited += now.saturating_sub(t.at);
+    t.state = State::Working;
+    t.at = now;
+}
+
+/// How long the current turn of `t` has worked, in seconds: since it
+/// began, its ended waits on its human left out. A wait going on is the
+/// caller's to judge: one whose session is gone still counts here.
+fn worked(t: &Task, now: u64) -> u64 {
+    let from = if t.began > 0 { t.began } else { t.at };
+    now.saturating_sub(from).saturating_sub(t.waited)
+}
+
 fn end_saying(t: &mut Task, state: State, reply: String, now: u64, out: &mut Vec<Effect>) {
     (t.reply, t.reply_cut) = clip(reply.trim(), REPLY_MOST);
     end(t, state, now, out);
@@ -1850,8 +1917,20 @@ fn start_queued(l: &mut Ledger, now: u64, pushes: bool, out: &mut Vec<Effect>) {
             model: t.model.clone(),
             base: t.base.clone(),
             context: t.context.clone(),
+            unattended: unattended(&t.by),
         });
     }
+}
+
+/// Whether a task by `by` is one no human sent just now: a schedule's,
+/// a sensor's, or one a task queued. Its session never waits on the
+/// human: what would ask is refused with a note instead, so a round
+/// finishes and says what it left, rather than holding its place until
+/// someone wakes.
+pub fn unattended(by: &str) -> bool {
+    ["schedule:", "sensor:", "bot:"]
+        .iter()
+        .any(|from| by.starts_with(from))
 }
 
 /// Drops the oldest tasks that are over beyond [`KEPT`], remembering each
@@ -3022,6 +3101,7 @@ mod tests {
         let clock = Event::Clock {
             limit: WORK_LIMIT,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (same, out) = step_with(l.clone(), &clock, 1000 + START_LIMIT, true);
         assert_eq!(state(&same, "i1"), State::Working);
@@ -3391,6 +3471,7 @@ mod tests {
         let tick = Event::Clock {
             limit: 3600,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (same, out) = step_with(l.clone(), &tick, 200 + 3600, true);
         assert_eq!(state(&same, "i1"), State::Working);
@@ -3398,6 +3479,7 @@ mod tests {
         let tick = Event::Clock {
             limit: 3600,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (l, out) = step_with(l, &tick, 200 + 3601, true);
         let t = l.task("i1").unwrap();
@@ -3415,6 +3497,7 @@ mod tests {
         let tick = Event::Clock {
             limit: 60,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (l, _) = step_with(l, &tick, 100 + 61, true);
         assert_eq!(state(&l, "i9"), State::Failed);
@@ -3429,9 +3512,114 @@ mod tests {
         let tick = Event::Clock {
             limit: 3600,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (l, _) = step_with(l, &tick, 10_000 + 3000, true);
         assert_eq!(state(&l, "i1"), State::Working);
+    }
+
+    #[test]
+    fn only_tasks_no_human_sent_run_unattended() {
+        for by in ["schedule:aff7cce6", "sensor:170dd8ba", "bot:i1"] {
+            assert!(unattended(by), "{by}");
+        }
+        for by in ["terminal", "pc", "phone:sLTIm", "", "bot", "schedulex:1", "Schedule:1"] {
+            assert!(!unattended(by), "{by}");
+        }
+        let launched = |by: &str| {
+            let (_, _, out) = take(Ledger::default(), &ask("i1", "Fix it"), by, &[], 100);
+            out.iter().find_map(|e| match e {
+                Effect::Launch { unattended, .. } => Some(*unattended),
+                _ => None,
+            })
+        };
+        assert_eq!(launched("schedule:aff7cce6"), Some(true));
+        assert_eq!(launched("terminal"), Some(false));
+    }
+
+    #[test]
+    fn waiting_on_the_human_does_not_count_toward_the_limit() {
+        let tick = Event::Clock {
+            limit: 3600,
+            idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
+        };
+        let wait = |at| {
+            move |l| {
+                let ev = Event::Waiting {
+                    session: "s1".into(),
+                };
+                step_with(l, &ev, at, true).0
+            }
+        };
+        let work = |at| {
+            move |l| {
+                let ev = Event::Working {
+                    session: "s1".into(),
+                };
+                step_with(l, &ev, at, true).0
+            }
+        };
+        // Began at 200, worked 100 seconds, then waited ten hours.
+        let l = wait(300)(working());
+        let (l, out) = step_with(l, &tick, 300 + 10 * 3600, true);
+        assert_eq!(state(&l, "i1"), State::Waiting);
+        assert!(out.is_empty(), "{out:?}");
+        let l = work(300 + 10 * 3600)(l);
+        // 100 seconds before the wait and 3500 after make the hour.
+        let back = 300 + 10 * 3600;
+        let (same, _) = step_with(l.clone(), &tick, back + 3500, true);
+        assert_eq!(state(&same, "i1"), State::Working);
+        let (l, out) = step_with(l, &tick, back + 3501, true);
+        assert_eq!(state(&l, "i1"), State::Failed);
+        assert_eq!(notes(&out), [Note::Failed]);
+        // A new turn starts its count anew.
+        let said = SayAsk {
+            intent: "i1".into(),
+            text: "Again".into(),
+        };
+        let l = stepped(wait(300)(working()), stop("s1", None)).0;
+        let (l, _, _) = say(l, &said, "pc", 50_000);
+        assert_eq!(l.task("i1").unwrap().waited, 0);
+    }
+
+    #[test]
+    fn a_question_unanswered_too_long_is_a_no_and_the_turn_goes_on() {
+        let tick = Event::Clock {
+            limit: 3600,
+            idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
+        };
+        let asked = Event::Waiting {
+            session: "s1".into(),
+        };
+        let (l, _) = step_with(working(), &asked, 1000, true);
+        let (same, out) = step_with(l.clone(), &tick, 1000 + ASK_LIMIT, true);
+        assert_eq!(state(&same, "i1"), State::Waiting);
+        assert!(out.is_empty(), "{out:?}");
+        let (l, out) = step_with(l, &tick, 1000 + ASK_LIMIT + 1, true);
+        let t = l.task("i1").unwrap();
+        assert_eq!(t.state, State::Working);
+        assert!(t.open);
+        assert!(out.contains(&Effect::Decline {
+            intent: "i1".into(),
+            session: "s1".into(),
+            text: UNANSWERED.to_string(),
+        }));
+        assert_eq!(audits(&out)[0].outcome, "unanswered, a no");
+        assert!(!out.iter().any(|e| matches!(e, Effect::Stop { .. })));
+        // The wait is not work: the turn worked 800 seconds
+        // before it and has the rest of its hour.
+        let (l, _) = step_with(l, &tick, 1000 + ASK_LIMIT + 2700, true);
+        assert_eq!(state(&l, "i1"), State::Working);
+        // A usage limit is waited out, never declined.
+        let limited = Event::RateLimited {
+            session: "s1".into(),
+        };
+        let (l, _) = step_with(working(), &limited, 1000, true);
+        let (l, out) = step_with(l, &tick, 1000 + 2 * ASK_LIMIT, true);
+        assert_eq!(state(&l, "i1"), State::Waiting);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]
@@ -4174,6 +4362,7 @@ mod tests {
             let tick = Event::Clock {
                 limit: WORK_LIMIT,
                 idle,
+                ask: ASK_LIMIT,
             };
             step_with(l, &tick, at, true)
         };
@@ -4232,6 +4421,7 @@ mod tests {
         let tick = Event::Clock {
             limit: WORK_LIMIT,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (l, _) = step_with(l, &tick, 200 + IDLE_LIMIT + 1, true);
         assert!(l.task("i1").unwrap().entry().ended);
@@ -4562,6 +4752,7 @@ mod tests {
         let clock = Event::Clock {
             limit: WORK_LIMIT,
             idle: IDLE_LIMIT,
+            ask: ASK_LIMIT,
         };
         let (l, out) = step_with(l, &clock, at + CLOSE_AFTER, true);
         assert!(out.is_empty());
@@ -4574,6 +4765,7 @@ mod tests {
         let keep = Event::Clock {
             limit: WORK_LIMIT,
             idle: 0,
+            ask: ASK_LIMIT,
         };
         let (l, out) = step_with(done(), &keep, 200 + CLOSE_AFTER + 1, true);
         assert!(out.is_empty());

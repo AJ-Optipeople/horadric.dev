@@ -97,7 +97,7 @@ says `"schedules":1`.
   hold, it waits in the queue while there is room, else it is skipped
   with an audit line. Never two runs of one schedule at once. A fire
   missed while the node was down runs once at start if it is less than
-  6 hours late. Runs are attended: their questions reach the phone.
+  6 hours late. Runs are unattended: see the rails.
 - **Time zones** come from the TZif files in `/usr/share/zoneinfo`, read
   by `horadric-core/src/bot_clock.rs` with no dependency (64 bit
   transitions, the footer rule beyond them).
@@ -130,7 +130,7 @@ Built as PORTAL.md, "Sensors"; the hello says `"sensors":1`.
   sudo rule), in a systemd scope of its own killed after the run, from
   `/home/bot/me` with no secrets, refusing a path or link out of the
   sensors folder.
-- **A firing** is an ordinary task by `sensor:<id>`, attended, held to
+- **A firing** is an ordinary task by `sensor:<id>`, unattended, held to
   the caps and holds, its prompt the sensor's words and then its output
   fenced as material. Never while one it started is at work, nor within
   its cooldown. Three errors in a row switch it off and tell the human.
@@ -198,6 +198,21 @@ stage, not from a later hardening.
 - **A usage hold.** It is set when a session stops on a rate limit, and
   only a controller clears it.
 - **Stop works from the phone.**
+- **Waiting on the human is not work.** Time a session waits on a
+  question (a permission, a question card, a usage limit) does not
+  count toward the turn limit (2 hours). A question unanswered for 12
+  hours (`--ask-minutes`) is a no to that one action: the node presses
+  Esc and tells the session the human did not answer, and it carries on
+  without it. The task never fails for a human asleep. Decided
+  2026-12-14, after three rounds failed at the limit while each waited
+  on a question nobody answered.
+- **Nothing the human did not send waits on them.** Schedule runs,
+  sensor firings and tasks a task queued (`by` is `schedule:`,
+  `sensor:` or `bot:`) start with `HORADRIC_BOT_UNATTENDED=1`, so the
+  policy hook refuses with a note where it would ask. The session notes
+  in `JOURNAL.md` and its reply what it wanted to do and needs the
+  human for, and the round finishes. A task the human sent stays
+  attended and its questions reach the phone.
 - **An audit log, append only.** Who, the intent, the prompt's hash, the
   session, the branch, the pushed head and the outcome.
 - **Delivery is a worktree branch `bot/<slug>`.** "Done" is claimed only

@@ -85,8 +85,12 @@ pub struct Switch {
     /// sockets, the terminals of its hosts. None runs them as the node's
     /// own user, as a node that is no bot does.
     pub run_as: Option<RunAs>,
-    /// How long a turn may hold a place, in seconds.
+    /// How long a turn may work, in seconds, its waits on its human
+    /// left out.
     pub limit: u64,
+    /// How long a question may wait on the human before it is a no, in
+    /// seconds.
+    pub ask: u64,
     /// How long a finished task's session is kept for a follow up after
     /// its last turn, in seconds.
     pub idle: u64,
@@ -173,6 +177,10 @@ impl Switch {
             .as_u64()
             .filter(|m| *m > 0)
             .map_or(bot::WORK_LIMIT, |m| m * 60);
+        let ask = v["ask_minutes"]
+            .as_u64()
+            .filter(|m| *m > 0)
+            .map_or(bot::ASK_LIMIT, |m| m * 60);
         let idle = v["idle_minutes"]
             .as_u64()
             .filter(|m| *m > 0)
@@ -184,6 +192,7 @@ impl Switch {
             home,
             run_as,
             limit,
+            ask,
             idle,
             tz,
         }
@@ -193,6 +202,7 @@ impl Switch {
         let mut v = json!({
             "home": self.home,
             "limit_minutes": self.limit / 60,
+            "ask_minutes": self.ask / 60,
             "idle_minutes": self.idle / 60,
             "tz": self.tz,
         });
@@ -243,6 +253,7 @@ pub struct OnArgs {
     pub work: Option<String>,
     pub mirrors: Option<String>,
     pub limit_minutes: Option<u64>,
+    pub ask_minutes: Option<u64>,
     pub idle_minutes: Option<u64>,
     pub tz: Option<String>,
 }
@@ -269,7 +280,7 @@ impl OnArgs {
         let v = json!({
             "home": self.home, "run_as": self.run_as, "launcher": self.launcher,
             "work": self.work, "mirrors": self.mirrors, "limit_minutes": self.limit_minutes,
-            "idle_minutes": self.idle_minutes, "tz": self.tz,
+            "ask_minutes": self.ask_minutes, "idle_minutes": self.idle_minutes, "tz": self.tz,
         });
         Ok(Switch::read(&v, fallback))
     }
@@ -532,7 +543,7 @@ pub struct TaskArgs {
 
 pub const BOT_USAGE: &str = "usage: horadric node bot [on [--home <path>] [--run-as <user> \
      [--launcher <path>] [--work <path>] [--mirrors <path>]] [--limit-minutes <n>] \
-     [--idle-minutes <n>] [--tz <zone>] | off | \
+     [--ask-minutes <n>] [--idle-minutes <n>] [--tz <zone>] | off | \
      task [--project <name or path>] [--intent <id>] [--model <name>] [--base <branch>] \
      [--context <text>] <what to do> | say <intent> <words> | stop <intent> | \
      close <intent> | close --finished | project add <name> <url> | project list | \
@@ -554,6 +565,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 "--work",
                 "--mirrors",
                 "--limit-minutes",
+                "--ask-minutes",
                 "--idle-minutes",
                 "--tz",
             ];
@@ -577,6 +589,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 None => Ok(None),
             };
             let limit_minutes = minutes("--limit-minutes")?;
+            let ask_minutes = minutes("--ask-minutes")?;
             let idle_minutes = minutes("--idle-minutes")?;
             let on = OnArgs {
                 home: of("--home"),
@@ -585,6 +598,7 @@ pub fn command(args: &[String]) -> Result<Said, String> {
                 work: of("--work"),
                 mirrors: of("--mirrors"),
                 limit_minutes,
+                ask_minutes,
                 idle_minutes,
                 tz: of("--tz"),
             };
@@ -1192,6 +1206,11 @@ pub fn typed(text: &str) -> Vec<u8> {
 /// The Enter after [`typed`], sent apart and a moment later so the agent
 /// has taken the text in and does not read both as one paste.
 const ENTER: &[u8] = b"\r";
+
+/// What answers an unanswered question no, see [`bot::Effect::Decline`].
+const ESC: &[u8] = b"\x1b";
+/// Long enough for the prompt to close before the words that follow it.
+const DECLINE_AFTER: Duration = Duration::from_secs(2);
 const ENTER_AFTER: Duration = Duration::from_millis(300);
 
 /// How long after a session first draws (or speaks, if sooner) its first
@@ -1487,6 +1506,8 @@ struct Brief<'a> {
     /// The remote's branch it starts from, empty for the default.
     base: &'a str,
     context: &'a str,
+    /// See [`Start::unattended`].
+    unattended: bool,
 }
 
 /// The key under `branch.<name>.` in the project's git config where the
@@ -1610,17 +1631,10 @@ pub struct Start {
     pub unattended: bool,
 }
 
-/// Set to `1` in the session of a task no human sent, one the clock
-/// started (docs/plan/bot.md, stage 4), so what runs in it can tell that
-/// nobody asked just now.
+/// Set to `1` in the session of a task no human sent ([`bot::unattended`]:
+/// a schedule's, a sensor's, a task's), so its policy refuses with a note
+/// what would otherwise wait on the human.
 pub const UNATTENDED_ENV: &str = "HORADRIC_BOT_UNATTENDED";
-
-/// Whether the task of a launch is one no human sent. None is yet: every
-/// task comes from a controller's `task`. When the clock starts tasks,
-/// this is where its word is read, and the one place that says so.
-const fn unattended() -> bool {
-    false
-}
 
 /// The systemd unit `text` with the port the node was installed under
 /// (`HORADRIC_PORT`), so the service listens where its hooks were told
@@ -1882,6 +1896,7 @@ impl Bot {
             home,
             run_as: None,
             limit: bot::WORK_LIMIT,
+            ask: bot::ASK_LIMIT,
             idle: bot::IDLE_LIMIT,
             tz: bot_clock::UTC.to_string(),
         };
@@ -3062,6 +3077,7 @@ impl Bot {
                 self.feed(Event::Clock {
                     limit: self.0.switch.limit,
                     idle: self.0.switch.idle,
+                    ask: self.0.switch.ask,
                 });
                 self.tick_clock();
                 self.tick_sensors();
@@ -3108,6 +3124,7 @@ impl Bot {
                 model,
                 base,
                 context,
+                unattended,
             } => {
                 // A worktree and a fetch take their time, and the next
                 // hook must not wait on them.
@@ -3126,10 +3143,11 @@ impl Bot {
                                 human: &human,
                                 base: &base,
                                 context: &context,
+                                unattended,
                             };
                             bot.launch_repo(&intent, &dir, &branch, &brief, model)
                         }
-                        _ => bot.launch_at_home(&dir, &out, &prompt, model),
+                        _ => bot.launch_at_home(&dir, &out, &prompt, model, unattended),
                     };
                     unheard.heard();
                     match started {
@@ -3163,6 +3181,21 @@ impl Bot {
                 let bot = self.clone();
                 thread::spawn(move || {
                     bot.refresh(&intent);
+                    bot.type_words(session, &text);
+                });
+            }
+            Effect::Decline {
+                intent: _,
+                session,
+                text,
+            } => {
+                let bot = self.clone();
+                thread::spawn(move || {
+                    // Esc is the no of a permission prompt and a question
+                    // card alike. Words typed while one is up would be
+                    // read as its keys, where Enter is the yes.
+                    bot.0.host.type_in(&session, ESC);
+                    thread::sleep(DECLINE_AFTER);
                     bot.type_words(session, &text);
                 });
             }
@@ -3295,7 +3328,7 @@ impl Bot {
                 ports: None,
             }),
             args,
-            unattended: unattended(),
+            unattended: brief.unattended,
         });
         if started.is_err() {
             // Nothing ran in it: an empty branch left behind would only
@@ -3365,7 +3398,7 @@ impl Bot {
                 ports: None,
             }),
             args: agent_flags(model, self.0.host.flags()),
-            unattended: unattended(),
+            unattended: brief.unattended,
         })?;
         self.first_words(&id, prompt);
         Ok(id)
@@ -3469,6 +3502,7 @@ impl Bot {
         out: &str,
         prompt: &str,
         model: Option<&str>,
+        unattended: bool,
     ) -> Result<String, String> {
         if home.is_empty() || home != self.home() {
             return Err("This bot has no home to run it in.".to_string());
@@ -3490,7 +3524,7 @@ impl Bot {
             cwd: PathBuf::from(home),
             tree: None,
             args,
-            unattended: unattended(),
+            unattended,
         })?;
         if apart {
             self.first_words(&id, prompt.to_string());
@@ -3649,8 +3683,8 @@ mod tests {
         assert_eq!(home(&dir).as_deref(), Some("/srv/bot"));
         let read = switch(&dir, "/home/me/me").unwrap();
         assert_eq!(
-            (read.run_as, read.limit, read.idle),
-            (None, bot::WORK_LIMIT, bot::IDLE_LIMIT)
+            (read.run_as, read.limit, read.ask, read.idle),
+            (None, bot::WORK_LIMIT, bot::ASK_LIMIT, bot::IDLE_LIMIT)
         );
         // Written by hand with nothing in it, it still says on.
         fs::write(dir.join(SWITCH_FILE), "").unwrap();
@@ -3666,7 +3700,7 @@ mod tests {
         let dir = scratch("run-as");
         let said = command(&words(
             "on --run-as bot --launcher /usr/local/lib/horadric-bot/claude-as-bot \
-             --limit-minutes 90 --idle-minutes 15",
+             --limit-minutes 90 --ask-minutes 600 --idle-minutes 15",
         ))
         .unwrap();
         let Said::On(on) = said else {
@@ -3677,7 +3711,7 @@ mod tests {
         let read = switch(&dir, "/home/botnode/me").unwrap();
         assert_eq!(read, s);
         assert_eq!(read.home, "/home/bot/me");
-        assert_eq!((read.limit, read.idle), (90 * 60, 15 * 60));
+        assert_eq!((read.limit, read.ask, read.idle), (90 * 60, 600 * 60, 15 * 60));
         assert_eq!(
             read.run_as,
             Some(RunAs {
@@ -4662,6 +4696,13 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(ran.next, s.next);
         let t = until(&bot, &ran.last_intent, |t| t.state == State::Working);
         assert_eq!(t.by, format!("schedule:{}", s.id));
+        // Nobody asked just now, so its session never waits on the human.
+        let unattended = |session: &str| {
+            let started = lock(&fake.started);
+            let at = session.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).unwrap();
+            started[at - 1].0.unattended
+        };
+        assert!(unattended(&t.session));
         assert!(bot.schedule_run(&s.id, "phone").is_err());
         bot.schedule_remove(&s.id, "phone").unwrap();
         assert!(bot.schedules().is_empty());
@@ -4763,6 +4804,8 @@ ExecStartPre=/bin/sh")), unit);
         let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
         bot.task(&ask("h1", "", "Watch the site"), "phone").unwrap();
         until(&bot, "h1", |t| t.state == State::Working);
+        // The human's own task may wait on them.
+        assert!(!lock(&fake.started)[0].0.unattended);
         let path = a_sensor(&home, "errors", 1, "errors at 12 percent");
         let asked = bot.request("s1", &json!({"kind": "sensor", "name": "Errors", "every": 5,
             "path": path, "prompt": "Find out why"}));
@@ -4785,6 +4828,7 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!((s.last_result, s.last_reason.as_str()), (Some(bot_sensor::Outcome::Fired), "errors at 12 percent"));
         let t = until(&bot, &s.last_intent, |t| t.state == State::Working);
         assert_eq!(t.by, format!("sensor:{id}"));
+        assert!(lock(&fake.started).last().unwrap().0.unattended);
         assert!(t.prompt.contains("Find out why") && t.prompt.contains("errors at 12 percent"));
         // Again while that task works: run, but no second task.
         let fired_at = s.fired_at;
