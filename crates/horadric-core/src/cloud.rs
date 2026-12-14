@@ -1751,7 +1751,7 @@ mod tests {
     #[test]
     fn one_call_as_asked_is_the_only_stream_believed() {
         let asked = tool_input(CREATE).unwrap();
-        assert_eq!(tool_inputs(CREATE), [asked.clone()]);
+        assert_eq!(tool_inputs(CREATE), std::slice::from_ref(&asked));
         assert_eq!(one_as_asked(&asked, CREATE), Ok(()));
         assert_eq!(one_as_asked(&json!({"action": "list"}), LIST), Ok(()));
 

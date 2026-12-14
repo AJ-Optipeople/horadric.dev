@@ -242,7 +242,7 @@ impl Desk {
             }
             std::thread::sleep(WAKE_EVERY);
             looks += 1;
-            now = if looks % STATE_EVERY == 0 {
+            now = if looks.is_multiple_of(STATE_EVERY) {
                 step(app(&json!({ "op": "desk.state" })))
             } else {
                 Step::Wait(status)
