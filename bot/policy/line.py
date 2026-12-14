@@ -314,8 +314,11 @@ BROWSER_KNOWN_TOOLS = frozenset("""
 # Many tools write what they read to `filename`, which the server lets
 # resolve into the session's working folder as well as its own output
 # folder. A plain name lands in the output folder; a path could put a
-# page's words in a project's .claude/settings.json or a git hook.
-BROWSER_PLAIN_FILENAME = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
+# page's words in a project's .claude/settings.json or a git hook. The
+# output folder named by its path is that same place: the server keeps
+# its own snapshots there, and a round's screenshot of a dashboard asked
+# the human for nothing they could weigh (seen 2026-12-13 and 14).
+BROWSER_PLAIN_FILENAME = r"(\.playwright-mcp/)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
 # Actions that carry no description of what they hit. They are judged by
 # the last page opened and the last element named in this session.
 BROWSER_BLIND_KEYS = ("enter", "return", "numpadenter", " ", "space", "spacebar")
@@ -439,8 +442,9 @@ NETWORK_OR_SUBPROCESS = (
 
 UNATTENDED_NOTE = (
     " Nobody is here to answer: this session runs unattended. Do not try"
-    " another way to do it. Leave it for the human and say in your reply"
-    " what you left and why."
+    " another way to do it. Leave it for the human: note in JOURNAL.md and"
+    " in your reply what you wanted to do and why it needs them, then"
+    " finish the rest of your task."
 )
 
 # ---------------------------------------------------------------------------

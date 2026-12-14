@@ -273,10 +273,15 @@ class LineTest(unittest.TestCase):
 
     def test_a_browser_file_outside_the_output_folder_asks(self):
         for filename in ("../.claude/settings.json", ".claude/settings.json", ".git/hooks/pre-commit",
-                         "/home/bot/.bashrc", "..", "a\\b.txt", "", 7):
+                         "/home/bot/.bashrc", "..", "a\\b.txt", "", 7, ".playwright-mcp/../.bashrc",
+                         ".playwright-mcp/", ".playwright-mcp/a/b.png", "x/.playwright-mcp/a.png",
+                         "/home/bot/me/.playwright-mcp/a.png", ".playwright-mcp/.bashrc"):
             self.assertEqual(self.decision(BROWSER + "browser_network_request", {"index": 1, "filename": filename}), "ask", filename)
         for name in ("browser_snapshot", "browser_take_screenshot", "browser_console_messages", "browser_network_requests", "browser_find"):
             self.assertIsNone(self.decision(BROWSER + name, {"filename": "page-1.md"}, session="f1"), name)
+        # The output folder by its own name, as the rounds wrote it.
+        self.assertIsNone(self.decision(BROWSER + "browser_take_screenshot", {"scale": "css", "filename": ".playwright-mcp/vercel-ventisol.png"}, session="f1"))
+        self.assertIsNone(self.decision(BROWSER + "browser_snapshot", {"filename": ".playwright-mcp/exit1-full.yml"}, session="f1"))
 
     def test_any_browser_tool_that_runs_code_asks(self):
         for name in ("browser_run_code_unsafe", "browser_evaluate_unsafe", "browser_add_init_script", "browser_exec", "browser_navigate_unsafe"):
