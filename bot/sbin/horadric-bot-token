@@ -36,16 +36,50 @@ case "$token" in
 esac
 [[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || die "the token has characters a GitHub token never has"
 
-# The owner's earlier line goes, the new one comes in. The file is written
-# as the node with umask 077 and swapped in whole, so it is never readable
-# by anyone else, not even for a moment, and never half written. printf is
-# a builtin, so the token is in no process's arguments.
+# The owner's earlier line goes, the new one comes in, and nothing else
+# may change: a lost line is a lost token, and losing one has happened.
+# So the file is copied aside first, read in a step that must succeed (an
+# unreadable file is an error, never an empty one), and after the swap
+# every other owner it held is checked for, with the copy put back if
+# one is missing.
+#
+# The file is written as the node with umask 077 and swapped in whole, so
+# it is never readable by anyone else, not even for a moment, and never
+# half written. printf is a builtin, so the token is in no process's
+# arguments.
 runuser -u "$NODE" -- sh -c 'umask 077; mkdir -p "$(dirname "$1")"' sh "$TOKENS"
+BACKUP="$TOKENS.bak"
+others="" had=""
+if runuser -u "$NODE" -- test -e "$TOKENS"; then
+  had=1
+  runuser -u "$NODE" -- cp -p "$TOKENS" "$BACKUP" || die "could not back up $TOKENS, nothing changed"
+  others="$(runuser -u "$NODE" -- awk -v o="$owner" \
+    '$1 !~ /^#/ && NF >= 2 && tolower($1) != tolower(o) { print $1 }' "$BACKUP")" \
+    || die "could not read $TOKENS, nothing changed"
+fi
+
+restore() {
+  if [ -n "$had" ]; then
+    runuser -u "$NODE" -- cp -p "$BACKUP" "$TOKENS"
+  else
+    runuser -u "$NODE" -- rm -f "$TOKENS"
+  fi
+  die "$1: the earlier file is put back, nothing changed"
+}
+
 {
-  runuser -u "$NODE" -- cat "$TOKENS" 2>/dev/null \
-    | awk -v o="$owner" 'tolower($1) != tolower(o)' || true
+  if [ -n "$had" ]; then
+    runuser -u "$NODE" -- awk -v o="$owner" 'tolower($1) != tolower(o)' "$BACKUP" || exit 1
+  fi
   printf '%s %s\n' "$owner" "$token"
-} | runuser -u "$NODE" -- sh -c 'umask 077; cat >"$1.new" && chmod 600 "$1.new" && mv -f "$1.new" "$1"' sh "$TOKENS"
+} | runuser -u "$NODE" -- sh -c 'umask 077; cat >"$1.new" && chmod 600 "$1.new" && mv -f "$1.new" "$1"' sh "$TOKENS" \
+  || restore "writing $TOKENS failed"
+
+kept="$(runuser -u "$NODE" -- awk '$1 !~ /^#/ && NF >= 2 { print tolower($1) }' "$TOKENS")" \
+  || restore "could not read $TOKENS back"
+for o in $others "$owner"; do
+  printf '%s\n' "$kept" | grep -qxF "${o,,}" || restore "the line for $o went missing"
+done
 token=""
 echo "saved for $owner"
 
