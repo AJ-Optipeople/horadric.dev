@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ask::Ask;
-use crate::usage::{Limit, Status};
+use crate::accounts::Accounts;
+use crate::usage::{Limit, Setting, Status};
 use crate::{Phase, Session};
 
 /// The relay we host. Anyone can set their own.
@@ -751,6 +752,127 @@ pub fn limits_entry(rows: &[(String, Limit)], now: u64) -> Value {
     Value::Array(list)
 }
 
+/// The Claude accounts kept for switching, for the `sessions` message:
+/// who each is, never a token. `live` is the one logged in now, and
+/// `switching` the one a switch waits to reach with how many sessions it
+/// waits for. Null with no account at all, as with an API key.
+pub fn account_entry(
+    accounts: &Accounts,
+    live: Option<&str>,
+    switching: Option<(&str, usize)>,
+) -> Value {
+    if accounts.list.is_empty() {
+        return Value::Null;
+    }
+    let list: Vec<Value> = accounts
+        .list
+        .iter()
+        .map(|a| {
+            let mut row = json!({"id": a.id, "email": a.email, "live": live == Some(a.id.as_str())});
+            if let Some(plan) = a.plan() {
+                row["plan"] = json!(plan);
+            }
+            if let Some(org) = a.org_name.as_deref().filter(|o| !a.is_personal_org(o)) {
+                row["org"] = json!(org);
+            }
+            row
+        })
+        .collect();
+    let mut entry = json!({"list": list});
+    if let Some((to, waits)) = switching {
+        entry["switching"] = json!({"to": to, "waits": waits});
+    }
+    entry
+}
+
+/// Where the model new sessions start on comes from, in Claude Code's own
+/// order: a `--model` Horadric passes beats `ANTHROPIC_MODEL`, which beats
+/// the `model` key of Claude Code's `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFrom {
+    Horadric,
+    Env,
+    Settings,
+    /// Nothing chose one, so Claude Code picks for the account's plan.
+    Claude,
+}
+
+impl ModelFrom {
+    fn word(self) -> &'static str {
+        match self {
+            ModelFrom::Horadric => "horadric",
+            ModelFrom::Env => "env",
+            ModelFrom::Settings => "settings",
+            ModelFrom::Claude => "claude",
+        }
+    }
+}
+
+/// The model a session Horadric starts now runs on, and what chose it.
+/// `chosen` is Horadric's own default, `env` the `ANTHROPIC_MODEL` it
+/// passes on, `settings` the `model` in Claude Code's `settings.json`.
+pub fn effective_model<'a>(
+    chosen: Option<&'a str>,
+    env: Option<&'a str>,
+    settings: Option<&'a str>,
+) -> (Option<&'a str>, ModelFrom) {
+    let set = |v: Option<&'a str>| v.map(str::trim).filter(|v| !v.is_empty());
+    if let Some(m) = set(chosen) {
+        return (Some(m), ModelFrom::Horadric);
+    }
+    if let Some(m) = set(env) {
+        return (Some(m), ModelFrom::Env);
+    }
+    if let Some(m) = set(settings) {
+        return (Some(m), ModelFrom::Settings);
+    }
+    (None, ModelFrom::Claude)
+}
+
+/// The `model` key of Claude Code's `settings.json`, as read.
+pub fn settings_model(settings: &Value) -> Option<&str> {
+    settings.get("model").and_then(Value::as_str)
+}
+
+/// The model new sessions start on, for the `sessions` message: the
+/// default picked in Horadric (`value`, null for none), the model that
+/// runs then and what chose it, and the choices a phone may pick from.
+pub fn model_entry(chosen: Option<&str>, env: Option<&str>, settings: Option<&str>) -> Value {
+    let (model, from) = effective_model(chosen, env, settings);
+    let name = |m: &str| {
+        Setting::Model
+            .choices()
+            .iter()
+            .find(|(v, _)| *v == m)
+            .map_or_else(|| m.to_string(), |(_, n)| n.to_string())
+    };
+    let choices: Vec<Value> = Setting::Model
+        .choices()
+        .iter()
+        .map(|(v, n)| json!({"value": v, "name": n}))
+        .collect();
+    json!({
+        "value": chosen,
+        "name": model.map_or_else(|| "Claude's default".to_string(), name),
+        "from": from.word(),
+        "choices": choices,
+    })
+}
+
+/// A phone's `model_set` as a default for [`crate::usage::Defaults`]:
+/// None for Claude's own default, else one of the models offered. A
+/// model not on the list is refused, so a phone cannot start sessions on
+/// a name Horadric never offered.
+pub fn model_pick(msg: &Value) -> Result<Option<String>, String> {
+    match &msg["value"] {
+        Value::Null => Ok(None),
+        Value::String(v) if Setting::Model.choices().iter().any(|(c, _)| c == v) => {
+            Ok(Some(v.clone()))
+        }
+        _ => Err("That model is not offered here.".to_string()),
+    }
+}
+
 /// `t` as Unix seconds, 0 before 1970.
 pub fn unix_secs(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
@@ -1419,5 +1541,52 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_account_entry_says_who_and_never_a_token() {
+        let creds = json!({"claudeAiOauth": {"accessToken": "a-secret", "refreshToken": "r-secret",
+            "subscriptionType": "team"}, "organizationUuid": "org-w"});
+        let conf = json!({"oauthAccount": {"accountUuid": "u", "organizationUuid": "org-w",
+            "emailAddress": "me@acme.test", "organizationName": "Acme"}});
+        let work = crate::accounts::Account::capture(&creds, &conf).unwrap();
+        let mut all = Accounts::default();
+        all.remember(work);
+        let entry = account_entry(&all, Some("u:org-w"), Some(("u:org-w", 2)));
+        let row = &entry["list"][0];
+        assert_eq!(row["email"], "me@acme.test");
+        assert_eq!(row["plan"], "Team");
+        assert_eq!(row["org"], "Acme");
+        assert_eq!(row["live"], true);
+        assert_eq!(entry["switching"]["waits"], 2);
+        assert!(!entry.to_string().contains("secret"));
+        assert!(account_entry(&Accounts::default(), None, None).is_null());
+    }
+
+    #[test]
+    fn the_model_comes_from_horadric_then_the_env_then_settings() {
+        assert_eq!(
+            effective_model(Some("claude-opus-5-5"), Some("x"), Some("y")),
+            (Some("claude-opus-5-5"), ModelFrom::Horadric)
+        );
+        assert_eq!(effective_model(None, Some("x"), Some("y")), (Some("x"), ModelFrom::Env));
+        assert_eq!(effective_model(None, Some(" "), Some("y")), (Some("y"), ModelFrom::Settings));
+        assert_eq!(effective_model(None, None, None), (None, ModelFrom::Claude));
+        assert_eq!(settings_model(&json!({"model": "opus", "hooks": {}})), Some("opus"));
+        let entry = model_entry(None, None, Some("claude-opus-5-5"));
+        assert_eq!(entry["name"], "Opus 5.5");
+        assert_eq!(entry["from"], "settings");
+        assert!(entry["value"].is_null());
+    }
+
+    #[test]
+    fn a_phone_picks_only_an_offered_model() {
+        assert_eq!(model_pick(&json!({"value": null})), Ok(None));
+        assert_eq!(
+            model_pick(&json!({"value": "claude-opus-5-5"})),
+            Ok(Some("claude-opus-5-5".to_string()))
+        );
+        assert!(model_pick(&json!({"value": "--dangerously-skip-permissions"})).is_err());
+        assert!(model_pick(&json!({})).is_ok());
     }
 }

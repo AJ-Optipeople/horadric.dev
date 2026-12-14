@@ -121,7 +121,16 @@ impl Account {
     pub fn plan(&self) -> Option<String> {
         let tier = self.oauth.get("rateLimitTier").and_then(Value::as_str);
         let kind = self.oauth.get("subscriptionType").and_then(Value::as_str);
-        plan_name(kind, tier)
+        let plan = plan_name(kind, tier)?;
+        // A Team seat's tier is in the profile alone: "Team Premium".
+        let seat = (self.profile.get("seatTier").and_then(Value::as_str))
+            .map(|s| s.trim_start_matches("team_").replace('_', " "));
+        match seat.as_deref().and_then(capitalised) {
+            Some(seat) if kind == Some("team") && !plan.contains(&seat) => {
+                Some(format!("{plan} {seat}"))
+            }
+            _ => Some(plan),
+        }
     }
 
     /// What a menu calls it: the address, then the plan and the
@@ -142,6 +151,12 @@ impl Account {
             true => self.email.clone(),
             false => format!("{}\t{}", self.email, detail.join(", ")),
         }
+    }
+
+    /// Whether organization `org` is only Claude's name for this account
+    /// alone, so not worth showing.
+    pub fn is_personal_org(&self, org: &str) -> bool {
+        is_personal(org, &self.email)
     }
 
     /// Its [`Account::label`] with what it has left at `now`, so a pick
@@ -339,6 +354,20 @@ mod tests {
         assert_eq!(a.org, Some(json!("org-one")));
         assert_eq!(a.plan().as_deref(), Some("Max 5x"));
         assert_eq!(a.label(), "a@x.dk\tMax 5x");
+    }
+
+    #[test]
+    fn a_team_seat_names_its_tier() {
+        let mut creds = credentials("one");
+        creds["claudeAiOauth"]["subscriptionType"] = json!("team");
+        creds["claudeAiOauth"]["rateLimitTier"] = json!("default_claude_team");
+        let mut conf = config("one", "a@x.dk");
+        conf["oauthAccount"]["seatTier"] = json!("team_premium");
+        let a = Account::capture(&creds, &conf).unwrap();
+        assert_eq!(a.plan().as_deref(), Some("Team Premium"));
+        conf["oauthAccount"]["seatTier"] = Value::Null;
+        let b = Account::capture(&creds, &conf).unwrap();
+        assert_eq!(b.plan().as_deref(), Some("Team"));
     }
 
     #[test]

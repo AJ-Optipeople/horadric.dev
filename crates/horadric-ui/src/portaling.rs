@@ -516,7 +516,25 @@ impl App {
             message["limits"] = horadric_core::portal::limits_entry(&rows, unix_now());
         }
         self.handing_takeable(&mut message);
+        self.portal_claude(&mut message);
         message
+    }
+
+    /// Which Claude account is logged in and the model new sessions start
+    /// on, with the sessions, so a phone sees a switch made anywhere.
+    fn portal_claude(&self, message: &mut Value) {
+        let switching = (self.login.switch.as_ref()).map(|s| (s.to.as_str(), s.running.len()));
+        let account = horadric_core::portal::account_entry(&self.accounts, self.login.account.as_deref(), switching);
+        if !account.is_null() {
+            message["account"] = account;
+        }
+        let env = std::env::var("ANTHROPIC_MODEL").ok();
+        let chosen = self.shared.defaults().model;
+        message["model"] = horadric_core::portal::model_entry(
+            chosen.as_deref(),
+            env.as_deref(),
+            crate::accounts::settings_model().as_deref(),
+        );
     }
 
     /// The projects message: the tiles' projects, in their order.
@@ -1460,6 +1478,23 @@ impl Serve for Here<'_> {
             return Err("That session is gone.".to_string());
         }
         self.0.rename(id, name);
+        Ok(())
+    }
+
+    fn account_switch(&mut self, id: &str) -> Result<(), String> {
+        if let Some(why) = crate::accounts::refused() {
+            return Err(why);
+        }
+        if self.0.accounts.get(id).is_none() {
+            return Err("That account is no longer kept on the PC.".to_string());
+        }
+        self.0.switch_account(id.to_string(), false);
+        Ok(())
+    }
+
+    fn model_set(&mut self, model: Option<String>) -> Result<(), String> {
+        self.0
+            .set_default(horadric_core::usage::Setting::Model, model);
         Ok(())
     }
 

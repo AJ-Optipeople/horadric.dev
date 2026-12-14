@@ -74,6 +74,27 @@ pub fn refused() -> Option<String> {
     (horadric_hooks::dev() && !own).then(|| format!("A dev instance switches only with {var} set."))
 }
 
+/// The `model` in Claude Code's `settings.json`, in `CLAUDE_CONFIG_DIR`
+/// or `~/.claude`. Read again only when the file changed, since the
+/// portal asks on every look.
+pub fn settings_model() -> Option<String> {
+    type Seen = Option<(SystemTime, Option<String>)>;
+    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(None);
+    let dir = config_dir().or_else(|| Some(home()?.join(".claude")))?;
+    let path = dir.join("settings.json");
+    let at = fs::metadata(&path).ok()?.modified().ok()?;
+    let mut seen = SEEN.lock().ok()?;
+    if let Some((when, model)) = seen.as_ref() {
+        if *when == at {
+            return model.clone();
+        }
+    }
+    let settings = read_json(&path).ok()?;
+    let model = horadric_core::portal::settings_model(&settings).map(str::to_string);
+    *seen = Some((at, model.clone()));
+    model
+}
+
 fn read_json(path: &Path) -> io::Result<Value> {
     let bytes = fs::read(path)?;
     serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

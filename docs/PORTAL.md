@@ -658,7 +658,8 @@ A PC before 0.45 ignores all seven; the page never sends them without
 ## Added in 0.46: model and budget
 
 What the PC's usage window shows, so the phone sees it too. Both are
-read only: the model is changed on the PC.
+read only; the model new sessions start on is set with `model_set`,
+below.
 
 - A session entry in `sessions` carries `"model"`, the model with what
   it runs at as the status line last said it ("Opus 5.5 (high, fast)").
@@ -668,6 +669,36 @@ read only: the model is changed on the PC.
   in whole percent, `resets_at` in Unix seconds and missing when not
   known. A limit whose reset has passed reads as empty. Missing while
   the PC has heard no limits. A brother ignores it.
+
+## Added in 0.46: the Claude account and model
+
+Which Claude login the PC's sessions run on and the model new sessions
+start on, and a phone that may act switches both. A brother ignores
+them and is never heard sending the two asks.
+
+- `sessions` carries `"account"`: `{"list":[{"id","email","plan",
+  "org","live"}], "switching":{"to","waits"}}`, the accounts the PC
+  keeps for switching (the usage window's Account list). `plan` reads
+  "Max 5x" or "Team Premium", `org` is missing for a personal one,
+  `live` marks the login in use, `switching` is there while a switch
+  waits for `waits` sessions to finish their turn. Never a token.
+  Missing with no Claude login.
+- `sessions` carries `"model"`: `{"value","name","from","choices":
+  [{"value","name"}]}`. `value` is Horadric's own default for new
+  sessions, null for none; `name` the model that runs then; `from` what
+  chose it, `horadric`, `env` (`ANTHROPIC_MODEL`), `settings` (the
+  `model` of Claude Code's `settings.json`) or `claude` (nothing did).
+- Phone to PC, `{"t":"account_switch","id"}`: the usage window's switch.
+  Each running session stops once its turn is done and all resume on
+  the new account together.
+- Phone to PC, `{"t":"model_set","value"}`: the usage window's Model
+  row, `value` one of `choices` or null. New sessions start on it, and
+  running ones not started with a `--model` of their own are switched
+  with `/model` once each is free. Claude Code's `settings.json` is
+  never written.
+- Both need control; a refusal is `{"t":"error","for":"account_switch"
+  or "model_set","text"}`. A dev instance refuses `account_switch`
+  unless it runs with `CLAUDE_CONFIG_DIR`.
 
 ## Added in 0.46: the PC's screen
 

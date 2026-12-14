@@ -153,6 +153,16 @@ pub trait Serve {
     fn rename(&mut self, _id: &str, _name: &str) -> Result<(), String> {
         Err("That session is gone.".to_string())
     }
+    /// A phone's `account_switch`: switch Claude Code's login to the kept
+    /// account `id`.
+    fn account_switch(&mut self, _id: &str) -> Result<(), String> {
+        Err("This machine does not switch accounts.".to_string())
+    }
+    /// A phone's `model_set`: the model new sessions start on, None for
+    /// Claude's own default.
+    fn model_set(&mut self, _model: Option<String>) -> Result<(), String> {
+        Err("This machine does not set a model.".to_string())
+    }
     fn stop(&mut self, _id: &str) -> Result<(), String> {
         Err("That session is gone.".to_string())
     }
@@ -442,6 +452,10 @@ struct Asked {
     quest_adds: Vec<(u32, String, String, String)>,
     renames: Vec<(u32, String, String)>,
     stops: Vec<(u32, String)>,
+    /// A phone's `account_switch`: channel, the account.
+    account_switches: Vec<(u32, String)>,
+    /// A phone's `model_set`: channel, the model or why it is refused.
+    model_sets: Vec<(u32, Result<Option<String>, String>)>,
     replies: Vec<(u32, String)>,
     /// Channel, session, file name, base64url bytes.
     photos: Vec<(u32, String, String, String)>,
@@ -682,6 +696,15 @@ impl Server {
                     asked.stops.push((ch, id));
                 }
             }
+            // Only a phone: a brother has its own login and model.
+            "account_switch" if c.kind == Kind::Phone => {
+                if let Some(id) = text("id") {
+                    asked.account_switches.push((ch, id));
+                }
+            }
+            "model_set" if c.kind == Kind::Phone => {
+                asked.model_sets.push((ch, crate::portal::model_pick(msg)));
+            }
             "reply" => {
                 if let Some(id) = text("id") {
                     asked.replies.push((ch, id));
@@ -844,6 +867,16 @@ impl Server {
         for (ch, id) in asked.stops {
             if let Err(e) = serve.stop(&id) {
                 out.send(ch, error(&e));
+            }
+        }
+        for (ch, id) in asked.account_switches {
+            if let Err(e) = serve.account_switch(&id) {
+                out.send(ch, json!({"t": "error", "for": "account_switch", "text": e}));
+            }
+        }
+        for (ch, pick) in asked.model_sets {
+            if let Err(e) = pick.and_then(|m| serve.model_set(m)) {
+                out.send(ch, json!({"t": "error", "for": "model_set", "text": e}));
             }
         }
         for (ch, id) in asked.replies {
