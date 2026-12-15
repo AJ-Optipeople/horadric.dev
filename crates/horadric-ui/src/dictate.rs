@@ -31,6 +31,7 @@
 //! dictates into any program ([`anywhere`]). The Hireling's orb listens
 //! with the same ear and writer while it is up ([`open`]).
 
+mod ahead;
 pub mod anywhere;
 pub mod open;
 mod plate;
@@ -296,6 +297,11 @@ pub fn use_voice(voice: Voice) {
     if let Ok(mut v) = PICKED.lock() {
         *v = voice;
     }
+    // At start the voice is set before the engine, which until then
+    // reads Automatic whatever was saved.
+    if ENGINE_SET.load(Ordering::Relaxed) {
+        ahead::consider();
+    }
 }
 
 /// The engine picked in Settings: Parakeet or Whisper for English.
@@ -305,18 +311,38 @@ pub fn engine() -> Engine {
     ENGINE.lock().map(|e| *e).unwrap_or_default()
 }
 
+static ENGINE_SET: AtomicBool = AtomicBool::new(false);
+
 /// Dictation picks its engine by `engine` from the next one on.
 pub fn use_engine(engine: Engine) {
     if let Ok(mut e) = ENGINE.lock() {
         *e = engine;
     }
+    ENGINE_SET.store(true, Ordering::Relaxed);
+    ahead::consider();
 }
 
-/// An engine's row in Settings.
+/// An engine's row in Settings. Automatic's says how Parakeet's fetch
+/// ahead ([`ahead`]) stands, since it is what decides which one listens.
 pub fn engine_label(engine: Engine) -> String {
     let mb = horadric_memory::parakeet::download_size() / 1_000_000;
     match engine {
-        Engine::Auto => "Automatic, Parakeet for English once it is here".to_string(),
+        Engine::Auto => match ahead::state() {
+            ahead::State::Fetching(got) => {
+                format!("Automatic, fetching Parakeet, {} of {mb} MB", got / 1_000_000)
+            }
+            ahead::State::Failed(_) => {
+                "Automatic, Whisper; Parakeet's fetch failed and tries again at the next start"
+                    .to_string()
+            }
+            _ if !horadric_memory::parakeet::has_runtime() => {
+                "Automatic, Whisper, Parakeet's runtime is not here".to_string()
+            }
+            _ if models().is_some_and(|m| horadric_memory::parakeet::is_fetched(&m)) => {
+                "Automatic, Parakeet for English".to_string()
+            }
+            _ => "Automatic, Parakeet for English once it is here".to_string(),
+        },
         Engine::Parakeet if !horadric_memory::parakeet::has_runtime() => {
             "Parakeet, missing its runtime, so Whisper".to_string()
         }

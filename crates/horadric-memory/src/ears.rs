@@ -16,7 +16,7 @@ use crate::speech::{self, Model};
 pub enum Engine {
     /// Parakeet for English once its model is on disk, Whisper otherwise,
     /// so nobody is made to wait on a new 670 MB fetch they did not ask
-    /// for.
+    /// for. The UI fetches it in the background meanwhile.
     #[default]
     Auto,
     /// Parakeet for English, fetching it if need be.
