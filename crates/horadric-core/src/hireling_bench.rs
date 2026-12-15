@@ -216,6 +216,59 @@ pub fn compare(a: &Run, b: &Run) -> String {
     out
 }
 
+/// One step of the fixed run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Click Calc's button with this automation id, which is the same in
+    /// every language Windows speaks.
+    Click(String),
+    /// Type this into Notepad's document.
+    Type(String),
+}
+
+/// The fixed run the plan names: 20 clicks in Calc and 10 typings in
+/// Notepad, two clicks then a typing, so every third action brings the
+/// other program forward as a real session's work does. The sum keeps
+/// Calc's display changing, so a click that did nothing shows. The words
+/// are plain, so no typing is asked as risky.
+pub fn script() -> Vec<Step> {
+    const WORDS: [&str; 10] = [
+        "alpha ", "bravo ", "charlie ", "delta ", "echo ", "foxtrot ", "golf ", "hotel ",
+        "india ", "juliett ",
+    ];
+    let mut out = Vec::new();
+    for (i, word) in WORDS.iter().enumerate() {
+        out.push(Step::Click(format!("num{}Button", (i + 1) % 10)));
+        let op = if i == WORDS.len() - 1 { "equalButton" } else { "plusButton" };
+        out.push(Step::Click(op.into()));
+        out.push(Step::Type(word.to_string()));
+    }
+    out
+}
+
+/// What to type into, read off a snapshot's text (`takeover::node_line`):
+/// the first document or edit field, by its automation id when it has
+/// one, since a name changes with the language, else by its name.
+pub fn field_in(tree: &str) -> Option<String> {
+    tree.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("- ")?;
+        let (control, rest) = rest.split_once(' ')?;
+        if !matches!(control, "Document" | "Edit") {
+            return None;
+        }
+        // The id comes after the value, which could hold " id=" itself.
+        if let Some(i) = rest.rfind(" id=") {
+            let id: String = rest[i + 4..].chars().take_while(|c| *c != ' ').collect();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        let quoted = rest.strip_prefix('"')?;
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_string()).filter(|n| !n.is_empty())
+    })
+}
+
 /// Whether `name` may name a kept run: it becomes a file name.
 pub fn fit_name(name: &str) -> bool {
     !name.is_empty()
@@ -312,6 +365,19 @@ mod tests {
 
         let kept = serde_json::to_string(&before).unwrap();
         assert_eq!(serde_json::from_str::<Run>(&kept).unwrap(), before);
+        let steps = script();
+        let clicks = steps.iter().filter(|s| matches!(s, Step::Click(_))).count();
+        assert_eq!((clicks, steps.len() - clicks), (20, 10));
+        assert_eq!(steps[18], Step::Click("num7Button".into()));
+        assert_eq!(steps[28], Step::Click("equalButton".into()));
+
+        let tree = "Window \"Untitled - Notepad\" id=5, notepad.exe\n\
+                    - MenuItem \"Edit\" id=Edit [ref=e1]\n\
+                    \x20 - Document \"Text editor\" value=\"x id=no\" id=RichEditBox at 0,0 9x9 [ref=e2]";
+        assert_eq!(field_in(tree).as_deref(), Some("RichEditBox"));
+        assert_eq!(field_in("- Edit \"Text Editor\" [ref=e0]").as_deref(), Some("Text Editor"));
+        assert_eq!(field_in("- Button \"OK\" [ref=e0]"), None);
+
         assert!(fit_name("before-5"));
         assert!(!fit_name("../x"));
         assert!(!fit_name(""));

@@ -1,0 +1,147 @@
+# Testing the Hireling
+
+The steps for the human, one section per gate and experiment of
+[the Hireling's plan](plan/skydive.md). Every number comes from the
+trace (`hireling-trace.jsonl` in the dev instance's state folder) or
+from the bench, and every run is on a dev instance, with you watching.
+
+## A. Before any test
+
+1. Stop the dev build only, then build:
+   ```powershell
+   Get-Process horadric | ? Path -like '*\target\*' | Stop-Process -Force
+   cargo build -p horadric
+   ```
+2. Put the dev state aside, so the test leaves no tiles:
+   ```powershell
+   Copy-Item $env:APPDATA\Horadric-dev\state.json $env:APPDATA\Horadric-dev\state.json.before-test
+   ```
+3. Start the dev instance. For the bench (sections C and F), give its
+   terminals a plain shell instead of `claude`:
+   ```powershell
+   $env:HORADRIC_DEV = '1'
+   $env:HORADRIC_AGENT = 'cmd.exe'   # bench only; leave it out when a model drives
+   Start-Process -NoNewWindow target\debug\horadric.exe app
+   ```
+4. Every command below that reads a number runs with `HORADRIC_DEV=1`,
+   so it reads the dev instance's trace, and by the dev build's full
+   path (`target\debug\horadric.exe`): plain `horadric` is the installed
+   one.
+
+## Z. After every test
+
+1. `Get-Process horadric | ? Path -like '*\target\*' | Stop-Process -Force`
+2. `Get-Process horadric-host* | ? Path -like '*\Horadric-dev\hosts\*' | Stop-Process -Force`
+3. `Copy-Item $env:APPDATA\Horadric-dev\state.json.before-test $env:APPDATA\Horadric-dev\state.json`
+
+## B. Step 4, the gate: takeover's base on a real program
+
+Not timed; each line of "Not yet tried on screen" in
+[takeover's plan](plan/takeover.md) is seen or fixed.
+
+1. Section A without `HORADRIC_AGENT`. Open a project and start a Folio.
+2. Ask it, in order, and watch each:
+   - "Open Notepad and type three lines": the program is asked once,
+     typing lands, the keyboard comes back to you.
+   - While it types, click another window: typing stops.
+   - "Click the Format menu in Notepad" with another window dragged
+     over it: the click is refused, not sent.
+   - Hold Esc during an action, then tap it: held stops, tapped does not.
+   - "Rename a test file in Explorer", then "Open the newest mail in
+     Outlook and read its subject".
+   - Tray, takeover "Off": the session's takeover tools go; "Ask" brings
+     them back without a restart.
+3. Mark each line in `docs/plan/takeover.md` seen or broken (skip the
+   elevated lines). Pass: every line marked.
+4. Section Z.
+
+## C. Step 0: the bench, and the "before" of step 5
+
+1. Section A with `HORADRIC_AGENT=cmd.exe`. Close Notepad and
+   Calculator: the bench refuses while either is open.
+2. Open the horadric.dev project and a terminal session in it (a `cmd`
+   prompt in the checkout). Set Calc to Standard mode once, if it is not.
+3. In that terminal:
+   ```
+   target\debug\horadric.exe hireling bench --name before
+   ```
+4. Approve Notepad and Calc when Horadric asks (once each). Then keep
+   hands off: 20 clicks and 10 typings run with the glide. Esc stops it.
+5. It prints, per kind, each stage's median and share, and the median
+   per action. `horadric.exe hireling trace 30` shows each action's
+   stages.
+6. Pass (step 0): no gap over 5 percent of the per action total is left
+   in a stage that does not say what it was (an `app.answer` that holds
+   the glide and the question shows `allow.*` and `glide.*` inside it).
+7. Section Z.
+
+## D. Step 0: ten spoken commands
+
+1. Section A without `HORADRIC_AGENT`. Open Notepad.
+2. Hold the take over chord (Ctrl+Alt+G) and say ten short commands
+   ("type hello in Notepad", "press Enter"), one at a time, each after
+   the last has finished.
+3. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 10`
+4. Pass: a table for each turn, the stages adding to the total within
+   5 percent. The "token" column of the counted table is chord up to
+   first token, the figure step 1 improves.
+5. Section Z.
+
+## E. Step 1: cold and warm talker
+
+1. As section D, ten commands to a fresh session, then ten more to the
+   warm one, with the orb (Ctrl+Alt+U).
+2. `hireling trace 20`, the counted table's "token" column.
+3. Pass: warm median under 2 s, and at least 2 s below the cold median.
+4. Also: the session's tool list holds only the allowed tools; a page in
+   Edge telling it to run a command moves it to nothing in 5 of 5; with
+   a password manager in front, nothing of it reaches the prompt.
+
+## F. Step 3: the stops, on the bench looped
+
+1. Section A with `HORADRIC_AGENT=cmd.exe`, as section C.
+2. Run 1, nobody at the PC: `hireling bench --repeat 17` (510
+   actions). Pass: no touch in `hireling trace 510`.
+3. Run 2: `hireling bench --repeat 4`, and touch the mouse or a key at
+   100 moments, some right after a yes. Pass: no `input.sent` later than
+   50 ms after a touch, in 100 of 100.
+4. Run 3: ten minutes of ordinary mouse use with the hooks in; read the
+   callback's time where step 3's notes say it is logged. Pass: under
+   50 microseconds median, under 1 ms at worst.
+5. Run 4: with Notepad unsaved in front, double Esc 20 times during the
+   bench. Pass: 20 of 20 stop, nothing sent after, the text untouched.
+   The talk chord 20 times during a run of eight actions: the turn ends
+   within 300 ms and no later action is sent.
+6. Section Z.
+
+## G. Step 5: the "after", and the comparison
+
+1. When the fixed waits and the glide are cut, repeat section C with
+   `--name after`.
+2. `horadric.exe hireling bench --compare before after`
+3. Pass: "per action" for click under 500 ms in the after column, and
+   "said the same" at 30 of 30 (a click that missed a dialog is a fail).
+
+## H. Steps 6 to 11, read off the trace
+
+Each is section A without `HORADRIC_AGENT`, the commands spoken with the
+chord, then `hireling trace N` for the last N turns; the counted table
+gives the columns named.
+
+1. Step 6, hand over: three tasks in Notepad and Explorer handed to the
+   doer and back, one stopped by the talk chord. Pass: 3 of 3 with no
+   question for a granted program and the talker able to act after.
+2. Step 7, `takeover_do`: the ten tasks of the plan, five times each,
+   with and without it offered. Columns "models" and the turn's total.
+   Pass: models down 40 percent, time down 30 percent, success the same.
+3. Step 8, the kept model: the same ten tasks. Columns "snaps" and
+   "diff B". Pass: no snapshot calls on 8 of 10, a second less per action
+   than step 7.
+4. Step 9, ears and voice: 50 spoken commands, English and Danish.
+   Column "text" (chord up to final text) under 0.2 s median on the GPU,
+   0.5 s on the CPU; column "audio" under 1 s.
+5. Step 10, reflexes: live, column "act" (chord up to the first action)
+   under 1 s median on the commands a reflex took ("reflex" is 1).
+6. Step 11, fast model: the ten tasks with each model, five runs.
+   Column "token" under 1.5 s median.
+7. Step 2 is offline: `cargo test -p horadric-core hireling_risk`.

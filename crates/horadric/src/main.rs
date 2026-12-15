@@ -33,6 +33,7 @@ mod headless_debug;
 #[cfg(windows)]
 mod headless_host_debug;
 mod heavy;
+mod hireling_bench;
 #[cfg(windows)]
 mod install;
 mod lore;
@@ -181,7 +182,12 @@ Usage:
                                that open, drive and close the project's browser pane
   horadric hireling trace [N]    The last N (5) traced turns as tables of gaps: each stage
                                of a command from the chord to the click, then where the
-                               time went
+                               time went, then what each turn counted
+  horadric hireling bench [--name NAME]
+                               On a dev instance, in its terminal: 20 clicks and 10
+                               typings in its own Notepad and Calc, timed per stage; Esc
+                               stops it. --compare BEFORE AFTER sets two kept runs side
+                               by side
   horadric open-url URL          Open URL in the browser pane of this terminal's project
                                (what BROWSER runs in Horadric's terminals), else in the
                                system browser
@@ -414,6 +420,7 @@ fn hireling(args: &[String]) -> Result<(), String> {
     let most = match args {
         [t] if t == "trace" => 5,
         [t, n] if t == "trace" => n.parse().map_err(|_| usage.to_string())?,
+        [b, rest @ ..] if b == "bench" => return hireling_bench::run(rest),
         [s, text] if s == "say" => return hireling_say(text),
         _ => return Err(usage.into()),
     };
@@ -423,7 +430,9 @@ fn hireling(args: &[String]) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    print!("{}", trace::table(&trace::turns(&text, most)));
+    let turns = trace::turns(&text, most);
+    print!("{}", trace::table(&turns));
+    print!("\n{}", horadric_core::hireling_tally::table(&turns));
     Ok(())
 }
 
