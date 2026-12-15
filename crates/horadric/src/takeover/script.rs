@@ -1,0 +1,206 @@
+//! `takeover_do`: a few actions in one call, each checked against what it
+//! expects to see before the next is sent (docs/plan/skydive.md, step 7).
+//! The script's shape, the check and the answer are pure, in
+//! `horadric_core::takeover_script`; this runs it.
+//!
+//! Every action goes through [`Takeover::tool`] as the single tool it is,
+//! so the app is asked, refusals hold and `risk` and `key_risk` judge it
+//! exactly as when the model sends it alone: a risky action stops the run
+//! at the human's question, and only a yes goes on. The run ends at the
+//! first action refused, failed or followed by what was not expected,
+//! and at the human's stop, and the answer says which actions ran.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use horadric_core::hireling_trace::mark_here;
+use horadric_core::takeover_script::{self as plan, Action, Expect, Found, Outcome, Seen, Step};
+use serde_json::Value;
+
+use super::{find, list_windows, pick_name, pick_window, Takeover, Window};
+use crate::mcp::text;
+
+/// How often an expectation is looked at again while it is waited for.
+/// Each look may walk the window's elements, which costs tens of
+/// milliseconds in a large one.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Why the human stopped the Hireling, when they did: a touch, a double
+/// Esc or the talk chord. This would drop the rest of the script between
+/// actions, before the next one is even asked about. Until touch.rs says
+/// it, a stop still ends the run one step later: the paused app refuses
+/// the next action's question, and `send` refuses input after a touch,
+/// and either is a failed action, which stops the script.
+fn stopped() -> Option<String> {
+    None
+}
+
+impl Takeover {
+    /// Runs the script in `args`, its actions named as tools of `family`
+    /// (`takeover`, or the older `desktop`).
+    pub(super) fn run_script<A: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        family: &str,
+        args: &Value,
+        app: &mut A,
+        settle: Duration,
+    ) -> Result<Vec<Value>, String> {
+        // The helper is sent single actions by the session's own engine,
+        // which runs the script.
+        if self.part {
+            return Err("a script is run by the session's engine, not the helper".into());
+        }
+        let script = plan::parse(args)?;
+        let whats: Vec<String> = script.actions.iter().map(Action::what).collect();
+        let n = script.actions.len();
+        mark_here("script.start", Some(n as u64), "");
+        let mut steps: Vec<Step> = Vec::with_capacity(n);
+        let mut stop = None;
+        for (i, action) in script.actions.iter().enumerate() {
+            if let Some(why) = stopped() {
+                stop = Some(why);
+                break;
+            }
+            let number = Some(i as u64 + 1);
+            let verb = action.verb.name();
+            mark_here("script.action", number, verb);
+            // Found before the action, since what it expects may be that
+            // the window closes.
+            let acted = find(action.args.get("window")).ok().map(|(w, _)| w);
+            // The expectation is the wait between actions; only the last
+            // waits the settle a single action does, to hand the keyboard
+            // back again after a dialog that took the front late.
+            let wait = if i + 1 == n { settle } else { Duration::ZERO };
+            let answer = self.tool(&format!("{family}_{verb}"), &action.args, app, wait);
+            let outcome = match (answer, acted) {
+                (Err(why), _) => Outcome::Failed(why),
+                (Ok(content), Some(w)) => self.expect(&w, action, said_of(&content)),
+                (Ok(content), None) => Outcome::Surprise {
+                    said: said_of(&content),
+                    missed: vec!["the window it was sent to was not found to look at".into()],
+                    titles: Vec::new(),
+                },
+            };
+            let held = matches!(outcome, Outcome::Held { .. });
+            let how = match &outcome {
+                Outcome::Held { .. } => "held",
+                Outcome::Surprise { .. } => "surprise",
+                Outcome::Failed(_) => "failed",
+            };
+            mark_here("script.checked", number, how);
+            steps.push(Step {
+                what: whats[i].clone(),
+                outcome,
+            });
+            if !held {
+                break;
+            }
+        }
+        let (ok, said) = plan::report(&steps, &whats, stop.as_deref());
+        mark_here(
+            "script.end",
+            Some(steps.len() as u64),
+            if ok { "held" } else { "stopped" },
+        );
+        if ok {
+            Ok(vec![text(said)])
+        } else {
+            Err(said)
+        }
+    }
+
+    /// Waits up to the action's wait for what it expects, looking again
+    /// every [`POLL`], and says how it ended.
+    fn expect(&mut self, acted: &Window, action: &Action, said: String) -> Outcome {
+        let begun = Instant::now();
+        let most = Duration::from_millis(action.wait_ms);
+        loop {
+            let seen = self.seen_now(acted, &action.expect);
+            let v = plan::check(&action.expect, &seen);
+            if v.holds() {
+                return Outcome::Held { said, held: v.held };
+            }
+            if begun.elapsed() >= most {
+                return Outcome::Surprise {
+                    said,
+                    missed: v.missed,
+                    titles: seen.titles,
+                };
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// What is on screen now of the programs this session may look at:
+    /// the one acted on, and those the app let it into. Nothing of any
+    /// other program is read or told, not even a title.
+    fn seen_now(&mut self, acted: &Window, e: &Expect) -> Seen {
+        let mine: Vec<Window> = list_windows()
+            .into_iter()
+            .filter(|w| w.pid == acted.pid || self.granted.contains_key(&w.pid))
+            .collect();
+        let now = mine
+            .iter()
+            .find(|w| w.hwnd == acted.hwnd && w.pid == acted.pid)
+            .cloned();
+        let element = match &e.element {
+            None => None,
+            Some(el) => {
+                let place = match &el.window {
+                    Some(q) => pick_window(&mine, q).cloned().ok_or_else(|| q.clone()),
+                    None => now.clone().ok_or_else(|| acted.title.clone()),
+                };
+                Some(match place {
+                    Err(q) => Found::NoWindow(q),
+                    Ok(w) => self.element_in(&w, &el.name, el.value.is_some()),
+                })
+            }
+        };
+        Seen {
+            titles: mine.into_iter().map(|w| w.title).collect(),
+            acted: now.map(|w| w.title),
+            element,
+        }
+    }
+
+    /// The element of `w` named like `wanted`, found as an action finds
+    /// it, with its value when `value` asks for it.
+    fn element_in(&mut self, w: &Window, wanted: &str, value: bool) -> Found {
+        let missing = || Found::Missing {
+            window: w.title.clone(),
+        };
+        let Ok(all) = self.all(w) else {
+            return missing();
+        };
+        let names: Vec<String> = all.iter().map(|a| a.name.clone()).collect();
+        let ids: Vec<String> = all.iter().map(|a| a.automation_id.clone()).collect();
+        let Some(i) = pick_name(&names, &ids, &vec![true; all.len()], wanted) else {
+            return missing();
+        };
+        let aim = &all[i];
+        let name = if aim.name.is_empty() {
+            wanted.to_string()
+        } else {
+            aim.name.clone()
+        };
+        let value = if value {
+            self.value_text(w, Some(aim)).map(|(v, _)| v)
+        } else {
+            None
+        };
+        Found::Present {
+            window: w.title.clone(),
+            name,
+            value,
+        }
+    }
+}
+
+/// The text of a single tool's answer.
+fn said_of(content: &[Value]) -> String {
+    content
+        .iter()
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

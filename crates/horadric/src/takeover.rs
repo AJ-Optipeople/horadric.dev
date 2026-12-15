@@ -89,6 +89,8 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
+/// `takeover_do`, a few checked actions in one call.
+mod script;
 /// The Hireling's stops: the human's touch, looked at before every send.
 mod touch;
 
@@ -2864,6 +2866,10 @@ impl Takeover {
         if verb == "windows" {
             let known = |w: &Window| self.granted.contains_key(&w.pid);
             return Ok(vec![text(windows_text(&list_windows(), reach_of, known))]);
+        }
+        if verb == "do" {
+            let family = name.split_once('_').map_or("takeover", |(f, _)| f);
+            return self.run_script(family, args, app, settle);
         }
         // The helper is never asked to start anything: what it starts
         // would run as administrator.

@@ -1406,6 +1406,69 @@ fn takeover_tools() -> Vec<Value> {
             &["window", "key"],
         ),
         tool(
+            "takeover_do",
+            "Several clicks, typings and key presses in one call, each with what you expect to \
+             see after it. Prefer it to single calls whenever you can tell the next steps \
+             already (open a menu and pick an item, fill a few fields, reply and type): each \
+             call you save is seconds for the user. Up to 8 actions, run in order; each is \
+             asked about, refused or confirmed exactly as the single tool would be, so a risky \
+             one waits for the user's yes. After each action Horadric waits up to wait_ms \
+             (2000, at most 5000) for its expect to hold and only then sends the next. The run \
+             stops at the first action that is refused, fails, or is not followed by what it \
+             expected, and when the user stops it; the answer then says what was seen instead \
+             and which actions ran, so look before going on. Every action needs an expect: \
+             appears (a window whose title contains this opens), gone (true: the window acted \
+             on closes; or part of a title no open window has any more), title (the window \
+             acted on has a title containing this), element (an element named like this \
+             exists, with value: its value contains this, and in: part of the title of the \
+             window to look in when not the one acted on). Give several and all must hold. \
+             Act by name where you can: refs from a snapshot go stale once the window changes.",
+            json!({
+                "window": {
+                    "anyOf": [{ "type": "string" }, { "type": "number" }],
+                    "description": "The window for every action that names none: its id from \
+                        takeover_windows, or part of its title",
+                },
+                "reason": reason(),
+                "actions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": horadric_core::takeover_script::MOST,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "do": { "type": "string", "enum": ["click", "type", "press"] },
+                            "window": window(),
+                            "ref": { "type": "string", "description": "A ref from takeover_snapshot" },
+                            "name": { "type": "string", "description": "The element: its name or automation id, else part of the name, then of the id" },
+                            "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                            "double": { "type": "boolean" },
+                            "text": { "type": "string", "description": "What to type" },
+                            "submit": { "type": "boolean", "description": "Press Enter after typing" },
+                            "key": { "type": "string", "description": "The key to press, like Enter or Control+S" },
+                            "risky": risky(),
+                            "reason": reason(),
+                            "wait_ms": { "type": "integer", "description": "How long to wait for expect, 2000 when not given, 5000 at most" },
+                            "expect": {
+                                "type": "object",
+                                "description": "What is seen after the action; all given must hold",
+                                "properties": {
+                                    "appears": { "type": "string" },
+                                    "gone": { "anyOf": [{ "type": "boolean" }, { "type": "string" }] },
+                                    "title": { "type": "string" },
+                                    "element": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "in": { "type": "string" },
+                                },
+                            },
+                        },
+                        "required": ["do", "expect"],
+                    },
+                },
+            }),
+            &["actions"],
+        ),
+        tool(
             "takeover_changes",
             "What changed in the desktop programs this session works with since your last \
              takeover_changes: windows and dialogs shown and closed, a window coming to the \
