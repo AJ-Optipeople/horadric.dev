@@ -4594,7 +4594,11 @@ impl App {
                 ),
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
-                Some(Action::Hireling) => self.hireling_chord(),
+                Some(Action::Hireling) => {
+                    // While it acts, the chord is a stop before it is a talk.
+                    crate::hireling_touch::chord_down();
+                    self.hireling_chord();
+                }
                 Some(Action::Toggle) => {
                     self.toggle();
                 }

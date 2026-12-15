@@ -205,6 +205,11 @@ mod net;
 mod new_tab;
 #[cfg(windows)]
 pub(crate) mod orb;
+/// The Hireling's stops, beside the ghost's input but reached by the
+/// Hireling's session too, which lives outside the app module.
+#[cfg(windows)]
+#[path = "ghost/touch.rs"]
+pub(crate) mod hireling_touch;
 #[cfg(windows)]
 mod pane;
 #[cfg(windows)]

@@ -1463,6 +1463,13 @@ impl App {
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
+        // The Hireling's stops watch before its yes leaves, or it is no.
+        if p.request.action == Action::Operate
+            && self.hireling_owns(&p.session)
+            && crate::hireling_touch::act().is_none()
+        {
+            return p.reply.send(json!({ "error": crate::hireling_touch::UNWATCHED }));
+        }
         if unasked {
             let name = self.name_of(&p.session);
             log(&name, Source::Bypass, &p.program(), &p.what());

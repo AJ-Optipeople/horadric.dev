@@ -40,7 +40,7 @@ pub fn flag_name(dev: bool) -> String {
 }
 
 /// The memory is this many little endian u64 words, each written whole.
-pub const WORDS: usize = 4;
+pub const WORDS: usize = 5;
 pub const SIZE: usize = WORDS * 8;
 /// Says the memory is laid out as here, so an older app's is not misread.
 pub const W_MAGIC: usize = 0;
@@ -50,6 +50,9 @@ pub const W_TOUCH: usize = 1;
 pub const W_STOP: usize = 2;
 /// The hook thread's beat.
 pub const W_BEAT: usize = 3;
+/// The app's last yes to a Hireling action, written before the answer
+/// leaves: a touch during the answer's way or a glide counts too.
+pub const W_YES: usize = 4;
 pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH01");
 
 /// What the engine read of the memory.
@@ -59,6 +62,7 @@ pub struct Flag {
     pub touch: u64,
     pub stop: u64,
     pub beat: u64,
+    pub yes: u64,
 }
 
 impl Flag {
@@ -68,6 +72,7 @@ impl Flag {
             touch: w[W_TOUCH],
             stop: w[W_STOP],
             beat: w[W_BEAT],
+            yes: w[W_YES],
         }
     }
 }
@@ -139,11 +144,13 @@ impl Refusal {
     }
 }
 
-/// Whether the engine may send now, `go_ahead` being when the app said yes
-/// to this action (0 when none was heard). A touch or a stop at or after
-/// the yes refuses: the app covers what came before it, since a paused
-/// Hireling is refused there. A stop is named over a touch, since it says
-/// more: drop the rest, not only wait.
+/// Whether the engine may send now, `go_ahead` being when the engine heard
+/// the app's yes to this action (0 when none was heard). A touch or a stop
+/// at or after the yes refuses: the app covers what came before it, since
+/// a paused Hireling is refused there. The yes is the app's own time when
+/// it wrote one before ours, so the answer's way here is covered as well.
+/// A stop is named over a touch, since it says more: drop the rest, not
+/// only wait.
 pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
     let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
         return Err(Refusal::NoFlag);
@@ -154,6 +161,11 @@ pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refus
     if go_ahead == 0 {
         return Err(Refusal::NoGoAhead);
     }
+    let go_ahead = if f.yes != 0 && f.yes <= go_ahead {
+        f.yes
+    } else {
+        go_ahead
+    };
     if f.stop != 0 && f.stop >= go_ahead {
         return Err(Refusal::Stopped);
     }
@@ -293,6 +305,7 @@ mod tests {
             touch,
             stop,
             beat,
+            yes: 0,
         })
     }
 
@@ -336,6 +349,29 @@ mod tests {
             may_send(flag(yes + 1, yes + 1, now), yes, now),
             Err(Refusal::Stopped)
         );
+    }
+
+    #[test]
+    fn a_touch_while_the_yes_was_on_its_way_refuses() {
+        let now = 10_000_000;
+        let app_yes = now - 300_000;
+        let heard = now - 1000;
+        let f = |touch| {
+            Some(Flag {
+                yes: app_yes,
+                ..flag(touch, 0, now).unwrap()
+            })
+        };
+        // Touched during a glide, after the app said yes and before the
+        // engine heard it.
+        assert_eq!(may_send(f(app_yes + 5), heard, now), Err(Refusal::Touched));
+        assert_eq!(may_send(f(app_yes - 5), heard, now), Ok(()));
+        // A yes the app wrote after ours is another action's.
+        let later = Some(Flag {
+            yes: now,
+            ..flag(heard - 10, 0, now).unwrap()
+        });
+        assert_eq!(may_send(later, heard, now), Ok(()));
     }
 
     #[test]

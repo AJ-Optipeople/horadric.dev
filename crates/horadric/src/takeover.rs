@@ -74,7 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetCursorPos, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
+    SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
     SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_RESTORE, WM_GETTEXT, WM_GETTEXTLENGTH, WS_EX_TOOLWINDOW,
 };
@@ -89,6 +89,8 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
+/// The Hireling's stops: the human's touch, looked at before every send.
+mod touch;
 
 /// The most elements one snapshot holds, so a vast window can not take
 /// minutes or fill the context.
@@ -667,7 +669,9 @@ pub fn allow_act<A: FnMut(Value) -> Result<Value, String>>(
 ) -> Result<(), String> {
     let mut body = allow_body(window, "operate", what, risky, point, reason);
     body["act"] = act_json(act);
-    allowed(app(body)?, what)
+    let answer = app(body)?;
+    touch::heard(&answer);
+    allowed(answer, what)
 }
 
 fn allowed(answer: Value, what: &str) -> Result<(), String> {
@@ -689,6 +693,9 @@ pub fn allow<A: FnMut(Value) -> Result<Value, String>>(
     reason: &str,
 ) -> Result<(), String> {
     let answer = app(allow_body(window, action, what, risky, point, reason))?;
+    if action == "operate" {
+        touch::heard(&answer);
+    }
     allowed(answer, what)
 }
 
@@ -727,6 +734,7 @@ pub fn report<A: FnMut(Value) -> Result<Value, String>>(
     what: &str,
     result: Result<(Vec<Value>, String), String>,
 ) -> Result<Vec<Value>, String> {
+    let result = touch::explain(result);
     let body = match &result {
         Ok((_, outcome)) => done_body(window, what, true, outcome),
         Err(why) => done_body(window, what, false, why),
@@ -2194,6 +2202,9 @@ fn send(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() {
         return true;
     }
+    if !touch::may_send() {
+        return false;
+    }
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     n as usize == inputs.len()
 }
@@ -2837,6 +2848,9 @@ impl Takeover {
         }
         let (w, root) = find(args.get("window"))?;
         let (mut walled, by_helper) = out_of_reach(&w, self.part).unzip();
+        if let Some(no) = touch::refuse_walled(walled.as_deref()) {
+            return Err(no);
+        }
         if let (Some(why), Some(true)) = (&walled, by_helper) {
             match self.through_helper(name, args, app, settle, &w) {
                 Ok(answer) => {
@@ -3892,7 +3906,7 @@ impl Takeover {
         let sent = send(&inputs);
         thread::sleep(Duration::from_millis(60));
         if had {
-            let _ = unsafe { SetCursorPos(was.x, was.y) };
+            touch::put_back(was.x, was.y, desk);
         }
         if !sent {
             return Err(BLOCKED.into());
