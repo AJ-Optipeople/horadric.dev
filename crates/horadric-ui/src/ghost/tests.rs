@@ -1023,3 +1023,42 @@ fn hireling_glides_not_at_all_only_with_instant_on_and_never_for_bypass() {
     // What only bypass let through keeps the glide Esc can stop.
     assert_eq!(glide_for(speed, true, true, true), speed);
 }
+
+#[test]
+fn the_overlay_shows_every_session_but_the_hireling() {
+    assert!(overlay_shows(false));
+    assert!(!overlay_shows(true));
+}
+
+#[test]
+fn the_hirelings_call_on_its_way_brings_nothing_up() {
+    // Nothing runs and only the Hireling's call is on its way: nothing up.
+    assert!(!overlay_up(false, Some(false)));
+    // Another session's call on its way, or control running for one.
+    assert!(overlay_up(false, Some(true)));
+    assert!(overlay_up(true, None));
+    // Another session's control runs while the Hireling acts: up, for it.
+    assert!(overlay_up(true, Some(false)));
+    assert!(!overlay_up(false, None));
+}
+
+#[test]
+fn the_overlay_never_rests_under_a_call_on_its_way_shown_or_not() {
+    // The Hireling's unseen call still waits on a look and on the Esc
+    // hook, so nothing shown is no reason to rest.
+    assert!(!may_rest(false, false, true));
+    assert!(may_rest(false, false, false));
+    // What still fades keeps it, as does anything up.
+    assert!(!may_rest(false, true, false));
+    assert!(!may_rest(true, false, false));
+}
+
+#[test]
+fn the_hirelings_instant_call_answers_at_once_with_nothing_shown() {
+    let speed = Duration::from_millis(1500);
+    // No glide to wait for, and no mark to wait on: the instant path
+    // lands in the same look it starts (`next_glide`).
+    assert!(glide_for(speed, true, true, false).is_zero());
+    assert!(!overlay_shows(true));
+    assert!(may_land(true, false));
+}

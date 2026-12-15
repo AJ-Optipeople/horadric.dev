@@ -1263,7 +1263,8 @@ impl App {
         }
         if op == Some("desktop.done") {
             let d = parse_done(&call.body);
-            ghost::done(&self.shared, &d.what, d.ok, &d.outcome);
+            let hireling = self.hireling_owns(&call.session);
+            ghost::done(&self.shared, &d.what, d.ok, &d.outcome, hireling);
             return call.reply.send(json!({}));
         }
         if op == Some("desktop.bypass") {
@@ -1352,6 +1353,7 @@ impl App {
                 &self.shared,
                 &pending.request.what,
                 "another session holds the program",
+                self.hireling_owns(&pending.session),
             );
             return pending.reply.send(json!({ "error": why }));
         }
@@ -1639,8 +1641,10 @@ impl App {
     /// many to a turn.
     ///
     /// The Thinking plate and the frame round the screens say the rest, so
-    /// the toast comes once, as control begins. `unasked` is a call only
-    /// bypass let through, held for Esc before it is answered.
+    /// the toast comes once, as control begins. For the Hireling the cube
+    /// says it all: the overlay shows none of its calls
+    /// (`ghost::rules::overlay_shows`). `unasked` is a call only bypass let
+    /// through, held for Esc before it is answered.
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
@@ -1739,7 +1743,8 @@ impl App {
     /// Refuses a call, and keeps it in the history.
     fn refuse(&mut self, p: Pending, why: Refusal) {
         trace::mark(&p.request.trace, "allow.refused", None, "");
-        ghost::refused(&self.shared, &p.request.what, refusal_word(why));
+        let hireling = self.hireling_owns(&p.session);
+        ghost::refused(&self.shared, &p.request.what, refusal_word(why), hireling);
         p.refuse(why);
     }
 
@@ -1960,7 +1965,8 @@ impl App {
         self.takeover.asking = None;
         let p = ask.question.pending;
         trace::mark(&p.request.trace, "allow.refused", None, "stopped");
-        ghost::refused(&self.shared, &p.request.what, "stopped");
+        let hireling = self.hireling_owns(&p.session);
+        ghost::refused(&self.shared, &p.request.what, "stopped", hireling);
         p.reply.send(json!({ "error": HIRELING_STOPPED }));
         if !self.takeover.waiting.is_empty() {
             post(self.notify.0 as isize, WM_HORADRIC_TAKEOVER, 0);

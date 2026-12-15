@@ -60,6 +60,13 @@
 //! While the mark is on its way, [`super::guard`] watches for a window
 //! opening or another program taking the front, and stops the click as
 //! Esc would: the point was chosen on a screen that is no longer there.
+//!
+//! The Hireling's calls show none of this (decided 2026-12-15): its cube
+//! is where the human looks. They still pass through here, unseen, so
+//! what stops a call stops theirs too, and with another session at work
+//! the overlay shows only that session. Its touch and double Esc are its
+//! own hooks ([`crate::hireling_touch`]), in from its first yes whatever
+//! is shown here.
 
 mod frame;
 mod input;
@@ -220,6 +227,9 @@ struct Glide {
     trace: String,
     /// What its reply is sent when it lands.
     yes: serde_json::Value,
+    /// Drawn, by [`overlay_shows`]: the Hireling's goes unseen, still
+    /// stopped by Esc held, the guard and Takeover Off.
+    seen: bool,
 }
 
 /// A click waiting for the one before it to land.
@@ -524,20 +534,15 @@ fn with(shared: &Rc<Shared>, f: impl FnOnce(&mut Overlay)) {
 /// is held as long as a glide. True when this call started control, so
 /// the app can say so once.
 pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool {
-    // Without an overlay the app's own word is all the human gets.
-    let mut started = true;
+    let shows = overlay_shows(call.hireling);
+    // Without an overlay the app's own word is all the human gets. The
+    // Hireling's cube says it, so nothing starts for it.
+    let mut started = shows;
     let mut reply = Some(reply);
     let unasked = call.unasked;
     let yes = call.yes.clone();
     with(shared, |o| {
         let now = Instant::now();
-        started = !o.active(now);
-        if started {
-            o.began = now;
-        }
-        hold_shells(&call.session);
-        o.until = extend(o.until, now, true);
-        o.place_plate(call.hwnd, call.point);
         // Only a session bypass is on for keeps it on: another's calls
         // are none of its work.
         if keeps_bypass(call.point.is_some(), call.unasked) {
@@ -545,16 +550,25 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
                 h.called();
             }
         }
-        o.now = Now {
-            session: call.session,
-            ident: call.ident,
-            away: None,
-            name: call.name.clone(),
-            program: call.program,
-            reason: call.reason,
-            what: call.what.clone(),
-        };
-        o.stale = true;
+        if shows {
+            started = !o.active(now);
+            if started {
+                o.began = now;
+            }
+            hold_shells(&call.session);
+            o.until = extend(o.until, now, true);
+            o.place_plate(call.hwnd, call.point);
+            o.now = Now {
+                session: call.session,
+                ident: call.ident,
+                away: None,
+                name: call.name.clone(),
+                program: call.program,
+                reason: call.reason,
+                what: call.what.clone(),
+            };
+            o.stale = true;
+        }
         // In before the first glide starts, so the human can stop it.
         o.listen();
         // Taken only when held: any other is answered below.
@@ -604,8 +618,12 @@ pub(super) fn operated(shared: &Rc<Shared>, session: &str) {
     });
 }
 
-/// A finished action, from `desktop.done`.
-pub(super) fn done(shared: &Rc<Shared>, what: &str, ok: bool, outcome: &str) {
+/// A finished action, from `desktop.done`. Not the Hireling's, which has
+/// no plate: on another session's it would be that session's history.
+pub(super) fn done(shared: &Rc<Shared>, what: &str, ok: bool, outcome: &str, hireling: bool) {
+    if !overlay_shows(hireling) {
+        return;
+    }
     with(shared, |o| {
         let unasked = take_unasked(&mut o.unasked, what);
         o.note(Entry {
@@ -618,8 +636,12 @@ pub(super) fn done(shared: &Rc<Shared>, what: &str, ok: bool, outcome: &str) {
     });
 }
 
-/// A call the human refused.
-pub(super) fn refused(shared: &Rc<Shared>, what: &str, why: &str) {
+/// A call refused, by the human or a rule. Not the Hireling's, as for
+/// [`done`].
+pub(super) fn refused(shared: &Rc<Shared>, what: &str, why: &str, hireling: bool) {
+    if !overlay_shows(hireling) {
+        return;
+    }
     record(
         shared,
         Entry {
@@ -722,6 +744,12 @@ impl Overlay {
     /// Bypass keeps it all up, so it is never on unseen.
     fn active(&self, now: Instant) -> bool {
         self.until.is_some_and(|u| u > now) || bypass()
+    }
+
+    /// The glide on its way, if it is drawn: the Hireling's moves no mark
+    /// and fills no bar.
+    fn shown_glide(&self) -> Option<&Glide> {
+        self.glide.as_ref().filter(|g| g.seen)
     }
 
     /// Bypass as the overlay draws it: on, or shown as on by a show.
@@ -865,6 +893,7 @@ impl Overlay {
                 Some(q.reply),
                 q.name,
                 q.what,
+                overlay_shows(q.hireling),
             );
             if let Some(g) = &mut self.glide {
                 g.takes = takes;
@@ -887,6 +916,7 @@ impl Overlay {
     /// The glide on its way has arrived: its call is answered, and the mark
     /// flashes where it is.
     fn land(&mut self, now: Instant) {
+        let mut seen = true;
         if let Some(g) = self.glide.take() {
             horadric_core::hireling_trace::mark(&g.trace, "glide.end", None, "");
             if let Some(r) = &g.reply {
@@ -895,6 +925,12 @@ impl Overlay {
             if g.unasked {
                 note_unasked(&mut self.unasked, &g.what);
             }
+            seen = g.seen;
+        }
+        // An unseen one flashes nothing, and leaves the mark of another
+        // session where it was.
+        if !seen {
+            return;
         }
         self.ghost_acted = now;
         self.landed = Some(now);
@@ -912,13 +948,16 @@ impl Overlay {
         reply: Option<Reply>,
         name: String,
         what: String,
+        seen: bool,
     ) {
-        self.ghost_at = Some(from);
-        self.ghost_name = name;
-        self.ghost_stopped = false;
-        self.ghost_acted = now;
-        self.landed = None;
-        self.ghost_stale = true;
+        if seen {
+            self.ghost_at = Some(from);
+            self.ghost_name = name;
+            self.ghost_stopped = false;
+            self.ghost_acted = now;
+            self.landed = None;
+            self.ghost_stale = true;
+        }
         self.glides += 1;
         self.glide = Some(Glide {
             from,
@@ -932,10 +971,13 @@ impl Overlay {
             what,
             trace: String::new(),
             yes: json!({ "allowed": true }),
+            seen,
         });
-        // The plate gets its bar and its word on Esc.
-        self.stale = true;
-        self.paint_ghost(now);
+        if seen {
+            // The plate gets its bar and its word on Esc.
+            self.stale = true;
+            self.paint_ghost(now);
+        }
     }
 
     /// The glide on its way is not made: `error` to its agent, `outcome`
@@ -948,6 +990,11 @@ impl Overlay {
         horadric_core::hireling_trace::mark(&g.trace, "glide.halted", None, "");
         if let Some(r) = &g.reply {
             r.send(json!({ "error": error }));
+        }
+        // Stopped all the same, shown nowhere: no red mark, and no line
+        // on another session's plate.
+        if !g.seen {
+            return;
         }
         self.ghost_stopped = true;
         self.ghost_acted = now;
@@ -1157,7 +1204,7 @@ impl Overlay {
     fn watch_now(&mut self, now: Instant) {
         if self.now.session.is_empty()
             || self.show.is_some()
-            || self.glide.is_some()
+            || self.shown_glide().is_some()
             || now.duration_since(self.now_checked) < TURNS_EVERY
         {
             return;
@@ -1407,9 +1454,13 @@ impl Overlay {
             }
         }
 
-        let active = self.active(now) || self.glide.is_some();
-        if active {
+        // What is shown follows the shown calls; the Esc hook follows every
+        // call on its way, the Hireling's unseen one too.
+        let active = overlay_up(self.active(now), self.glide.as_ref().map(|g| g.seen));
+        if active || self.glide.is_some() {
             self.listen();
+        }
+        if active {
             self.shown = (self.shown + dt.as_secs_f32() / FADE_IN.as_secs_f32()).min(1.0);
         } else {
             self.shown = (self.shown - dt.as_secs_f32() / FADE_OUT.as_secs_f32()).max(0.0);
@@ -1420,7 +1471,9 @@ impl Overlay {
 
         if let Some(g) = &self.glide {
             let elapsed = now.duration_since(g.began);
-            self.ghost_at = Some(glide_at(g.from, g.to, elapsed, g.takes));
+            if g.seen {
+                self.ghost_at = Some(glide_at(g.from, g.to, elapsed, g.takes));
+            }
             if may_land(elapsed >= g.takes, input::esc_down()) {
                 self.land(now);
                 self.next_glide(now);
@@ -1440,7 +1493,7 @@ impl Overlay {
         self.paint_plate(now, active, runes);
 
         let ghost_seen = self.ghost.as_ref().is_some_and(|g| g.shown);
-        if self.shown <= 0.0 && !active && !ghost_seen {
+        if may_rest(active, self.shown > 0.0 || ghost_seen, self.glide.is_some()) {
             self.rest();
             return turned_on;
         }
@@ -1450,7 +1503,7 @@ impl Overlay {
             self.shown > 0.0
         };
         let ghost_fading = ghost_seen
-            && self.glide.is_none()
+            && self.shown_glide().is_none()
             && !(self.ghost_stopped && active)
             && now.duration_since(self.ghost_acted) >= GHOST_STAYS;
         let moving = self.glide.is_some()
@@ -1543,7 +1596,7 @@ impl Overlay {
             return;
         };
         // A stopped mark stays where it was stopped while control runs.
-        let alpha = if self.glide.is_some() || (self.ghost_stopped && self.active(now)) {
+        let alpha = if self.shown_glide().is_some() || (self.ghost_stopped && self.active(now)) {
             1.0
         } else if self.ghost_stopped {
             self.shown
@@ -1587,7 +1640,7 @@ impl Overlay {
         }
         let tint = if self.ghost_stopped {
             theme::error()
-        } else if self.glide.as_ref().is_some_and(|g| g.unasked) {
+        } else if self.shown_glide().is_some_and(|g| g.unasked) {
             theme::waiting()
         } else {
             theme::working()
@@ -1684,10 +1737,9 @@ impl Overlay {
         let clock = self.rune_clock(now);
         // The title's runes are cut while the session is in the program:
         // on its way to a click, or with that as its latest doing.
-        let working = self.glide.is_some() || (active && self.now.away.is_none());
+        let working = self.shown_glide().is_some() || (active && self.now.away.is_none());
         let gliding = self
-            .glide
-            .as_ref()
+            .shown_glide()
             .map(|g| left_of_glide(now.duration_since(g.began), g.takes));
         let arming = self
             .arming
@@ -2112,6 +2164,7 @@ impl Overlay {
             None,
             "Akara".into(),
             "click Button \"Refresh\"".into(),
+            true,
         );
     }
 }

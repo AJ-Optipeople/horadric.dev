@@ -420,15 +420,43 @@ pub(crate) fn glide_at(
 
 /// How long a call's glide takes, `speed` being the slider's. The
 /// Hireling's takes none once `instant` (the `hireling_instant` setting)
-/// is on: its action goes at once and the mark flashes at the target as it
-/// lands (docs/plan/skydive.md, step 5). One only bypass let through keeps
-/// its glide, since Esc on the way is all that stops it.
+/// is on: its action goes at once (docs/plan/skydive.md, step 5), with no
+/// mark, see [`overlay_shows`]. One only bypass let through keeps its
+/// glide, since Esc on the way is all that stops it.
 pub(crate) fn glide_for(speed: Duration, hireling: bool, instant: bool, unasked: bool) -> Duration {
     if hireling && instant && !unasked {
         Duration::ZERO
     } else {
         speed
     }
+}
+
+/// Whether a session's calls are drawn: the light round the screens, the
+/// Thinking plate, the mark and its flash. Not the Hireling's (decided
+/// 2026-12-15): its cube turns and snaps for each action where the human
+/// looks, and the overlay on top of it is noise. `hireling` must be the
+/// app's own knowing (`App::hireling_owns`), never a session's word, or
+/// any session could hide what it does. Only the showing goes: a call of
+/// the Hireling's still waits on the overlay's looks for Esc held, the
+/// guard and the tray's Off, and its own touch and double Esc are hooks
+/// of `touch.rs`, which the overlay never puts in or takes out.
+pub(crate) fn overlay_shows(hireling: bool) -> bool {
+    !hireling
+}
+
+/// Whether the overlay is up for the human: control runs for a session it
+/// shows, or a call it shows is on its way. `gliding` is whether the call
+/// on its way is shown, None with none on its way.
+pub(crate) fn overlay_up(running: bool, gliding: Option<bool>) -> bool {
+    running || gliding == Some(true)
+}
+
+/// Whether the overlay's hooks come out and its looks stop. Never while
+/// a call is on its way, shown or not: it is answered on a look, and Esc
+/// held stops it only while the hook is in. `lingering` is what still
+/// fades: the light and the plate, or the mark.
+pub(crate) fn may_rest(up: bool, lingering: bool, gliding: bool) -> bool {
+    !up && !lingering && !gliding
 }
 
 /// How much of a glide is left, 1 to 0, for the bar that counts it down.

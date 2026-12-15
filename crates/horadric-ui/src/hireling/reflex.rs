@@ -18,7 +18,7 @@
 //! by the binary ([`crate::reflex_engine`]), as the talker's session with
 //! the talker's key, so the app's approval (`takeover_call`) judges it
 //! as it judges the talker's own calls: the same grants, the risk check,
-//! the touch and the double Esc, the rune at the target. The one
+//! the touch and the double Esc, the cube's snap. The one
 //! difference is that a reflex's call never puts a question: what the app
 //! would ask it refuses ([`crate::reflex_engine::WOULD_ASK`]), and the
 //! sentence goes to the talker, which asks. With the `hireling_ask`

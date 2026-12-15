@@ -33,8 +33,8 @@ On 2026-12-15, by the human:
 Also on 2026-12-15, the human's answers to the open questions:
 
 - **No glide.** Actions must feel almost instant. The Hireling acts at
-  once, with at most an instant mark or flash at the target that does
-  not hold the action back. See Control and safety for what keeps it
+  once, with no mark or flash at the target (since "No overlay for the
+  Hireling" below). See Control and safety for what keeps it
   safe, and Order and gates for what must hold before the glide goes.
 - **Two models.** A fast model wherever it makes sense (the talker, the
   work beside the reflexes), a stronger one for hard tasks (the doer).
@@ -83,6 +83,15 @@ helper with no glide:
   monitor is gone, back to the bottom middle of the primary. A place
   per monitor saved before this came from a drag and is kept, the
   primary's first.
+- **No overlay for the Hireling** (2026-12-15). When the Hireling uses
+  takeover, the talker, the doer or a reflex, nothing of the overlay
+  shows: no light round the screens, no Thinking plate, no rune or flash
+  at the target, no toast. The cube turning to Acting and snapping a
+  quarter turn per action, with its one line, is its whole face, and the
+  overlay on top of it was noise. Ordinary sessions keep the overlay as
+  it was; with one at work beside the Hireling it shows only that
+  session. The stops stay: touch, Esc twice, the talk chord and the
+  tray's Takeover Off.
 
 Also on 2026-12-15, after the human tried it on their real desktop,
 reversing three decisions above: "If I'm using the Hireling to command,
@@ -255,9 +264,10 @@ tried on screen.
   `takeover_watch.rs`). Every action still goes through it and through
   the app's grants. The steps below make it faster; none goes round it.
 - **The overlay** (built, `crates/horadric-ui/src/ghost/`). The rune's
-  glide, the frame round the screens, the Thinking plate. For the
-  Hireling the rune does not glide: it marks the target in the same
-  instant the action lands.
+  glide, the frame round the screens, the Thinking plate. None of it
+  shows for the Hireling (decided 2026-12-15): its calls pass through
+  the overlay unseen, so Esc held, the guard and Takeover Off still
+  stop them, and the cube is what the human sees.
 
 ### Whose session it is
 
@@ -375,10 +385,16 @@ little fluff as possible"). The stone treatment. Motion is pure in
   would land on the orb. Both its windows have the class `HoradricOrb`,
   which the Hireling never operates and never takes for the window in
   front (`orb::owns` for the checks by handle).
-- **The Thinking plate's job, for its own session.** The plate stays for
-  every other session. For the Hireling the cube is the plate, so the
-  human has one thing to look at, not two. The mark and the frame stay
-  as they are.
+- **The overlay's job, for its own session** (decided 2026-12-15). The
+  Thinking plate, the light round the screens, the rune at the target
+  and the toast as control begins all stay for every other session. For
+  the Hireling the cube is all of them, so the human has one thing to
+  look at, not four: none of them shows for its calls
+  (`ghost::rules::overlay_shows`, by the app's own `hireling_owns`,
+  never the session's word). With an ordinary session at work beside
+  it, the overlay shows only that session: its plate, its mark, its
+  history. The cube's Acting and its quarter turn per action come from
+  `allow` in `crates/horadric-ui/src/takeover.rs`, as before.
 - **Says what failed, plainly.** Red, a few words on the line, and the
   whole sentence spoken: what was not done and why. It never says done
   unless the engine's result says so.
@@ -799,9 +815,9 @@ Gated by steps 2, 3 and 4.
 fixed time: `wait_for_change` in `takeover_watch.rs` and a quiet window
 (no change for 100 ms, at most 600 ms), in place of the 400 ms settle
 and the second hand back in `after_action`. The Hireling's actions skip
-the glide entirely: the input is sent at once, and the rune flashes at
-the target in the same frame, never before it (decided, see Control and
-safety). Other sessions keep the glide as it is.
+the glide entirely: the input is sent at once, with nothing shown at the
+target (decided, see Control and safety; the flash went with the
+overlay on 2026-12-15). Other sessions keep the glide as it is.
 
 **Why.** 0.8 to 1.6 s after each click is waiting by the clock, and the
 2 s glide is on every action. Together they are 3 seconds an action
@@ -1101,7 +1117,7 @@ Gated by steps 8 and 9.
 click or press a named thing, scroll, go back, close, type a dictated
 text into the focused field. When the words match it and the name
 matches exactly one actionable element in step 8's model, Horadric acts
-at once, without the model: the click lands, the rune flashes there, and
+at once, without the model: the click lands, the cube snaps, and
 the talker is told after, as a line in its next turn ("done by reflex:
 clicked Reply in Outlook"). Anything else goes to the talker as today.
 
@@ -1223,12 +1239,24 @@ refusals.
   drops the rest of a script. The human does not wait for a tool to
   finish before "no, stop" is heard.
 - **No glide, so these are the safety net** (decided 2026-12-15).
-  The Hireling acts at once; at most the rune flashes at the target in
-  the same instant, never holding the action back. The held Esc stops a
-  click during its glide, and with no glide there is no time for it. So
-  the touch, the double Esc and the talk chord are what stop the
-  Hireling, and all three must pass step 3 before it acts without a
+  The Hireling acts at once, with nothing shown at the target. The held
+  Esc stops a click during its glide, and with no glide there is no time
+  for it. So the touch, the double Esc and the talk chord are what stop
+  the Hireling, and all three must pass step 3 before it acts without a
   glide.
+- **No overlay, the stops unchanged** (decided 2026-12-15). The overlay
+  shows nothing for the Hireling (see The orb), and none of its stops
+  hang on it. The touch and the double Esc are the hooks of
+  `ghost/touch.rs` on a thread of their own, put in by
+  `hireling_touch::act()` in `allow` before every operate yes and taken
+  out by `rest()` at the turn's end; the overlay's own hooks
+  (`ghost/input.rs`, the held Esc and the plate's mouse) are another
+  thread and never touch them. The Hireling's calls still pass through
+  the overlay unseen, so a glide it still has (Instant actions off) is
+  stopped by the held Esc, the guard and Takeover Off as before, and the
+  overlay does not rest while one is on its way. The tray's Takeover Off
+  refuses every next call in the app, rechecks included, whatever the
+  overlay shows.
 - **What commits asks only if the human set it to** (2026-12-15,
   replacing "always asks"). The engine still judges send, pay, buy,
   submit, post, publish and the like by step 2 on top of `risk` and
