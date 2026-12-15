@@ -1093,6 +1093,13 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.dictation_model.as_deref(),
         saved.dictation_language.as_deref(),
     ));
+    crate::dictate::use_engine(
+        saved
+            .dictation_engine
+            .as_deref()
+            .and_then(horadric_memory::ears::Engine::from_name)
+            .unwrap_or_default(),
+    );
     // Made before every tile, so each one comes above it.
     let gaps = gaps::create()
         .inspect_err(|e| eprintln!("horadric: cannot create the gaps window: {e}"))
@@ -6609,6 +6616,7 @@ impl App {
             notify: !self.quiet,
             sounds: self.sounds,
             microphone: self.microphone_name(),
+            dictation_engine: crate::dictate::engine_label(crate::dictate::engine()),
             dictation_model: crate::dictate::model_label(crate::dictate::voice().model),
             dictation_language: {
                 let v = crate::dictate::voice();
@@ -7188,6 +7196,18 @@ impl App {
                     current,
                 )
             }
+            Field::DictationEngine => {
+                let engines = horadric_memory::ears::Engine::ALL;
+                let now = crate::dictate::engine();
+                list(
+                    "Picking Parakeet fetches it the next time it listens",
+                    engines
+                        .iter()
+                        .map(|e| crate::dictate::engine_label(*e))
+                        .collect(),
+                    at(engines.iter().position(|e| *e == now)),
+                )
+            }
             Field::DictationModel => {
                 let models = horadric_memory::speech::Model::ALL;
                 let now = crate::dictate::voice().model;
@@ -7281,6 +7301,7 @@ impl App {
             | Field::Font
             | Field::Screen
             | Field::Microphone
+            | Field::DictationEngine
             | Field::DictationModel
             | Field::DictationLanguage
             | Field::Discord
@@ -7438,6 +7459,12 @@ impl App {
             Field::Discord => {
                 if let Some(d) = Discord::ALL.get(i) {
                     self.set_discord(*d);
+                }
+            }
+            Field::DictationEngine => {
+                if let Some(e) = horadric_memory::ears::Engine::ALL.get(i) {
+                    crate::dictate::use_engine(*e);
+                    self.save();
                 }
             }
             Field::DictationModel => {
@@ -9768,6 +9795,9 @@ impl App {
             dictation_language: Some(crate::dictate::voice().language)
                 .filter(|l| *l != crate::dictate::Language::English)
                 .map(|l| l.code().to_string()),
+            dictation_engine: Some(crate::dictate::engine())
+                .filter(|e| *e != horadric_memory::ears::Engine::Auto)
+                .map(|e| e.name().to_string()),
             town_list: town::saved(),
             home_usage: town::usage_saved(),
             still: self.still,

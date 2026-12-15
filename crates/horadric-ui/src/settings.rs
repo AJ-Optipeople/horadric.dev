@@ -138,6 +138,8 @@ pub enum Field {
     DictationModel,
     /// The language a multilingual model hears.
     DictationLanguage,
+    /// Parakeet or Whisper for English.
+    DictationEngine,
     /// Opens the words dictation should know.
     DictationWords,
     /// Whether Haiku tidies what was dictated.
@@ -213,6 +215,7 @@ impl Field {
             Field::Microphone => "What dictation listens to",
             Field::DictationModel => "Larger ones hear better and take longer",
             Field::DictationLanguage => "What you speak, for a model that hears any language",
+            Field::DictationEngine => "Parakeet hears English best and quickest; Danish stays on Whisper",
             Field::DictationWords => "Names it mishears, and what you meant",
             Field::TidyDictation => "Haiku drops the ums and carries out \"scratch that\"",
             Field::Companion => {
@@ -431,6 +434,8 @@ pub struct Values {
     pub dictation_model: String,
     /// The language it hears, by name.
     pub dictation_language: String,
+    /// The engine for English, by its label.
+    pub dictation_engine: String,
     /// Haiku tidies what was dictated before it is typed.
     pub tidy: bool,
     /// The companion follows the work in other programs.
@@ -638,6 +643,12 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     Field::Microphone,
                     "Microphone",
                     &v.microphone,
+                    Control::List,
+                ),
+                line(
+                    Field::DictationEngine,
+                    "Engine",
+                    &v.dictation_engine,
                     Control::List,
                 ),
                 line(
@@ -2255,6 +2266,7 @@ mod tests {
             microphone: "Windows default".into(),
             dictation_model: "Small, English".into(),
             dictation_language: "English".into(),
+            dictation_engine: "Automatic".into(),
             tidy: false,
             companion: false,
             towns: Vec::new(),
@@ -2361,6 +2373,7 @@ mod tests {
             fields(Section::Dictation, &v),
             [
                 Field::Microphone,
+                Field::DictationEngine,
                 Field::DictationModel,
                 Field::DictationLanguage,
                 Field::DictationWords,

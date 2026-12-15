@@ -45,7 +45,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace::mark_here;
-use horadric_memory::speech::{self, words::Words, Listener, Model};
+use horadric_memory::ears::{self, Ears, Engine, Which};
+use horadric_memory::speech::{self, words::Words, Model};
 
 use crate::hotkey::{Action, Chord};
 use windows::core::{GUID, HSTRING, PCWSTR};
@@ -105,6 +106,21 @@ const HUSH: usize = ms(15_000);
 /// How often the phrase being spoken is written again for the draft, at
 /// most: the writer skips a turn while it is still on the last one.
 const DRAFT_EVERY: Duration = Duration::from_millis(500);
+
+/// [`DRAFT_EVERY`] when Parakeet listens: it writes a phrase in a tenth
+/// of Whisper's time, so the draft can keep closer to the voice.
+const DRAFT_EVERY_PARAKEET: Duration = Duration::from_millis(200);
+
+/// The writer has Parakeet loaded, so drafts go at its pace.
+static PARAKEET_ON: AtomicBool = AtomicBool::new(false);
+
+fn draft_every() -> Duration {
+    if PARAKEET_ON.load(Ordering::Relaxed) {
+        DRAFT_EVERY_PARAKEET
+    } else {
+        DRAFT_EVERY
+    }
+}
 
 /// Below this RMS nothing at all came in: a muted microphone or a line in
 /// with nothing plugged into it.
@@ -267,6 +283,42 @@ pub fn voice() -> Voice {
 pub fn use_voice(voice: Voice) {
     if let Ok(mut v) = PICKED.lock() {
         *v = voice;
+    }
+}
+
+/// The engine picked in Settings: Parakeet or Whisper for English.
+static ENGINE: Mutex<Engine> = Mutex::new(Engine::Auto);
+
+pub fn engine() -> Engine {
+    ENGINE.lock().map(|e| *e).unwrap_or_default()
+}
+
+/// Dictation picks its engine by `engine` from the next one on.
+pub fn use_engine(engine: Engine) {
+    if let Ok(mut e) = ENGINE.lock() {
+        *e = engine;
+    }
+}
+
+/// An engine's row in Settings.
+pub fn engine_label(engine: Engine) -> String {
+    let mb = horadric_memory::parakeet::download_size() / 1_000_000;
+    match engine {
+        Engine::Auto => "Automatic, Parakeet for English once it is here".to_string(),
+        Engine::Parakeet if !horadric_memory::parakeet::has_runtime() => {
+            "Parakeet, missing its runtime, so Whisper".to_string()
+        }
+        Engine::Parakeet => format!("Parakeet for English, quickest, {mb} MB"),
+        Engine::Whisper => "Whisper, the model below".to_string(),
+    }
+}
+
+/// The model the next dictation listens with ([`ears::pick`]).
+fn listening_with() -> Which {
+    let v = voice();
+    match models() {
+        Some(m) => ears::pick(engine(), v.model, v.language.code(), &m),
+        None => Which::Whisper(v.model),
     }
 }
 
@@ -517,7 +569,7 @@ pub fn press(pane: HWND, dir: Option<&Path>, before: &str) {
             Some(_) => true,
             None => {
                 AFTER.with(|f| f.borrow_mut().take());
-                let here = models().is_some_and(|m| voice().model.is_fetched(&m));
+                let here = models().is_some_and(|m| listening_with().is_fetched(&m));
                 *n = Some(if here {
                     let project = dir
                         .and_then(|d| d.file_name())
@@ -610,7 +662,7 @@ pub fn notice(pane: HWND) -> Option<String> {
     Some(match shown {
         Shown::Listening(_) => to_stop(),
         Shown::Fetching(f) if f < 1.0 => {
-            let mb = voice().model.download_size() / 1_000_000;
+            let mb = listening_with().download_size() / 1_000_000;
             format!(
                 "Dictation needs its speech model first, downloaded once: {} of {mb} MB.",
                 (f * mb as f32) as usize
@@ -651,7 +703,7 @@ pub fn shown(pane: HWND) -> Option<Shown> {
     Some(match phase {
         Phase::Listening => Shown::Listening(f32::from_bits(LEVEL.load(Ordering::Relaxed))),
         Phase::Fetching => {
-            let total = voice().model.download_size().max(1);
+            let total = listening_with().download_size().max(1);
             Shown::Fetching((FETCHED.load(Ordering::Relaxed) as f32 / total as f32).min(1.0))
         }
         Phase::Writing => Shown::Writing,
@@ -820,7 +872,7 @@ fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
         let end = pcm.len();
         if ear.voiced
             && end > drafted.1
-            && drafted.0.elapsed() >= DRAFT_EVERY
+            && drafted.0.elapsed() >= draft_every()
             && !DRAFTING.swap(true, Ordering::AcqRel)
         {
             drafted = (Instant::now(), end);
@@ -1073,7 +1125,7 @@ fn writer() -> &'static Sender<Job> {
     WRITER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut listener: Option<(Model, Listener)> = None;
+            let mut listener: Option<(Which, Ears)> = None;
             let mut takes: HashMap<u64, Take> = HashMap::new();
             for job in rx {
                 let pane = match &job {
@@ -1106,14 +1158,18 @@ fn writer() -> &'static Sender<Job> {
                 // old one goes before the new loads: a large one is
                 // gigabytes.
                 let wanted = voice();
+                let with = listening_with();
                 if matches!(job, Job::Prepare(_) | Job::Begin { .. })
-                    && listener.as_ref().is_some_and(|(m, _)| *m != wanted.model)
+                    && listener.as_ref().is_some_and(|(m, _)| *m != with)
                 {
                     listener = None;
                 }
                 if listener.is_none() {
-                    match load(pane, wanted.model) {
-                        Ok(l) => listener = Some((wanted.model, l)),
+                    match load(pane, with) {
+                        Ok(l) => {
+                            PARAKEET_ON.store(with.is_parakeet(), Ordering::Relaxed);
+                            listener = Some((with, l));
+                        }
                         Err(e) => {
                             if let Job::Begin { id, .. } | Job::Phrase { id, .. } = &job {
                                 takes.remove(id);
@@ -1213,7 +1269,7 @@ fn writer() -> &'static Sender<Job> {
 
 /// The model, fetched first if it is not here, the bar moved on at each
 /// whole percent.
-fn load(pane: isize, model: Model) -> Result<Listener, String> {
+fn load(pane: isize, model: Which) -> Result<Ears, String> {
     let models = models().ok_or("no state folder")?;
     if !model.is_fetched(&models) {
         note(pane, Note::Phase(Phase::Fetching));
@@ -1236,7 +1292,7 @@ fn load(pane: isize, model: Model) -> Result<Listener, String> {
     })?;
     FETCHED.store(total, Ordering::Relaxed);
     poke(pane);
-    Listener::load(&dir)
+    model.load(&dir)
 }
 
 /// The microphone until `stop` is set or `heard` says it is done, each
