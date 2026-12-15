@@ -44,7 +44,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCaretBlinkTime, GetCursorPos,
@@ -1150,6 +1150,9 @@ impl Orb {
     fn key(&self, vk: u16) {
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        // AltGr is Ctrl and Alt: AltGr+Z types a letter in Polish, and is
+        // no undo.
+        let shortcut = ctrl && !down(VK_MENU);
         match VIRTUAL_KEY(vk) {
             VK_RETURN => {
                 let text = with_model(|m| {
@@ -1173,7 +1176,7 @@ impl Orb {
             VK_BACK => self.edit(|f| f.backspace(ctrl)),
             VK_DELETE if shift => self.edit(|f| clipboard::set_text(&f.cut())),
             VK_DELETE => self.edit(|f| f.delete(ctrl)),
-            _ if !ctrl => {}
+            _ if !shortcut => {}
             k => match char::from_u32(k.0 as u32) {
                 Some('A') => self.edit(Field::select_all),
                 Some('C') => {
