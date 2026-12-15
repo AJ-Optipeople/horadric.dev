@@ -133,7 +133,7 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
     // reflex never asks.
     let switch = matches!(command, Command::SwitchTo(_));
     if !switch && !app.takeover.operates(&talker, &program) {
-        trace::mark(turn, "reflex.match", None, "not granted");
+        trace::mark(turn, "reflex.miss", None, "not granted");
         return None;
     }
     let what = said_as(&command);
@@ -247,7 +247,7 @@ fn run(job: Job) {
                 (items, front)
             }
             Err(_) => {
-                trace::mark(turn, "reflex.match", None, "not read");
+                trace::mark(turn, "reflex.miss", None, "not read");
                 return give_back(&job.text);
             }
         },
@@ -256,7 +256,7 @@ fn run(job: Job) {
     let act = match rx::decide(&job.command, &front, &shown) {
         Ok(a) => a,
         Err(why) => {
-            trace::mark(turn, "reflex.match", Some(front.elements.len() as u64), &why.why());
+            trace::mark(turn, "reflex.miss", Some(front.elements.len() as u64), &why.why());
             return give_back(&job.text);
         }
     };
@@ -277,7 +277,7 @@ fn run(job: Job) {
                 json!({ "window": window, "ref": f.key, "text": t, "reason": reason }),
             )),
             None => {
-                trace::mark(turn, "reflex.match", None, "no focused field");
+                trace::mark(turn, "reflex.miss", None, "no focused field");
                 return give_back(&job.text);
             }
         },

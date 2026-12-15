@@ -25,14 +25,12 @@ use crate::mcp::text;
 /// milliseconds in a large one.
 const POLL: Duration = Duration::from_millis(100);
 
-/// Why the human stopped the Hireling, when they did: a touch, a double
-/// Esc or the talk chord. This would drop the rest of the script between
-/// actions, before the next one is even asked about. Until touch.rs says
-/// it, a stop still ends the run one step later: the paused app refuses
-/// the next action's question, and `send` refuses input after a touch,
-/// and either is a failed action, which stops the script.
+/// Why the human stopped the Hireling since the app's last yes: a touch,
+/// a double Esc or the talk chord. It drops the rest of the script between
+/// actions, before the next one is even asked about. None for any other
+/// session.
 fn stopped() -> Option<String> {
-    None
+    super::touch::stopped().map(str::to_string)
 }
 
 impl Takeover {
@@ -57,7 +55,10 @@ impl Takeover {
         let mut steps: Vec<Step> = Vec::with_capacity(n);
         let mut stop = None;
         for (i, action) in script.actions.iter().enumerate() {
-            if let Some(why) = stopped() {
+            // Only after this script's own first yes: a touch from the turn
+            // before, which "go on" answered, is older than that yes but not
+            // than the last one this process heard.
+            if let Some(why) = stopped().filter(|_| i > 0) {
                 stop = Some(why);
                 break;
             }
@@ -119,6 +120,10 @@ impl Takeover {
             let v = plan::check(&action.expect, &seen);
             if v.holds() {
                 return Outcome::Held { said, held: v.held };
+            }
+            // The human's stop does not wait out an expectation of seconds.
+            if let Some(why) = stopped() {
+                return Outcome::Failed(why);
             }
             if begun.elapsed() >= most {
                 return Outcome::Surprise {

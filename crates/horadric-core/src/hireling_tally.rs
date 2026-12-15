@@ -11,9 +11,12 @@
 //! - `mcp.call` with a note ending in `snapshot`: one snapshot call.
 //! - `input.sent`: one action reached the program, whoever sent it (a
 //!   tool, a step of `takeover_do`, a reflex).
-//! - `reflex.match`: one command a reflex took.
-//! - a stage holding `diff`, or `changes.told`: its `n` is bytes of what
-//!   changed, told to the model.
+//! - `reflex.match`: one command a reflex took. A sentence a reflex looked
+//!   at and gave back to the talker is `reflex.miss`, not counted.
+//! - `ride.end` (after an action) and `ride.front.end` (with a sentence):
+//!   their `n` is bytes of the screen told to the model, as is the `n` of
+//!   any stage holding `diff` and of `changes.told`. A read that failed
+//!   has no `n` and adds nothing.
 //! - `chord.up`, `text.final`, `model.first_token`, `voice.first_audio`:
 //!   the times, each the first after the first `chord.up`.
 
@@ -35,6 +38,11 @@ pub struct Tally {
     pub to_action: Option<u64>,
 }
 
+/// Whether stage `s` says how many bytes of the screen the model was told.
+fn told_screen(s: &str) -> bool {
+    matches!(s, "ride.end" | "ride.front.end" | "changes.told") || s.contains("diff")
+}
+
 pub fn tally(turn: &Turn) -> Tally {
     let mut t = Tally::default();
     let up = turn.marks.iter().find(|m| m.stage == "chord.up").map(|m| m.at);
@@ -51,7 +59,7 @@ pub fn tally(turn: &Turn) -> Tally {
             "mcp.call" if m.note.ends_with("snapshot") => t.snapshots += 1,
             "input.sent" => t.actions += 1,
             "reflex.match" => t.reflexes += 1,
-            s if s.contains("diff") || s == "changes.told" => t.diff_bytes += m.n.unwrap_or(0),
+            s if told_screen(s) => t.diff_bytes += m.n.unwrap_or(0),
             _ => {}
         }
     }
@@ -148,6 +156,10 @@ mod tests {
                 mark(3_100_000, "mcp.call", None, "mcp__horadric__takeover_click"),
                 mark(3_200_000, "changes.told", Some(300), ""),
                 mark(3_300_000, "model.diff", Some(40), ""),
+                mark(3_310_000, "ride.end", Some(500), "bytes"),
+                mark(3_320_000, "ride.end", None, "not read"),
+                mark(3_330_000, "ride.front.end", Some(60), "bytes"),
+                mark(3_340_000, "reflex.miss", None, "not granted"),
                 mark(3_400_000, "input.sent", None, "click"),
                 mark(3_500_000, "model.start", None, ""),
             ],
@@ -160,7 +172,7 @@ mod tests {
                 snapshots: 1,
                 actions: 2,
                 reflexes: 1,
-                diff_bytes: 340,
+                diff_bytes: 900,
                 to_text: Some(200_000),
                 to_token: Some(1_500_000),
                 to_audio: Some(1_700_000),

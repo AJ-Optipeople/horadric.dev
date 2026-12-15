@@ -1426,7 +1426,9 @@ fn takeover_tools() -> Vec<Value> {
              acted on has a title containing this), element (an element named like this \
              exists, with value: its value contains this, and in: part of the title of the \
              window to look in when not the one acted on). Give several and all must hold. \
-             Act by name where you can: refs from a snapshot go stale once the window changes.",
+             A ref names the same element in every read while that element lives, so a ref \
+             from an earlier snapshot or answer still works; one whose element is gone is \
+             refused, never aimed elsewhere.",
             json!({
                 "window": {
                     "anyOf": [{ "type": "string" }, { "type": "number" }],

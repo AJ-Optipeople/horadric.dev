@@ -151,7 +151,7 @@ mod tests {
         for flag in [
             "--tools=",
             "--strict-mcp-config",
-            "--permission-mode=default",
+            "--permission-mode=dontAsk",
         ] {
             assert!(d.iter().any(|a| a == flag), "{flag}");
         }
