@@ -373,8 +373,9 @@ fn prompt(instruction: &str, front: &str, trail: &str) -> String {
 
 /// What the prompt says of the window in front now. The program is
 /// named as the watcher names it, a packaged app by the app inside its
-/// host, so the never list fits here whenever it fits there.
-fn front() -> String {
+/// host, so the never list fits here whenever it fits there. The
+/// Hireling's talker is told it with each sentence.
+pub(crate) fn front() -> String {
     // SAFETY: plain call.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid() {

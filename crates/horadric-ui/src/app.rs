@@ -163,6 +163,9 @@ mod ghost;
 #[path = "orb/app_side.rs"]
 mod orb_app;
 
+#[path = "hireling/mod.rs"]
+pub(crate) mod hireling;
+
 #[path = "guard.rs"]
 mod guard;
 
@@ -1483,6 +1486,7 @@ unsafe extern "system" fn app_proc(
             match wparam.0 {
                 WTS_SESSION_LOCK => {
                     with_app(|app| app.away.lock(unix_now()));
+                    with_app(App::hireling_locked);
                 }
                 WTS_SESSION_UNLOCK => {
                     if let Some(since) = with_app(|app| app.away.unlock()).flatten() {
@@ -4589,7 +4593,7 @@ impl App {
                 ),
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
-                Some(Action::Hireling) => self.orb_chord(),
+                Some(Action::Hireling) => self.hireling_chord(),
                 Some(Action::Toggle) => {
                     self.toggle();
                 }
@@ -5863,7 +5867,11 @@ impl App {
         if town::is(&folder_key(&cwd.to_string_lossy())) {
             extra.extend(town::add_dir_args(&self.town_projects()));
         }
-        extra.extend(self.task_args(id, program, cwd));
+        // The Hireling has a short system prompt of its own and no use
+        // for the quest log's, the browser's or the worktree's.
+        if !hireling::is_folder(cwd) {
+            extra.extend(self.task_args(id, program, cwd));
+        }
         self.record_launch(id, args, &extra);
         ClaudeStart {
             flags: extra,
@@ -8965,7 +8973,8 @@ impl App {
         // the work to helpers.
         let special = horadric_core::warriv::is_reviewer(id)
             || horadric_core::warriv::is_warriv(id)
-            || horadric_core::runeword::is_errand(id);
+            || horadric_core::runeword::is_errand(id)
+            || hireling::is_folder(&dir);
         let subagents = (!special).then_some(horadric_core::folio::SUBAGENT_PROMPT);
         let mut flags = horadric_core::folio::headless_args(&all, subagents);
         // Not kept in `own`: an undo rewinds this start only.
@@ -8995,6 +9004,7 @@ impl App {
             "1".into(),
         ));
         env_set.extend(self.shared.defaults().env());
+        env_set.extend(hireling::env_for(&dir));
         // The host, claude and `horadric mcp` all mark in the turn, and in
         // this app's file whatever their own state folder would be.
         let file = horadric_core::hireling_trace::path(horadric_hooks::state_dir().as_deref());
@@ -10301,6 +10311,7 @@ impl App {
         }
         // So does the thread that builds a take over's prompt.
         self.companion_start();
+        self.hireling_tend();
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         let mut relayout = false;
         let mut folded = false;

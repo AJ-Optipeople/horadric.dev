@@ -1,0 +1,91 @@
+//! Starting the talker: its folder, its flags and its environment.
+//!
+//! The app knows a Hireling session by its folder, `hireling` in the
+//! state folder, as it knows the companion's by `companion`. The session
+//! can not change the folder it was started in, so it can not opt out of
+//! the rules hung on it. The doer works in the same folder and is under
+//! the same rules; the talker is told from it by its name.
+
+use std::path::{Path, PathBuf};
+
+use horadric_core::hireling_talk as talk;
+use horadric_core::hireling_trace as trace;
+
+use super::super::{App, SessionSpec, Workplace};
+use crate::project::folder_key;
+
+/// What the talker's tile is called, and its id is made from.
+const NAME: &str = "Hireling";
+
+/// The Hireling's folder, made when missing.
+pub(crate) fn folder() -> Option<PathBuf> {
+    let dir = horadric_hooks::state_dir()?.join(talk::FOLDER);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Whether `dir` is the Hireling's folder.
+pub(crate) fn is_folder(dir: &Path) -> bool {
+    let Some(ours) = horadric_hooks::state_dir().map(|d| d.join(talk::FOLDER)) else {
+        return false;
+    };
+    folder_key(&dir.to_string_lossy()) == folder_key(&ours.to_string_lossy())
+}
+
+/// Whether session `id` is the talker, not the doer beside it.
+pub(crate) fn is_talker(id: &str) -> bool {
+    horadric_core::session::made_from(id, NAME)
+}
+
+/// The file the talker's rolling turn is read from.
+pub(crate) fn turn_file() -> Option<PathBuf> {
+    Some(horadric_hooks::state_dir()?.join(talk::TURN_FILE))
+}
+
+/// The rolling turn its processes are given, which reads [`turn_file`].
+pub(crate) fn rolling_turn() -> Option<String> {
+    turn_file().map(|f| trace::rolling(&f))
+}
+
+impl App {
+    /// Whether session `id` is one of the Hireling's, the talker or the
+    /// doer: its project is the Hireling's folder.
+    pub(crate) fn hireling_owns(&self, id: &str) -> bool {
+        let ours = folder().map(|d| folder_key(&d.to_string_lossy()));
+        ours.is_some() && self.project_of(id) == ours
+    }
+
+    /// Starts the talker: hidden, quiet, a Folio with only the takeover
+    /// tools, in the Hireling's folder, traced in the rolling turn.
+    pub(super) fn hireling_start(&mut self) -> Result<String, String> {
+        let dir = folder().ok_or("it has no folder to work in")?;
+        // A folder nobody was asked about would stop the session at
+        // Claude Code's question, unseen.
+        if !crate::accounts::trusted(&dir) {
+            if let Err(e) = crate::accounts::trust(&dir) {
+                eprintln!("horadric: cannot trust {}: {e}", dir.display());
+            }
+        }
+        let id = self.unique_id(NAME);
+        self.start_session(SessionSpec {
+            id: Some(id),
+            name: Some(NAME.into()),
+            args: talk::args(),
+            place: Workplace::Here,
+            chat: true,
+            show: false,
+            quiet: true,
+            trace: rolling_turn(),
+            ..SessionSpec::new(dir, true)
+        })
+    }
+}
+
+/// What a Hireling session's process gets in its environment beside a
+/// session's own, by the folder it starts in: nothing for any other.
+pub(crate) fn env_for(dir: &Path) -> Vec<(String, String)> {
+    match is_folder(dir) {
+        true => talk::env(),
+        false => Vec::new(),
+    }
+}

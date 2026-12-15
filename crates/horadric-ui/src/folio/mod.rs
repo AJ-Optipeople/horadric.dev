@@ -1015,6 +1015,7 @@ fn drain() {
                 chat.folio.clock = chat.live.then(unix_ms);
                 match event {
                     Event::Out(l) => {
+                        crate::app::hireling::tap(id, &l, chat.live);
                         chat.compaction.feed(&l);
                         moved |= chat.folio.feed(&l);
                     }

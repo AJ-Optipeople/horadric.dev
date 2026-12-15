@@ -65,6 +65,8 @@ pub enum Purpose {
     Type,
     /// Told to the companion, as what to do with the work in front.
     HandOver,
+    /// Said to the Hireling, through its one way in.
+    Hireling,
 }
 
 /// A global chord went down, its key `key`: starts listening for
@@ -197,6 +199,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 (Some(Err(e)), Purpose::HandOver) => {
                     eprintln!("horadric: take over heard nothing: {e}");
                     crate::companion::takeover::said(None);
+                }
+                (Some(Ok(text)), Purpose::Hireling) => crate::app::hireling::heard(text),
+                (Some(Err(e)), Purpose::Hireling) => crate::app::hireling::missed(&e),
+                // A draft: the orb shows the words as they are heard.
+                (None, Purpose::Hireling) => {
+                    crate::orb::set_heard(&super::draft(hwnd).unwrap_or_default());
                 }
                 _ => {}
             }

@@ -792,6 +792,22 @@ pub(super) struct Takeover {
 const ELEVATING_APART: Duration = Duration::from_secs(20);
 
 impl Takeover {
+    /// The programs `session` may look at or operate, by name.
+    pub(super) fn granted_to(&self, session: &str) -> Vec<String> {
+        (self.grants.iter())
+            .filter(|(k, g)| k.session == session && **g != Grant::None)
+            .map(|(k, _)| program_name(&k.program).to_string())
+            .collect()
+    }
+
+    /// Drops every grant of `session`, the Hireling's when its time is
+    /// up. How many went.
+    pub(super) fn drop_grants(&mut self, session: &str) -> usize {
+        let before = self.grants.len();
+        self.grants.retain(|k, _| k.session != session);
+        before - self.grants.len()
+    }
+
     /// Reads each list again if its file changed, and says what the human
     /// should hear of it. A list that can not be read, or that a program
     /// that is not elevated could have written, counts as empty, so the
@@ -971,6 +987,11 @@ fn program_of_window(hwnd: isize) -> Option<(String, String)> {
         let title = String::from_utf16_lossy(&text[..n.max(0) as usize]);
         Some((path, title))
     }
+}
+
+/// Whether window `hwnd`'s program runs above the app, as administrator.
+pub(super) fn above_me(hwnd: isize) -> bool {
+    seen_of(hwnd, "").above == Some(true)
 }
 
 /// Looks at the window a call names. The call's own word for how the
@@ -1153,6 +1174,9 @@ impl App {
             reply: call.reply,
             since: Instant::now(),
         };
+        if let Some(why) = self.hireling_refuses(&pending.session, pending.elevated) {
+            return pending.reply.send(json!({ "error": why }));
+        }
         for notice in self.takeover.refresh() {
             if notice.unreadable {
                 let name = self.name_of(&pending.session);

@@ -14,10 +14,12 @@ impl App {
     /// text and the answers; until it is behind the orb, the orb says so.
     pub(super) fn orb_event(&mut self, e: Event) {
         match e {
-            Event::Text(_) | Event::Answer { .. } => {
+            Event::Text(text) => super::hireling::say(self, text),
+            Event::Summoned => self.hireling_summon(),
+            Event::Answer { .. } => {
                 orb::set_line("The Hireling is not here yet.");
             }
-            Event::Summoned | Event::Voice(_) | Event::Hidden => {}
+            Event::Voice(_) | Event::Hidden => {}
         }
     }
 }
