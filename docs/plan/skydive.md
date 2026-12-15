@@ -27,6 +27,19 @@ On 2026-12-15, by the human:
   the plan is built round measured time, and each idea to win time comes
   with the experiment that proves it.
 
+Also on 2026-12-15, the human's answers to the open questions:
+
+- **No glide.** Actions must feel almost instant. The Hireling acts at
+  once, with at most an instant mark or flash at the target that does
+  not hold the action back. See Control and safety for what keeps it
+  safe.
+- **Two models.** A fast model wherever it makes sense (the talker, the
+  work beside the reflexes), a stronger one for hard tasks (the doer).
+  Step 6 measures which fast model.
+- **A faster speech model.** A new dependency for it is approved. Which
+  model waits on a hardware check (see step 6).
+- **The name stays.** The Hireling, and the orb for its window.
+
 ## What done feels like
 
 The human presses a chord and says "reply that Thursday works". The orb
@@ -42,14 +55,14 @@ talk key (or the last word, once open mic exists) to the event.
 |---|---|---|
 | Something visible on the orb | under 0.2 s after speech | nothing until a session exists |
 | Spoken acknowledgment, first audio | under 1.5 s after speech | no speech out at all |
-| A simple command ("click Send") acted on, by reflex | under 1 s after speech, with the fast glide | 13 to 30 s |
+| A simple command ("click Send") acted on, by reflex | under 1 s after speech | 13 to 30 s |
 | A simple command that needs the model | under 4 s after speech | 13 to 30 s |
 | A step of a longer task, averaged | under 2 s per action | 6 to 12 s per action |
 | Stop after the human touches mouse or keys | under 50 ms, no further input sent | held Esc only, 0.6 s |
 
-The 1 second reflex target holds only with a short glide. With today's
-2 second glide nothing on the human's screen can be under 2 seconds.
-That trade-off is the human's call (see Control and safety).
+The 1 second reflex target needs the glide gone. With today's 2 second
+glide nothing on the human's screen can be under 2 seconds, so the
+Hireling has none (decided, see Control and safety).
 
 Why these and not lower: a Claude round trip is about 1 to 3 seconds
 even warm, and Skydive's own figures are not published. A reflex that
@@ -72,7 +85,7 @@ take-over key, which is the nearest thing built.
 | `horadric mcp` hop and local posts | under 5 ms | `takeover.rs` | same | |
 | Snapshot | 50 to 500 ms, 1 to 3 s in heavy programs, 2k to 17k tokens, never a diff | `Snap`, `walk`, `node_line` | prefetched, a diff of under 1k tokens | 4 |
 | Click by name | FindAllBuildCache 0.1 to 1 s | `takeover.rs` | from the kept model, under 50 ms | 4 |
-| The glide | 2 s every action | `GLIDE` in `ghost/rules.rs` | 0.3 s or by distance, the human's call | 2 |
+| The glide | 2 s every action | `GLIDE` in `ghost/rules.rs` | 0, none for the Hireling | 2 |
 | After the click | forward 80 ms, 60 ms, hand back 50 to 200 ms, settle 400 ms, hand back again, flush up to 600 ms. 0.8 to 1.6 s | `after_action` in `takeover.rs` | until the program goes quiet, 100 to 300 ms | 2 |
 | Typing | 20 characters a piece, 15 ms gaps, a fixed 120 ms, read back | `takeover.rs` | SetValue where it takes it, as now; no fixed waits | 2 |
 | Hook processes per tool call | unmeasured on Windows | the CLI's hooks | measured, then decided | 0 |
@@ -110,7 +123,9 @@ Five parts, three of them built.
   `takeover_watch.rs`). Every action still goes through it and through
   the app's grants. The steps below make it faster; none goes round it.
 - **The overlay** (built, `crates/horadric-ui/src/ghost/`). The rune's
-  glide, the frame round the screens, the Thinking plate.
+  glide, the frame round the screens, the Thinking plate. For the
+  Hireling the rune does not glide: it marks the target in the same
+  instant the action lands.
 
 ### The orb
 
@@ -127,8 +142,9 @@ Five parts, three of them built.
   one lit as each is done, and a question when one is asked.
 - **The Thinking plate's job, for its own session.** The plate stays for
   every other session. For the Hireling the orb is the plate: its Bypass
-  and the glide's slider move to the orb, so the human has one thing to
-  look at, not two. The mark and the frame stay as they are.
+  moves to the orb (there is no glide slider, as the Hireling does not
+  glide), so the human has one thing to look at, not two. The mark and
+  the frame stay as they are.
 - **Open mic is later.** Push-to-talk first. Listening all the time costs
   privacy and a CPU core for Whisper (see [dictation](dictation.md)), and
   needs the speech filter the [companion](companion.md) plan names as
@@ -207,9 +223,10 @@ operate and offers to drop them.
 **What.** After an action, wait for the program to go quiet, not for a
 fixed time: `wait_for_change` in `takeover_watch.rs` and a quiet window
 (no change for 100 ms, at most 600 ms), in place of the 400 ms settle
-and the second hand back in `after_action`. The glide becomes a setting
-the Hireling may run fast (see Control and safety): `GLIDE_FAST` (300
-ms) or scaled by distance.
+and the second hand back in `after_action`. The Hireling's actions skip
+the glide entirely: the input is sent at once, and the rune flashes at
+the target in the same frame, never before it (decided, see Control and
+safety). Other sessions keep the glide as it is.
 
 **Why.** 0.8 to 1.6 s after each click is waiting by the clock, and the
 2 s glide is on every action. Together they are 3 seconds an action
@@ -217,8 +234,8 @@ before any model call.
 
 **Experiment.** Step 0's fixed script, before and after.
 
-**Pass.** Tool start to result under 500 ms median per click with the
-fast glide, and the changes each click reports the same as with the
+**Pass.** Tool start to result under 300 ms median per click with no
+glide, and the changes each click reports the same as with the
 fixed waits in 20 of 20 runs (a missed dialog is a failure, however
 fast).
 
@@ -301,7 +318,7 @@ session may already look.
 click or press a named thing, scroll, go back, close, type a dictated
 text into the focused field. When the words match it and the name
 matches exactly one actionable element in step 4's model, Horadric acts
-at once, without the model: the rune goes there, the click lands, and
+at once, without the model: the click lands, the rune flashes there, and
 the talker is told after, as a line in its next turn ("done by reflex:
 clicked Send in Outlook"). Anything else goes to the talker as today.
 
@@ -322,10 +339,12 @@ grammar offline, then live for the ones it takes.
 
 **Pass.** It takes at least 30 percent, is wrong on none of the risky
 kind and on at most 1 in 50 overall, and acts under 700 ms median after
-speech with the fast glide.
+speech.
 
-**Risk.** A wrong click with no model to notice. The glide shows the aim
-first and the human's touch stops it (below). A route learned from step
+**Risk.** A wrong click with no model to notice, and with no glide
+nobody sees the aim first. Nothing risky is done by reflex, a name that
+matches twice is refused, and the human's touch or a double Esc stops
+whatever follows (below). A route learned from step
 3's runs (program plus goal, replayed) would reach further, and is held
 until reflexes have a clean month.
 
@@ -333,7 +352,9 @@ until reflexes have a clean month.
 
 **What.** The talker runs on a fast model with a short system prompt and
 only the tools it needs. It says one line at once, spoken, then acts.
-Hard work it hands to a doer session on a stronger model.
+Hard work it hands to a doer session on a stronger model. This split is
+decided (2026-12-15): fast wherever it makes sense, strong for hard
+tasks. What is measured is which fast model.
 
 Levers to measure, each on its own:
 
@@ -353,6 +374,15 @@ crate already in use, a feature of it and not a new crate. The first
 sentence of a reply is spoken as soon as it has arrived, the rest as it
 comes. Speech stops at the human's touch, at Esc and at the talk key.
 Off by a switch on the orb.
+
+Speech in: a faster speech model than today's Whisper path, to cut the
+tail after release toward 0.1 s. Decided 2026-12-15: a new dependency
+for it is approved. Which model is chosen after a hardware check on
+this PC (Moonshine and Whisper on the GPU are the candidates named so
+far). It is entered in [dependencies](../dependencies.md) when chosen.
+
+> **Speech model: choice pending.** Model, crate, why, and the hardware
+> check's numbers go here.
 
 **Why.** The talker's speed is most of what is left after steps 1 to
 5. A spoken line under a second and a half makes a 4 second task feel
@@ -381,7 +411,8 @@ costs after step 4.
 
 ## Control and safety
 
-Takeover's rules all hold; the Hireling adds two stops and changes none.
+Takeover's rules all hold but one: the Hireling has no glide. It adds
+two stops in its place.
 
 - **The human's touch hands control back.** While the Hireling acts, a
   low level mouse and keyboard hook (as `ghost/input.rs` has for Esc)
@@ -396,21 +427,21 @@ Takeover's rules all hold; the Hireling adds two stops and changes none.
   action refused, the run ended, speech stopped, the talker told. The
   taps still reach the program in front, since one Esc is the program's.
   The held Esc stays as it is for other sessions.
-- **The fast glide needs these.** A 300 ms glide is over before Esc has
-  been held its 0.6 s (`GLIDE_FAST < ESC_HOLD`, a tested rule), so for a
-  fast Hireling the held Esc no longer stops the click on its way. The
-  touch and the double Esc must work before the fast glide is offered.
-- **Approvals stay per program.** The first time the Hireling operates a
-  program it asks, as every session does. Risky actions are asked each
-  time. Bypass works as today, from the orb. Elevated programs go
-  through the helper, with Windows asking.
-- **The glide speed is the human's call.** The glide is the time the
-  human has to see the aim and say no. At 2 s nothing is under 2 s, and
-  the reflex target is out of reach. At 300 ms the Hireling feels live
-  and the human sees the aim but has little time to stop it, other than
-  by touching the mouse. Options: 2 s as today, 300 ms, by distance (a
-  short hop fast, a jump across the screen slower), or fast only for
-  reflexes and actions in a program already granted.
+- **No glide, so these two are the safety net** (decided 2026-12-15).
+  The Hireling acts at once; at most the rune flashes at the target in
+  the same instant, never holding the action back. The held Esc stops a
+  click during its glide, and with no glide there is no time for it. So
+  the touch and the double Esc are what stop the Hireling, and both must
+  work before it acts on the human's screen at all.
+- **Risky actions are still confirmed before they happen.** The first
+  time the Hireling operates a program it asks, as every session does.
+  Risky actions are asked each time, before any input is sent. Bypass
+  works as today, from the orb. Elevated programs go through the helper,
+  with Windows asking.
+- **The trade-off, accepted.** The human no longer sees the aim before
+  an ordinary action lands, so a wrong harmless click happens and is
+  then stopped, not prevented. Speed was chosen over that warning; the
+  risky ones keep their question.
 - **What is read is not an order.** Text from the screen reaches the
   talker marked as seen, as the trail is.
 
@@ -422,7 +453,7 @@ Takeover's rules all hold; the Hireling adds two stops and changes none.
   text, with a picture only when the text does not tell (OmniParser V2,
   0.8 s a screenshot on an RTX 4090, is a later fallback). Gemini Live
   watches at one frame a second; text events are faster and smaller.
-- **No speech to speech model.** Speech in is local Whisper, speech out
+- **No speech to speech model.** Speech in is a local model, speech out
   is Windows' own voices. Nothing of the human's voice leaves the PC.
 - **Not on the desk by default.** The desk is offered for "work while I
   keep using my PC" and works as today, by screenshot and coordinates.
@@ -444,16 +475,3 @@ Takeover's rules all hold; the Hireling adds two stops and changes none.
   ms (the maker's figures). LocalAgreement
   ([arXiv 2307.14743](https://arxiv.org/abs/2307.14743)) is what
   dictation already does.
-
-## Open questions for the human
-
-- **The glide in the Hireling.** 2 s, 300 ms, by distance, or fast only
-  for reflexes and granted programs.
-- **The talker's model.** Haiku 5.5, Sonnet 5.5 with thinking off, or
-  Opus 5.5 fast. Step 6 measures; the human picks between speed and
-  getting it right.
-- **A faster speech model.** Moonshine, or Whisper on the GPU, would cut
-  the tail to under 0.1 s, at the cost of a new dependency (Moonshine)
-  or the GPU question the companion already has. Worth it only if step
-  0 shows the tail matters once steps 1 to 5 are in.
-- **The name.** The Hireling, and the orb for its window.
