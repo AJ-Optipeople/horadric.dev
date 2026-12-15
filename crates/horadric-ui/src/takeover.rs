@@ -808,6 +808,17 @@ impl Takeover {
             .collect()
     }
 
+    /// Whether `session` may operate the program whose file is `exe`, not
+    /// elevated and not shown by a host (whose file names every app it
+    /// shows), by the human's own yes: what a reflex needs, since it never
+    /// asks.
+    pub(super) fn operates(&self, session: &str, exe: &str) -> bool {
+        (self.grants.iter()).any(|(k, g)| {
+            let plain = !k.elevated && k.hosted.is_empty();
+            k.session == session && *g == Grant::Operate && plain && Program::of(k).named_by(exe)
+        })
+    }
+
     /// Drops every grant of `session`, the Hireling's when its time is
     /// up. How many went.
     pub(super) fn drop_grants(&mut self, session: &str) -> usize {
@@ -1224,6 +1235,7 @@ impl App {
             Ok(r) => r,
             Err(e) => return call.reply.send(json!({ "error": e })),
         };
+        let reflex = call.body.get("reflex") == Some(&json!(true));
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides.
         if request.open && listed::is_horadric(listed_name(&request.exe, &request.path)) {
@@ -1281,6 +1293,11 @@ impl App {
             (Decision::Allow, held) => return self.allow(pending, held),
             (Decision::Refuse(why), _) => return self.refuse(pending, why),
             (ask, _) => {
+                // A reflex never asks: its sentence goes to the talker.
+                if reflex {
+                    let no = crate::reflex_engine::WOULD_ASK;
+                    return pending.reply.send(json!({ "error": no }));
+                }
                 if let Some(why) = self.not_asked(&pending, ask, true) {
                     return self.refuse(pending, why);
                 }

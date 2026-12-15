@@ -162,6 +162,12 @@ pub fn drop_key(session: &str) {
     });
 }
 
+/// Session `session`'s key, for a call the app makes as that session
+/// itself: the Hireling's reflexes act as its talker.
+pub(crate) fn key_of(session: &str) -> Option<String> {
+    with_keys(|keys| keys.get(session).cloned())
+}
+
 /// Whether `key` is the live session's own. Compared in constant time, so
 /// the time an answer takes says nothing about how much of a guess was
 /// right.

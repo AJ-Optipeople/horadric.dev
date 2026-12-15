@@ -94,6 +94,7 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
+pub(crate) mod reflex;
 pub(crate) mod ride;
 /// `takeover_do`, a few checked actions in one call.
 mod script;

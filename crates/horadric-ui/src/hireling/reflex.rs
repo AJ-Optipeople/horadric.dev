@@ -1,0 +1,479 @@
+//! The Hireling's reflexes, the app's side (docs/plan/skydive.md, step
+//! 10): a plain command is done without the talker, in well under a
+//! second.
+//!
+//! [`try_reflex`] is asked first by [`super::say`] for every sentence. On
+//! the thread that draws it does only what is quick: the grammar
+//! (`horadric_core::reflex::parse`), whose session the act would be (the
+//! talker's), and whether the program in front is one the human let the
+//! talker operate, not elevated and not one the companion never reads.
+//! What passes goes to the reflexes' own thread, which reads the window's
+//! elements, picks the one target (`reflex::decide`) and acts. That
+//! thread waits on the program and on the app's approval, which this
+//! thread answers, so nothing here ever waits on it.
+//!
+//! How the act is routed: through the takeover engine itself, handed in
+//! by the binary ([`crate::reflex_engine`]), as the talker's session with
+//! the talker's key, so the app's approval (`takeover_call`) judges it
+//! as it judges the talker's own calls: the same grants, the risk check,
+//! the touch and the double Esc, the rune at the target. The one
+//! difference is that a reflex's call never puts a question: what the app
+//! would ask it refuses ([`crate::reflex_engine::WOULD_ASK`]), and the
+//! sentence goes to the talker, which asks.
+//!
+//! A sentence the reflex can not take goes back through
+//! [`super::heard`] and so to [`super::say`] again, marked so it is not
+//! tried twice. What a reflex did is told to the talker in its next turn
+//! ([`take_told`]), so its picture of the screen stays right, and shown
+//! on the orb once the app is woken ([`tend`]).
+
+use std::ffi::c_void;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+
+use horadric_core::hireling_trace as trace;
+use horadric_core::reflex::{self as rx, Act, Command, Dir, Element, Front, Win};
+use horadric_core::tree_diff::Item;
+use serde_json::json;
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOT,
+    GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
+};
+
+use super::super::App;
+use super::with;
+use crate::orb::{self, OrbState};
+use crate::reflex_engine::{self, WOULD_ASK};
+
+/// A sentence a reflex took on. What comes of it reaches the orb by
+/// [`tend`] and the talker by [`take_told`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Done {
+    /// The command as understood, for the orb: "click reply".
+    pub what: String,
+}
+
+/// One sentence for the reflexes' thread.
+struct Job {
+    text: String,
+    command: Command,
+    turn: String,
+    talker: String,
+    key: String,
+    hwnd: isize,
+    program: String,
+    title: String,
+}
+
+/// The sentence a reflex last gave back, so [`super::say`] sends it to
+/// the talker instead of trying it again.
+static MISSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What the talker is told in its next turn.
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the orb is to show of a finished reflex, once the app is woken.
+static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes `text` on as a reflex, or None for the talker. On the thread
+/// that draws, from [`super::say`], with `turn` the sentence's trace
+/// turn. Returns at once: the act is the reflexes' thread's.
+pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
+    {
+        let mut missed = lock(&MISSED);
+        if missed.as_deref() == Some(text) {
+            *missed = None;
+            return None;
+        }
+    }
+    let command = rx::parse(text)?;
+    if command == Command::Stop {
+        trace::mark(turn, "reflex.match", None, "stop");
+        // The stops' own way: every queued action refused, the turn ended.
+        super::interrupt();
+        trace::mark(turn, "reflex.done", None, "stop");
+        return Some(Done {
+            what: "stop".into(),
+        });
+    }
+    let talker = with(|s| s.talker.clone())?;
+    let key = crate::vault::run::key_of(&talker)?;
+    reflex_engine::engine()?;
+    // SAFETY: plain calls.
+    let h = unsafe { GetForegroundWindow() };
+    if h.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let h = if root.is_invalid() { h } else { root };
+    let hwnd = h.0 as isize;
+    if crate::companion::front::never_read(hwnd)
+        || super::super::takeover::above_me(hwnd)
+        || orb::window().is_some_and(|o| o == h)
+    {
+        return None;
+    }
+    let program = program_of(hwnd);
+    // A switch acts in no program; everything else acts in the one in
+    // front, which the human must have let the talker operate, since a
+    // reflex never asks.
+    let switch = matches!(command, Command::SwitchTo(_));
+    if !switch && !app.takeover.operates(&talker, &program) {
+        trace::mark(turn, "reflex.match", None, "not granted");
+        return None;
+    }
+    let what = said_as(&command);
+    let job = Job {
+        text: text.to_string(),
+        command,
+        turn: turn.to_string(),
+        talker,
+        key,
+        hwnd,
+        program,
+        title: title_of(hwnd),
+    };
+    let jobs = JOBS.get_or_init(|| Mutex::new(start()));
+    lock(jobs).send(job).ok()?;
+    orb::set_state(OrbState::Acting);
+    orb::set_line(&format!("By reflex: {what}"));
+    Some(Done { what })
+}
+
+/// The lines the talker is told at the head of its next turn, taken.
+pub(super) fn take_told() -> Vec<String> {
+    std::mem::take(&mut *lock(&TOLD))
+}
+
+/// Shows on the orb what the reflexes finished. On the thread that draws,
+/// once per wake.
+pub(super) fn tend() {
+    for line in std::mem::take(&mut *lock(&OUT)) {
+        orb::set_state(OrbState::Idle);
+        orb::set_line(&line);
+    }
+}
+
+/// The command in a few words, for the orb.
+fn said_as(c: &Command) -> String {
+    match c {
+        Command::Click(t) => format!("click {}", t.whole.as_ref().unwrap_or(&t.names[0])),
+        Command::Open(t) => format!("open {}", t.whole.as_ref().unwrap_or(&t.names[0])),
+        Command::Next => "next".into(),
+        Command::Previous => "previous".into(),
+        Command::Scroll(Dir::Down) => "scroll down".into(),
+        Command::Scroll(Dir::Up) => "scroll up".into(),
+        Command::Type(_) => "type".into(),
+        Command::Back => "go back".into(),
+        Command::Close => "close".into(),
+        Command::SwitchTo(w) => format!("switch to {w}"),
+        Command::Stop => "stop".into(),
+    }
+}
+
+/// Starts the reflexes' thread, which keeps the engine's read of the
+/// window between the match and the act.
+fn start() -> Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let _ = thread::Builder::new()
+        .name("hireling-reflex".into())
+        .spawn(move || {
+            for job in rx {
+                let text = job.text.clone();
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
+                if ran.is_err() {
+                    give_back(&text);
+                }
+            }
+        });
+    tx
+}
+
+/// Gives a sentence back to the talker: the reflex did nothing with it.
+fn give_back(text: &str) {
+    *lock(&MISSED) = Some(text.to_string());
+    super::heard(text.to_string());
+}
+
+fn finish(line: String) {
+    lock(&OUT).push(line);
+    crate::app::wake();
+}
+
+fn element_of(i: &Item) -> Element {
+    Element {
+        name: i.name.clone(),
+        role: i.control.clone(),
+        ref_id: Some(i.key.clone()),
+        enabled: i.enabled,
+        on_screen: !i.state.iter().any(|s| s == "offscreen"),
+    }
+}
+
+fn run(job: Job) {
+    let Some(engine) = reflex_engine::engine() else {
+        return give_back(&job.text);
+    };
+    let turn = job.turn.as_str();
+    let wins = match job.command {
+        Command::SwitchTo(_) => windows(),
+        _ => Vec::new(),
+    };
+    let (items, front) = match job.command {
+        Command::SwitchTo(_) => (Vec::new(), Front::default()),
+        _ => match (engine.read)(job.hwnd) {
+            Ok(items) => {
+                let focus = items.iter().find(|i| i.focused);
+                let front = Front {
+                    title: job.title.clone(),
+                    elements: items.iter().map(element_of).collect(),
+                    focus_role: focus.map(|f| f.control.clone()).unwrap_or_default(),
+                    focus_name: focus.map(|f| f.name.clone()).unwrap_or_default(),
+                };
+                (items, front)
+            }
+            Err(_) => {
+                trace::mark(turn, "reflex.match", None, "not read");
+                return give_back(&job.text);
+            }
+        },
+    };
+    let shown: Vec<Win> = wins.iter().map(|(_, w)| w.clone()).collect();
+    let act = match rx::decide(&job.command, &front, &shown) {
+        Ok(a) => a,
+        Err(why) => {
+            trace::mark(turn, "reflex.match", Some(front.elements.len() as u64), &why.why());
+            return give_back(&job.text);
+        }
+    };
+    let window = job.hwnd.to_string();
+    let reason = format!("By reflex: you said {:?}", job.text);
+    let call = match &act {
+        Act::Click { element, double } => Some((
+            "takeover_click",
+            json!({ "window": window, "ref": items[*element].key, "double": double, "reason": reason }),
+        )),
+        Act::Scroll(d) => {
+            let key = if *d == Dir::Down { "pagedown" } else { "pageup" };
+            Some(("takeover_press", json!({ "window": window, "key": key, "reason": reason })))
+        }
+        Act::Type(t) => match items.iter().find(|i| i.focused) {
+            Some(f) => Some((
+                "takeover_type",
+                json!({ "window": window, "ref": f.key, "text": t, "reason": reason }),
+            )),
+            None => {
+                trace::mark(turn, "reflex.match", None, "no focused field");
+                return give_back(&job.text);
+            }
+        },
+        Act::Keys(k) => Some(("takeover_press", json!({ "window": window, "key": k, "reason": reason }))),
+        Act::Switch(_) | Act::Stop => None,
+    };
+    trace::mark(turn, "reflex.match", Some(front.elements.len() as u64), act_word(&act));
+    let program = shown_name(&job.program);
+    let done = match (&act, call) {
+        (Act::Switch(i), _) => switch_to(wins[*i].0),
+        (_, Some((tool, args))) => (engine.act)(&job.talker, &job.key, tool, &args).map(|_| ()),
+        (_, None) => Ok(()),
+    };
+    match done {
+        Ok(()) => {
+            trace::mark(turn, "reflex.done", None, act_word(&act));
+            let line = rx::told(&act, &front.elements, &shown, &program);
+            lock(&TOLD).push(line.clone());
+            let shown_line = line.strip_prefix("done by reflex: ").unwrap_or(&line);
+            let mut said = shown_line.to_string();
+            if let Some(c) = said.get_mut(0..1) {
+                c.make_ascii_uppercase();
+            }
+            finish(said);
+        }
+        // The app would have asked: the talker asks instead.
+        Err(e) if e.contains(WOULD_ASK) => {
+            trace::mark(turn, "reflex.done", None, "would ask");
+            give_back(&job.text);
+        }
+        Err(e) => {
+            // Not given back: a stop, a touch or a program that changed
+            // under it may be why, and the talker must not just do it
+            // again. It hears what happened instead.
+            trace::mark(turn, "reflex.done", None, "failed");
+            let what = rx::told(&act, &front.elements, &shown, &program);
+            let what = what.strip_prefix("done by reflex: ").unwrap_or(&what);
+            lock(&TOLD).push(format!("a reflex tried and failed: {what}: {e}"));
+            finish(format!("That did not work: {e}"));
+        }
+    }
+}
+
+fn act_word(a: &Act) -> &'static str {
+    match a {
+        Act::Click { double: false, .. } => "click",
+        Act::Click { double: true, .. } => "open",
+        Act::Scroll(_) => "scroll",
+        Act::Type(_) => "type",
+        Act::Keys(_) => "keys",
+        Act::Switch(_) => "switch",
+        Act::Stop => "stop",
+    }
+}
+
+/// A program's name as the human says it: "Outlook" for OUTLOOK.EXE.
+fn shown_name(file: &str) -> String {
+    let stem = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    let stem = stem
+        .len()
+        .checked_sub(4)
+        .filter(|&cut| stem[cut..].eq_ignore_ascii_case(".exe"))
+        .map_or(stem, |cut| &stem[..cut]);
+    let mut out = stem.to_lowercase();
+    if let Some(c) = out.get_mut(0..1) {
+        c.make_ascii_uppercase();
+    }
+    out
+}
+
+fn title_of(hwnd: isize) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: the buffer outlives the call.
+    let n = unsafe { GetWindowTextW(HWND(hwnd as *mut c_void), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The file name of the program that owns window `hwnd`, empty when
+/// Windows will not tell.
+fn program_of(hwnd: isize) -> String {
+    let mut pid = 0u32;
+    // SAFETY: plain calls; the handle is closed before returning.
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid));
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(p);
+        if ok.is_err() {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().unwrap_or(&path).to_string()
+    }
+}
+
+/// The top level windows a human would switch to, with their handles:
+/// shown, not cloaked, not a tool window or an owned one, with a title,
+/// and none the companion never reads or that runs as administrator.
+fn windows() -> Vec<(isize, Win)> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the Vec handed to EnumWindows below, alive for
+        // the whole enumeration.
+        let found = unsafe { &mut *(l.0 as *mut Vec<isize>) };
+        found.push(h.0 as isize);
+        BOOL(1)
+    }
+    let mut all: Vec<isize> = Vec::new();
+    // SAFETY: the callback only pushes to `all`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut Vec<isize> as isize)) };
+    all.into_iter()
+        .filter(|&id| {
+            let h = HWND(id as *mut c_void);
+            let mut cloaked = 0u32;
+            // SAFETY: plain calls; `cloaked` is the size asked for.
+            unsafe {
+                let tool = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+                let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+                let _ = DwmGetWindowAttribute(
+                    h,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut c_void,
+                    4,
+                );
+                IsWindowVisible(h).as_bool() && !tool && !owned && cloaked == 0
+            }
+        })
+        .filter(|&id| {
+            !crate::companion::front::never_read(id) && !super::super::takeover::above_me(id)
+        })
+        .filter_map(|id| {
+            let title = title_of(id);
+            let exe = program_of(id);
+            (!title.trim().is_empty() && !exe.is_empty()).then_some((id, Win { title, exe }))
+        })
+        .collect()
+}
+
+/// Brings window `id` to the front. Not an input into any program, so not
+/// the engine's: the window the human named comes up, as a click on its
+/// taskbar button would bring it.
+fn switch_to(id: isize) -> Result<(), String> {
+    let h = HWND(id as *mut c_void);
+    // SAFETY: plain calls.
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if SetForegroundWindow(h).as_bool() {
+            Ok(())
+        } else {
+            Err("Windows did not bring the window to the front".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_names_as_said() {
+        assert_eq!(shown_name("OUTLOOK.EXE"), "Outlook");
+        assert_eq!(shown_name("C:\\Program Files\\x\\notepad.exe"), "Notepad");
+        assert_eq!(shown_name("olk"), "Olk");
+        assert_eq!(shown_name(""), "");
+    }
+
+    #[test]
+    fn the_orb_says_what_was_heard() {
+        let c = rx::parse("click the reply button").unwrap();
+        assert_eq!(said_as(&c), "click reply button");
+        let c = rx::parse("klik på svar").unwrap();
+        assert_eq!(said_as(&c), "click svar");
+        let c = rx::parse("rul ned").unwrap();
+        assert_eq!(said_as(&c), "scroll down");
+    }
+
+    #[test]
+    fn items_become_elements() {
+        let i = Item {
+            key: "e4k2".into(),
+            control: "Button".into(),
+            name: "Reply".into(),
+            value: None,
+            automation_id: String::new(),
+            enabled: true,
+            state: vec!["offscreen".into()],
+            focused: false,
+        };
+        let e = element_of(&i);
+        assert_eq!(e.ref_id.as_deref(), Some("e4k2"));
+        assert!(!e.on_screen);
+        assert_eq!(e.role, "Button");
+    }
+}
