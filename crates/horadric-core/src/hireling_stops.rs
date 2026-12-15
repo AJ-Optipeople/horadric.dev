@@ -1,0 +1,453 @@
+//! The Hireling's stops, the parts that are easy to get wrong: whose input
+//! an event is, when movement is a touch, when two Esc taps are one stop,
+//! and when the engine may send. See docs/plan/skydive.md, step 3.
+//!
+//! Two processes share this. The app's low level hooks (`ghost/touch.rs`)
+//! see the human's input and write times into a small piece of named shared
+//! memory, [`flag_name`]. The engine (`horadric mcp`, `takeover/touch.rs`)
+//! reads it right before every `SendInput` and asks [`may_send`]. Times are
+//! on the trace's clock, microseconds since 1970
+//! ([`crate::hireling_trace::now`]), which lines up across processes.
+
+/// Two Esc taps this close together are a stop.
+pub const DOUBLE_ESC_US: u64 = 400_000;
+/// Movement past this many pixels within [`MOVE_WINDOW_US`] is a touch.
+pub const MOVE_PX: f32 = 8.0;
+pub const MOVE_WINDOW_US: u64 = 100_000;
+/// How often the hook thread writes its beat while the hooks are in.
+pub const BEAT_EVERY_MS: u32 = 100;
+/// A beat older than this means the hooks may be gone: Windows drops a low
+/// level hook that answers slowly, without a word.
+pub const BEAT_STALE_US: u64 = 300_000;
+
+/// What `horadric mcp` carries when its session is the Hireling's.
+pub const HIRELING_ENV: &str = "HORADRIC_HIRELING";
+
+/// Whether [`HIRELING_ENV`]'s value marks a Hireling session.
+pub fn is_hireling(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The shared memory's name. `Local\` keeps it to this logon session, so
+/// another user's Hireling never reads this one's touches. A dev instance
+/// has its own, so a test beside the installed app reads its own hooks.
+pub fn flag_name(dev: bool) -> String {
+    if dev {
+        "Local\\HoradricHirelingTouch-dev".into()
+    } else {
+        "Local\\HoradricHirelingTouch".into()
+    }
+}
+
+/// The memory is this many little endian u64 words, each written whole.
+pub const WORDS: usize = 4;
+pub const SIZE: usize = WORDS * 8;
+/// Says the memory is laid out as here, so an older app's is not misread.
+pub const W_MAGIC: usize = 0;
+/// The last human touch.
+pub const W_TOUCH: usize = 1;
+/// The last stop: double Esc or the talk chord.
+pub const W_STOP: usize = 2;
+/// The hook thread's beat.
+pub const W_BEAT: usize = 3;
+pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH01");
+
+/// What the engine read of the memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flag {
+    pub magic: u64,
+    pub touch: u64,
+    pub stop: u64,
+    pub beat: u64,
+}
+
+impl Flag {
+    pub fn from_words(w: [u64; WORDS]) -> Flag {
+        Flag {
+            magic: w[W_MAGIC],
+            touch: w[W_TOUCH],
+            stop: w[W_STOP],
+            beat: w[W_BEAT],
+        }
+    }
+}
+
+// The flags Windows sets on input a program sent, from WinUser.h. Here and
+// not taken from the windows crate so the filter is tested without it.
+pub const LLMHF_INJECTED: u32 = 0x01;
+pub const LLMHF_LOWER_IL_INJECTED: u32 = 0x02;
+pub const LLKHF_INJECTED: u32 = 0x10;
+pub const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
+
+/// Whether a low level mouse event was sent by a program: the engine's
+/// own, or any other's. Never a touch.
+pub fn mouse_injected(flags: u32) -> bool {
+    flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
+}
+
+/// Whether a low level keyboard event was sent by a program.
+pub fn key_injected(flags: u32) -> bool {
+    flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0
+}
+
+/// Why the engine may not send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The memory is not there: the app made none, or is another kind.
+    NoFlag,
+    /// The beat is old: the hooks may be gone.
+    DeadHook,
+    /// No yes was heard for an action in this process.
+    NoGoAhead,
+    Touched,
+    Stopped,
+}
+
+impl Refusal {
+    /// What the agent reads, cut into the action's own result.
+    pub fn says(self) -> &'static str {
+        match self {
+            Refusal::NoFlag => {
+                "Horadric is not watching the human's mouse and keys, and the Hireling does not \
+                 act without that watch; nothing was sent"
+            }
+            Refusal::DeadHook => {
+                "Horadric's watch on the human's mouse and keys stopped answering, and the \
+                 Hireling does not act without it; nothing was sent"
+            }
+            Refusal::NoGoAhead => "Horadric did not allow this action, so nothing was sent",
+            Refusal::Touched => {
+                "the human touched the mouse or the keyboard, which hands control back to them, \
+                 so nothing more was sent; wait until they say go on"
+            }
+            Refusal::Stopped => {
+                "the human stopped the Hireling (Esc twice or the talk chord), so nothing more \
+                 was sent and the rest of this is dropped; do not go on until they ask"
+            }
+        }
+    }
+
+    /// A word for the trace.
+    pub fn word(self) -> &'static str {
+        match self {
+            Refusal::NoFlag => "no_flag",
+            Refusal::DeadHook => "dead_hook",
+            Refusal::NoGoAhead => "no_go_ahead",
+            Refusal::Touched => "touched",
+            Refusal::Stopped => "stopped",
+        }
+    }
+}
+
+/// Whether the engine may send now, `go_ahead` being when the app said yes
+/// to this action (0 when none was heard). A touch or a stop at or after
+/// the yes refuses: the app covers what came before it, since a paused
+/// Hireling is refused there. A stop is named over a touch, since it says
+/// more: drop the rest, not only wait.
+pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
+    let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
+        return Err(Refusal::NoFlag);
+    };
+    if f.beat == 0 || now.saturating_sub(f.beat) > BEAT_STALE_US {
+        return Err(Refusal::DeadHook);
+    }
+    if go_ahead == 0 {
+        return Err(Refusal::NoGoAhead);
+    }
+    if f.stop != 0 && f.stop >= go_ahead {
+        return Err(Refusal::Stopped);
+    }
+    if f.touch != 0 && f.touch >= go_ahead {
+        return Err(Refusal::Touched);
+    }
+    Ok(())
+}
+
+/// The human's movement of the pointer, for telling a touch from a hand
+/// resting on the mouse. Each move counts by its own distance from where
+/// the pointer was just before it, so the engine's jump to a target and
+/// back (sent, so not counted) moves where the next human move is measured
+/// from but adds nothing.
+#[derive(Debug, Clone, Default)]
+pub struct Movement {
+    last: Option<(i32, i32)>,
+    /// The latest human moves, when and how far. Pixels are whole, so
+    /// every counted move is at least one, and nine always pass
+    /// [`MOVE_PX`]: more than sixteen are never needed.
+    ring: [(u64, f32); 16],
+    next: usize,
+}
+
+impl Movement {
+    /// A move to `x, y` at `at`. True when it makes a touch.
+    pub fn see(&mut self, at: u64, x: i32, y: i32, injected: bool) -> bool {
+        let Some((lx, ly)) = self.last.replace((x, y)) else {
+            return false;
+        };
+        if injected {
+            return false;
+        }
+        let d = ((x - lx) as f32).hypot((y - ly) as f32);
+        if d == 0.0 {
+            return false;
+        }
+        self.ring[self.next] = (at, d);
+        self.next = (self.next + 1) % self.ring.len();
+        let since = at.saturating_sub(MOVE_WINDOW_US);
+        let moved: f32 = self
+            .ring
+            .iter()
+            .filter(|(t, d)| *d > 0.0 && *t >= since && *t <= at)
+            .map(|(_, d)| d)
+            .sum();
+        if moved > MOVE_PX {
+            // One touch per gesture's start; the next counts afresh.
+            self.ring = Default::default();
+            return true;
+        }
+        false
+    }
+
+    /// Forgets where the pointer was, for a new run of the hooks.
+    pub fn reset(&mut self) {
+        *self = Movement::default();
+    }
+}
+
+/// What an Esc down was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tap {
+    /// The key repeating while held: nothing new.
+    Repeat,
+    /// A first tap: a touch.
+    First,
+    /// The second within [`DOUBLE_ESC_US`]: a stop.
+    Second,
+}
+
+/// The human's Esc taps, and which of them are kept from the program in
+/// front. While the Hireling acts both taps are swallowed, so the stop
+/// does not close or discard anything there; otherwise Esc is the
+/// program's, and Claude Code's own interrupt key in Horadric's terminals.
+#[derive(Debug, Clone, Default)]
+pub struct EscTaps {
+    down: bool,
+    first: Option<u64>,
+    /// The down was swallowed, so its up is too: a program that sees an
+    /// up with no down may still act on it.
+    swallowed: bool,
+}
+
+impl EscTaps {
+    /// Esc went down at `at`, `acting` while the Hireling has a run in
+    /// flight. Says what it was and whether to swallow it.
+    pub fn down(&mut self, at: u64, acting: bool) -> (Tap, bool) {
+        if self.down {
+            return (Tap::Repeat, self.swallowed);
+        }
+        self.down = true;
+        // A first tap in flight pauses the run, so the second comes when
+        // it no longer acts: it is still swallowed, being half of a stop
+        // begun in flight.
+        let pending = self.pending(at);
+        let tap = if pending {
+            self.first = None;
+            Tap::Second
+        } else {
+            self.first = acting.then_some(at);
+            Tap::First
+        };
+        self.swallowed = acting || pending;
+        (tap, self.swallowed)
+    }
+
+    /// Esc came up. Whether to swallow it.
+    pub fn up(&mut self) -> bool {
+        self.down = false;
+        std::mem::take(&mut self.swallowed)
+    }
+
+    /// Whether a first tap made in flight still waits for its second.
+    pub fn pending(&self, at: u64) -> bool {
+        self.first
+            .is_some_and(|f| at >= f && at - f <= DOUBLE_ESC_US)
+    }
+
+    /// How long until a waiting first tap can no longer be doubled, in
+    /// microseconds, 0 when none waits.
+    pub fn left(&self, at: u64) -> u64 {
+        match self.first {
+            Some(f) if self.pending(at) => DOUBLE_ESC_US - (at - f),
+            _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flag(touch: u64, stop: u64, beat: u64) -> Option<Flag> {
+        Some(Flag {
+            magic: MAGIC,
+            touch,
+            stop,
+            beat,
+        })
+    }
+
+    #[test]
+    fn injected_input_is_never_a_touch() {
+        assert!(mouse_injected(LLMHF_INJECTED));
+        assert!(mouse_injected(LLMHF_LOWER_IL_INJECTED));
+        assert!(!mouse_injected(0));
+        assert!(key_injected(LLKHF_INJECTED));
+        assert!(key_injected(LLKHF_LOWER_IL_INJECTED | 0x01));
+        // Extended (0x01) and alt (0x20) are not a program's mark.
+        assert!(!key_injected(0x01 | 0x20));
+    }
+
+    #[test]
+    fn only_a_one_marks_the_hireling() {
+        assert!(is_hireling(Some("1")));
+        assert!(!is_hireling(Some("0")));
+        assert!(!is_hireling(Some("")));
+        assert!(!is_hireling(None));
+    }
+
+    #[test]
+    fn sends_with_a_fresh_beat_and_nothing_after_the_yes() {
+        let now = 10_000_000;
+        assert_eq!(may_send(flag(0, 0, now - 50_000), now - 1000, now), Ok(()));
+        // A touch before the yes is the app's to have refused.
+        assert_eq!(may_send(flag(now - 5000, 0, now), now - 1000, now), Ok(()));
+    }
+
+    #[test]
+    fn a_touch_or_stop_after_the_yes_refuses() {
+        let now = 10_000_000;
+        let yes = now - 2000;
+        assert_eq!(
+            may_send(flag(yes + 1, 0, now), yes, now),
+            Err(Refusal::Touched)
+        );
+        assert_eq!(may_send(flag(yes, 0, now), yes, now), Err(Refusal::Touched));
+        assert_eq!(
+            may_send(flag(yes + 1, yes + 1, now), yes, now),
+            Err(Refusal::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_missing_flag_or_dead_hook_refuses() {
+        let now = 10_000_000;
+        assert_eq!(may_send(None, now, now), Err(Refusal::NoFlag));
+        let wrong = Some(Flag {
+            magic: 7,
+            ..Flag::default()
+        });
+        assert_eq!(may_send(wrong, now, now), Err(Refusal::NoFlag));
+        assert_eq!(may_send(flag(0, 0, 0), now, now), Err(Refusal::DeadHook));
+        assert_eq!(
+            may_send(flag(0, 0, now - BEAT_STALE_US - 1), now, now),
+            Err(Refusal::DeadHook)
+        );
+        assert_eq!(
+            may_send(flag(0, 0, now - BEAT_STALE_US), now - 1, now),
+            Ok(())
+        );
+        assert_eq!(may_send(flag(0, 0, now), 0, now), Err(Refusal::NoGoAhead));
+    }
+
+    #[test]
+    fn small_moves_add_up_within_the_window() {
+        let mut m = Movement::default();
+        assert!(!m.see(0, 100, 100, false));
+        // 3 + 3 = 6 pixels: a hand on the mouse.
+        assert!(!m.see(10_000, 103, 100, false));
+        assert!(!m.see(20_000, 106, 100, false));
+        // 9 pixels within 100 ms.
+        assert!(m.see(30_000, 109, 100, false));
+    }
+
+    #[test]
+    fn moves_spread_past_the_window_do_not_add_up() {
+        let mut m = Movement::default();
+        m.see(0, 0, 0, false);
+        let mut x = 0;
+        for i in 1..=10 {
+            x += 3;
+            // 3 pixels every 60 ms: never more than 6 in 100 ms.
+            assert!(!m.see(i * 60_000, x, 0, false), "move {i}");
+        }
+    }
+
+    #[test]
+    fn the_engines_jump_and_put_back_add_nothing() {
+        let mut m = Movement::default();
+        m.see(0, 100, 100, false);
+        // The engine jumps to a target far away and back: sent input.
+        assert!(!m.see(1000, 900, 700, true));
+        assert!(!m.see(62_000, 100, 100, true));
+        // A human twitch of 2 pixels after the put back is measured from
+        // the put back, not from the target.
+        assert!(!m.see(63_000, 102, 100, false));
+    }
+
+    #[test]
+    fn one_long_move_is_a_touch() {
+        let mut m = Movement::default();
+        m.see(0, 0, 0, false);
+        assert!(m.see(8000, 6, 7, false));
+    }
+
+    #[test]
+    fn two_taps_in_flight_stop_and_are_swallowed() {
+        let mut e = EscTaps::default();
+        assert_eq!(e.down(0, true), (Tap::First, true));
+        assert!(e.up());
+        // The first tap paused the run, so the second comes after it.
+        assert_eq!(e.down(300_000, false), (Tap::Second, true));
+        assert!(e.up());
+        // A third is a fresh first, and with no run the program's.
+        assert_eq!(e.down(350_000, false), (Tap::First, false));
+        assert!(!e.up());
+    }
+
+    #[test]
+    fn taps_too_far_apart_are_two_touches() {
+        let mut e = EscTaps::default();
+        assert_eq!(e.down(0, true).0, Tap::First);
+        e.up();
+        assert_eq!(e.down(DOUBLE_ESC_US + 1, true).0, Tap::First);
+    }
+
+    #[test]
+    fn a_held_esc_repeats_without_a_second_tap() {
+        let mut e = EscTaps::default();
+        assert_eq!(e.down(0, true), (Tap::First, true));
+        assert_eq!(e.down(30_000, true), (Tap::Repeat, true));
+        assert_eq!(e.down(60_000, true), (Tap::Repeat, true));
+        assert!(e.up());
+    }
+
+    #[test]
+    fn esc_with_no_run_is_the_programs() {
+        let mut e = EscTaps::default();
+        assert_eq!(e.down(0, false), (Tap::First, false));
+        assert!(!e.up());
+        // Not a first tap in flight, so no stop waits on it.
+        assert_eq!(e.down(100_000, false), (Tap::First, false));
+        assert!(!e.pending(100_000));
+    }
+
+    #[test]
+    fn the_wait_for_a_second_tap_runs_out() {
+        let mut e = EscTaps::default();
+        e.down(1000, true);
+        e.up();
+        assert_eq!(e.left(1000), DOUBLE_ESC_US);
+        assert_eq!(e.left(101_000), DOUBLE_ESC_US - 100_000);
+        assert_eq!(e.left(1000 + DOUBLE_ESC_US + 1), 0);
+    }
+}
