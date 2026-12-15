@@ -22,6 +22,7 @@
 //! [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
 mod guard;
+pub(crate) mod reflex;
 mod talker;
 
 pub(crate) use talker::{env_for, is_folder};
@@ -41,6 +42,8 @@ use crate::orb::{self, OrbState};
 struct State {
     /// The talker's session id, once started.
     talker: Option<String>,
+    /// The talker a rotation ended, whose grants the next one takes.
+    rotated: Option<String>,
     /// Sentences said before the talker could take them, in order.
     waiting: Vec<String>,
     /// The command in flight, for the memory once its turn ends.
@@ -252,11 +255,18 @@ impl App {
             return;
         }
         match self.hireling_start() {
-            Ok(id) => with(|s| {
-                s.talker = Some(id);
-                s.reply = Reply::default();
-                s.carry = !s.memory.is_empty();
-            }),
+            Ok(id) => {
+                // What the human allowed the old one is still allowed:
+                // rotating is the app's doing, not a new helper.
+                if let Some(old) = with(|s| s.rotated.take()) {
+                    self.takeover.pass_grants(&old, &id);
+                }
+                with(|s| {
+                    s.talker = Some(id);
+                    s.reply = Reply::default();
+                    s.carry = !s.memory.is_empty();
+                });
+            }
             Err(e) => tell(&format!("The Hireling could not start: {e}")),
         }
     }
@@ -281,11 +291,15 @@ impl App {
             prompt = format!("{carried}\n\n{prompt}");
         }
         let turn = with(|s| s.turn.clone()).unwrap_or_default();
-        crate::companion::takeover::traced(&id, &talker::rolling_turn().unwrap_or_default());
         if crate::folio::prompt(&id, &prompt) {
             trace::mark(&turn, "prompt.handed", Some(prompt.len() as u64), "");
             with(|s| {
-                s.current = Some(words);
+                // Said while it worked, it joins the turn's command.
+                s.current = Some(match s.current.take() {
+                    Some(before) => format!("{before}
+{words}"),
+                    None => words,
+                });
                 s.first_said = false;
             });
         } else {
@@ -339,7 +353,10 @@ impl App {
             return;
         }
         self.end(&id);
-        with(|s| s.talker = None);
+        with(|s| {
+            s.talker = None;
+            s.rotated = Some(id);
+        });
     }
 
     /// The orb says once when a limit of the account is at 80 percent:

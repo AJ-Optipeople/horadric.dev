@@ -808,6 +808,20 @@ impl Takeover {
         before - self.grants.len()
     }
 
+    /// Gives session `to` the grants of session `from`, which ended: the
+    /// Hireling's talker started afresh to keep its context small.
+    pub(super) fn pass_grants(&mut self, from: &str, to: &str) {
+        let passed: Vec<(GrantKey, Grant)> = (self.grants.iter())
+            .filter(|(k, _)| k.session == from)
+            .map(|(k, g)| {
+                let mut k = k.clone();
+                k.session = to.to_string();
+                (k, *g)
+            })
+            .collect();
+        self.grants.extend(passed);
+    }
+
     /// Reads each list again if its file changed, and says what the human
     /// should hear of it. A list that can not be read, or that a program
     /// that is not elevated could have written, counts as empty, so the
