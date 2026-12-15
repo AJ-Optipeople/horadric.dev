@@ -9,6 +9,7 @@
 
 use std::sync::OnceLock;
 
+use horadric_core::reflex::everyday::StartApp;
 use horadric_core::tree_diff::Item;
 use serde_json::Value;
 
@@ -22,6 +23,10 @@ pub struct Engine {
     /// and never a question (the app refuses what it would ask). The
     /// answer's text.
     pub act: fn(session: &str, key: &str, tool: &str, args: &Value) -> Result<String, String>,
+    /// The programs the Start menu offers: its Apps folder (the Start
+    /// menu's shortcuts and the Store apps) and the App Paths key, read
+    /// afresh. The shell's lookup lives with `takeover_open`'s.
+    pub apps: fn() -> Vec<StartApp>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();

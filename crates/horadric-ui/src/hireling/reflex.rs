@@ -55,6 +55,8 @@ use super::with;
 use crate::orb::{self, OrbState};
 use crate::reflex_engine::{self, WOULD_ASK};
 
+mod everyday;
+
 /// A sentence a reflex took on. What comes of it reaches the orb by
 /// [`tend`] and the talker by [`take_told`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +87,27 @@ static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the orb is to show of a finished reflex, once the app is woken.
 static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+/// What the reflexes' thread is handed. One thread for both grammars, so
+/// two sentences said in a row act in the order said.
+enum Work {
+    Reflex(Job),
+    Everyday(everyday::Job),
+}
+
+static JOBS: OnceLock<Mutex<Sender<Work>>> = OnceLock::new();
+
+/// Hands `work` to the reflexes' thread, started at the first. False when
+/// the thread is gone.
+fn send(work: Work) -> bool {
+    let jobs = JOBS.get_or_init(|| Mutex::new(start()));
+    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    *lock(&SENT_AT) = Some(Instant::now());
+    if lock(jobs).send(work).is_err() {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    true
+}
 
 /// Sentences the reflexes' thread has and has not finished or given back:
 /// the stops stay in while one may still act.
@@ -118,6 +140,9 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
             *missed = None;
             return miss("given back");
         }
+    }
+    if let Some(taken) = everyday::try_everyday(text, turn) {
+        return taken;
     }
     let Some(command) = rx::parse(text) else {
         return miss("no grammar");
@@ -178,11 +203,7 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
         program,
         title: title_of(hwnd),
     };
-    let jobs = JOBS.get_or_init(|| Mutex::new(start()));
-    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-    *lock(&SENT_AT) = Some(Instant::now());
-    if lock(jobs).send(job).is_err() {
-        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    if !send(Work::Reflex(job)) {
         return miss("no reflex thread");
     }
     orb::set_state(OrbState::Acting);
@@ -235,14 +256,21 @@ fn said_as(c: &Command) -> String {
 
 /// Starts the reflexes' thread, which keeps the engine's read of the
 /// window between the match and the act.
-fn start() -> Sender<Job> {
-    let (tx, rx) = mpsc::channel::<Job>();
+fn start() -> Sender<Work> {
+    let (tx, rx) = mpsc::channel::<Work>();
+    everyday::warm();
     let _ = thread::Builder::new()
         .name("hireling-reflex".into())
         .spawn(move || {
-            for job in rx {
-                let text = job.text.clone();
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
+            for work in rx {
+                let text = match &work {
+                    Work::Reflex(job) => job.text.clone(),
+                    Work::Everyday(job) => job.text.clone(),
+                };
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
+                    Work::Reflex(job) => run(job),
+                    Work::Everyday(job) => everyday::run(job),
+                }));
                 if ran.is_err() {
                     give_back(&text);
                 }
@@ -316,11 +344,20 @@ fn run(job: Job) {
     let act = match rx::decide(&job.command, &front, &shown) {
         Ok(a) => a,
         Err(why) => {
+            // "open Notepad" with nothing called Notepad in front.
+            if let Some(name) = everyday::program_said(&job.command, Some(&why)) {
+                return everyday::start_program(&job.text, turn, &name);
+            }
             trace::mark(turn, "reflex.miss", Some(front.elements.len() as u64), &why.why());
             return give_back(&job.text);
         }
     };
     if matches!(act, Act::Click { double: true, .. }) && runs_what_it_opens(&job.program) {
+        // A desktop icon called Spotify is the Start menu's Spotify, which
+        // is started by the allow rule rather than by what the icon runs.
+        if let Some(name) = everyday::program_said(&job.command, None) {
+            return everyday::start_program(&job.text, turn, &name);
+        }
         trace::mark(turn, "reflex.miss", None, "opens in a shell");
         return give_back(&job.text);
     }

@@ -309,7 +309,7 @@ pub fn elevated_text(label: &str) -> String {
 
 /// Runs `f` on a thread of its own in a single threaded apartment, which
 /// the shell's objects want, apart from this thread's UI Automation.
-fn in_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub(super) fn in_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     thread::spawn(move || {
         // SAFETY: paired with the CoUninitialize below on this thread.
         let joined =
@@ -327,7 +327,7 @@ fn in_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T
 
 /// Where the App Paths key says a program is, the user's own entry before
 /// the machine's: where the Run box looks a bare name up.
-fn app_path(file: &str) -> Option<String> {
+pub(super) fn app_path(file: &str) -> Option<String> {
     let key = HSTRING::from(format!(
         r"Software\Microsoft\Windows\CurrentVersion\App Paths\{file}"
     ));
@@ -447,7 +447,7 @@ fn display(item: &IShellItem, how: SIGDN) -> Option<String> {
 }
 
 /// The apps of the Start menu's Apps folder, each with its name and id.
-fn apps_folder() -> Vec<(String, String)> {
+pub(super) fn apps_folder() -> Vec<(String, String)> {
     let mut out = Vec::new();
     // SAFETY: plain COM calls on this apartment's thread, each item freed
     // as it goes out of scope.

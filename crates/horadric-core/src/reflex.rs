@@ -1007,6 +1007,8 @@ pub fn told(act: &Act, els: &[Element], wins: &[Win], program: &str) -> String {
     }
 }
 
+pub mod everyday;
+
 #[cfg(test)]
 #[path = "reflex_tests.rs"]
 mod tests;
