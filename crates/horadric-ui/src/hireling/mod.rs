@@ -161,9 +161,13 @@ fn tell(line: &str) {
 
 /// Hands a sentence to the voice, which queues it after the one being
 /// said, and says nothing while the orb's switch has it off.
-fn speak(_line: &str) {}
+fn speak(line: &str) {
+    crate::voice::speak(line);
+}
 
-fn stop_speaking() {}
+fn stop_speaking() {
+    crate::voice::stop();
+}
 
 /// A line of session `id`'s stream, as its Folio reads it: the talker's
 /// is cut into sentences for the orb and the voice. `live` is false for
