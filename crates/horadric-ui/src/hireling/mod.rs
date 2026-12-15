@@ -73,6 +73,11 @@ const NOT_TAKEN_WITHIN: Duration = Duration::from_secs(45);
 const NOT_TAKEN: &str = "The Hireling's session did not get ready, so nothing was done. Say it \
     again and a new one starts.";
 
+/// The longest the talker's answer is held for the human's second half
+/// ([`resumed`]): past it the first half goes alone, should the ear never
+/// say how the second ended.
+const HELD_LONGEST: Duration = Duration::from_secs(30);
+
 /// What the orb says when the talker's process went away under a command.
 const GONE: &str = "The Hireling's session stopped before it answered. Say it again and a \
     new one starts.";
@@ -136,6 +141,17 @@ struct State {
     /// the app's report of the doer: only such a turn may start a session,
     /// send one a prompt or add a quest ([`human_turn`]).
     human_turn: bool,
+    /// The talker said or did something in the turn now: past that, a
+    /// second half of the human's sentence is a sentence of its own.
+    answered: bool,
+    /// The talker's last sentence asked the human something.
+    asked: bool,
+    /// The human went on speaking right after a sentence ([`resumed`]):
+    /// what waits is not sent until the rest of it comes, or since when.
+    held: Option<Instant>,
+    /// The turn the human's second half cut is still ending: its output
+    /// is not the human's to see, and nothing is sent until it has.
+    superseded: bool,
 }
 
 thread_local! {
@@ -205,6 +221,10 @@ struct Inbox {
     failed: Option<String>,
     interrupt: bool,
     pause: bool,
+    /// The human began speaking again just after a sentence went.
+    resumed: bool,
+    /// What they began came to nothing said.
+    released: bool,
 }
 
 static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
@@ -213,6 +233,8 @@ static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
     failed: None,
     interrupt: false,
     pause: false,
+    resumed: false,
+    released: false,
 });
 
 fn inbox<R>(f: impl FnOnce(&mut Inbox) -> R) -> R {
@@ -231,6 +253,22 @@ pub(crate) fn heard(text: String) {
 /// while the Hireling acts, the way the talk chord was.
 pub(crate) fn heard_open(text: String, turn: Option<String>) {
     inbox(|i| i.heard.push((text, turn)));
+    crate::app::wake();
+}
+
+/// The open microphone heard speech begin within its join window of the
+/// last sentence, from any thread: likely that sentence's second half
+/// ("What's happening? I don't see LinkedIn up."), so the talker's answer
+/// to the first is held until it comes, and both go as one.
+pub(crate) fn resumed() {
+    inbox(|i| i.resumed = true);
+    crate::app::wake();
+}
+
+/// The speech [`resumed`] told of came to nothing said, from any thread:
+/// what was held goes now.
+pub(crate) fn resume_dropped() {
+    inbox(|i| i.released = true);
     crate::app::wake();
 }
 
@@ -316,6 +354,9 @@ pub(super) fn say(app: &mut App, text: String) {
         s.turn = Some(turn.clone());
         s.paused = false;
         s.handed = false;
+        s.asked = false;
+        // The rest the human went on with: what was held goes with it.
+        s.held = None;
         !s.turn_out && s.waiting.is_empty()
     });
     // A reflex never acts beside a talker or a doer still at work. "Stop"
@@ -418,11 +459,30 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
         return;
     }
     // Stopped, the orb keeps saying so: what the cut turn still streams
-    // is not the human's to read as a fresh answer.
+    // is not the human's to read as a fresh answer. Nor is what a turn the
+    // human's second half superseded streams before it ends.
     let paused = with(|s| s.paused);
     for h in heard {
+        if with(|s| s.superseded) {
+            if let Heard::End { .. } = h {
+                crate::voice::feed_end();
+                with(|s| {
+                    s.superseded = false;
+                    s.turn_out = false;
+                    s.last_turn = Some(Instant::now());
+                });
+                // The joined sentence goes now.
+                crate::app::wake();
+            }
+            continue;
+        }
+        if matches!(h, Heard::Sentence(_) | Heard::Tool(_)) {
+            with(|s| s.answered = true);
+        }
         match h {
             Heard::Sentence(s) => {
+                let question = s.trim_end().ends_with('?');
+                with(|st| st.asked = question);
                 let first = with(|st| !std::mem::replace(&mut st.first_said, true));
                 if first {
                     if let Some(turn) = with(|st| st.turn.clone()) {
@@ -533,6 +593,7 @@ impl App {
     /// The orb went away, or its mic switch went off: the microphone
     /// closes, and what it was still writing is not said.
     pub(crate) fn hireling_deaf(&mut self) {
+        with(|s| s.held = None);
         crate::dictate::open::stop();
         orb::set_listening(false);
     }
@@ -578,6 +639,8 @@ impl App {
                     // tells the window in front whole.
                     s.seen = Some(Seen::default());
                     s.front = None;
+                    s.superseded = false;
+                    s.answered = false;
                 });
             }
             Err(e) => {
@@ -594,8 +657,13 @@ impl App {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
         };
-        // Not beside a reflex still acting: its end wakes the app.
-        if !crate::folio::ready(&id) || with(|s| s.waiting.is_empty()) || reflex::busy() {
+        // Not beside a reflex still acting: its end wakes the app. Nor
+        // while the human is still saying the rest.
+        let held = with(|s| {
+            s.held = s.held.filter(|at| at.elapsed() < HELD_LONGEST);
+            s.held.is_some() || s.superseded
+        });
+        if held || !crate::folio::ready(&id) || with(|s| s.waiting.is_empty()) || reflex::busy() {
             return;
         }
         let Some(screen) = self.hireling_front() else {
@@ -633,6 +701,9 @@ impl App {
         if crate::folio::prompt(&id, &prompt) {
             trace::mark(&turn, "prompt.handed", Some(prompt.len() as u64), "");
             with(|s| {
+                if !s.turn_out {
+                    s.answered = false;
+                }
                 // Said while it worked, it joins the turn's command.
                 s.current = Some(match s.current.take() {
                     Some(before) => format!("{before}\n{words}"),
@@ -706,6 +777,16 @@ impl App {
         if let Some(draft) = crate::dictate::open::take_draft() {
             orb::set_heard(&draft);
         }
+        let (resumed, released) =
+            inbox(|i| (std::mem::take(&mut i.resumed), std::mem::take(&mut i.released)));
+        // The ear tells a drop only after its resume, so both in one wake
+        // mean the speech has come and gone.
+        if resumed {
+            self.hireling_hold();
+        }
+        if released {
+            with(|s| s.held = None);
+        }
         // A yes or no to the orb's question is its answer, never a stop.
         let barge = inbox(|i| {
             (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none())
@@ -745,6 +826,7 @@ impl App {
                 s.paused = true;
                 s.waiting.clear();
                 s.front = None;
+                s.held = None;
             });
             orb::set_state(if interrupt { OrbState::Idle } else { OrbState::Paused });
             orb::set_line(if interrupt {
@@ -770,6 +852,50 @@ impl App {
         self.hireling_watch_talker();
         self.hireling_send();
         self.hireling_rest_if_idle();
+        // For how long a quiet ends what the human says next.
+        let acting = with(|s| s.turn_out && s.answered) || self.hireling_doer_acting().is_some();
+        let asked = with(|s| s.asked) || self.takeover_orb_asking().is_some();
+        crate::dictate::open::set_turn(asked, acting);
+    }
+
+    /// The human began speaking again just after a sentence went: unless
+    /// the Hireling already said or did something about it, its answer is
+    /// held so the rest joins it. A turn out already is stopped and its
+    /// words wait again, to go with the rest as one prompt; the voice and
+    /// a run the Hireling began are never held, the barge in cuts those.
+    fn hireling_hold(&mut self) {
+        if self.hireling_doer_acting().is_some() || reflex::busy() {
+            return;
+        }
+        let (waiting, unanswered) = with(|s| {
+            let unanswered = s.turn_out
+                && s.human_turn
+                && !s.answered
+                && !s.superseded
+                && s.current.is_some();
+            (!s.waiting.is_empty(), unanswered)
+        });
+        if unanswered {
+            let Some(id) = with(|s| s.talker.clone()) else {
+                return;
+            };
+            if !crate::folio::stop(&id) {
+                return;
+            }
+            with(|s| {
+                s.superseded = true;
+                if let Some(words) = s.current.take() {
+                    s.waiting.insert(0, words);
+                    s.waiting_since.get_or_insert_with(Instant::now);
+                }
+                if let Some(t) = &s.turn {
+                    trace::mark(t, "held", None, "the human went on");
+                }
+                s.held = Some(Instant::now());
+            });
+        } else if waiting {
+            with(|s| s.held = Some(Instant::now()));
+        }
     }
 
     /// The talker's process went away under a command, which then never

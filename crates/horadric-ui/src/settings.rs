@@ -168,6 +168,8 @@ pub enum Field {
     HirelingFog,
     /// When the Hireling asks before a risky action.
     HirelingAsk,
+    /// How long the Hireling waits before it answers.
+    HirelingPause,
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
@@ -260,6 +262,7 @@ impl Field {
             }
             Field::HirelingFog => "Soft fog round the cube; still while muted or saving battery",
             Field::HirelingAsk => "Your command is your yes; this asks before sending, deleting and the like",
+            Field::HirelingPause => "How long a pause it takes for done; it waits longer when you trail off",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
             Field::Autostart => "Open Horadric when you sign in to Windows",
@@ -530,6 +533,8 @@ pub struct Hireling {
     pub fog: bool,
     /// When it asks before a risky action, by its label.
     pub ask: String,
+    /// How long it waits before it answers, by its label.
+    pub pause: String,
 }
 
 /// What the Backup section shows of the memory's backup.
@@ -793,6 +798,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::HirelingFog, "Fog round the cube", fog, fc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
                 line(Field::HirelingAsk, "Ask before risky actions", &h.ask, Control::List),
+                line(Field::HirelingPause, "Wait before answering", &h.pause, Control::List),
             ]
         }
         Section::Memory => {
@@ -2472,7 +2478,8 @@ mod tests {
                 Field::HirelingElevated,
                 Field::HirelingFog,
                 Field::HirelingInstant,
-                Field::HirelingAsk
+                Field::HirelingAsk,
+                Field::HirelingPause
             ]
         );
         assert_eq!(

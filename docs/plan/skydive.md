@@ -70,6 +70,15 @@ helper with no glide:
   "When I open the Hireling, it should just always listen unless I
   mute"). The chord puts the orb up listening or away; holding it to
   talk is gone. This brings open mic forward from later.
+- **The Hireling gives the human time to think** (2026-12-15, after
+  real use: "The Hireling is interrupting too fast and the user doesn't
+  get a second to think"). How finished the words sound sets the pause,
+  between a floor for a plain command or answer and a ceiling for a
+  sentence cut on "and" or "um"; "wait" or "let me think" alone holds
+  the turn and is never said; speech that starts again within 1.5 s of
+  a sentence joins it before the Hireling answers. Settings, Hireling,
+  "Wait before answering": Short (the old pauses), Normal, Long. See
+  step 9.
 - **The orb is one cube** (2026-12-15, "just a single awesome
   animated cube, no background, floating in space with smoke or fog,
   as little text and as little fluff as possible"). The dark panel
@@ -1101,10 +1110,30 @@ after. Since 2026-12-15 the orb's microphone is open while it is up
 key's release. That pause no longer waits on the writing
 (`dictate/open.rs`): 250 ms after speech stops what was said is written
 down in the background, and the words decide the pause
-(`hireling_hush::hush`). "Stop" goes at once, a reflex command, a short
-answer or a short sentence with its full stop or question mark ends at
-400 ms of quiet, and one ending in "and", "to", a comma or a filler
-waits the whole 0.9 s. Speech that goes on throws the early words away.
+(`hireling_hush::hush`), a score from 0 (plainly goes on) to 1 (plainly
+done) that sets the pause between the `hireling_pause` setting's floor
+and ceiling (Short 0.4 to 1.8 s, Normal 0.7 to 3 s, Long 1 to 4.5 s).
+At Normal: "stop" goes at once; a reflex command or a one or two word
+answer ("yes", "next tab") at 0.7 s; a whole sentence with its full
+stop or question mark at about 1.5 s, since the human often adds a
+second one ("What's happening? I don't see LinkedIn up."); one with no
+end mark about 2.1 s, a long one 1.9 to 2.1 s; one ending on "and",
+"to", "the", a comma, "um", "øh", "so", a helping verb or a verb with
+no object 2.5 to 3 s. A short reply right after the Hireling asked is
+the answer, at about 0.8 s. "Wait", "hold on", "let me think", "vent",
+"lige et øjeblik" or a filler alone hold the turn for twice the ceiling
+and are dropped if nothing follows; while the Hireling acts they are
+said, so they stop it. The voice falling at the end nudges a score in
+doubt a little sooner, held level a little later. Why these numbers:
+between people a turn changes hands after about 200 ms only because
+the listener predicts the end; breaths between sentences run 0.3 to
+0.7 s and pauses to think 1 to 2 s or more, so the floor sits above
+the breaths and a whole sentence waits into the thinking pauses.
+Speech that begins within 1.5 s of a sentence going tells the app,
+which holds the talker's answer: a turn not yet answered with words or
+a tool is stopped and its words go again with the rest, as one prompt.
+Once the Hireling spoke or acted, the new words are a barge in as
+before. Speech that goes on throws the early words away.
 Drafts reach the orb while the human speaks (every 200 ms with
 Parakeet, 500 ms with Whisper, never two at once), traced as
 `orb.shown`; `speech.end` notes the quiet it ended after.

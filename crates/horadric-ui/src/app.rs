@@ -843,6 +843,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // On unless turned off: the human asked for no glide (2026-12-15).
     ghost::set_instant_saved(saved.hireling_instant.unwrap_or(true));
     hireling::set_ask(saved.hireling_ask);
+    crate::dictate::open::set_pace(saved.hireling_pause);
     hireling::doer::set_models_saved(
         saved.hireling_talker_model.clone(),
         saved.hireling_doer_model.clone(),
@@ -6691,6 +6692,7 @@ impl App {
             instant: ghost::instant_saved(),
             fog: crate::orb::fog(),
             ask: hireling::ask_setting().label().to_string(),
+            pause: crate::dictate::open::pace().label().to_string(),
         }
     }
 
@@ -7310,6 +7312,15 @@ impl App {
                     Ask::ALL.iter().position(|a| *a == now).unwrap_or(0),
                 )
             }
+            Field::HirelingPause => {
+                use horadric_core::hireling_hush::Pace;
+                let now = crate::dictate::open::pace();
+                list(
+                    "Short answers sooner; Long gives you more time to think",
+                    Pace::ALL.iter().map(|p| p.label().to_string()).collect(),
+                    Pace::ALL.iter().position(|p| *p == now).unwrap_or(1),
+                )
+            }
             Field::VoiceSpeed => list(
                 "From the next sentence",
                 crate::voice::SPEEDS.iter().map(|(n, _)| n.to_string()).collect(),
@@ -7390,6 +7401,7 @@ impl App {
             | Field::HirelingTalker
             | Field::HirelingDoer
             | Field::HirelingAsk
+            | Field::HirelingPause
             | Field::VoiceName
             | Field::VoiceSpeed => {
                 self.settings_list_for = Some((field, row));
@@ -7570,6 +7582,12 @@ impl App {
             Field::HirelingAsk => {
                 if let Some(ask) = horadric_core::hireling_risk::Ask::ALL.get(i) {
                     hireling::set_ask(*ask);
+                    self.save();
+                }
+            }
+            Field::HirelingPause => {
+                if let Some(pace) = horadric_core::hireling_hush::Pace::ALL.get(i) {
+                    crate::dictate::open::set_pace(*pace);
                     self.save();
                 }
             }
@@ -9971,6 +9989,7 @@ impl App {
             desktop_glide_ms: ghost::speed_saved(),
             hireling_instant: (!ghost::instant_saved()).then_some(false),
             hireling_ask: hireling::ask_setting(),
+            hireling_pause: crate::dictate::open::pace(),
             hireling_fog: (!crate::orb::fog()).then_some(false),
             hireling_talker_model: hireling::doer::models_saved().0,
             hireling_doer_model: hireling::doer::models_saved().1,

@@ -12,41 +12,42 @@
 //! while the PC is locked: what is heard then is dropped, not kept for
 //! later.
 //!
-//! And the end of a sentence is made to feel instant. A quarter second
-//! after speech stops, what was said so far is written down in the
-//! background ([`EARLY_QUIET`]), so when the pause is over the words are
-//! already there and go at once; speech that goes on throws them away.
-//! The words then say how long the pause is
-//! ([`horadric_core::hireling_hush`]): a stop acts at once, a sentence
-//! that is clearly done ends at [`QUICK_PAUSE`], and one that may go on
-//! waits the whole [`SENTENCE_PAUSE`]. While the human speaks, drafts of
-//! the words go to the orb, so they see it hearing them.
+//! And the end of a sentence comes as soon as the human is done, and not
+//! before. A quarter second after speech stops, what was said so far is
+//! written down in the background ([`EARLY_QUIET`]), so when the pause is
+//! over the words are already there and go at once; speech that goes on
+//! throws them away. The words then say how long the pause is
+//! ([`horadric_core::hireling_hush`]): a stop acts at once, a command or
+//! an answer ends at the pace's floor, a sentence that may get a second
+//! one waits longer, one cut on "and" or "um" nearly the ceiling, and
+//! "wait" alone holds the turn and is never said. Speech that starts
+//! again just after a sentence went ([`JOIN`]) tells the app, which holds
+//! the Hireling's answer so the two go as one. While the human speaks,
+//! drafts of the words go to the orb, so they see it hearing them.
 //!
 //! Nothing heard is kept: a sentence's samples live until the model wrote
 //! them, and only its words go on.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use horadric_core::hireling_hush::{hush, Hush};
+use horadric_core::hireling_hush::{faded, hush, Hush, Pace};
 use horadric_core::hireling_trace as trace;
 
 use super::{ms, Ear, Job, TAIL};
 
-/// The quiet that ends a sentence whose words may go on. Longer than
-/// dictation's 600 ms ([`super::PAUSE`]), since each phrase here is a
-/// whole command: a breath or a moment's thought inside a sentence runs
-/// 300 to 700 ms, and cut there the Hireling would act on half of it.
-const SENTENCE_PAUSE: usize = ms(900);
+/// Speech that begins this soon after a sentence went is its second
+/// half more often than a new command ("What's happening? I don't see
+/// LinkedIn up."): the app holds the first so both go as one. Past the
+/// thinking pauses that a floor or a short sentence's wait cuts into.
+const JOIN: usize = ms(1500);
 
-/// The quiet that ends a sentence whose words are clearly done
-/// ([`Hush::Soon`]): a command, an answer, a short sentence with its full
-/// stop. Above most breaths between words, which a sentence that reads
-/// as done rarely has left in it, and half a second sooner than the long
-/// pause on every command.
-const QUICK_PAUSE: usize = ms(400);
+/// How many chunks of the last speech the voice's fall is judged on:
+/// about the last syllable.
+const FADE_TAIL: usize = 10;
 
 /// This much quiet after speech and what was said is written down early,
 /// while the pause may still end it. As long as [`TAIL`], so the writing
@@ -86,6 +87,31 @@ static HEARING: AtomicBool = AtomicBool::new(false);
 /// How loud the microphone's last chunk was, 0 to 1, as `f32` bits, for
 /// the orb's cube to move with the voice it hears.
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+/// The `hireling_pause` setting, as its place in [`Pace::ALL`].
+static PACE: AtomicU8 = AtomicU8::new(1);
+/// The Hireling's last words asked something, or the orb asks: a short
+/// reply is the answer, done sooner.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// The Hireling acts: "wait" is meant for it, said so the run stops.
+static ACTING: AtomicBool = AtomicBool::new(false);
+
+/// How long the Hireling waits before it answers, as set.
+pub fn pace() -> Pace {
+    Pace::ALL[usize::from(PACE.load(Ordering::Relaxed)).min(Pace::ALL.len() - 1)]
+}
+
+/// Sets it, from the state file at start or from Settings.
+pub fn set_pace(pace: Pace) {
+    let at = Pace::ALL.iter().position(|p| *p == pace).unwrap_or(1);
+    PACE.store(at as u8, Ordering::Relaxed);
+}
+
+/// What the Hireling is doing, from the app's thread, for how long a
+/// quiet ends what the human says next.
+pub fn set_turn(asked: bool, acting: bool) {
+    ASKED.store(asked, Ordering::Relaxed);
+    ACTING.store(acting, Ordering::Relaxed);
+}
 
 /// What the writer gave back for the listening thread to take up.
 struct Written {
@@ -192,16 +218,24 @@ pub fn take_draft() -> Option<String> {
 /// the one.
 pub(super) fn heard(gen: u64, text: Result<String, String>, turn: Option<String>) {
     let live = gen == GEN.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire);
+    // Whatever is not said lets go of an answer the app held for it.
     let mark = |why: &str| {
         if let Some(t) = &turn {
             trace::mark(t, "dropped", None, why);
         }
+        crate::app::hireling::resume_dropped();
     };
+    let acting = ACTING.load(Ordering::Relaxed);
     match text {
         _ if !live => mark("mic closed"),
+        // The writer's own sentence, which the ear could not judge.
+        Ok(text) if !acting && hush(&text, false) == Hush::Hold => mark("hold"),
         Ok(text) if worth_saying(&text) => crate::app::hireling::heard_open(text, turn),
         Ok(_) => mark("no words"),
-        Err(e) => crate::app::hireling::ear_failed(e),
+        Err(e) => {
+            crate::app::hireling::resume_dropped();
+            crate::app::hireling::ear_failed(e);
+        }
     }
 }
 
@@ -239,8 +273,13 @@ fn listen(gen: u64, stop: &AtomicBool) {
             for w in written.into_iter().filter(|w| w.gen == gen) {
                 outs.extend(ear.written(w.seq, w.text, ms(w.took.as_millis() as usize)));
             }
+            ear.set_turn(
+                pace(),
+                ASKED.load(Ordering::Relaxed),
+                ACTING.load(Ordering::Relaxed),
+            );
             if crate::voice::speaking() || super::recording() || LOCKED.load(Ordering::Acquire) {
-                ear.deaf();
+                outs.extend(ear.deaf());
                 HEARING.store(false, Ordering::Release);
                 LEVEL.store(0, Ordering::Relaxed);
             } else {
@@ -354,6 +393,8 @@ fn act(gen: u64, out: Out, turns: &mut Turns) {
                 turn: Some(turn),
             });
         }
+        Out::Resumed => crate::app::hireling::resumed(),
+        Out::Dropped => crate::app::hireling::resume_dropped(),
     }
 }
 
@@ -384,6 +425,11 @@ enum Out {
         pcm: Vec<f32>,
         quiet: usize,
     },
+    /// Speech began again within [`JOIN`] of the last sentence going.
+    Resumed,
+    /// That speech came to nothing said: a cough, a hold, the ear gone
+    /// deaf.
+    Dropped,
 }
 
 /// A writing asked of the writer: of which phrase, where the last speech
@@ -444,12 +490,58 @@ struct OpenEar {
     /// This phrase had an early writing already.
     early: bool,
     ended: Option<Ended>,
+    /// The pause setting, and what the Hireling is doing (see
+    /// [`set_turn`]), as of this chunk.
+    pace: Pace,
+    question: bool,
+    acting: bool,
+    /// Where the last sentence went, for [`JOIN`].
+    sent_at: Option<usize>,
+    /// This phrase began within [`JOIN`] and the app was told.
+    resumed: bool,
+    /// A hold ("wait", "um") was heard and cut, unsaid: speech before
+    /// this sample is the rest of what was held, so the app keeps
+    /// holding. Its audio is dropped at once, since minutes of thinking in
+    /// one phrase would look like noise to [`sounds_like_speech`].
+    hold_until: Option<usize>,
+    /// The hold carried a [`Out::Resumed`] the app still holds for.
+    carried: bool,
+    level: Level,
+}
+
+/// How loud this phrase's speech was, for how its end fell.
+#[derive(Default)]
+struct Level {
+    sum: f32,
+    n: usize,
+    last: VecDeque<f32>,
+}
+
+impl Level {
+    fn add(&mut self, rms: f32) {
+        self.sum += rms;
+        self.n += 1;
+        self.last.push_back(rms);
+        if self.last.len() > FADE_TAIL {
+            self.last.pop_front();
+        }
+    }
+
+    /// The last moment's loudness over the phrase's, once there is enough
+    /// speech to tell.
+    fn fade(&self) -> Option<f32> {
+        if self.n < 3 * FADE_TAIL || self.sum <= 0.0 {
+            return None;
+        }
+        let last = self.last.iter().sum::<f32>() / self.last.len() as f32;
+        Some(last / (self.sum / self.n as f32))
+    }
 }
 
 impl OpenEar {
     fn new() -> Self {
         OpenEar {
-            ear: Ear::with_pause(SENTENCE_PAUSE),
+            ear: Ear::with_pause(ms(Pace::default().ceiling_ms() as usize)),
             pcm: Vec::new(),
             base: 0,
             end: 0,
@@ -462,7 +554,30 @@ impl OpenEar {
             got: None,
             early: false,
             ended: None,
+            pace: Pace::default(),
+            question: false,
+            acting: false,
+            sent_at: None,
+            resumed: false,
+            hold_until: None,
+            carried: false,
+            level: Level::default(),
         }
+    }
+
+    fn set_turn(&mut self, pace: Pace, asked: bool, acting: bool) {
+        (self.pace, self.question, self.acting) = (pace, asked, acting);
+    }
+
+    /// The quiet that ends a phrase whose words are `text`, and whether
+    /// they are a hold, dropped at the end of it rather than said.
+    fn wait(&self, text: &str) -> (usize, bool) {
+        let judged = match hush(text, self.question) {
+            Hush::Hold if self.acting => Hush::Done(1.0),
+            Hush::Done(done) => Hush::Done(faded(done, self.level.fade())),
+            h => h,
+        };
+        (ms(self.pace.wait_ms(judged) as usize), judged == Hush::Hold)
     }
 
     /// `chunk` came in, drafts asked at most `every` samples apart: what
@@ -471,11 +586,27 @@ impl OpenEar {
         let at = self.end;
         self.pcm.extend_from_slice(chunk);
         self.end += chunk.len();
+        // The ear cuts a phrase by itself only after the longest wait its
+        // words could want.
+        self.ear.pause = ms(self.pace.ceiling_ms() as usize);
         let mut out = Vec::new();
         if let Some(phrase) = self.ear.hear(at, chunk) {
             self.finish(phrase, &mut out);
         } else if self.ear.voiced {
+            if self.ear.last_voice == self.end {
+                self.level.add(super::speech::loudness(chunk));
+            }
+            if self.hold_until.take().is_some() {
+                // What the hold waited for: the app's hold is its.
+                self.resumed |= std::mem::take(&mut self.carried);
+            }
             self.judge(every, &mut out);
+        }
+        if self.hold_until.is_some_and(|until| self.end >= until) {
+            self.hold_until = None;
+            if std::mem::take(&mut self.carried) {
+                out.push(Out::Dropped);
+            }
         }
         // The ear never goes back before its phrase's start.
         let keep = self.ear.start.clamp(self.base, self.end);
@@ -490,12 +621,23 @@ impl OpenEar {
         let (speech, span) = self.ear.cut_speech;
         let quiet = self.end - self.ear.last_voice;
         let voice = self.ear.last_voice;
-        let got = self.got.take();
-        let id = self.next_phrase();
-        if !sounds_like_speech(speech, span) {
+        let id = self.phrase;
+        let got = self.got.take().filter(|(r, _)| r.covers(id, voice));
+        let hold = got.as_ref().is_some_and(|(_, text)| self.wait(text).1);
+        let resumed = std::mem::take(&mut self.resumed);
+        self.next_phrase();
+        if hold {
+            self.hold(resumed);
             return;
         }
-        if let Some((_, text)) = got.filter(|(r, _)| r.covers(id, voice)) {
+        if !sounds_like_speech(speech, span) {
+            if resumed {
+                out.push(Out::Dropped);
+            }
+            return;
+        }
+        self.sent_at = Some(self.end);
+        if let Some((_, text)) = got {
             out.push(Out::Said {
                 phrase: id,
                 text,
@@ -529,16 +671,26 @@ impl OpenEar {
         let voice = self.ear.last_voice;
         let quiet = self.end - voice;
         let (speech, span) = (self.ear.voiced_len, voice - self.ear.first_voice);
+        let soon = self
+            .sent_at
+            .is_some_and(|at| self.ear.first_voice.saturating_sub(at) <= JOIN);
+        // Told once there is speech enough to be a voice, so a click does
+        // not hold the Hireling's answer.
+        if soon && !self.resumed && speech >= DRAFT_SPEECH && dense(speech, span) {
+            self.resumed = true;
+            out.push(Out::Resumed);
+        }
         let held = self.got.as_ref().filter(|(r, _)| r.covers(self.phrase, voice));
-        if let Some((_, text)) = held {
-            let wait = match hush(text) {
-                Hush::Now => 0,
-                Hush::Soon => QUICK_PAUSE,
-                Hush::Late => SENTENCE_PAUSE,
-            };
-            // Short of speech, it waits for the ear's own cut, which drops it.
-            if quiet >= wait && sounds_like_speech(speech, span) {
-                let text = text.clone();
+        if let Some(text) = held.map(|(_, t)| t.clone()) {
+            let (wait, hold) = self.wait(&text);
+            if hold {
+                self.ear.cut((self.ear.last_voice + TAIL).min(self.end));
+                let resumed = std::mem::take(&mut self.resumed);
+                self.next_phrase();
+                self.hold(resumed);
+            } else if quiet >= wait && sounds_like_speech(speech, span) {
+                // Short of speech, it waits for the ear's own cut, which
+                // drops it.
                 self.end_now(text, quiet, out);
             }
             return;
@@ -615,7 +767,7 @@ impl OpenEar {
         // A stop goes without any pause, as long as nothing was said
         // after the sound it was written from.
         let voice = self.ear.last_voice;
-        if self.ear.voiced && run.voice == voice && hush(&text) == Hush::Now {
+        if self.ear.voiced && run.voice == voice && hush(&text, self.question) == Hush::Now {
             self.end_now(text, self.end - voice, &mut out);
             return out;
         }
@@ -626,6 +778,9 @@ impl OpenEar {
     /// Ends the phrase being heard here, its words `text`.
     fn end_now(&mut self, text: String, quiet: usize, out: &mut Vec<Out>) {
         self.ear.cut((self.ear.last_voice + TAIL).min(self.end));
+        // Said, a phrase that resumed is the second half the app waits for.
+        self.resumed = false;
+        self.sent_at = Some(self.end);
         let phrase = self.next_phrase();
         out.push(Out::Said {
             phrase,
@@ -634,23 +789,34 @@ impl OpenEar {
         });
     }
 
+    /// A hold was cut, unsaid: speech within the hold's time is what it
+    /// waited for. `resumed` when the app holds an answer for it.
+    fn hold(&mut self, resumed: bool) {
+        self.hold_until = Some(self.end + ms(self.pace.hold_ms() as usize));
+        self.carried |= resumed;
+    }
+
     /// The phrase being heard ended: the next is a new one. Its id.
     fn next_phrase(&mut self) -> u64 {
         self.got = None;
         self.early = false;
+        self.level = Level::default();
         self.phrase += 1;
         self.phrase - 1
     }
 
     /// Heard nothing this moment: a phrase begun is dropped whole, since
     /// half a sentence is no command. One already ended is still said.
-    fn deaf(&mut self) {
+    fn deaf(&mut self) -> Option<Out> {
+        let held = self.hold_until.take().is_some() && std::mem::take(&mut self.carried);
+        let dropped = held || (self.ear.voiced && std::mem::take(&mut self.resumed));
         if self.ear.voiced {
             self.next_phrase();
         }
         self.ear.forget(self.end);
         self.pcm.clear();
         self.base = self.end;
+        dropped.then_some(Out::Dropped)
     }
 
     fn voiced(&self) -> bool {
@@ -727,6 +893,8 @@ mod tests {
         writings: usize,
         early: usize,
         drafts: Vec<String>,
+        resumed: usize,
+        dropped: usize,
     }
 
     impl<'a> Writer<'a> {
@@ -738,6 +906,8 @@ mod tests {
                 writings: 0,
                 early: 0,
                 drafts: Vec::new(),
+                resumed: 0,
+                dropped: 0,
             }
         }
 
@@ -767,6 +937,8 @@ mod tests {
                             Out::Sentence { pcm, .. } => {
                                 came.push(Came::Sentence(ear.end, pcm.len()))
                             }
+                            Out::Resumed => self.resumed += 1,
+                            Out::Dropped => self.dropped += 1,
                         }
                     }
                 }
@@ -776,14 +948,24 @@ mod tests {
     }
 
     /// What comes of `parts` with Parakeet's pace and words that may go
-    /// on, so only the long pause ends a sentence, as before the early
-    /// writing.
+    /// on, so only a pause near the ceiling ends a sentence.
     fn hear(ear: &mut OpenEar, parts: &[(f32, f32)]) -> Vec<Came> {
         Writer::new(5, &|_| "Open the settings and".to_string()).hear(ear, parts)
     }
 
     fn said(text: &'static str) -> impl Fn(usize) -> String {
         move |_| text.to_string()
+    }
+
+    /// The quiet that ends `text` at the default pace, a steady voice.
+    fn pause(text: &str) -> usize {
+        ms(Pace::Normal.wait_ms(hush(text, false)) as usize)
+    }
+
+    /// Whether a sentence came `after` its last word as `text`'s pause
+    /// says, give or take the chunk it came in.
+    fn on_time(after: usize, wait: usize) -> bool {
+        (wait..wait + ms(40)).contains(&after)
     }
 
     /// Where the speech of `parts` ends, the quiet after it the last part.
@@ -793,14 +975,15 @@ mod tests {
     }
 
     #[test]
-    fn a_breath_inside_a_sentence_does_not_cut_it() {
+    fn a_thinking_pause_inside_a_sentence_does_not_cut_it() {
+        // "Open the settings and ... (a second and a half to think) ...".
         let mut ear = OpenEar::new();
         let came = hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.5), (0.001, 0.7), (0.1, 1.0), (0.001, 1.2)],
+            &[(0.001, 1.0), (0.1, 1.5), (0.001, 1.5), (0.1, 1.0), (0.001, 3.5)],
         );
         let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
-        assert_eq!(*at, ms(4200) + SENTENCE_PAUSE);
+        assert!(on_time(at - ms(5000), pause("Open the settings and")), "{at}");
     }
 
     #[test]
@@ -808,7 +991,7 @@ mod tests {
         let mut ear = OpenEar::new();
         let came = hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 1.2), (0.1, 1.0), (0.001, 1.2)],
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 3.2), (0.1, 1.0), (0.001, 3.2)],
         );
         assert_eq!(came.len(), 2, "{came:?}");
     }
@@ -818,10 +1001,10 @@ mod tests {
         let mut ear = OpenEar::new();
         let says = said("Stop.");
         let mut w = Writer::new(2, &says);
-        assert!(w.hear(&mut ear, &[(0.001, 1.0), (0.2, 0.15), (0.001, 1.5)]).is_empty());
+        assert!(w.hear(&mut ear, &[(0.001, 1.0), (0.2, 0.15), (0.001, 3.5)]).is_empty());
         assert_eq!(w.writings, 0);
         // A cough as long as a short word may be drafted, never said.
-        assert!(hear(&mut ear, &[(0.2, 0.25), (0.001, 1.5)]).is_empty());
+        assert!(hear(&mut ear, &[(0.2, 0.25), (0.001, 3.5)]).is_empty());
     }
 
     #[test]
@@ -831,7 +1014,7 @@ mod tests {
         let mut ear = OpenEar::new();
         let mut parts = vec![(0.001, 1.0)];
         parts.extend(keys);
-        parts.push((0.001, 1.5));
+        parts.push((0.001, 3.5));
         let says = said("Open it.");
         let mut w = Writer::new(2, &says);
         assert!(w.hear(&mut ear, &parts).is_empty());
@@ -854,14 +1037,14 @@ mod tests {
     fn going_deaf_drops_the_half_sentence() {
         let mut ear = OpenEar::new();
         hear(&mut ear, &[(0.001, 0.5), (0.1, 0.8)]);
-        ear.deaf();
-        let came = hear(&mut ear, &[(0.001, 1.5)]);
+        assert!(ear.deaf().is_none());
+        let came = hear(&mut ear, &[(0.001, 3.5)]);
         assert!(came.is_empty());
         assert!(ear.pcm.len() <= super::super::LEAD + ms(20));
     }
 
     #[test]
-    fn a_finished_command_goes_at_the_quick_pause_without_writing_it_again() {
+    fn a_reflex_command_goes_at_the_floor_without_writing_it_again() {
         let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 1.5)];
         let mut ear = OpenEar::new();
         // Parakeet: about 100 ms a writing.
@@ -872,40 +1055,91 @@ mod tests {
         let Came::Said(at, text) = &came[0] else { panic!("{came:?}") };
         assert_eq!(text, "Open LinkedIn in a new browser window.");
         let after = at - last_word(&parts);
-        assert!((QUICK_PAUSE..QUICK_PAUSE + ms(40)).contains(&after), "{after}");
+        assert!(on_time(after, ms(Pace::Normal.floor_ms() as usize)), "{after}");
         assert_eq!(w.early, 1);
         assert!(!w.drafts.is_empty());
     }
 
     #[test]
-    fn a_sentence_that_may_go_on_waits_the_whole_pause_but_is_written_once() {
-        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 1.5)];
+    fn a_whole_sentence_gets_a_second_to_think() {
+        // Said on 2026-12-15, when the Hireling took the turn too soon.
+        for text in ["What's happening?", "I don't see LinkedIn up."] {
+            let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 2.5)];
+            let mut ear = OpenEar::new();
+            let says = |_: usize| text.to_string();
+            let mut w = Writer::new(5, &says);
+            let came = w.hear(&mut ear, &parts);
+            let [Came::Said(at, _)] = came.as_slice() else { panic!("{text}: {came:?}") };
+            let after = at - last_word(&parts);
+            assert!(on_time(after, pause(text)), "{text}: {after}");
+            assert!((ms(1300)..ms(1800)).contains(&after), "{text}: {after}");
+        }
+    }
+
+    #[test]
+    fn the_pace_setting_moves_the_wait() {
+        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 3.0)];
+        let mut after = Vec::new();
+        for pace in Pace::ALL {
+            let mut ear = OpenEar::new();
+            ear.set_turn(pace, false, false);
+            let says = said("What's happening?");
+            let mut w = Writer::new(5, &says);
+            let came = w.hear(&mut ear, &parts);
+            let [Came::Said(at, _)] = came.as_slice() else { panic!("{pace:?}: {came:?}") };
+            after.push(at - last_word(&parts));
+        }
+        // Short is the pause before the feedback, about 0.9 s.
+        assert!(on_time(after[0], ms(890)), "{after:?}");
+        assert!(after[0] < after[1] && after[1] < after[2], "{after:?}");
+    }
+
+    #[test]
+    fn a_short_reply_to_a_question_goes_sooner() {
+        let parts = [(0.001, 1.0), (0.1, 1.0), (0.001, 2.0)];
+        let says = said("The one from Acme.");
+        let at = |asked| {
+            let mut ear = OpenEar::new();
+            ear.set_turn(Pace::Normal, asked, false);
+            let mut w = Writer::new(5, &says);
+            let came = w.hear(&mut ear, &parts);
+            let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
+            at - last_word(&parts)
+        };
+        assert!(at(true) < ms(900), "{}", at(true));
+        assert!(at(false) > ms(1300), "{}", at(false));
+    }
+
+    #[test]
+    fn a_sentence_that_may_go_on_waits_nearly_the_ceiling_but_is_written_once() {
+        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 3.5)];
         let mut ear = OpenEar::new();
         let says = said("Open LinkedIn and");
         let mut w = Writer::new(5, &says);
         let came = w.hear(&mut ear, &parts);
         let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
         let after = at - last_word(&parts);
-        assert!((SENTENCE_PAUSE..SENTENCE_PAUSE + ms(40)).contains(&after), "{after}");
+        assert!(on_time(after, pause("Open LinkedIn and")), "{after}");
+        assert!(after > ms(2500), "{after}");
         assert_eq!(w.early, 1);
     }
 
     #[test]
     fn speech_after_the_early_writing_throws_it_away() {
-        let parts = [(0.001, 1.0), (0.1, 1.0), (0.001, 0.32), (0.1, 1.0), (0.001, 1.5)];
+        let parts = [(0.001, 1.0), (0.1, 1.0), (0.001, 0.32), (0.1, 1.0), (0.001, 3.5)];
         let mut ear = OpenEar::new();
         // The first writing is short; the one after the breath holds it all.
         let says = |len: usize| {
             if len < ms(2000) {
                 "Open LinkedIn.".to_string()
             } else {
-                "Open LinkedIn and the inbox.".to_string()
+                "Open LinkedIn and the inbox from Acme.".to_string()
             }
         };
         let mut w = Writer::new(3, &says);
         let came = w.hear(&mut ear, &parts);
         let [Came::Said(_, text)] = came.as_slice() else { panic!("{came:?}") };
-        assert_eq!(text, "Open LinkedIn and the inbox.");
+        assert_eq!(text, "Open LinkedIn and the inbox from Acme.");
         assert_eq!(w.early, 2);
     }
 
@@ -924,17 +1158,143 @@ mod tests {
     }
 
     #[test]
+    fn wait_alone_holds_the_turn_and_is_never_said() {
+        let parts = [(0.001, 1.0), (0.1, 0.6), (0.001, 7.0)];
+        for text in ["Wait.", "Hmm...", "Lige et øjeblik."] {
+            let mut ear = OpenEar::new();
+            let says = |_: usize| text.to_string();
+            let mut w = Writer::new(5, &says);
+            assert!(w.hear(&mut ear, &parts).is_empty(), "{text}");
+        }
+        // While the Hireling acts, "wait" is meant for it: said, it stops
+        // the run.
+        let mut ear = OpenEar::new();
+        ear.set_turn(Pace::Normal, false, true);
+        let says = said("Wait.");
+        let came = Writer::new(5, &says).hear(&mut ear, &parts);
+        assert_eq!(came.len(), 1, "{came:?}");
+    }
+
+    #[test]
+    fn a_hold_lets_the_human_think_then_hears_the_rest() {
+        // "Hold on." then four seconds to think, then the command.
+        let parts = [(0.001, 1.0), (0.1, 0.6), (0.001, 4.0), (0.1, 1.5), (0.001, 2.5)];
+        let mut ear = OpenEar::new();
+        let says = |len: usize| match len < ms(1500) {
+            true => "Hold on.".to_string(),
+            false => "Open the mail from Acme.".to_string(),
+        };
+        let mut w = Writer::new(5, &says);
+        let came = w.hear(&mut ear, &parts);
+        let [Came::Said(_, text)] = came.as_slice() else { panic!("{came:?}") };
+        assert_eq!(text, "Open the mail from Acme.");
+        assert_eq!(w.dropped, 0);
+    }
+
+    #[test]
+    fn a_hold_right_after_a_sentence_keeps_the_answer_held_while_the_human_thinks() {
+        // "What's happening?", then "hold on" at once, four seconds to
+        // think, then "I don't see LinkedIn up."
+        let says = |len: usize| match len {
+            l if l < ms(1200) => "Hold on.".to_string(),
+            l if l < ms(2000) => "What's happening?".to_string(),
+            _ => "I don't see LinkedIn up.".to_string(),
+        };
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(5, &says);
+        let came = w.hear(
+            &mut ear,
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 2.0),
+                (0.1, 0.3),
+                (0.001, 4.0),
+                (0.1, 1.5),
+                (0.001, 2.5),
+            ],
+        );
+        let texts: Vec<_> = came
+            .iter()
+            .map(|c| match c {
+                Came::Said(_, t) => t.as_str(),
+                Came::Sentence(..) => "",
+            })
+            .collect();
+        assert_eq!(texts, ["What's happening?", "I don't see LinkedIn up."]);
+        assert_eq!((w.resumed, w.dropped), (1, 0));
+        // Nothing after the hold: the held answer goes once it is over.
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(5, &says);
+        w.hear(
+            &mut ear,
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 0.3), (0.001, 7.0)],
+        );
+        assert_eq!((w.resumed, w.dropped), (1, 1));
+    }
+
+    #[test]
+    fn speech_soon_after_a_sentence_tells_the_app_to_join_them() {
+        // "What's happening?" goes at 1.5 s of quiet; "I don't see
+        // LinkedIn up." begins half a second later.
+        let mut ear = OpenEar::new();
+        let says = |len: usize| match len < ms(3000) {
+            true => "What's happening?".to_string(),
+            false => "I don't see LinkedIn up.".to_string(),
+        };
+        let mut w = Writer::new(5, &says);
+        let came = w.hear(
+            &mut ear,
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 1.2), (0.001, 2.0)],
+        );
+        assert_eq!(came.len(), 2, "{came:?}");
+        assert_eq!((w.resumed, w.dropped), (1, 0));
+        // Begun later than the window, it is a new command.
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(5, &says);
+        w.hear(
+            &mut ear,
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 4.0), (0.1, 1.2), (0.001, 2.0)],
+        );
+        assert_eq!(w.resumed, 0);
+    }
+
+    #[test]
+    fn a_cough_soon_after_a_sentence_lets_the_answer_go() {
+        let mut ear = OpenEar::new();
+        let says = said("What's happening?");
+        let mut w = Writer::new(5, &says);
+        let came = w.hear(
+            &mut ear,
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.2, 0.25), (0.001, 3.5)],
+        );
+        assert_eq!(came.len(), 1, "{came:?}");
+        assert_eq!((w.resumed, w.dropped), (1, 1));
+        // And speech the ear goes deaf to.
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(5, &says);
+        w.hear(&mut ear, &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 0.5)]);
+        assert_eq!(w.resumed, 1);
+        assert!(matches!(ear.deaf(), Some(Out::Dropped)));
+    }
+
+    #[test]
     fn a_slow_writer_is_waited_for_not_asked_twice() {
-        // Whisper: 1.2 s for the sentence, longer than the long pause.
-        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 2.5)];
+        // A writer slower than the ceiling: the ear cuts the phrase while
+        // the writing is out, and says it when it comes. Its draft is still
+        // out when speech stops, so the early writing waits for it.
+        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 9.0)];
         let mut ear = OpenEar::new();
         let says = said("Open the inbox and");
-        let mut w = Writer::new(60, &says);
+        let mut w = Writer::new(165, &says);
         let came = w.hear(&mut ear, &parts);
         let [Came::Said(at, text)] = came.as_slice() else { panic!("{came:?}") };
         assert_eq!(text, "Open the inbox and");
         let after = at - last_word(&parts);
-        assert!(after > SENTENCE_PAUSE && after <= EARLY_QUIET + ms(1300), "{after}");
+        let ceiling = ms(Pace::Normal.ceiling_ms() as usize);
+        assert!(after > ceiling && after <= ms(2 * 3300 + 40), "{after}");
+        // One draft and the early writing, never the sentence again.
+        assert_eq!(w.writings, 2);
     }
 
     #[test]

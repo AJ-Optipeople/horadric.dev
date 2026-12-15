@@ -250,6 +250,13 @@ pub struct SavedState {
         skip_serializing_if = "crate::hireling_risk::Ask::is_never"
     )]
     pub hireling_ask: crate::hireling_risk::Ask,
+    /// How long the Hireling waits before it answers, from Settings.
+    /// Normal, the default, is not written.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::hireling_hush::Pace::is_normal"
+    )]
+    pub hireling_pause: crate::hireling_hush::Pace,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.
     #[serde(
@@ -933,6 +940,11 @@ mod tests {
         assert!(written.contains(r#""hireling_ask":"unasked""#));
         let plain = serde_json::to_string(&SavedState::default()).unwrap();
         assert!(!plain.contains("hireling_instant") && !plain.contains("hireling_ask"));
+        assert!(!plain.contains("hireling_pause"));
+        use crate::hireling_hush::Pace;
+        assert_eq!(old.hireling_pause, Pace::Normal);
+        let long = SavedState::from_json(br#"{"version":1,"hireling_pause":"long"}"#);
+        assert_eq!(long.hireling_pause, Pace::Long);
     }
 
     #[test]
