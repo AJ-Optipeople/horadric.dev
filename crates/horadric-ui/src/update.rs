@@ -221,14 +221,17 @@ pub fn look(url: &str, current: &str) -> Result<Option<Manifest>, String> {
 /// still stops a server that never ends its answer.
 const BINARY_LIMIT: usize = 256 * 1024 * 1024;
 
-/// Downloads the verified `manifest`'s binaries into
+/// Downloads the verified `manifest`'s binaries, and the extras it
+/// carries that this install lacks, into
 /// `%LOCALAPPDATA%\Horadric\updates\<version>` and gives the `horadric.exe`
 /// there, for `reload`. Blocks, so it runs on a thread.
 pub fn download(manifest_url: &str, manifest: &Manifest) -> Result<PathBuf, String> {
     let dir = crate::store::local_dir()
         .ok_or("cannot find %LOCALAPPDATA%")?
         .join("updates");
-    fetch_into(&dir, manifest_url, manifest, |url| {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let installed = exe.parent().ok_or("cannot find this binary's folder")?;
+    fetch_into(&dir, installed, manifest_url, manifest, |url| {
         crate::net::get(url, BINARY_LIMIT)
     })
 }
@@ -237,8 +240,15 @@ pub fn download(manifest_url: &str, manifest: &Manifest) -> Result<PathBuf, Stri
 /// and checked against their hashes in memory, and only when both match
 /// is anything written, so nothing under `updates` was ever not what the
 /// signed manifest names.
+///
+/// The extras ([`release::EXTRAS`], Parakeet's runtime) are optional: one
+/// that fails to come or to match is left out and the update goes on,
+/// since without it dictation only stays on Whisper. One `installed`
+/// already holds with the signed hash is not fetched, as they change far
+/// less often than the binaries; `reload` then leaves it where it is.
 fn fetch_into(
     updates: &Path,
+    installed: &Path,
     manifest_url: &str,
     manifest: &Manifest,
     get: impl Fn(&str) -> Result<Vec<u8>, String>,
@@ -258,6 +268,23 @@ fn fetch_into(
             ));
         }
         bodies.push((name, body));
+    }
+    for (name, want) in release::extra_hashes(manifest) {
+        if fs::read(installed.join(name)).is_ok_and(|b| sha256(&b).is_ok_and(|h| hex(&h) == want)) {
+            continue;
+        }
+        let got = release::download_url(manifest_url, &manifest.version, name)
+            .ok_or_else(|| format!("no URL for {name}"))
+            .and_then(|url| get(&url))
+            .and_then(|body| match sha256(&body) {
+                Ok(h) if hex(&h) == want => Ok(body),
+                Ok(h) => Err(format!("{name} does not match the signed release ({}, not {want})", hex(&h))),
+                Err(e) => Err(e),
+            });
+        match got {
+            Ok(body) => bodies.push((name, body)),
+            Err(e) => eprintln!("horadric: update goes on without {name}: {e}"),
+        }
     }
     let dir = updates.join(&manifest.version);
     // A download broken off earlier may have left a part behind.
@@ -424,14 +451,94 @@ mod tests {
         match url {
             "http://127.0.0.1:8123/horadric.exe" => Ok(b"one".to_vec()),
             "http://127.0.0.1:8123/horadricw.exe" => Ok(b"two".to_vec()),
+            "http://127.0.0.1:8123/DirectML.dll" => Ok(b"dml".to_vec()),
+            "http://127.0.0.1:8123/onnxruntime.dll" => Ok(b"ort".to_vec()),
             other => Err(format!("404 {other}")),
         }
+    }
+
+    /// [`manifest`] carrying the runtime too, as a release signed now does.
+    fn with_runtime() -> Manifest {
+        let mut m = manifest();
+        for (name, body) in [("DirectML.dll", b"dml"), ("onnxruntime.dll", b"ort")] {
+            m.files.push(File {
+                name: name.into(),
+                sha256: hex(&sha256(body).unwrap()),
+            });
+        }
+        m
+    }
+
+    /// An install folder that holds nothing.
+    fn nothing_installed(scratch: &Scratch) -> PathBuf {
+        scratch.0.join("installed")
+    }
+
+    #[test]
+    fn the_runtime_comes_with_the_binaries() {
+        let scratch = Scratch::new("runtime");
+        let installed = nothing_installed(&scratch);
+        fetch_into(&scratch.0, &installed, URL, &with_runtime(), serve).unwrap();
+        let dir = scratch.0.join("0.2.0");
+        assert_eq!(fs::read(dir.join("DirectML.dll")).unwrap(), b"dml");
+        assert_eq!(fs::read(dir.join("onnxruntime.dll")).unwrap(), b"ort");
+    }
+
+    #[test]
+    fn a_runtime_already_installed_is_not_fetched_again() {
+        let scratch = Scratch::new("kept");
+        let installed = scratch.0.join("installed");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("onnxruntime.dll"), b"ort").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            serve(url)
+        };
+        fetch_into(&scratch.0, &installed, URL, &with_runtime(), get).unwrap();
+        let dir = scratch.0.join("0.2.0");
+        assert!(!asked.borrow().iter().any(|u| u.ends_with("/onnxruntime.dll")));
+        assert!(!dir.join("onnxruntime.dll").exists());
+        assert!(dir.join("DirectML.dll").exists());
+    }
+
+    #[test]
+    fn a_bad_or_missing_runtime_does_not_stop_the_update() {
+        let scratch = Scratch::new("badruntime");
+        let installed = nothing_installed(&scratch);
+        let get = |url: &str| {
+            if url.ends_with("/DirectML.dll") {
+                Ok(b"evil".to_vec())
+            } else if url.ends_with("/onnxruntime.dll") {
+                Err("404".to_string())
+            } else {
+                serve(url)
+            }
+        };
+        let exe = fetch_into(&scratch.0, &installed, URL, &with_runtime(), get).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"one");
+        let dir = scratch.0.join("0.2.0");
+        assert!(!dir.join("DirectML.dll").exists());
+        assert!(!dir.join("onnxruntime.dll").exists());
+    }
+
+    #[test]
+    fn an_old_manifest_still_updates_the_binaries() {
+        let scratch = Scratch::new("oldmanifest");
+        let installed = nothing_installed(&scratch);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            serve(url)
+        };
+        fetch_into(&scratch.0, &installed, URL, &manifest(), get).unwrap();
+        assert_eq!(asked.borrow().len(), 2);
     }
 
     #[test]
     fn a_matching_download_lands_in_its_version_folder() {
         let scratch = Scratch::new("good");
-        let exe = fetch_into(&scratch.0, URL, &manifest(), serve).unwrap();
+        let exe = fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), serve).unwrap();
         assert_eq!(exe, scratch.0.join("0.2.0").join("horadric.exe"));
         assert_eq!(fs::read(&exe).unwrap(), b"one");
         assert_eq!(
@@ -450,7 +557,7 @@ mod tests {
                 serve(url)
             }
         };
-        let e = fetch_into(&scratch.0, URL, &manifest(), evil).unwrap_err();
+        let e = fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), evil).unwrap_err();
         assert!(e.contains("horadricw.exe does not match"), "{e}");
         assert!(!scratch.0.join("0.2.0").exists());
     }
@@ -459,7 +566,7 @@ mod tests {
     fn a_failed_fetch_writes_nothing() {
         let scratch = Scratch::new("gone");
         let other = "http://127.0.0.1:8123/x/latest.json";
-        let e = fetch_into(&scratch.0, other, &manifest(), serve).unwrap_err();
+        let e = fetch_into(&scratch.0, &nothing_installed(&scratch), other, &manifest(), serve).unwrap_err();
         assert!(e.starts_with("404"), "{e}");
         assert!(!scratch.0.exists());
     }
@@ -471,7 +578,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("horadric.exe"), b"half").unwrap();
         fs::write(dir.join("stray.exe"), b"x").unwrap();
-        fetch_into(&scratch.0, URL, &manifest(), serve).unwrap();
+        fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), serve).unwrap();
         assert_eq!(fs::read(dir.join("horadric.exe")).unwrap(), b"one");
         assert!(!dir.join("stray.exe").exists());
     }
@@ -481,7 +588,7 @@ mod tests {
         let scratch = Scratch::new("path");
         let mut m = manifest();
         m.version = "..".into();
-        assert!(fetch_into(&scratch.0, URL, &m, serve).is_err());
+        assert!(fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &m, serve).is_err());
         assert!(!scratch.0.exists());
     }
 

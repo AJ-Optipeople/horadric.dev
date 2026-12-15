@@ -11,6 +11,10 @@
 #   tools\onnxruntime\fetch.ps1 -To C:\some\dir  # anywhere else
 #
 # A build without them still runs: dictation stays on Whisper.
+#
+# The DLL hashes are pinned again in EXTRAS in
+# crates/horadric-core/src/release.rs, which reload, install, release sign
+# and the updater check against. A new version changes both.
 
 param([string[]]$To)
 

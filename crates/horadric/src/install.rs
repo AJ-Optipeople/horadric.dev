@@ -25,9 +25,93 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
+use horadric_core::release;
 use horadric_ui::explorer;
 
 pub const BINARIES: [&str; 2] = ["horadric.exe", "horadricw.exe"];
+
+/// Copies Parakeet's runtime ([`release::EXTRAS`]) from `from` into
+/// `dir`, each one that is there and matches its pinned hash, and says
+/// what it did for the log. Never an error: without the DLLs dictation
+/// stays on Whisper, which is no reason to stop an install. One already
+/// in place with the right hash is left alone, and one replaced is moved
+/// aside first under [`old_name`] and added to `moved`, as `reload` does
+/// with the binaries, so a rollback puts it back and a DLL held loaded
+/// (which can be renamed but not overwritten) does not stop it.
+pub fn place_runtime(from: &Path, dir: &Path, moved: &mut Vec<&'static str>) -> Vec<String> {
+    place(from, dir, &release::EXTRAS, moved)
+}
+
+fn place(
+    from: &Path,
+    dir: &Path,
+    extras: &[release::Extra],
+    moved: &mut Vec<&'static str>,
+) -> Vec<String> {
+    let mut said = Vec::new();
+    for &extra in extras {
+        let name = extra.name;
+        let src = from.join(name);
+        let dst = dir.join(name);
+        let Ok(bytes) = fs::read(&src) else {
+            if !dst.is_file() {
+                said.push(format!(
+                    "{name} is not beside the build, so dictation stays on Whisper \
+                     (tools\\onnxruntime\\fetch.ps1 -To {} puts it there)",
+                    from.display()
+                ));
+            }
+            continue;
+        };
+        if !hash_is(&bytes, extra.sha256) {
+            said.push(format!("{name} beside the build is not the pinned one, left out"));
+            continue;
+        }
+        if fs::read(&dst).is_ok_and(|b| hash_is(&b, extra.sha256)) {
+            continue;
+        }
+        let old = dir.join(old_name(name));
+        let aside = dst.exists();
+        if aside {
+            let _ = fs::remove_file(&old);
+            if let Err(e) = fs::rename(&dst, &old) {
+                said.push(format!("{name} not replaced, moving the old one aside: {e}"));
+                continue;
+            }
+        }
+        match fs::copy(&src, &dst) {
+            Ok(_) => {
+                if aside {
+                    moved.push(name);
+                }
+                said.push(format!("{name} put in place"));
+            }
+            Err(e) => {
+                // The old one serves better than none.
+                if aside {
+                    let _ = fs::remove_file(&dst);
+                    let _ = fs::rename(&old, &dst);
+                }
+                said.push(format!("{name} not copied: {e}"));
+            }
+        }
+    }
+    said
+}
+
+fn hash_is(bytes: &[u8], sha256: &str) -> bool {
+    horadric_ui::update::sha256(bytes).is_ok_and(|h| release::hex(&h) == sha256)
+}
+
+/// `horadric.exe` becomes `horadric.old.exe`, `DirectML.dll`
+/// `DirectML.old.dll`: the extension stays, so nothing takes the old one
+/// for another kind of file.
+pub fn old_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}.old.{ext}"),
+        _ => format!("{name}.old"),
+    }
+}
 
 /// Where the installed copy lives.
 pub fn dir() -> Option<PathBuf> {
@@ -62,6 +146,9 @@ pub fn install(running: bool) -> Result<PathBuf, String> {
             }
             fs::copy(&src, dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
         }
+        for line in place_runtime(from, &dir, &mut Vec::new()) {
+            println!("{line}");
+        }
     }
     let horadricw = dir.join("horadricw.exe");
 
@@ -88,8 +175,10 @@ pub fn uninstall(running: bool) -> Result<(), String> {
     horadric_ui::autostart::disable();
     // Running from the installed copy, it can not delete itself. The rest of
     // the folder goes, and the caller says what is left.
-    for name in BINARIES {
+    let runtime = release::EXTRAS.map(|e| e.name);
+    for name in BINARIES.iter().chain(&runtime) {
         let _ = fs::remove_file(dir.join(name));
+        let _ = fs::remove_file(dir.join(old_name(name)));
     }
     let _ = fs::remove_dir(&dir);
     Ok(())
@@ -244,6 +333,64 @@ mod tests {
         assert_eq!(path_with("", dir).unwrap(), dir);
         let with_it = format!(r"C:\bin;{}\", dir.to_uppercase());
         assert_eq!(path_with(&with_it, dir), None);
+    }
+
+    #[test]
+    fn the_old_file_keeps_its_extension() {
+        assert_eq!(old_name("horadric.exe"), "horadric.old.exe");
+        assert_eq!(old_name("horadricw.exe"), "horadricw.old.exe");
+        assert_eq!(old_name("DirectML.dll"), "DirectML.old.dll");
+        assert_eq!(old_name("horadric"), "horadric.old");
+    }
+
+    #[test]
+    fn the_runtime_goes_in_only_when_it_is_the_pinned_one() {
+        let root = std::env::temp_dir().join(format!("horadric-runtime-{}", std::process::id()));
+        let (from, dir) = (root.join("build"), root.join("installed"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let mut moved = Vec::new();
+
+        // Missing beside the build: said, and nothing else happens.
+        let said = place_runtime(&from, &dir, &mut moved);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(moved.is_empty());
+
+        // Not the pinned bytes: left out, the installed one kept.
+        fs::write(from.join("DirectML.dll"), b"evil").unwrap();
+        fs::write(dir.join("DirectML.dll"), b"old").unwrap();
+        let said = place_runtime(&from, &dir, &mut moved);
+        assert!(said[0].contains("not the pinned"), "{said:?}");
+        assert!(moved.is_empty());
+        assert_eq!(fs::read(dir.join("DirectML.dll")).unwrap(), b"old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_runtime_moves_the_old_aside_and_a_same_one_stays() {
+        let root = std::env::temp_dir().join(format!("horadric-runtime-new-{}", std::process::id()));
+        let (from, dir) = (root.join("build"), root.join("installed"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let pin = |bytes: &[u8]| -> &'static str {
+            Box::leak(release::hex(&horadric_ui::update::sha256(bytes).unwrap()).into_boxed_str())
+        };
+        let extras = [
+            release::Extra { name: "a.dll", sha256: pin(b"new a") },
+            release::Extra { name: "b.dll", sha256: pin(b"b") },
+        ];
+        fs::write(from.join("a.dll"), b"new a").unwrap();
+        fs::write(dir.join("a.dll"), b"old a").unwrap();
+        fs::write(from.join("b.dll"), b"b").unwrap();
+        fs::write(dir.join("b.dll"), b"b").unwrap();
+
+        let mut moved = Vec::new();
+        place(&from, &dir, &extras, &mut moved);
+        assert_eq!(moved, ["a.dll"], "only the changed one moves");
+        assert_eq!(fs::read(dir.join("a.dll")).unwrap(), b"new a");
+        assert_eq!(fs::read(dir.join("a.old.dll")).unwrap(), b"old a");
+        assert!(!dir.join("b.old.dll").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

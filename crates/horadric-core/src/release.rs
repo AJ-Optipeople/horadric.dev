@@ -217,8 +217,44 @@ pub fn manifest_url(dev: bool, debug: bool, env: Option<&str>) -> Option<String>
 }
 
 /// The binaries a release must carry, in the order they are fetched.
-/// Nothing else a manifest lists is ever downloaded.
+/// Nothing else a manifest lists is ever downloaded but [`EXTRAS`].
 pub const BINARIES: [&str; 2] = ["horadric.exe", "horadricw.exe"];
+
+/// A file a release may carry beside [`BINARIES`], with the hash this
+/// build pins it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extra {
+    pub name: &'static str,
+    /// Lowercase hex, as [`hex`] writes it.
+    pub sha256: &'static str,
+}
+
+/// ONNX Runtime 1.24.4 and DirectML 1.15.4, which Parakeet dictation runs
+/// on (`horadric_memory::parakeet::RUNTIME`, in the order it loads them),
+/// pinned as `tools/onnxruntime/fetch.ps1` pins them. Optional
+/// everywhere: without them dictation stays on Whisper, so a release, a
+/// build or an install that lacks one still updates and runs. An
+/// updater from before them reads past them, since it fetches
+/// [`BINARIES`] by name.
+pub const EXTRAS: [Extra; 2] = [
+    Extra {
+        name: "DirectML.dll",
+        sha256: "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1",
+    },
+    Extra {
+        name: "onnxruntime.dll",
+        sha256: "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40",
+    },
+];
+
+/// The hash the manifest gives each of [`EXTRAS`] it carries, in their
+/// order. A manifest from before them gives none.
+pub fn extra_hashes(manifest: &Manifest) -> Vec<(&'static str, &str)> {
+    EXTRAS
+        .iter()
+        .filter_map(|e| manifest.file(e.name).map(|f| (e.name, f.sha256.as_str())))
+        .collect()
+}
 
 /// The page with the notes of release `version`, for reading what is in
 /// the build that is running.
@@ -644,6 +680,40 @@ mod tests {
             binary_hashes(&m),
             Err("release 0.2.0 has no horadricw.exe".to_string())
         );
+    }
+
+    #[test]
+    fn the_runtime_is_listed_only_where_a_manifest_carries_it() {
+        let signed = |m: &Manifest| parse(&m.to_json(&[0u8; SIGNATURE_LEN])).unwrap().manifest;
+        let old = signed(&manifest());
+        assert!(extra_hashes(&old).is_empty());
+        assert_eq!(binary_hashes(&old).unwrap()[0], ("horadric.exe", "a".repeat(64).as_str()));
+
+        let mut new = manifest();
+        for (i, e) in EXTRAS.iter().enumerate().rev() {
+            new.files.push(File {
+                name: e.name.into(),
+                sha256: char::from(b'c' + i as u8).to_string().repeat(64),
+            });
+        }
+        let new = signed(&new);
+        // An updater from before the runtime reads only the binaries.
+        assert_eq!(binary_hashes(&new), binary_hashes(&old));
+        let (c, d) = ("c".repeat(64), "d".repeat(64));
+        assert_eq!(
+            extra_hashes(&new),
+            vec![("DirectML.dll", c.as_str()), ("onnxruntime.dll", d.as_str())]
+        );
+        assert_ne!(new.signed_bytes(), old.signed_bytes());
+    }
+
+    #[test]
+    fn the_runtime_pins_are_sha256() {
+        for e in EXTRAS {
+            assert!(is_sha256_hex(e.sha256), "{}", e.name);
+            assert!(plain_file_name(e.name));
+            assert!(!BINARIES.contains(&e.name));
+        }
     }
 
     #[test]

@@ -113,7 +113,39 @@ fn sign(key_path: &Path, dir: &Path, notes: &str) -> Result<(), String> {
             sha256: release::hex(&update::sha256(&bytes)?),
         });
     }
+    files.extend(runtime(dir)?);
     write_signed(&key, files, notes, &dir.join(MANIFEST))
+}
+
+/// Parakeet's runtime, which installs take only from a release that
+/// carries it. Required here though optional to the updater: a release
+/// signed without it would leave every install on Whisper until the next
+/// one, and that is easier to miss than to fix before signing.
+fn runtime(dir: &Path) -> Result<Vec<File>, String> {
+    let mut files = Vec::new();
+    for extra in release::EXTRAS {
+        let path = dir.join(extra.name);
+        let bytes = std::fs::read(&path).map_err(|e| {
+            format!(
+                "{}: {e}. Put it there with `tools\\onnxruntime\\fetch.ps1 -To {}`",
+                path.display(),
+                dir.display()
+            )
+        })?;
+        let got = release::hex(&update::sha256(&bytes)?);
+        if got != extra.sha256 {
+            return Err(format!(
+                "{} has SHA-256 {got}, not the pinned {}",
+                path.display(),
+                extra.sha256
+            ));
+        }
+        files.push(File {
+            name: extra.name.to_string(),
+            sha256: got,
+        });
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -153,7 +185,25 @@ mod tests {
         let key_path = dir.join("test.key");
         std::fs::write(&key_path, release::base64_encode(&key.0)).unwrap();
 
-        sign(&key_path, &dir, "Notes").unwrap();
+        // The pinned DLLs are 36 MB, too much for a test, so a stand in
+        // for each shows only that a wrong one is refused.
+        assert!(sign(&key_path, &dir, "Notes").is_err(), "signed without the runtime");
+        for extra in release::EXTRAS {
+            std::fs::write(dir.join(extra.name), b"not it").unwrap();
+        }
+        let e = sign(&key_path, &dir, "Notes").unwrap_err();
+        assert!(e.contains("not the pinned"), "{e}");
+        assert!(!dir.join(MANIFEST).exists());
+
+        let mut files = Vec::new();
+        for name in FILES {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            files.push(File {
+                name: name.to_string(),
+                sha256: release::hex(&update::sha256(&bytes).unwrap()),
+            });
+        }
+        write_signed(&key, files, "Notes", &dir.join(MANIFEST)).unwrap();
         let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
         let manifest = update::verify_manifest(&key.public(), &text).unwrap();
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));

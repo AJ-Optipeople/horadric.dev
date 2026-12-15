@@ -49,36 +49,47 @@ and only reloads this machine.
    git push origin main v0.2.0
    ```
 
-4. Build and sign:
+4. Build, put Parakeet's runtime beside the build, and sign:
 
-   ```sh
+   ```powershell
    cargo build --release
-   target/release/horadric.exe release sign target/release --notes "What changed"
+   tools\onnxruntime\fetch.ps1 -To target\release
+   target\release\horadric.exe release sign target\release --notes "What changed"
    ```
 
-   This hashes `horadric.exe` and `horadricw.exe` and writes
+   The script copies `onnxruntime.dll` and `DirectML.dll` (36 MB, what
+   Parakeet dictation runs on) from its cache in `target\onnxruntime`,
+   downloading them only when the cache is gone, and checks both by
+   their pinned hashes. `release sign` refuses a folder without them or
+   with others than the pinned ones. It hashes `horadric.exe`,
+   `horadricw.exe` and the two DLLs and writes
    `target/release/latest.json`: the version, the notes, a SHA-256 per
-   binary and one signature over all of it. The notes are what a user
+   file and one signature over all of it. An updater from before the
+   DLLs reads past them and fetches the two binaries; one from after
+   fetches a DLL only when the install lacks that exact one. The notes are what a user
    reads when deciding whether to update, so write them for that user,
    not for a developer. The first paragraph goes in the notification,
    cut to about 120 characters, so make it the one line that matters.
    All of it shows in the dialog before the update. A blank line
    separates paragraphs; `--notes` takes one argument, so quote it.
-5. Zip the two binaries for winget. A winget installer entry is one URL,
-   and `horadric install` needs `horadricw.exe` next to `horadric.exe`, so
-   winget installs both from one archive. The updater ignores the zip.
+5. Zip the binaries and the DLLs for winget. A winget installer entry
+   is one URL, and `horadric install` needs `horadricw.exe` next to
+   `horadric.exe` and copies the DLLs when they are there, so winget
+   installs all four from one archive. The updater ignores the zip.
 
    ```powershell
    Compress-Archive -Force -DestinationPath target/release/horadric-x64.zip `
-     -Path target/release/horadric.exe, target/release/horadricw.exe
+     -Path target/release/horadric.exe, target/release/horadricw.exe, `
+       target/release/onnxruntime.dll, target/release/DirectML.dll
    ```
 
-6. Create a **draft** release with the four files, and the same notes
+6. Create a **draft** release with the six files, and the same notes
    as the manifest, so the release page and the app say the same thing:
 
    ```sh
    gh release create v0.2.0 --draft --title "Horadric 0.2.0" --notes "What changed" \
      target/release/horadric.exe target/release/horadricw.exe target/release/latest.json \
+     target/release/onnxruntime.dll target/release/DirectML.dll \
      target/release/horadric-x64.zip
    ```
 
@@ -128,9 +139,11 @@ release.** Each one shows a notification, "Horadric 0.2.0 is out", with
 the first paragraph of the notes, once per release (the state remembers
 it was told). A click on it, or on "Update to 0.2.0" in the tray, shows
 all the notes with "Update now" and "Not now". Nothing installs on its
-own: "Update now" downloads both binaries into
+own: "Update now" downloads both binaries, and each DLL the install
+lacks, into
 `%LOCALAPPDATA%\Horadric\updates\<version>\`, checks each hash against the
-signed manifest, and only then hands over through `reload`, the same way
+signed manifest (a DLL that fails is left out, and dictation stays on
+Whisper), and only then hands over through `reload`, the same way
 `horadric reload` does from a checkout. Sessions keep running in their
 hosts, and a build that does not come up in 20 seconds is rolled back by
 itself. What happened is in `%APPDATA%\Horadric\reload.log`.
@@ -244,7 +257,11 @@ public, and run in CI (section 2).
 
 Build from a tree with no one
 else's uncommitted edits in code: `cargo build --release`, which is
-the compile check, then `target\release\horadric.exe reload`. Before `reload`, deploy the Town Portal page if it is behind
+the compile check, then `tools\onnxruntime\fetch.ps1 -To target\release`
+(a copy from its cache, seconds), then `target\release\horadric.exe
+reload`, which copies the DLLs into the install folder when they are
+not there yet. Without them the ship still goes through and dictation
+stays on Whisper; `reload` says so. Before `reload`, deploy the Town Portal page if it is behind
 (RELEASING.md, "The Town Portal page"), for ship local and ship public
 alike. The installed Horadric hands over to the new build at once, and
 the new build attaches to every session's host, including the agent's
@@ -261,4 +278,5 @@ its own build, which is how to test a change to reloading itself.
 The first time, and whenever the installed Horadric is older than `reload`,
 it has to be installed by hand from a terminal outside Horadric: Quit from
 the tray (sessions pause), `cargo build --release`,
+`tools\onnxruntime\fetch.ps1 -To target\release`,
 `target\release\horadric.exe install`, then click each tile to resume.

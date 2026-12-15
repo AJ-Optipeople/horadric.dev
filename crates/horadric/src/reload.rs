@@ -24,7 +24,7 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
-use crate::install::{self, BINARIES};
+use crate::install::{self, old_name, BINARIES};
 use crate::running;
 
 /// How long the new app gets to listen before it counts as broken.
@@ -48,6 +48,24 @@ pub fn request(args: &[String]) -> Result<(), String> {
                 "{} not found (build it first)",
                 horadricw.display()
             ));
+        }
+    }
+    if cfg!(windows) && !horadric_hooks::dev() {
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        let missing: Vec<&str> = horadric_core::release::EXTRAS
+            .iter()
+            .map(|e| e.name)
+            .filter(|n| !dir.join(n).is_file())
+            .collect();
+        // Not fatal: the installed ones, if any, stay, and without any
+        // dictation uses Whisper. Said here because the log is not read.
+        if !missing.is_empty() {
+            println!(
+                "{} not beside this build, so it brings no Parakeet runtime. \
+                 tools\\onnxruntime\\fetch.ps1 -To {} puts it there.",
+                missing.join(" and "),
+                dir.display()
+            );
         }
     }
     let request = Reload {
@@ -129,6 +147,11 @@ fn swap_inner(pid: u32, log: &mut Log) -> Result<(), String> {
             } else {
                 format!("install failed ({e}), and the old build did not come up")
             });
+        }
+        // After the binaries, so a build that lacks the DLLs still goes in;
+        // what it moved aside joins `moved` and rolls back with them.
+        for line in install::place_runtime(from, &dir, &mut moved) {
+            log.line(&line);
         }
         hooks(log);
     }
@@ -247,14 +270,6 @@ fn restore(dir: &Path, moved: &[&str]) {
     }
 }
 
-/// `horadric.exe` becomes `horadric.old.exe`.
-pub fn old_name(name: &str) -> String {
-    match name.strip_suffix(".exe") {
-        Some(stem) => format!("{stem}.old.exe"),
-        None => format!("{name}.old"),
-    }
-}
-
 /// Waits for a process to exit. One that is already gone counts as exited.
 #[cfg(unix)]
 fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
@@ -315,13 +330,6 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_old_binary_keeps_its_extension() {
-        assert_eq!(old_name("horadric.exe"), "horadric.old.exe");
-        assert_eq!(old_name("horadricw.exe"), "horadricw.old.exe");
-        assert_eq!(old_name("horadric"), "horadric.old");
-    }
 
     #[cfg(unix)]
     #[test]

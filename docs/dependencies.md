@@ -81,17 +81,27 @@ like Whisper's.
 - **Dev builds.** `tools\onnxruntime\fetch.ps1` downloads both packages,
   checks them and the two DLLs by SHA-256, and copies the DLLs into
   `target\debug` and `target\release`. Run it once per clean `target`.
-- **Release, not done yet.** The updater and the install know two files,
-  `horadric.exe` and `horadricw.exe` (`BINARIES` in
-  `crates/horadric-core/src/release.rs` and
-  `crates/horadric/src/install.rs`). For Parakeet to reach installs:
-  run the script with `-To target\release` before signing, add the two
-  DLLs to what `release sign` hashes and what the updater downloads
-  (fetched only when their hash changed, since they rarely do) and to
-  what `install` copies, put them in `horadric-x64.zip` and on the
-  GitHub release. An installed Horadric holds them loaded while dictation
-  is up, so the updater must replace them the way it replaces the
-  running exe.
+- **Shipped builds.** Not by a build script: one may not download
+  (nothing is fetched at build time), and copying from the cache would
+  still need the script run once while its rerun rules rebuild the
+  binary's crate. So the ship steps run
+  `tools\onnxruntime\fetch.ps1 -To target\release` after
+  `cargo build --release` (RELEASING.md). The pins are also in
+  `EXTRAS` in `crates/horadric-core/src/release.rs`, which the rest
+  checks against: `reload` and `install` copy each DLL that sits beside
+  the build and matches (`install::place_runtime`), moving an old one
+  aside so a rollback puts it back, and skip any that is missing or
+  wrong. `release sign` refuses a folder without them, and `latest.json`
+  lists them as files beside the binaries under the same signature.
+  The updater fetches a DLL only when the install lacks that exact one,
+  and goes on without one that fails; an updater from before them
+  fetches the binaries by name and reads past them. They are in
+  `horadric-x64.zip` and on the GitHub release too.
+- **The model.** With the engine on Automatic, the runtime here and
+  English spoken, Horadric fetches the model in the background once a
+  run (`crates/horadric-ui/src/dictate/ahead.rs`) and dictation moves to
+  Parakeet at the next recording after it is verified. Settings shows
+  how far it is on the Engine row.
 
 ## The Forge's artefact runtime
 
