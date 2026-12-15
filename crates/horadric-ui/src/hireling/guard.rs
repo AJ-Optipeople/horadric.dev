@@ -78,19 +78,32 @@ impl App {
             return;
         }
         let idle = with(|s| s.last_command.map_or(u64::MAX, |t| t.elapsed().as_secs()));
-        if talk::grants_end(idle, false) && self.takeover.drop_grants(&id) > 0 {
+        if !talk::grants_end(idle, false) {
+            return;
+        }
+        // The doer's own grants too: it stays up after its task, and the
+        // human may talk to it on the stage.
+        let mut dropped = self.takeover.drop_grants(&id);
+        for other in self.hireling_sessions() {
+            dropped += self.takeover.drop_grants(&other);
+        }
+        if dropped > 0 {
             crate::orb::set_line(GRANTS_ENDED);
         }
     }
 
     /// The PC locked: every grant of the Hireling's ends.
     pub(crate) fn hireling_locked(&mut self) {
-        let ids: Vec<String> = (self.folios.keys())
-            .filter(|id| self.hireling_owns(id))
-            .cloned()
-            .collect();
-        for id in ids {
+        for id in self.hireling_sessions() {
             self.takeover.drop_grants(&id);
         }
+    }
+
+    /// The Hireling's sessions the app runs: the talker and the doer.
+    fn hireling_sessions(&self) -> Vec<String> {
+        (self.folios.keys())
+            .filter(|id| self.hireling_owns(id))
+            .cloned()
+            .collect()
     }
 }

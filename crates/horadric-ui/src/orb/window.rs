@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_INJECTED, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME,
@@ -1240,6 +1241,9 @@ impl Orb {
                 self.invalidate();
             }
             Part::Close => self.gone.set(true),
+            // Only the human says yes. A click some program sent, the
+            // Hireling's own engine first of all, leaves the question up.
+            Part::Yes if sent_input() => {}
             Part::Yes | Part::No => {
                 let asked = with_model(|m| m.question.take());
                 if let Some(q) = asked {
@@ -1438,6 +1442,16 @@ impl Drop for Orb {
             let _ = KillTimer(Some(self.hwnd.get()), FRAME);
         }
     }
+}
+
+/// Whether the input message being handled was sent by a program
+/// (`SendInput`), not made by a device. Unknown counts as the device's, as
+/// Windows says for input it can not place.
+fn sent_input() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: plain call into a struct of ours.
+    let known = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok();
+    known && source.originId == IMO_INJECTED
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

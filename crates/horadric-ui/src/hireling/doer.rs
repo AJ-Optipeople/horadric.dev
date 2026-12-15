@@ -36,6 +36,10 @@ const DOER_ID: &str = "Hireling-doer";
 /// What a doer's tile is called.
 const DOER_NAME: &str = "Hireling doer";
 
+/// Why a second hand over for one sentence of the human's is refused.
+const ONCE: &str = "A task was handed to the doer already since the user last spoke. Tell the \
+    user in a sentence what came of it, and wait for what they say next.";
+
 /// The settings as the human set them, None for the defaults.
 #[derive(Default)]
 struct Models {
@@ -168,6 +172,9 @@ impl App {
         let talker = is_talker.then_some(asker);
         loans::may_hand_over(self.takeover.loan(), asker, talker, &task)
             .map_err(|e| e.text().to_string())?;
+        if super::with(|s| s.handed) {
+            return Err(ONCE.to_string());
+        }
         let dir = talker::folder().ok_or("the Hireling has no folder to work in")?;
         if let Some(before) = watch(|w| w.last.take()) {
             self.end(&before);
@@ -205,6 +212,7 @@ impl App {
                 ..Watch::default()
             }
         });
+        super::with(|s| s.handed = true);
         orb::set_state(OrbState::Acting);
         orb::set_line(&line);
         let names: Vec<String> = lent.iter().map(loans::Program::name).collect();

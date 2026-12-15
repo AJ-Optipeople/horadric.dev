@@ -117,6 +117,8 @@ pub(crate) fn act() -> Option<u64> {
     }
     if rx.recv_timeout(READY_WAIT) != Ok(true) {
         eprintln!("horadric: the Hireling's hooks did not go in, so it does not act");
+        // Hooks that go in late, with no run to end them, would stay in.
+        rest();
         return None;
     }
     ACTING.store(true, Ordering::Release);
@@ -140,6 +142,12 @@ pub(crate) fn rest() {
 /// Whether a run is in flight.
 pub(crate) fn acting() -> bool {
     ACTING.load(Ordering::Acquire)
+}
+
+/// Whether the hooks heard a touch or a stop the Hireling has not been
+/// told of yet: it is stopped already, the telling is on its way.
+pub(crate) fn heard_pending() -> bool {
+    HEARD.load(Ordering::Acquire) != 0
 }
 
 /// The talk chord went down. While the Hireling acts it is a stop: a

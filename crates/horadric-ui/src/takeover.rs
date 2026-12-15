@@ -816,6 +816,23 @@ struct OrbAsk {
 const HIRELING_STOPPED: &str = "the human stopped the Hireling before this was done, so \
     nothing was done; wait for what they say next";
 
+/// Why the Hireling may not operate Horadric's own windows.
+const HIRELING_OWN: &str = "the Hireling does not operate Horadric's own windows, which hold its \
+    questions; nothing was done";
+
+/// Whether window `hwnd` is this app's own, whatever its program is called.
+fn ours(hwnd: isize) -> bool {
+    let h = HWND(hwnd as *mut _);
+    let mut pid = 0u32;
+    unsafe {
+        if hwnd == 0 || !IsWindow(Some(h)).as_bool() {
+            return false;
+        }
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid == std::process::id()
+}
+
 /// The least time between two notices that Windows will ask, per session.
 const ELEVATING_APART: Duration = Duration::from_secs(20);
 
@@ -851,7 +868,9 @@ impl Takeover {
     }
 
     /// Gives session `to` the grants of session `from`, which ended: the
-    /// Hireling's talker started afresh to keep its context small.
+    /// Hireling's talker started afresh to keep its context small. Moved,
+    /// not copied: the grants' clock and the lock end only the talker's,
+    /// so a copy left under the old id would outlive them.
     pub(super) fn pass_grants(&mut self, from: &str, to: &str) {
         let passed: Vec<(GrantKey, Grant)> = (self.grants.iter())
             .filter(|(k, _)| k.session == from)
@@ -861,6 +880,7 @@ impl Takeover {
                 (k, *g)
             })
             .collect();
+        self.grants.retain(|k, _| k.session != from);
         self.grants.extend(passed);
         // A task handed over goes on, lent from the talker that follows.
         if let Some(h) = self.loan.as_mut().filter(|h| h.talker == from) {
@@ -1288,6 +1308,15 @@ impl App {
         if let Some(why) = self.hireling_refuses(&pending.session, pending.elevated) {
             return pending.reply.send(json!({ "error": why }));
         }
+        // Horadric's own windows hold the orb's Yes and the questions: the
+        // Hireling acting there could answer its own.
+        if pending.request.hireling
+            && pending.request.action == Action::Operate
+            && (listed::is_horadric(listed_name(&pending.request.exe, &pending.request.path))
+                || ours(pending.request.hwnd))
+        {
+            return pending.reply.send(json!({ "error": HIRELING_OWN }));
+        }
         for notice in self.takeover.refresh() {
             if notice.unreadable {
                 let name = self.name_of(&pending.session);
@@ -1609,6 +1638,9 @@ impl App {
         let name = self.name_of(&p.session);
         let ident = self.ident_of(&p.session);
         let program = shown_program(program_name(&p.request.exe), p.elevated);
+        // The session's own word adds the Hireling's rules but never takes
+        // its glide away: only the app's knowing it does.
+        let hireling = hireling && self.hireling_owns(&p.session);
         let r = p.request;
         if r.open && r.action == Action::Operate && !p.elevated {
             let exe = listed_name(&r.exe, &r.path).to_lowercase();
@@ -1859,6 +1891,24 @@ impl App {
     pub(super) fn takeover_orb_put_away(&mut self) {
         if let Some(ask) = self.takeover.orb.take() {
             self.orb_answered(ask.question, Answer::Dismissed);
+        }
+    }
+
+    /// The human stopped the Hireling: its question on the orb comes down,
+    /// refused as stopped. Not as their no, which would hold the same
+    /// question back when they say "go on".
+    pub(super) fn takeover_orb_withdraw(&mut self) {
+        let Some(ask) = self.takeover.orb.take() else {
+            return;
+        };
+        crate::orb::unask(ask.id);
+        self.takeover.asking = None;
+        let p = ask.question.pending;
+        trace::mark(&p.request.trace, "allow.refused", None, "stopped");
+        ghost::refused(&self.shared, &p.request.what, "stopped");
+        p.reply.send(json!({ "error": HIRELING_STOPPED }));
+        if !self.takeover.waiting.is_empty() {
+            post(self.notify.0 as isize, WM_HORADRIC_TAKEOVER, 0);
         }
     }
 

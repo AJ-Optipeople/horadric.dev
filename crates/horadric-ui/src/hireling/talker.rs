@@ -51,8 +51,12 @@ impl App {
     /// Whether session `id` is one of the Hireling's, the talker or the
     /// doer: its project is the Hireling's folder.
     pub(crate) fn hireling_owns(&self, id: &str) -> bool {
-        let ours = folder().map(|d| folder_key(&d.to_string_lossy()));
-        ours.is_some() && self.project_of(id) == ours
+        // Not by `folder`, which makes the folder: a make that failed for a
+        // moment would take every Hireling rule off its sessions.
+        let Some(ours) = horadric_hooks::state_dir().map(|d| d.join(talk::FOLDER)) else {
+            return false;
+        };
+        self.project_of(id) == Some(folder_key(&ours.to_string_lossy()))
     }
 
     /// Starts the talker: hidden, quiet, a Folio with only the takeover

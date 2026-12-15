@@ -109,6 +109,10 @@ struct State {
     last_turn: Option<Instant>,
     /// The orb showed the limits' mark since.
     marked: bool,
+    /// A task was handed to the doer since the human's last sentence. One
+    /// per sentence: the doer's report is a turn of the talker's, which
+    /// could otherwise hand over again and again with nobody asking.
+    handed: bool,
 }
 
 thread_local! {
@@ -160,9 +164,14 @@ pub(crate) fn interrupt() {
 }
 
 /// Whether the human has the Hireling stopped: the app refuses its calls
-/// until the next sentence. On the thread that draws.
+/// until the next sentence. On the thread that draws. A stop still on its
+/// way counts: a call taken up before the wake that brings it would
+/// otherwise get a yes newer than the touch, which the engine then lets
+/// through.
 pub(crate) fn paused() -> bool {
     with(|s| s.paused)
+        || inbox(|i| i.pause || i.interrupt)
+        || crate::hireling_touch::heard_pending()
 }
 
 /// The talk chord was tapped, not held: the human types instead. The
@@ -210,10 +219,13 @@ pub(super) fn say(app: &mut App, text: String) {
         s.last_command = Some(Instant::now());
         s.turn = Some(turn.clone());
         s.paused = false;
+        s.handed = false;
         !s.turn_out && s.waiting.is_empty()
     });
-    // A reflex never acts beside a talker or a doer still at work.
-    let may_reflex = idle && app.hireling_doer_acting().is_none();
+    // A reflex never acts beside a talker or a doer still at work. "Stop"
+    // touches no program, and is wanted most while something works.
+    let stop = horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop);
+    let may_reflex = stop || (idle && app.hireling_doer_acting().is_none());
     if let Some(done) = may_reflex
         .then(|| reflex::try_reflex(app, &text, &turn))
         .flatten()
@@ -302,13 +314,16 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
                         trace::mark(&turn, "reply.first_sentence", Some(s.len() as u64), "");
                     }
                 }
+                // Nor heard: the voice hushes a reply only once it began
+                // streaming, and a stop can come before the first word.
                 if !paused {
                     orb::set_state(OrbState::Speaking);
                     orb::set_line(&s);
+                    // As a line of its own, so the voice speaks it whole
+                    // now even when it ends without a stop (cut at a tool
+                    // call).
+                    crate::voice::feed(&format!("{s}\n"));
                 }
-                // As a line of its own, so the voice speaks it whole now
-                // even when it ends without a stop (cut at a tool call).
-                crate::voice::feed(&format!("{s}\n"));
             }
             Heard::Tool(_) if !paused => orb::set_state(OrbState::Acting),
             Heard::Tool(_) => {}
@@ -417,6 +432,10 @@ impl App {
                     s.reply = Reply::default();
                     s.carry = !s.memory.is_empty();
                     s.turn_out = false;
+                    // The quiet that rotated the last one is not this
+                    // one's: kept, every sentence before its first turn
+                    // ends would start yet another session.
+                    s.last_turn = None;
                     // A fresh talker saw nothing yet: its first sentence
                     // tells the window in front whole.
                     s.seen = Some(Seen::default());
@@ -437,7 +456,8 @@ impl App {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
         };
-        if !crate::folio::ready(&id) || with(|s| s.waiting.is_empty()) {
+        // Not beside a reflex still acting: its end wakes the app.
+        if !crate::folio::ready(&id) || with(|s| s.waiting.is_empty()) || reflex::busy() {
             return;
         }
         let Some(screen) = self.hireling_front(&id) else {
@@ -551,6 +571,9 @@ impl App {
             }
             // The stops reach the doer too, whichever of the two acts.
             self.hireling_stop_doer();
+            // A question the stopped turn put stays no question: left up,
+            // a yes after the human's next sentence would do it.
+            self.takeover_orb_withdraw();
             with(|s| {
                 s.paused = true;
                 s.waiting.clear();
@@ -627,11 +650,12 @@ impl App {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
         };
-        let (percent, quiet) = with(|s| {
+        let (percent, quiet, out) = with(|s| {
             let quiet = s.last_turn.map_or(0, |t| t.elapsed().as_secs());
-            (s.reply.context_percent(), quiet)
+            (s.reply.context_percent(), quiet, s.turn_out)
         });
-        if !talk::rotate(percent, quiet) || !crate::folio::ready(&id) {
+        // Never under a turn: ending it would lose the command in flight.
+        if out || !talk::rotate(percent, quiet) || !crate::folio::ready(&id) {
             return;
         }
         self.end(&id);
