@@ -15,6 +15,7 @@
 //! - [`set_line`]: what it is doing or says, one or two lines.
 //! - [`ask`]: a risky question with Yes and No, by an id the answer comes
 //!   back with. [`unask`] takes a question down unanswered.
+//! - [`focus`]: up with the keyboard in its field, for a tap of the chord.
 //! - [`set_voice`]: the mute switch as the app has it.
 //! - [`window`]: the orb's window while it is up, for takeover's covered
 //!   check to leave out.
@@ -37,6 +38,9 @@
 //! The window never takes the focus but for its text field: a click there
 //! makes it the foreground window so the keys reach it, and Enter or Esc
 //! gives the focus back to the window that had it.
+
+// The Hireling's session and its voice call these as they land.
+#![allow(dead_code)]
 
 mod place;
 mod spots;
@@ -165,6 +169,13 @@ pub fn toggle() {
     } else {
         show();
     }
+}
+
+/// Up, with the keyboard in its text field, for a tap of the chord. The
+/// window in front gets the keyboard back after Enter or Esc.
+pub fn focus() {
+    show();
+    window::focus();
 }
 
 /// Its window while it is up.
