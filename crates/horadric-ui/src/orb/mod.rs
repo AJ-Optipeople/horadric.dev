@@ -46,6 +46,7 @@
 //! gives the focus back to the window that had it.
 
 mod place;
+pub mod shot;
 mod spots;
 mod window;
 

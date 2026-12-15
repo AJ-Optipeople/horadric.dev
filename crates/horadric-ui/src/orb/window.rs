@@ -16,13 +16,13 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1Bitmap, ID2D1RenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_LINE_JOIN_ROUND,
@@ -66,7 +66,7 @@ use super::{spots, with_model, Event, OrbState};
 use crate::clipboard;
 use crate::field::{self, Field};
 use crate::layout::Rect;
-use crate::render::{self, color};
+use crate::render::{self, color, Gpu};
 use crate::sparks::RUNES;
 use crate::theme::{self, Color};
 use crate::window::Shared;
@@ -76,7 +76,7 @@ const CLASS: PCWSTR = w!("HoradricOrb");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// In DIPs.
-const WIDTH: f32 = 340.0;
+pub(super) const WIDTH: f32 = 340.0;
 const PAD: f32 = 12.0;
 /// The stone and the state's row beside it.
 const HEAD: f32 = 64.0;
@@ -99,11 +99,11 @@ const DRAG_SLOP: i32 = 3;
 const FRAME: usize = 1;
 const FRAME_MS: u32 = 33;
 /// How fast the stone turns while it works, in degrees a second.
-const TURN_SPEED: f32 = 120.0;
+pub(super) const TURN_SPEED: f32 = 120.0;
 
 /// Something on the orb a click does something with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Voice,
     Mic,
     Close,
@@ -114,7 +114,7 @@ enum Part {
 
 /// Where everything is, in DIPs, for what is shown now.
 #[derive(Debug, Clone, Copy)]
-struct Spots {
+pub(super) struct Spots {
     voice: Rect,
     mic: Rect,
     close: Rect,
@@ -124,7 +124,7 @@ struct Spots {
     yes: Option<Rect>,
     no: Option<Rect>,
     field: Rect,
-    height: f32,
+    pub(super) height: f32,
 }
 
 /// The parts laid out for a line `line_h` tall, 0 for none, a question
@@ -190,12 +190,24 @@ impl Spots {
     }
 }
 
-/// What the device keeps for one render target.
-struct Gfx {
-    rt: ID2D1HwndRenderTarget,
+/// What the device keeps for one render target: the window's, or the
+/// bitmap `orb shot` draws into.
+pub(super) struct Gfx {
+    pub(super) rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     /// The stone's frames drawn so far, the stone and its runes' light.
     stones: HashMap<usize, (ID2D1Bitmap, ID2D1Bitmap)>,
+}
+
+impl Gfx {
+    pub(super) fn new(rt: ID2D1RenderTarget) -> Result<Gfx> {
+        let brush = unsafe { rt.CreateSolidColorBrush(&color(theme::text()), None)? };
+        Ok(Gfx {
+            rt,
+            brush,
+            stones: HashMap::new(),
+        })
+    }
 }
 
 /// Text laid out, kept while it and its width stay the same.
@@ -204,6 +216,65 @@ struct Kept {
     heard: Option<(String, IDWriteTextLayout)>,
     line: Option<(String, IDWriteTextLayout)>,
     question: Option<(String, IDWriteTextLayout)>,
+}
+
+/// Everything the face shows at one moment, the model's part and the
+/// window's. Drawing reads this and nothing else, so `orb shot` draws the
+/// very same face with no window, microphone or session behind it.
+#[derive(Clone)]
+pub(super) struct Shown {
+    pub(super) state: OrbState,
+    pub(super) voice: bool,
+    pub(super) mic: bool,
+    pub(super) listening: bool,
+    /// Speech heard this moment.
+    pub(super) hearing: bool,
+    pub(super) limit: bool,
+    pub(super) heard: String,
+    pub(super) line: String,
+    pub(super) question: Option<String>,
+    pub(super) field: Field,
+    /// The field has the keyboard.
+    pub(super) typing: bool,
+    pub(super) blink_on: bool,
+    pub(super) hot: Option<Part>,
+    /// The stone's turn past the icon's angle, in degrees.
+    pub(super) turn: f32,
+}
+
+/// What the face is drawn with beyond one render target: the round
+/// stroke, and the text it laid out, kept between frames.
+pub(super) struct Painter {
+    kept: RefCell<Kept>,
+    round: Option<ID2D1StrokeStyle>,
+    /// The field's text scrolled to keep the caret in sight.
+    scroll: Cell<f32>,
+}
+
+impl Painter {
+    pub(super) fn new(gpu: &Gpu) -> Painter {
+        let round = unsafe {
+            gpu.d2d
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 1.0,
+                        dashStyle: D2D1_DASH_STYLE_SOLID,
+                        dashOffset: 0.0,
+                    },
+                    None,
+                )
+                .ok()
+        };
+        Painter {
+            kept: RefCell::new(Kept::default()),
+            round,
+            scroll: Cell::new(0.0),
+        }
+    }
 }
 
 struct Orb {
@@ -215,8 +286,7 @@ struct Orb {
     size: Cell<(i32, i32)>,
     spots: Cell<Spots>,
     gfx: RefCell<Option<Gfx>>,
-    kept: RefCell<Kept>,
-    round: Option<ID2D1StrokeStyle>,
+    painter: Painter,
     since: Instant,
     ticked: Cell<Instant>,
     /// The stone's turn past the icon's angle, in degrees.
@@ -237,7 +307,6 @@ struct Orb {
     /// When the caret last moved, so it shows solid while typing.
     blink_from: Cell<Instant>,
     blink_on: Cell<bool>,
-    scroll: Cell<f32>,
     high: Cell<Option<u16>>,
     /// The cross was clicked: hidden once the message is handled.
     gone: Cell<bool>,
@@ -426,7 +495,7 @@ fn ink(state: OrbState) -> Color {
     }
 }
 
-fn spins(state: OrbState) -> bool {
+pub(super) fn spins(state: OrbState) -> bool {
     matches!(state, OrbState::Thinking | OrbState::Acting)
 }
 
@@ -485,24 +554,7 @@ impl Orb {
         register_class();
         let (front, monitor) = front();
         let s = scale_of(monitor);
-        let round = unsafe {
-            shared
-                .gpu
-                .d2d
-                .CreateStrokeStyle(
-                    &D2D1_STROKE_STYLE_PROPERTIES {
-                        startCap: D2D1_CAP_STYLE_ROUND,
-                        endCap: D2D1_CAP_STYLE_ROUND,
-                        dashCap: D2D1_CAP_STYLE_ROUND,
-                        lineJoin: D2D1_LINE_JOIN_ROUND,
-                        miterLimit: 1.0,
-                        dashStyle: D2D1_DASH_STYLE_SOLID,
-                        dashOffset: 0.0,
-                    },
-                    None,
-                )
-                .ok()
-        };
+        let painter = Painter::new(&shared.gpu);
         let orb = Box::new(Orb {
             hwnd: Cell::new(HWND::default()),
             shared,
@@ -511,8 +563,7 @@ impl Orb {
             size: Cell::new((0, 0)),
             spots: Cell::new(lay_out(false, 0.0, None)),
             gfx: RefCell::new(None),
-            kept: RefCell::new(Kept::default()),
-            round,
+            painter,
             since: Instant::now(),
             ticked: Cell::new(Instant::now()),
             turn: Cell::new(0.0),
@@ -525,7 +576,6 @@ impl Orb {
             before: Cell::new(HWND::default()),
             blink_from: Cell::new(Instant::now()),
             blink_on: Cell::new(true),
-            scroll: Cell::new(0.0),
             high: Cell::new(None),
             gone: Cell::new(false),
             hearing: Cell::new(false),
@@ -649,9 +699,36 @@ impl Orb {
         }
     }
 
+    /// What it shows now: the model and the window's own state.
+    fn shown(&self) -> Shown {
+        with_model(|m| Shown {
+            state: m.state,
+            voice: m.voice,
+            mic: m.mic,
+            listening: m.listening,
+            hearing: self.hearing.get(),
+            limit: m.limit,
+            heard: m.heard.clone(),
+            line: m.line.clone(),
+            question: m.question.as_ref().map(|q| q.text.clone()),
+            field: m.field.clone(),
+            typing: self.typing.get(),
+            blink_on: self.blink_on.get(),
+            hot: self.hot.get(),
+            turn: self.turn.get(),
+        })
+    }
+
+    fn measure(&self) -> Spots {
+        self.painter.measure(&self.shared.gpu, &self.shown())
+    }
+}
+
+impl Painter {
     /// `text` laid out in `slot` at `width`, made again only when it changed.
     fn layout_in(
         &self,
+        gpu: &Gpu,
         slot: impl Fn(&mut Kept) -> &mut Option<(String, IDWriteTextLayout)>,
         text: &str,
         fmt: &IDWriteTextFormat,
@@ -669,9 +746,9 @@ impl Orb {
             }
         }
         let l = if one_line {
-            self.last_words(text, fmt, width)?
+            self.last_words(gpu, text, fmt, width)?
         } else {
-            render::wrapped(&self.shared.gpu, fmt, text, width).ok()?
+            render::wrapped(gpu, fmt, text, width).ok()?
         };
         *entry = Some((text.to_string(), l.clone()));
         Some(l)
@@ -679,8 +756,7 @@ impl Orb {
 
     /// Words heard on one line, losing words from their front until they
     /// fit, so the newest are the ones in sight.
-    fn last_words(&self, text: &str, fmt: &IDWriteTextFormat, width: f32) -> Option<IDWriteTextLayout> {
-        let gpu = &self.shared.gpu;
+    fn last_words(&self, gpu: &Gpu, text: &str, fmt: &IDWriteTextFormat, width: f32) -> Option<IDWriteTextLayout> {
         let mut from = 0;
         loop {
             let shown = if from == 0 {
@@ -700,22 +776,22 @@ impl Orb {
         }
     }
 
-    /// The parts laid out for what the model holds now.
-    fn measure(&self) -> Spots {
-        let (heard, line, question) =
-            with_model(|m| (m.heard.clone(), m.line.clone(), m.question.clone()));
-        let gpu = &self.shared.gpu;
+    /// The parts laid out for what `shown` holds.
+    pub(super) fn measure(&self, gpu: &Gpu, shown: &Shown) -> Spots {
+        let (heard, line, question) = (&shown.heard, &shown.line, &shown.question);
         let inner = WIDTH - 2.0 * PAD;
         let line_h = self
-            .layout_in(|k| &mut k.line, &line, &gpu.small, inner, false)
+            .layout_in(gpu, |k| &mut k.line, line, &gpu.small, inner, false)
             .map_or(0.0, |l| lines_high(&l, LINE_MAX));
-        let question_h = question.and_then(|q| {
-            self.layout_in(|k| &mut k.question, &q.text, &gpu.small, inner, false)
+        let question_h = question.as_ref().and_then(|q| {
+            self.layout_in(gpu, |k| &mut k.question, q, &gpu.small, inner, false)
                 .map(|l| lines_high(&l, QUESTION_MAX))
         });
         lay_out(!heard.is_empty(), line_h, question_h)
     }
+}
 
+impl Orb {
     /// Lays the parts out again, and grows or shrinks the window to them:
     /// down from its top in the upper half of its screen, up from its
     /// bottom in the lower, so it never runs off the edge it sits by.
@@ -736,8 +812,8 @@ impl Orb {
         }
         let y = y.clamp(work[1], (work[3] - size.1).max(work[1]));
         self.move_to((x, y), size);
-        if let Some(g) = self.gfx.borrow().as_ref() {
-            let _ = render::resize_target(&g.rt, size.0 as u32, size.1 as u32);
+        if let Some(rt) = self.gfx.borrow().as_ref().and_then(|g| g.rt.cast().ok()) {
+            let _ = render::resize_target(&rt, size.0 as u32, size.1 as u32);
         }
     }
 
@@ -786,14 +862,7 @@ impl Orb {
             let (w, h) = self.size.get();
             let dpi = (self.scale.get() * 96.0).round() as u32;
             let made = render::hwnd_target(&self.shared.gpu, self.hwnd.get(), w as u32, h as u32, dpi, false)
-                .and_then(|rt| {
-                    let brush = unsafe { rt.CreateSolidColorBrush(&color(theme::text()), None)? };
-                    Ok(Gfx {
-                        rt,
-                        brush,
-                        stones: HashMap::new(),
-                    })
-                });
+                .and_then(|rt| Gfx::new(rt.into()));
             match made {
                 Ok(g) => *slot = Some(g),
                 Err(e) => {
@@ -810,41 +879,44 @@ impl Orb {
             let Some(mut g) = self.gfx() else {
                 return;
             };
-            unsafe { self.draw(&mut g) }
+            let t = if crate::backdrop::animations_on() {
+                self.since.elapsed().as_secs_f32()
+            } else {
+                0.0
+            };
+            let shown = self.shown();
+            unsafe { self.painter.draw(&self.shared.gpu, &mut g, &shown, &self.spots.get(), t) }
         };
         if !ok {
             // The device was lost: made again on the next paint.
             *self.gfx.borrow_mut() = None;
         }
     }
+}
 
-    unsafe fn draw(&self, g: &mut Gfx) -> bool {
-        let (state, voice, mic, listening, field, question) = with_model(|m| {
-            (
-                m.state,
-                m.voice,
-                m.mic,
-                m.listening,
-                m.field.clone(),
-                m.question.as_ref().map(|q| q.text.clone()),
-            )
-        });
-        let (state, moving) = look(state, listening, self.hearing.get());
-        let (heard, line, limit) = with_model(|m| (m.heard.clone(), m.line.clone(), m.limit));
-        let spots = self.spots.get();
-        let gpu = &self.shared.gpu;
-        let t = if crate::backdrop::animations_on() {
-            self.since.elapsed().as_secs_f32()
-        } else {
-            0.0
-        };
+impl Painter {
+    /// One frame of the face: `shown` laid out as `spots`, its runes as
+    /// they are `t` seconds in. False when the device was lost.
+    pub(super) unsafe fn draw(&self, gpu: &Gpu, g: &mut Gfx, shown: &Shown, spots: &Spots, t: f32) -> bool {
+        let Shown {
+            state,
+            voice,
+            mic,
+            listening,
+            limit,
+            ref question,
+            ref heard,
+            ref line,
+            ..
+        } = *shown;
+        let (state, moving) = look(state, listening, shown.hearing);
         let rt: &ID2D1RenderTarget = &g.rt;
         rt.BeginDraw();
         rt.Clear(Some(&color(theme::surface())));
         let lit = ink(state);
 
         // The stone, its runes lit in the state's colour.
-        let f = crate::turning::frame_at(self.turn.get());
+        let f = crate::turning::frame_at(shown.turn);
         if let std::collections::hash_map::Entry::Vacant(e) = g.stones.entry(f) {
             let (stone, light) = crate::turning::frame(f);
             if let (Ok(a), Ok(b)) = (bitmap(rt, &stone), bitmap(rt, &light)) {
@@ -904,7 +976,7 @@ impl Orb {
         }
 
         // The voice switch and the cross.
-        let hot = self.hot.get();
+        let hot = shown.hot;
         let voice_r = spots.voice;
         if hot == Some(Part::Voice) {
             self.rounded(g, &voice_r, 11.0, theme::hover_fill(), None);
@@ -983,17 +1055,17 @@ impl Orb {
         // What it heard, what it says, what it asks.
         let inner = WIDTH - 2.0 * PAD;
         if let Some(r) = spots.heard {
-            if let Some(l) = self.layout_in(|k| &mut k.heard, &heard, &gpu.small, inner, true) {
+            if let Some(l) = self.layout_in(gpu, |k| &mut k.heard, heard, &gpu.small, inner, true) {
                 self.layout(g, &l, theme::text_dim(), r);
             }
         }
         if let Some(r) = spots.line {
-            if let Some(l) = self.layout_in(|k| &mut k.line, &line, &gpu.small, inner, false) {
+            if let Some(l) = self.layout_in(gpu, |k| &mut k.line, line, &gpu.small, inner, false) {
                 self.layout(g, &l, theme::text(), r);
             }
         }
         if let (Some(r), Some(q)) = (spots.question, question.as_deref()) {
-            if let Some(l) = self.layout_in(|k| &mut k.question, q, &gpu.small, inner, false) {
+            if let Some(l) = self.layout_in(gpu, |k| &mut k.question, q, &gpu.small, inner, false) {
                 self.layout(g, &l, theme::text(), r);
             }
         }
@@ -1010,7 +1082,7 @@ impl Orb {
             self.text(g, &gpu.small_centre, word, theme::text(), r);
         }
 
-        self.draw_field(g, &field, spots.field);
+        self.draw_field(gpu, g, shown, spots.field);
 
         match rt.EndDraw(None, None) {
             Ok(()) => true,
@@ -1021,14 +1093,13 @@ impl Orb {
         }
     }
 
-    unsafe fn draw_field(&self, g: &Gfx, field: &Field, r: Rect) {
+    unsafe fn draw_field(&self, gpu: &Gpu, g: &Gfx, shown: &Shown, r: Rect) {
         let rt: &ID2D1RenderTarget = &g.rt;
-        let typing = self.typing.get();
+        let (field, typing) = (&shown.field, shown.typing);
         self.rounded(g, &r, 6.0, theme::well(), None);
         let edge = if typing { theme::working() } else { theme::engrave_dark() };
         self.rounded(g, &r, 6.0, edge, Some(1.0));
         let text_r = r.inset(8.0);
-        let gpu = &self.shared.gpu;
         if field.text.is_empty() && !typing {
             self.text(g, &gpu.small, "Type a command, Enter sends", theme::text_dim(), text_r);
             return;
@@ -1061,7 +1132,7 @@ impl Orb {
             &g.brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
-        if typing && self.blink_on.get() {
+        if typing && shown.blink_on {
             let (x0, x1) = render::caret_edges(text_r.x - scroll + caret.x);
             rt.FillRectangle(
                 &D2D_RECT_F {
@@ -1148,7 +1219,9 @@ impl Orb {
             left -= l;
         }
     }
+}
 
+impl Orb {
     fn point(&self, lparam: LPARAM) -> (f32, f32) {
         let x = (lparam.0 & 0xFFFF) as i16 as f32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1200,7 +1273,7 @@ impl Orb {
         let text = with_model(|m| m.field.text.clone());
         match render::field_layout(&self.shared.gpu, &text, &text_r, false) {
             Ok(l) => {
-                let at = render::offset_at(&l, p.0 - text_r.x + self.scroll.get(), 1.0);
+                let at = render::offset_at(&l, p.0 - text_r.x + self.painter.scroll.get(), 1.0);
                 field::byte_at(&text, at)
             }
             Err(_) => text.len(),
@@ -1229,7 +1302,7 @@ impl Orb {
                     }
                     t
                 });
-                self.scroll.set(0.0);
+                self.painter.scroll.set(0.0);
                 if !text.is_empty() {
                     super::send(Event::Text(text));
                     self.give_back();

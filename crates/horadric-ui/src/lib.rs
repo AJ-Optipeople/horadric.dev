@@ -206,6 +206,8 @@ mod net;
 mod new_tab;
 #[cfg(windows)]
 pub(crate) mod orb;
+#[cfg(windows)]
+pub use orb::shot::run as orb_shot;
 /// The Hireling's stops, beside the ghost's input but reached by the
 /// Hireling's session too, which lives outside the app module.
 #[cfg(windows)]

@@ -188,6 +188,9 @@ Usage:
                                typings in its own Notepad and Calc, timed per stage; Esc
                                stops it. --compare BEFORE AFTER sets two kept runs side
                                by side
+  horadric hireling orb-shot [--out DIR] [--scale 1|1.5|2] [--theme NAME]
+                               The orb drawn offscreen, a PNG per state and a contact
+                               sheet; no window, microphone or session
   horadric open-url URL          Open URL in the browser pane of this terminal's project
                                (what BROWSER runs in Horadric's terminals), else in the
                                system browser
@@ -424,6 +427,7 @@ fn hireling(args: &[String]) -> Result<(), String> {
         [t, n] if t == "trace" => n.parse().map_err(|_| usage.to_string())?,
         [b, rest @ ..] if b == "bench" => return hireling_bench::run(rest),
         [s, text] if s == "say" => return hireling_say(text),
+        [o, rest @ ..] if o == "orb-shot" => return orb_shot(rest),
         _ => return Err(usage.into()),
     };
     let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
@@ -454,6 +458,18 @@ fn hireling_say(text: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 fn hireling_say(_: &str) -> Result<(), String> {
     Err("the voice is Windows only".into())
+}
+
+/// `horadric hireling orb-shot`: the orb drawn to PNG files offscreen, for
+/// an agent to see it without opening the microphone or a session.
+fn orb_shot(args: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    return horadric_ui::orb_shot(args);
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("the orb is Windows only".into())
+    }
 }
 
 /// `horadric name`: says the name this machine chose, or chooses one. A
