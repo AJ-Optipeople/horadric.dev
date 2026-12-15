@@ -49,6 +49,7 @@ pub mod handoffs;
 pub mod heavy;
 pub mod hireling;
 pub mod hireling_bench;
+pub mod hireling_doer;
 pub mod hireling_grants;
 pub mod hireling_models;
 pub mod hireling_risk;

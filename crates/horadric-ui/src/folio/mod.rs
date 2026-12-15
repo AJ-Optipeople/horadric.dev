@@ -755,6 +755,13 @@ pub fn ready(id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether session `id`'s stream has a turn running: true from the
+/// moment a prompt is written, so a turn that ends between two looks is
+/// never missed, as it can be by the hooks' phase.
+pub fn busy(id: &str) -> bool {
+    with(id, |c| c.folio.busy).unwrap_or(false)
+}
+
 /// Sends session `id` a line of Horadric's own (a quest, Warriv, a
 /// runeword, the usage window): `/model` and `/effort` switch it, anything
 /// else is a prompt, marked as not typed by the human. False when it

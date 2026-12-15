@@ -10,18 +10,23 @@
 //! for 15 minutes or when the PC locks, the loan ends and the talker is
 //! told what came of it, so it says it.
 //!
-//! The doer shows on the stage in the Hireling's project like any
-//! session, but is not brought forward: the human is in the program it
-//! works in. One doer at a time; the one before is ended when the next
-//! starts, so finished doers do not pile up as tiles.
+//! One doer, kept warm between tasks ([`horadric_core::hireling_doer`]
+//! has the rules): started without a prompt when the orb comes up, so no
+//! model is called and even the first task finds it up; each task sent
+//! into it as a new prompt, so it keeps its context, its prompt cache and
+//! what it found of the screen; rotated by the talker's rule, ended when
+//! the orb has been away long or the PC locks. A task handed over after
+//! the human spoke again stops the one on and takes its place. Never two:
+//! one left by a reload is taken up, any second one ended.
 //!
 //! The models of both sessions are settings, kept with the app's state
 //! (`hireling_talker_model`, `hireling_doer_model`).
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
-use horadric_core::hireling_grants::{self as loans, Doer, End};
+use horadric_core::hireling_doer::{self as doers, Arrives, Between, Starts, Turn, Why};
+use horadric_core::hireling_grants::{self as loans, Doer, End, NotHanded};
 use horadric_core::hireling_models as models;
 use horadric_hooks::listener::BrowserCall;
 use serde_json::{json, Value};
@@ -54,8 +59,32 @@ struct Watch {
     line: String,
     /// The human stopped it: the next look ends the loan as stopped.
     stopped: bool,
-    /// The doer before the one at work, ended when the next one starts.
-    last: Option<String>,
+    /// The warm doer's session, with a task or without.
+    doer: Option<String>,
+    /// When it was started or taken up, for [`doers::COMING_UP`].
+    started: Option<Instant>,
+    /// It has taken prompts since it was started.
+    up: bool,
+    /// It had a task since it was started, so the next says that one is
+    /// over.
+    tasked: bool,
+    /// The task's prompt, until the doer takes it: still coming up, or
+    /// still ending the turn a newer task stopped.
+    pending: Option<String>,
+    /// When the task's prompt went, None until it did.
+    sent: Option<SystemTime>,
+    /// The doer's last words before the task, to tell its own from them.
+    said_before: Option<String>,
+    /// When its turn was last seen running, or the prompt went.
+    ran: Option<Instant>,
+    /// When its last task ended or it came up, for the rotation's quiet.
+    rested: Option<Instant>,
+    /// Since when the orb is away.
+    orb_away: Option<Instant>,
+    /// Its last task was cut short, so the next is told not to go on
+    /// with it.
+    cut: bool,
+    starts: Starts,
 }
 
 thread_local! {
@@ -160,8 +189,9 @@ impl App {
         }
     }
 
-    /// Starts the doer on `body`'s task, lending it the talker's grants
-    /// for the programs named. What the talker is told back.
+    /// Sends `body`'s task into the warm doer, starting it when none is
+    /// up, and lends it the talker's hold on the programs named. What the
+    /// talker is told back.
     fn hireling_hand_over(&mut self, asker: &str, body: &Value) -> Result<String, String> {
         let task = body["task"].as_str().unwrap_or_default().trim().to_string();
         let named: Vec<String> = (body["programs"].as_array().into_iter().flatten())
@@ -170,51 +200,47 @@ impl App {
             .collect();
         let is_talker = self.hireling_owns(asker) && talker::is_talker(asker) && !is_doer(asker);
         let talker = is_talker.then_some(asker);
-        loans::may_hand_over(self.takeover.loan(), asker, talker, &task)
-            .map_err(|e| e.text().to_string())?;
-        if super::with(|s| s.handed) {
+        let spoke = !super::with(|s| s.handed);
+        let mut superseded = None;
+        match loans::may_hand_over(self.takeover.loan(), asker, talker, &task) {
+            Ok(()) => {}
+            Err(NotHanded::Busy) if doers::arrives(true, spoke) == Arrives::Supersedes => {
+                superseded = self.hireling_doer_supersede();
+                loans::may_hand_over(self.takeover.loan(), asker, talker, &task)
+                    .map_err(|e| e.text().to_string())?;
+            }
+            Err(e) => return Err(e.text().to_string()),
+        }
+        if !spoke {
             return Err(ONCE.to_string());
         }
-        let dir = talker::folder().ok_or("the Hireling has no folder to work in")?;
-        if let Some(before) = watch(|w| w.last.take()) {
-            self.end(&before);
-        }
+        let doer = self.hireling_doer_up(Why::Task)?;
         let lent = self.takeover.lend(asker, &task, &named);
-        let id = self.unique_id(DOER_ID);
-        let started = self.start_session(SessionSpec {
-            id: Some(id),
-            name: Some(DOER_NAME.into()),
-            args: models::doer_args(&doer_model(), &horadric_hooks::install::enabled_plugins()),
-            prompt: Some(loans::doer_prompt(&task, &lent)),
-            place: Workplace::Here,
-            chat: true,
-            show: false,
-            quiet: true,
-            // The talker's rolling turn: a task is a step of the sentence
-            // that handed it over, and its model calls are timed in it.
-            trace: talker::rolling_turn(),
-            ..SessionSpec::new(dir, true)
-        });
-        let id = match started {
-            Ok(id) => id,
-            Err(e) => {
-                self.takeover.loan_end();
-                return Err(format!("The doer could not start: {e}. Tell the user."));
-            }
-        };
         let line = match self.takeover.loan_mut() {
             Some(h) => {
-                h.doer = id.clone();
+                h.doer = doer.clone();
                 h.orb_line()
             }
             None => String::new(),
         };
+        let (now_line, said_before) = (self.shared.registry.lock().ok())
+            .and_then(|r| r.get(&doer).map(|s| (s.last_line.clone(), s.last_turn.clone())))
+            .unwrap_or_default();
+        let first = watch(|w| !std::mem::replace(&mut w.tasked, true));
+        let prompt = loans::doer_prompt(&task, &lent);
+        let cut = watch(|w| std::mem::take(&mut w.cut)) || superseded.is_some();
+        let prompt = doers::task_prompt(&prompt, first, cut);
         watch(|w| {
-            *w = Watch {
-                last: Some(id),
-                ..Watch::default()
-            }
+            w.pending = Some(prompt);
+            w.sent = None;
+            w.ran = None;
+            w.stopped = false;
+            // What the doer said for the task before is not this one's
+            // progress, so the orb waits for a new line.
+            w.line = now_line;
+            w.said_before = said_before;
         });
+        self.hireling_doer_send();
         super::with(|s| s.handed = true);
         orb::set_state(OrbState::Acting);
         orb::set_line(&line);
@@ -226,31 +252,266 @@ impl App {
                 names.join(", ")
             ),
         };
+        let before = match superseded {
+            Some(t) => format!("Its task before, \"{t}\", was stopped for this one. "),
+            None => String::new(),
+        };
         Ok(format!(
-            "Handed to the doer. {may} Tell the user in a few words that it is on it. You will \
-             be told what it did when it is done."
+            "Handed to the doer. {before}{may} Tell the user in a few words that it is on it. \
+             You will be told what it did when it is done."
         ))
     }
 
-    /// Once a tick while a task is handed over: the doer's new lines to
-    /// the orb, and the loan's end when its turn ends, it is stopped, it
-    /// has been quiet too long or the PC is locked.
+    /// The human spoke again while the doer was on a task, and the talker
+    /// handed over a new one: the newest sentence wins. The old task's
+    /// turn is cut and its loan ended without a report, since the talker
+    /// is told in the new task's answer. The old task, if any.
+    fn hireling_doer_supersede(&mut self) -> Option<String> {
+        let h = self.takeover.loan_end()?;
+        let sent = watch(|w| {
+            w.stopped = false;
+            w.pending = None;
+            w.rested = Some(Instant::now());
+            w.sent.take().is_some()
+        });
+        if sent {
+            self.interrupt(&h.doer);
+        }
+        Some(h.task)
+    }
+
+    /// The warm doer, started when none is up. One a reload left running
+    /// is taken up rather than a second started beside it.
+    fn hireling_doer_up(&mut self, why: Why) -> Result<String, String> {
+        if let Some(id) = watch(|w| w.doer.clone()) {
+            let coming = watch(|w| {
+                !w.up && w.started.is_some_and(|t| t.elapsed() < doers::COMING_UP)
+            });
+            if coming || crate::folio::running(&id) {
+                return Ok(id);
+            }
+            self.hireling_doer_drop(&id);
+        }
+        let found: Vec<String> = (self.folios.keys())
+            .filter(|id| self.hireling_owns(id) && is_doer(id) && crate::folio::running(id))
+            .cloned()
+            .collect();
+        if let Some((first, rest)) = found.split_first() {
+            for other in rest {
+                self.end(other);
+            }
+            watch(|w| {
+                w.doer = Some(first.clone());
+                w.started = Some(Instant::now());
+                w.up = false;
+                // It may hold tasks from before the reload.
+                w.tasked = true;
+            });
+            return Ok(first.clone());
+        }
+        let now = Instant::now();
+        watch(|w| w.starts.may(now, why)).map_err(|e| e.text().to_string())?;
+        let dir = talker::folder().ok_or("The Hireling has no folder to work in. Tell the user.")?;
+        watch(|w| w.starts.started(now));
+        let id = self.unique_id(DOER_ID);
+        // No prompt: the CLI comes up and waits, and no model is called
+        // until a task is sent.
+        let started = self.start_session(SessionSpec {
+            id: Some(id),
+            name: Some(DOER_NAME.into()),
+            args: models::doer_args(&doer_model(), &horadric_hooks::install::enabled_plugins()),
+            place: Workplace::Here,
+            chat: true,
+            show: false,
+            quiet: true,
+            // The talker's rolling turn: a task is a step of the sentence
+            // that handed it over, and its model calls are timed in it.
+            trace: talker::rolling_turn(),
+            ..SessionSpec::new(dir, true)
+        });
+        match started {
+            Ok(id) => {
+                watch(|w| {
+                    w.doer = Some(id.clone());
+                    w.started = Some(now);
+                    w.up = false;
+                    w.tasked = false;
+                });
+                Ok(id)
+            }
+            Err(e) => {
+                watch(|w| w.starts.failed());
+                Err(format!("The doer could not start: {e}. Tell the user."))
+            }
+        }
+    }
+
+    /// The orb came up: the doer starts warm beside the talker, so the
+    /// first task finds it up. Nothing is said when it can not: a task
+    /// that needs it says why.
+    pub(crate) fn hireling_doer_warm(&mut self) {
+        if self.away.locked() {
+            return;
+        }
+        if let Err(e) = self.hireling_doer_up(Why::Warm) {
+            eprintln!("horadric: the Hireling's doer was not warmed: {e}");
+        }
+    }
+
+    /// Ends the doer's session. A loan on it ends as gone at the next look.
+    fn hireling_doer_drop(&mut self, id: &str) {
+        self.end(id);
+        watch(|w| {
+            if w.doer.as_deref() == Some(id) {
+                w.doer = None;
+                w.started = None;
+                w.up = false;
+                w.tasked = false;
+                w.pending = None;
+                w.sent = None;
+            }
+        });
+    }
+
+    /// The task's prompt into the doer, once it takes prompts and no turn
+    /// of its own runs: a turn a newer task stopped is let end first, so
+    /// its end is never read as the new task's.
+    fn hireling_doer_send(&mut self) {
+        let Some(doer) = watch(|w| w.doer.clone()) else {
+            return;
+        };
+        if !crate::folio::ready(&doer) || crate::folio::busy(&doer) {
+            return;
+        }
+        let Some(prompt) = watch(|w| w.pending.clone()) else {
+            return;
+        };
+        if !self.send_prompt(&doer, &prompt) {
+            return;
+        }
+        let now = Instant::now();
+        watch(|w| {
+            w.pending = None;
+            w.sent = Some(SystemTime::now());
+            w.ran = Some(now);
+        });
+        // Its turn begins now: the next time it is idle, the task is over.
+        if let Some(h) = self.takeover.loan_mut() {
+            h.touched(now, true);
+        }
+    }
+
+    /// Once a tick, task or not: whether the doer came up or failed to,
+    /// and between tasks whether it is kept, rotated or ended.
+    fn hireling_doer_life(&mut self) {
+        let now = Instant::now();
+        let orb_up = orb::window().is_some();
+        watch(|w| match orb_up {
+            true => w.orb_away = None,
+            false => {
+                w.orb_away.get_or_insert(now);
+            }
+        });
+        let Some(id) = watch(|w| w.doer.clone()) else {
+            return;
+        };
+        let (up, started) = watch(|w| (w.up, w.started));
+        if !up {
+            if crate::folio::ready(&id) {
+                watch(|w| {
+                    w.up = true;
+                    w.rested = Some(now);
+                    w.starts.came_up();
+                });
+            } else if started.is_none_or(|t| now.saturating_duration_since(t) >= doers::COMING_UP)
+            {
+                // Not started again on its own: only a task tries once more.
+                watch(|w| w.starts.failed());
+                self.hireling_doer_drop(&id);
+            }
+            return;
+        }
+        if !crate::folio::running(&id) {
+            // It went away by no doing of the app's: as a failed start, so
+            // nothing restarts it unasked.
+            watch(|w| w.starts.failed());
+            self.hireling_doer_drop(&id);
+            return;
+        }
+        if self.takeover.loan().is_some() {
+            return;
+        }
+        let context = (self.shared.registry.lock().ok())
+            .and_then(|r| r.get(&id).and_then(|s| s.status.as_ref()?.context));
+        let (quiet, away) = watch(|w| {
+            let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
+            (since(w.rested).unwrap_or_default(), since(w.orb_away))
+        });
+        match doers::between(context, quiet, away, self.away.locked()) {
+            Between::Keep => {}
+            Between::End => self.hireling_doer_drop(&id),
+            Between::Rotate => {
+                self.hireling_doer_drop(&id);
+                if orb_up {
+                    if let Err(e) = self.hireling_doer_up(Why::Rotate) {
+                        eprintln!("horadric: the Hireling's doer was not rotated: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Once a tick: the doer's life, and while a task is handed over its
+    /// new lines to the orb, and the loan's end when its turn ends, it is
+    /// stopped, it has been quiet too long or the PC is locked.
     pub(crate) fn hireling_doer_tend(&mut self) {
+        self.hireling_doer_life();
         let Some(doer) = self.takeover.loan().map(|h| h.doer.clone()) else {
             return;
         };
+        self.hireling_doer_send();
         let seen = (self.shared.registry.lock().ok()).map(|r| {
             let s = r.get(&doer);
             (
-                Doer::of(s.map(|s| &s.phase)),
+                Doer::of(s.map(|s| &s.phase)) == Doer::Idle,
+                s.map_or(SystemTime::UNIX_EPOCH, |s| s.since),
                 s.map(|s| s.last_line.clone()).unwrap_or_default(),
                 s.and_then(|s| s.last_turn.clone()),
             )
         });
-        let Some((state, line, said)) = seen else {
+        let Some((settled, since, line, last)) = seen else {
             return;
         };
         let now = Instant::now();
+        // Still coming up it may not run yet; one that never does is
+        // dropped by its life above, which ends the loan here as gone.
+        let (ours, up) = watch(|w| (w.doer.as_deref() == Some(doer.as_str()), w.up));
+        let busy = crate::folio::busy(&doer);
+        let sent = watch(|w| {
+            if busy {
+                w.ran = Some(now);
+            }
+            w.sent.map(|t| (t, w.ran.map(|r| now.saturating_duration_since(r))))
+        });
+        let mut said = String::new();
+        let state = match sent {
+            _ if !ours || (up && !crate::folio::running(&doer)) => Doer::Gone,
+            // Its prompt waits: not begun, so not over.
+            None => Doer::Idle,
+            Some((at, quiet)) => match doers::turn(at, busy, settled, since, quiet.unwrap_or_default())
+            {
+                Turn::Running => Doer::Working,
+                Turn::Over { fresh } => {
+                    let before = watch(|w| w.said_before.clone());
+                    // Without the hook's word the last words are told only
+                    // when they changed since the task was sent.
+                    if fresh || last != before {
+                        said = last.unwrap_or_default();
+                    }
+                    Doer::Idle
+                }
+            },
+        };
         let moved = watch(|w| std::mem::replace(&mut w.line, line.clone()) != line);
         if let Some(h) = self.takeover.loan_mut() {
             let working = state == Doer::Working;
@@ -266,7 +527,7 @@ impl App {
         let locked = self.away.locked();
         let end = (self.takeover.loan()).and_then(|h| h.end(now, state, stopped, locked));
         if let Some(end) = end {
-            self.hireling_hand_back(end, said.as_deref().unwrap_or_default());
+            self.hireling_hand_back(end, &said);
         }
     }
 
@@ -281,8 +542,9 @@ impl App {
     }
 
     /// The touch, the double Esc or the talk chord while the doer acts:
-    /// its turn is cut, and the next tick hands the programs back to the
-    /// talker as stopped. False when no doer was at work.
+    /// its turn is cut, not its session, and the next tick hands the
+    /// programs back to the talker as stopped. False when no doer was at
+    /// work.
     pub(crate) fn hireling_stop_doer(&mut self) -> bool {
         let Some(doer) = self.hireling_doer_acting() else {
             return false;
@@ -301,9 +563,14 @@ impl App {
         watch(|w| {
             w.stopped = false;
             w.line.clear();
+            w.pending = None;
+            w.sent = None;
+            w.rested = Some(Instant::now());
+            w.cut = end != End::Done;
         });
         // The loan is over, so whatever the doer still does is done
         // without the talker's grants: its turn is cut, not left to run.
+        // The session stays up for the next task.
         if matches!(end, End::Quiet | End::Locked) {
             self.interrupt(&h.doer);
         }

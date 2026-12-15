@@ -698,6 +698,19 @@ setting, the loan of the talker's grants (`hireling_grants`) and the
 line back to the talker. A doer at work keeps the grants' clock from
 running out.
 
+**Built** (2026-12-15): one warm doer (`hireling_doer`). Real traces
+showed each hand over starting a fresh doer: 4.6 to 6 s of cold start,
+2 to 5 s finding windows it had found before, and a cold prompt cache
+of 15k tokens. Now the doer starts without a prompt when the orb comes
+up (no model call), each task goes into it as a new prompt, and it
+keeps its context between tasks. It is rotated by the talker's rule
+(40 percent of its context or an hour quiet), ended after the orb has
+been away 10 minutes or when the PC locks, and never two run. A task
+handed over after the human spoke again stops the one on and takes its
+place; within one sentence a second is refused as before. Starts are
+capped at 4 in 10 minutes, and one that never came up is not started
+again unless a task asks.
+
 ### 7. Do several things per call: `takeover_do`
 
 Gated by step 3's talk chord and by step 6.

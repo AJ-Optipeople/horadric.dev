@@ -19,6 +19,7 @@ impl App {
                 // Loading the voice now spares the first sentence it.
                 crate::voice::warm();
                 self.hireling_summon();
+                self.hireling_doer_warm();
                 self.hireling_listen();
             }
             Event::Answer { id, yes } => self.takeover_orb_answer(id, yes),
