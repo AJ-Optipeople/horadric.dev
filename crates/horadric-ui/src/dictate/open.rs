@@ -25,7 +25,7 @@
 //! Nothing heard is kept: a sentence's samples live until the model wrote
 //! them, and only its words go on.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -83,6 +83,9 @@ static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 /// Speech is being heard this moment, for the orb's runes.
 static HEARING: AtomicBool = AtomicBool::new(false);
+/// How loud the microphone's last chunk was, 0 to 1, as `f32` bits, for
+/// the orb's cube to move with the voice it hears.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
 
 /// What the writer gave back for the listening thread to take up.
 struct Written {
@@ -139,6 +142,7 @@ pub fn stop() {
         stop.store(true, Ordering::Release);
     }
     HEARING.store(false, Ordering::Release);
+    LEVEL.store(0, Ordering::Relaxed);
     // A draft not shown yet would come up after the orb went deaf.
     if let Ok(mut d) = DRAFT.lock() {
         *d = None;
@@ -148,6 +152,21 @@ pub fn stop() {
 /// Whether speech is being heard this moment.
 pub fn hearing() -> bool {
     HEARING.load(Ordering::Acquire)
+}
+
+/// How loud what the microphone hears is this moment, 0 to 1.
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+/// The loudness of a chunk, 0 to 1: speech near a twentieth of full scale
+/// already moves the cube well, and a near shout fills it.
+fn loudness(chunk: &[f32]) -> f32 {
+    if chunk.is_empty() {
+        return 0.0;
+    }
+    let mean = chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32;
+    (mean.sqrt() * 8.0).sqrt().min(1.0)
 }
 
 /// The PC locked or unlocked. Locked, the microphone stays open but hears
@@ -223,9 +242,11 @@ fn listen(gen: u64, stop: &AtomicBool) {
             if crate::voice::speaking() || super::recording() || LOCKED.load(Ordering::Acquire) {
                 ear.deaf();
                 HEARING.store(false, Ordering::Release);
+                LEVEL.store(0, Ordering::Relaxed);
             } else {
                 outs.extend(ear.hear(chunk, ms(super::draft_every().as_millis() as usize)));
                 HEARING.store(ear.voiced(), Ordering::Release);
+                LEVEL.store(loudness(chunk).to_bits(), Ordering::Relaxed);
             }
             for out in outs {
                 act(gen, out, &mut turns);
@@ -248,6 +269,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
         }
     }
     HEARING.store(false, Ordering::Release);
+    LEVEL.store(0, Ordering::Relaxed);
     super::tick(false);
 }
 

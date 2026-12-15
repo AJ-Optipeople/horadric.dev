@@ -190,7 +190,7 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
     if super::super::takeover::above_me(hwnd) {
         return miss("elevated");
     }
-    if orb::window().is_some_and(|o| o == h) {
+    if orb::owns(h) {
         return miss("the orb in front");
     }
     let program = program_of(hwnd);
@@ -211,7 +211,7 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
         return miss("no reflex thread");
     }
     orb::set_state(OrbState::Acting);
-    orb::set_line(&format!("By reflex: {what}"));
+    orb::set_line(&what);
     Some(Done { what })
 }
 

@@ -126,7 +126,7 @@ struct State {
     paused: bool,
     /// When the talker last finished a turn, which rotation goes by.
     last_turn: Option<Instant>,
-    /// The orb showed the limits' mark since.
+    /// The orb said a limit is near since.
     marked: bool,
     /// A task was handed to the doer since the human's last sentence. One
     /// per sentence: the doer's report is a turn of the talker's, which
@@ -356,8 +356,8 @@ fn answers_orb(app: &App, text: &str) -> Option<(u64, bool)> {
 /// megabytes unasked is not the orb's to do.
 fn no_model(key: &str) -> String {
     format!(
-        "I cannot hear yet: the speech model is not here. Dictate once with {key} to fetch \
-         it, then open me again. You can type to me meanwhile."
+        "No speech model yet. Dictate once with {key} to fetch it, then open me again. \
+         You can type to me meanwhile."
     )
 }
 
@@ -365,6 +365,13 @@ fn no_model(key: &str) -> String {
 fn tell(line: &str) {
     orb::set_state(OrbState::Idle);
     orb::set_line(line);
+    speak(line);
+}
+
+/// Says what went wrong on the orb, its cube red until the line fades,
+/// and aloud: the line holds only its first words.
+fn fail(line: &str) {
+    orb::set_error(line);
     speak(line);
 }
 
@@ -455,7 +462,7 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
                 if !paused {
                     orb::set_state(OrbState::Idle);
                     if !ok {
-                        orb::set_line(&why_failed(&v));
+                        orb::set_error(&why_failed(&v));
                     }
                 }
                 // A sentence said while it worked goes now, and the stops
@@ -486,9 +493,10 @@ fn prompted() {
 impl App {
     /// The Hireling's chord went down. While the Hireling acts it was a
     /// stop (`stopped`, from `chord_down`), and the orb stays up with it.
-    /// Otherwise it puts the orb up, listening ([`Self::hireling_listen`]
-    /// on its summons), or away, which closes the microphone. Held, it is
-    /// one press: holding to talk is over, since the orb listens while up.
+    /// Otherwise it is the orb's ([`crate::orb::chord`]): up, listening
+    /// ([`Self::hireling_listen`] on its summons); up already, the keyboard
+    /// for typing to it; typing, away, which closes the microphone. Held,
+    /// it is one press: holding to talk is over, since the orb listens.
     pub(crate) fn hireling_chord(&mut self, stopped: bool) {
         let key = self.keys[crate::hotkey::Action::Hireling.index()].key;
         if !crate::dictate::anywhere::hireling_press(key) {
@@ -518,7 +526,7 @@ impl App {
         } else {
             orb::set_listening(false);
             let key = self.keys[crate::hotkey::Action::DictateAnywhere.index()].name();
-            orb::set_line(&no_model(&key));
+            fail(&no_model(&key));
         }
     }
 
@@ -533,7 +541,6 @@ impl App {
     /// the human has said what they want.
     pub(crate) fn hireling_summon(&mut self) {
         orb::set_voice(crate::voice::is_on());
-        orb::set_limit(self.hireling_limit_mark());
         let have = with(|s| s.talker.clone());
         if let Some(id) = have {
             if crate::folio::running(&id) {
@@ -575,7 +582,7 @@ impl App {
             }
             Err(e) => {
                 with(|s| s.waiting.clear());
-                tell(&format!("The Hireling could not start: {e}"));
+                fail(&format!("The Hireling could not start: {e}"));
             }
         }
     }
@@ -747,7 +754,7 @@ impl App {
             });
         }
         if let Some(why) = failed {
-            orb::set_line(&format!("I cannot hear: {why}"));
+            fail(&format!("I cannot hear: {why}"));
         }
         for text in said {
             say(self, text);
@@ -788,7 +795,7 @@ impl App {
             lost
         });
         if lost {
-            tell(GONE);
+            fail(GONE);
         }
     }
 
@@ -827,7 +834,7 @@ impl App {
                 s.rotated = Some(id.to_string());
             });
         }
-        tell(NOT_TAKEN);
+        fail(NOT_TAKEN);
         true
     }
 
@@ -877,19 +884,18 @@ impl App {
     }
 
     /// The orb says once when a limit of the account is at 80 percent,
-    /// and keeps its mark while it is: the Hireling goes on, since the
-    /// human asked for what it does.
+    /// in a line that fades like any other: the Hireling goes on, since
+    /// the human asked for what it does.
     fn hireling_mark_limits(&mut self) {
         let mark = self.hireling_limit_mark();
-        orb::set_limit(mark);
         let told = with(|s| std::mem::replace(&mut s.marked, mark));
         if mark && !told {
-            orb::set_line("Your Claude limits are past 80 percent. I go on as you ask.");
+            orb::set_line("Limits past 80 percent");
         }
     }
 
     /// Whether a limit of the account in use is at 80 percent or past it,
-    /// for the orb's mark.
+    /// for the orb's line.
     pub(crate) fn hireling_limit_mark(&self) -> bool {
         let usage = self.shared.usage.lock().ok().and_then(|u| u.clone());
         usage.is_some_and(|u| talk::limit_mark(&u.limits, super::unix_now()))

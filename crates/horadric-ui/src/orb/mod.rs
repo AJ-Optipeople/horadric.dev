@@ -1,119 +1,157 @@
-//! The orb: the Hireling's small floating window, the one thing the human
-//! looks at while it hears, thinks and acts (docs/plan/skydive.md, The orb).
+//! The orb: the Hireling's one face, a rune cube floating over whatever is
+//! open with fog round it and one quiet line under it, no plate, no
+//! buttons (decided 2026-12-15, docs/plan/skydive.md, The orb). The cube
+//! and its window are [`float::Float`]; this is what the Hireling's side
+//! calls and what the human does on it.
 //!
 //! # The interface
 //!
 //! What the Hireling's side calls, all on the UI thread:
 //!
-//! - [`show`], [`hide`], [`toggle`]: up or away. Shown on the monitor of
+//! - [`show`], [`hide`], [`chord`]: up or away. Shown on the monitor of
 //!   the window in front, at the place the human last dragged it to on
 //!   that monitor, else in a corner clear of that window.
-//! - [`set_state`] with an [`OrbState`]: what the runes do and the word
-//!   under the stone.
+//! - [`set_state`] with an [`OrbState`]: what the cube does.
+//! - [`act`]: an action landed, and the cube snaps a quarter turn.
 //! - [`set_heard`]: the words as they are heard, dictation's drafts. An
-//!   empty text clears it.
-//! - [`set_line`]: what it is doing or says, one or two lines.
-//! - [`ask`]: a risky question with Yes and No, by an id the answer comes
-//!   back with. [`unask`] takes a question down unanswered.
+//!   empty text clears them.
+//! - [`set_line`]: a few words of what it does or says. [`set_error`]: what
+//!   went wrong, the cube red until the line fades.
+//! - [`ask`]: a risky question, by an id the answer comes back with,
+//!   answered by voice or by Y, N, Enter or Esc. [`unask`] takes it down
+//!   unanswered.
 //! - [`set_voice`]: the voice switch as the app has it.
-//! - [`set_listening`]: whether its microphone is open; idle, it then
-//!   says Listening, its runes lit and moving while speech is heard.
-//! - [`mic_on`]: whether its mic switch is on, which the app opens the
-//!   microphone by.
-//! - [`set_limit`]: a small rune by the state's word while a limit of the
-//!   account is past 80 percent, so a long task is started knowingly.
-//! - [`window`]: the orb's window while it is up, for takeover's covered
-//!   check to leave out.
-//! - [`clear_of`]: moves it to another corner when a click's point is
-//!   under it or near it, before the click is let through.
+//! - [`set_listening`]: whether its microphone is open. [`mic_on`]:
+//!   whether its mic switch is on, which the app opens the microphone by.
+//! - [`set_fog`], [`fog`]: the fog setting.
+//! - [`window`], [`owns`]: the cube's windows while it is up, for
+//!   takeover's covered check and the Hireling's guards to leave out.
+//! - [`clear_of`]: moves it to another corner when a click's point is on
+//!   the cube or near it, before the click is let through.
 //!
 //! What the app learns, as [`crate::app::Input::Orb`] with an [`Event`],
-//! queued by [`crate::app::push`] like every other window's input:
+//! queued by [`crate::app::push`] like every other window's input. The app
+//! hands each one to `App::orb_event` (`orb/app_side.rs`).
 //!
-//! - [`Event::Summoned`]: the chord or a call brought it up; a warm session
-//!   can start now.
-//! - [`Event::Text`]: a command typed into its field, sent with Enter.
-//! - [`Event::Answer`]: Yes or No to the question with that id.
-//! - [`Event::Voice`]: the human flipped the voice switch, to on or off.
-//! - [`Event::Mic`]: the human flipped the mic switch, to on or off.
-//! - [`Event::Hidden`]: it went away, by the chord, Esc or its cross.
+//! # What the human does on it
 //!
-//! The app hands each one to `App::orb_event` (`orb/app_side.rs`), which
-//! is where the Hireling's session takes them.
-//!
-//! The window never takes the focus but for its text field: a click there
-//! makes it the foreground window so the keys reach it, and Enter or Esc
-//! gives the focus back to the window that had it.
+//! A click on the cube mutes or unmutes the microphone; while it asks, a
+//! click takes the keyboard for the answer instead. A drag moves it. A
+//! right click opens a small menu with the rest. The chord again while it
+//! is up takes the keyboard for typing to it: a bare line with a caret
+//! under the cube, Enter sends, Esc leaves; the chord once more hides it.
+//! It never takes the keyboard but for those, and gives it back to the
+//! window that had it.
 
 pub mod cube;
 pub mod cube_shot;
 pub mod float;
 mod place;
-pub mod shot;
 mod spots;
-mod window;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use horadric_core::cube::{heard_line, said_line, tail, Mood, CROP_H, CROP_W, HALF, LINE_CHARS};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, SetForegroundWindow, SetTimer, ShowWindow, SW_HIDE,
+};
 
-use crate::field::Field;
+use self::float::Float;
+use self::place::Box4;
+use crate::menu::{self, Item};
 use crate::window::Shared;
 
-/// What the Hireling is doing, which is what the orb's runes show.
+/// What the Hireling is doing, which is what the cube shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrbState {
+    /// At rest: the cube listens, or shows it is muted.
     #[default]
     Idle,
-    Listening,
     Thinking,
     Acting,
     Speaking,
     Paused,
     Asking,
-}
-
-impl OrbState {
-    /// The word under the stone.
-    pub fn word(self) -> &'static str {
-        match self {
-            OrbState::Idle => "Ready",
-            OrbState::Listening => "Listening",
-            OrbState::Thinking => "Thinking",
-            OrbState::Acting => "Acting",
-            OrbState::Speaking => "Speaking",
-            OrbState::Paused => "Paused",
-            OrbState::Asking => "Asking",
-        }
-    }
+    /// The human types to it: the orb's own, while it has the keyboard.
+    Typing,
+    /// Something went wrong; back to idle once its line has faded.
+    Error,
 }
 
 /// What the human did on the orb, for the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The chord or a call brought it up; a warm session can start now.
     Summoned,
+    /// A command typed to it, sent with Enter.
     Text(String),
+    /// Yes or no to the question with that id, by a key of the human's.
     Answer { id: u64, yes: bool },
+    /// The voice switch, from its menu.
     Voice(bool),
+    /// The mic switch, by a click on the cube or its menu.
     Mic(bool),
+    /// The fog, from its menu: kept with the settings.
+    Fog(bool),
     /// Show the session at work on the stage.
     Show,
+    /// It went away, by the chord or its menu.
     Hidden,
 }
 
-/// A question waiting on Yes or No.
+/// A question waiting on yes or no.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Question {
     id: u64,
     text: String,
 }
 
+/// The one line's words, whose they are, and until when they show.
+#[derive(Debug, Clone, Default)]
+struct Line {
+    text: String,
+    own: bool,
+    until: Option<Instant>,
+}
+
+/// How long a line shows after it was last set: words heard a moment
+/// after the voice stopped, what it does or says long enough to read, an
+/// error longer.
+const HEARD_FOR: Duration = Duration::from_millis(3000);
+const SAID_FOR: Duration = Duration::from_millis(5000);
+const ERROR_FOR: Duration = Duration::from_millis(8000);
+
+/// How often the open microphone and the voice are looked at for the
+/// cube's motion, and the line for its time.
+const PULSE_MS: u32 = 40;
+
+/// From a screen edge, and how near a click may come to the cube before
+/// it moves away, in DIPs.
+const MARGIN: f32 = 8.0;
+const CLEAR: f32 = 24.0;
+
+/// The longest command typed to it, in characters.
+const TYPED_MAX: usize = 2000;
+
+/// The caret drawn after what is typed.
+const CARET: char = '▏';
+
 /// What the orb shows, kept while it is hidden so it comes back as it was.
 struct Model {
     state: OrbState,
-    heard: String,
-    line: String,
+    line: Line,
     question: Option<Question>,
     voice: bool,
     /// The mic switch: on, the microphone is open while the orb is up.
@@ -121,37 +159,59 @@ struct Model {
     mic: bool,
     /// The microphone is open now.
     listening: bool,
-    /// A limit of the account is past 80 percent.
-    limit: bool,
-    field: Field,
+    fog: bool,
+    /// The cube has the keyboard, and the window that had it before.
+    keys: Option<HWND>,
+    /// What the human typed and has not sent: kept when the keyboard went
+    /// elsewhere by a click, so it is there at the next chord.
+    typed: String,
 }
-
-/// The longest command the field takes, in characters.
-const FIELD_MAX: usize = 2000;
 
 impl Default for Model {
     fn default() -> Self {
         Model {
             state: OrbState::Idle,
-            heard: String::new(),
-            line: String::new(),
+            line: Line::default(),
             question: None,
             voice: true,
             mic: true,
             listening: false,
-            limit: false,
-            field: Field::new("", false, FIELD_MAX),
+            fog: true,
+            keys: None,
+            typed: String::new(),
         }
     }
+}
+
+/// What was last handed to the cube, so it is handed only changes: each
+/// call draws a frame.
+#[derive(Default, PartialEq)]
+struct Pushed {
+    mood: Option<Mood>,
+    line: Option<(String, bool)>,
+    hint: String,
+    fog: Option<bool>,
 }
 
 thread_local! {
     static SHARED: RefCell<Option<Rc<Shared>>> = const { RefCell::new(None) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    static FLOAT: RefCell<Option<Box<Float>>> = const { RefCell::new(None) };
+    /// Cubes put away whose windows may still be in a message of theirs:
+    /// dropped from the message loop, never from inside one.
+    static GRAVE: RefCell<Vec<Box<Float>>> = const { RefCell::new(Vec::new()) };
+    static PUSHED: RefCell<Pushed> = RefCell::new(Pushed::default());
+    static PULSE: Cell<usize> = const { Cell::new(0) };
 }
 
 fn with_model<T>(f: impl FnOnce(&mut Model) -> T) -> T {
     MODEL.with(|m| f(m.borrow_mut().get_or_insert_with(Model::default)))
+}
+
+/// The cube while it is up. Never called with the model borrowed: the
+/// cube's calls may come back here.
+fn with_float<T>(f: impl FnOnce(&Float) -> T) -> Option<T> {
+    FLOAT.with(|x| x.borrow().as_deref().map(f))
 }
 
 /// What the window is drawn with, set by the app as it starts.
@@ -169,53 +229,135 @@ fn send(e: Event) {
 
 /// Brings it up where the work is. Already up, it stays where it is.
 pub fn show() {
+    if with_float(Float::raise).is_some() {
+        return;
+    }
     let Some(shared) = shared() else {
         return;
     };
-    if window::open(&shared) {
-        send(Event::Summoned);
+    let pos = place_new();
+    let fog = with_model(|m| m.fog);
+    match Float::new(&shared.gpu, pos, fog, Box::new(on_float)) {
+        Ok(f) => {
+            FLOAT.with(|x| *x.borrow_mut() = Some(f));
+            PUSHED.with(|p| *p.borrow_mut() = Pushed::default());
+            start_pulse();
+            refresh();
+            send(Event::Summoned);
+        }
+        Err(e) => eprintln!("horadric: orb: {e}"),
     }
 }
 
+/// Puts it away; the keyboard goes back first if it had it.
 pub fn hide() {
-    if window::close() {
-        send(Event::Hidden);
+    give_back();
+    let Some(f) = FLOAT.with(|x| x.borrow_mut().take()) else {
+        return;
+    };
+    stop_pulse();
+    unsafe {
+        let _ = ShowWindow(f.hand(), SW_HIDE);
+        let _ = ShowWindow(f.hwnd(), SW_HIDE);
     }
+    // Put away from its own menu or a click, it is still in a message of
+    // its window: dropped once that is done.
+    GRAVE.with(|g| g.borrow_mut().push(f));
+    unsafe {
+        SetTimer(None, 0, 0, Some(bury));
+    }
+    send(Event::Hidden);
 }
 
-pub fn toggle() {
-    if window().is_some() {
+unsafe extern "system" fn bury(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let dead = GRAVE.with(|g| std::mem::take(&mut *g.borrow_mut()));
+    drop(dead);
+}
+
+/// The chord: up and listening; up already, the keyboard for typing to
+/// it; typing, away.
+pub fn chord() {
+    if window().is_none() {
+        show();
+    } else if with_model(|m| m.keys.is_some()) {
         hide();
     } else {
-        show();
+        take_keys();
     }
 }
 
-/// Its window while it is up.
+/// The cube's picture window while it is up.
 pub fn window() -> Option<HWND> {
-    window::hwnd()
+    with_float(Float::hwnd)
+}
+
+/// Whether `h` is one of the cube's two windows, the picture or the hand
+/// that takes the mouse and the keyboard.
+pub fn owns(h: HWND) -> bool {
+    with_float(|f| f.hwnd() == h || f.hand() == h).unwrap_or(false)
 }
 
 pub fn set_state(state: OrbState) {
     if with_model(|m| std::mem::replace(&mut m.state, state)) != state {
-        redraw();
+        refresh();
     }
+}
+
+/// An action landed: a quarter turn snaps.
+pub fn act() {
+    set_state(OrbState::Acting);
+    with_float(Float::act);
 }
 
 pub fn set_heard(text: &str) {
-    if with_model(|m| set_text(&mut m.heard, text)) {
-        redraw();
-    }
+    let text = text.trim();
+    with_model(|m| {
+        if text.is_empty() {
+            if !m.line.own {
+                m.line.until = None;
+            }
+        } else {
+            m.line = Line {
+                text: heard_line(text),
+                own: false,
+                until: Some(Instant::now() + HEARD_FOR),
+            };
+        }
+    });
+    refresh();
 }
 
 pub fn set_line(text: &str) {
-    if with_model(|m| set_text(&mut m.line, text)) {
-        redraw();
-    }
+    say(text, SAID_FOR);
 }
 
-/// Puts a question up with Yes and No. A newer one replaces one not yet
-/// answered, whose answer then never comes.
+/// What went wrong: the cube turns red, and back once its line faded.
+pub fn set_error(text: &str) {
+    with_model(|m| m.state = OrbState::Error);
+    say(text, ERROR_FOR);
+}
+
+fn say(text: &str, long: Duration) {
+    let text = text.trim();
+    with_model(|m| {
+        if text.is_empty() {
+            if m.line.own {
+                m.line.until = None;
+            }
+        } else {
+            m.line = Line {
+                text: said_line(text),
+                own: true,
+                until: Some(Instant::now() + long),
+            };
+        }
+    });
+    refresh();
+}
+
+/// Puts a question up. A newer one replaces one not yet answered, whose
+/// answer then never comes.
 pub fn ask(question: &str, id: u64) {
     with_model(|m| {
         m.question = Some(Question {
@@ -223,35 +365,37 @@ pub fn ask(question: &str, id: u64) {
             text: question.trim().to_string(),
         })
     });
-    redraw();
+    refresh();
 }
 
 /// Takes question `id` down unanswered, when the session no longer waits
 /// on it.
 pub fn unask(id: u64) {
-    if with_model(|m| {
+    let up = with_model(|m| {
         let up = m.question.as_ref().is_some_and(|q| q.id == id);
         if up {
             m.question = None;
         }
         up
-    }) {
-        redraw();
+    });
+    if up {
+        // The keyboard was taken for the answer, which is no longer asked.
+        if with_model(|m| m.typed.is_empty()) {
+            give_back();
+        }
+        refresh();
     }
 }
 
-/// The voice switch as the app has it: on hears, off is muted.
+/// The voice switch as the app has it, for the menu.
 pub fn set_voice(on: bool) {
-    if with_model(|m| std::mem::replace(&mut m.voice, on)) != on {
-        redraw();
-    }
+    with_model(|m| m.voice = on);
 }
 
-/// Whether the microphone is open, for the word under the stone and the
-/// mic switch's light.
+/// Whether the microphone is open: closed, the cube shows it muted.
 pub fn set_listening(on: bool) {
     if with_model(|m| std::mem::replace(&mut m.listening, on)) != on {
-        redraw();
+        refresh();
     }
 }
 
@@ -260,32 +404,487 @@ pub fn mic_on() -> bool {
     with_model(|m| m.mic)
 }
 
-/// The limits' mark: on while a limit of the account is past 80 percent.
-pub fn set_limit(on: bool) {
-    if with_model(|m| std::mem::replace(&mut m.limit, on)) != on {
-        redraw();
+/// The fog setting, from the state file at start or from Settings.
+pub fn set_fog(on: bool) {
+    if with_model(|m| std::mem::replace(&mut m.fog, on)) != on {
+        refresh();
     }
+}
+
+pub fn fog() -> bool {
+    with_model(|m| m.fog)
 }
 
 /// Moves it to another corner of its monitor when the screen point `at`
-/// is under it or within a margin of it. True if it moved.
+/// is on the cube or near it: only the cube takes clicks, the fog and the
+/// line let them through. True if it moved.
 pub fn clear_of(at: (i32, i32)) -> bool {
-    window::clear_of(at)
-}
-
-/// Whether `text` changed what `kept` holds, which it now is.
-fn set_text(kept: &mut String, text: &str) -> bool {
-    let text = text.trim();
-    if kept == text {
+    let Some((pos, size, mid, scale, on)) = with_float(|f| {
+        let (x, y, w, h) = f.rect();
+        let m = f.middle();
+        (
+            (x, y),
+            (w, h),
+            (x + m.0, y + m.1),
+            w as f32 / CROP_W,
+            f.on_cube(at),
+        )
+    }) else {
+        return false;
+    };
+    // The cube's corners reach about 1.7 half edges from its middle as it
+    // turns.
+    let reach = (HALF * 1.7 + CLEAR) * scale;
+    let (dx, dy) = ((at.0 - mid.0) as f32, (at.1 - mid.1) as f32);
+    if !on && dx.hypot(dy) > reach {
         return false;
     }
-    kept.clear();
-    kept.push_str(text);
-    true
+    let (work, _) = monitor_info(monitor_at(mid));
+    // The picture round the cube, and a margin past it, holds all of the
+    // cube's reach.
+    let margin = (CLEAR * scale).round() as i32;
+    match place::clear_of(work, size, pos, at, margin) {
+        Some(to) => {
+            with_float(|f| f.move_to(to));
+            true
+        }
+        None => false,
+    }
 }
 
-fn redraw() {
-    window::redraw();
+/// What the cube shows at a state: the app's state, the question over it,
+/// the typing over that.
+fn shown_state(state: OrbState, asking: bool, typing: bool) -> OrbState {
+    if asking {
+        OrbState::Asking
+    } else if typing {
+        OrbState::Typing
+    } else {
+        state
+    }
+}
+
+/// The cube's mood for a shown state. At rest it listens while the
+/// microphone is open, hears while a voice is heard, and is muted when
+/// the microphone is closed, by the switch or for want of a model. At
+/// work the work shows, the microphone open or not.
+fn mood_of(shown: OrbState, listening: bool, hearing: bool) -> Mood {
+    match shown {
+        OrbState::Idle if !listening => Mood::Muted,
+        OrbState::Idle if hearing => Mood::Hearing,
+        OrbState::Idle => Mood::Listening,
+        OrbState::Thinking => Mood::Thinking,
+        OrbState::Acting => Mood::Acting,
+        OrbState::Speaking => Mood::Speaking,
+        OrbState::Paused => Mood::Paused,
+        OrbState::Asking => Mood::Asking,
+        OrbState::Typing => Mood::Typing,
+        OrbState::Error => Mood::Error,
+    }
+}
+
+/// The one hint, shown while the pointer is on the cube.
+fn hint_for(mood: Mood) -> &'static str {
+    match mood {
+        Mood::Muted => "click to listen",
+        Mood::Asking => "click, then y or n",
+        Mood::Typing => "enter sends, esc leaves",
+        _ => "click mutes, drag moves",
+    }
+}
+
+/// The line under the cube, and whether it is the Hireling's own: what is
+/// typed with its caret, else the question, else the last line while its
+/// time lasts.
+fn line_of(m: &Model, now: Instant) -> (String, bool) {
+    let question = m.question.as_ref().map(|q| said_line(&q.text));
+    if m.keys.is_some() && (question.is_none() || !m.typed.is_empty()) {
+        let typed = tail(m.typed.trim_start(), LINE_CHARS - 1);
+        return (format!("{typed}{CARET}"), false);
+    }
+    if let Some(q) = question {
+        return (q, true);
+    }
+    match m.line.until {
+        Some(t) if t > now => (m.line.text.clone(), m.line.own),
+        _ => (String::new(), m.line.own),
+    }
+}
+
+/// Hands the cube what the model says now, only what changed.
+fn refresh() {
+    if window().is_none() {
+        return;
+    }
+    let hearing = crate::dictate::open::hearing();
+    let (mood, line, fog) = with_model(|m| {
+        let shown = shown_state(m.state, m.question.is_some(), m.keys.is_some());
+        (
+            mood_of(shown, m.listening, m.listening && hearing),
+            line_of(m, Instant::now()),
+            m.fog,
+        )
+    });
+    let hint = hint_for(mood).to_string();
+    let was = PUSHED.with(|p| {
+        let mut p = p.borrow_mut();
+        let was = Pushed {
+            mood: p.mood,
+            line: p.line.clone(),
+            hint: p.hint.clone(),
+            fog: p.fog,
+        };
+        *p = Pushed {
+            mood: Some(mood),
+            line: Some(line.clone()),
+            hint: hint.clone(),
+            fog: Some(fog),
+        };
+        was
+    });
+    with_float(|f| {
+        if was.fog != Some(fog) {
+            f.set_fog(fog);
+        }
+        if was.mood != Some(mood) {
+            f.set_mood(mood);
+        }
+        if was.line.as_ref() != Some(&line) {
+            f.set_line(&line.0, line.1);
+        }
+        if was.hint != hint {
+            f.set_hint(&hint);
+        }
+    });
+}
+
+fn start_pulse() {
+    stop_pulse();
+    PULSE.set(unsafe { SetTimer(None, 0, PULSE_MS, Some(pulse)) });
+}
+
+fn stop_pulse() {
+    let id = PULSE.replace(0);
+    if id != 0 {
+        unsafe {
+            let _ = KillTimer(None, id);
+        }
+    }
+}
+
+/// The open microphone and the voice moving the cube, and the line's time
+/// running out: an error's red goes with its line.
+unsafe extern "system" fn pulse(_: HWND, _: u32, _: usize, _: u32) {
+    let now = Instant::now();
+    with_model(|m| {
+        if m.line.until.is_some_and(|t| t <= now) {
+            m.line.until = None;
+            if m.state == OrbState::Error {
+                m.state = OrbState::Idle;
+            }
+        }
+    });
+    refresh();
+    let level = match PUSHED.with(|p| p.borrow().mood) {
+        Some(Mood::Hearing) => crate::dictate::open::level(),
+        Some(Mood::Speaking) => crate::voice::level(),
+        _ => 0.0,
+    };
+    with_float(|f| f.set_voice(level));
+}
+
+/// What the cube's window tells: called inside its window's messages, so
+/// nothing here drops the cube ([`hide`] buries it).
+fn on_float(e: float::Event) {
+    match e {
+        float::Event::Click => click(),
+        float::Event::Moved(pos) => keep_place(pos),
+        float::Event::Hover(_) => {}
+        float::Event::Menu => open_menu(),
+        float::Event::Key(vk) => key(vk),
+        float::Event::Char(unit) => typed(unit),
+        float::Event::KeysLost => {
+            // Clicked away: the keys went with the click, nothing to give
+            // back.
+            if with_model(|m| m.keys.take().is_some()) {
+                refresh();
+            }
+        }
+        float::Event::Painted => painted(),
+    }
+}
+
+/// A click on the cube: the answer's keyboard while it asks, else the
+/// mic switch.
+fn click() {
+    if with_model(|m| m.question.is_some()) {
+        take_keys();
+        return;
+    }
+    let on = with_model(|m| {
+        m.mic = !m.mic;
+        m.mic
+    });
+    refresh();
+    send(Event::Mic(on));
+}
+
+/// The cube takes the keyboard, the human having asked by the chord, the
+/// menu, or a click while it asks.
+fn take_keys() {
+    if with_model(|m| m.keys.is_some()) {
+        return;
+    }
+    let front = unsafe { GetForegroundWindow() };
+    with_model(|m| m.keys = Some(front));
+    refresh();
+    with_float(Float::take_keys);
+}
+
+/// The keyboard back to the window that had it.
+fn give_back() {
+    let Some(before) = with_model(|m| m.keys.take()) else {
+        return;
+    };
+    refresh();
+    unsafe {
+        if !before.is_invalid() && IsWindow(Some(before)).as_bool() && !owns(before) {
+            let _ = SetForegroundWindow(before);
+        }
+    }
+}
+
+/// The answer to the question up, by a key of the human's.
+fn answer(yes: bool) {
+    let Some(q) = with_model(|m| m.question.take()) else {
+        return;
+    };
+    give_back();
+    refresh();
+    send(Event::Answer { id: q.id, yes });
+}
+
+fn key(vk: u16) {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    // AltGr is Ctrl and Alt, and types letters: no shortcut.
+    let ctrl = down(VK_CONTROL) && !down(VK_MENU);
+    let (asking, empty) = with_model(|m| (m.question.is_some(), m.typed.trim().is_empty()));
+    match VIRTUAL_KEY(vk) {
+        VK_RETURN if asking && empty => answer(true),
+        VK_ESCAPE if asking && empty => answer(false),
+        VK_RETURN => {
+            let text = with_model(|m| std::mem::take(&mut m.typed).trim().to_string());
+            give_back();
+            if !text.is_empty() {
+                send(Event::Text(text));
+            }
+        }
+        VK_ESCAPE => {
+            with_model(|m| m.typed.clear());
+            give_back();
+        }
+        VK_BACK => edit(|t| {
+            if ctrl {
+                let kept = t.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                t.truncate(kept);
+            } else {
+                t.pop();
+            }
+        }),
+        k if ctrl && k.0 == u16::from(b'V') => {
+            if let Some(s) = crate::clipboard::get_text() {
+                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                edit(|t| t.push_str(&s));
+            }
+        }
+        _ => {}
+    }
+}
+
+thread_local! {
+    /// The first half of a character beyond the basic plane.
+    static HIGH: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+fn typed(unit: u16) {
+    let s = match unit {
+        0xD800..=0xDBFF => {
+            HIGH.set(Some(unit));
+            return;
+        }
+        0xDC00..=0xDFFF => match HIGH.take() {
+            Some(h) => String::from_utf16_lossy(&[h, unit]),
+            None => return,
+        },
+        // Enter, Esc, Backspace and the shortcuts come as keys.
+        u if u < 0x20 || u == 0x7F => return,
+        u => String::from_utf16_lossy(&[u]),
+    };
+    let (asking, empty) = with_model(|m| (m.question.is_some(), m.typed.is_empty()));
+    if asking && empty {
+        match s.as_str() {
+            "y" | "Y" => return answer(true),
+            "n" | "N" => return answer(false),
+            _ => {}
+        }
+    }
+    edit(|t| t.push_str(&s));
+}
+
+fn edit(f: impl FnOnce(&mut String)) {
+    with_model(|m| {
+        f(&mut m.typed);
+        if m.typed.chars().count() > TYPED_MAX {
+            m.typed = m.typed.chars().take(TYPED_MAX).collect();
+        }
+    });
+    refresh();
+}
+
+/// The menu's lines, by id.
+const MIC: usize = 1;
+const VOICE: usize = 2;
+const SHOW: usize = 3;
+const TYPE: usize = 4;
+const FOG: usize = 5;
+const SETTINGS: usize = 6;
+const HIDE: usize = 7;
+
+/// The right click's menu: everything the cube does not show. Its modal
+/// loop runs inside the cube's message, so nothing the loop handles may
+/// drop the cube: [`hide`] buries it instead.
+fn open_menu() {
+    let (mic, voice, fog) = with_model(|m| (m.mic, m.voice, m.fog));
+    let check = |id, label: &str, on| Item::Action {
+        id,
+        label: label.to_string(),
+        checked: on,
+        bold: false,
+    };
+    let items = [
+        Item::action(MIC, if mic { "Mute microphone" } else { "Unmute microphone" }),
+        check(VOICE, "Voice", voice),
+        Item::action(SHOW, "Show what it is doing"),
+        Item::action(TYPE, "Type to it"),
+        check(FOG, "Fog", fog),
+        Item::Separator,
+        Item::action(SETTINGS, "Settings"),
+        Item::action(HIDE, "Hide"),
+    ];
+    match menu::popup(&items) {
+        Some(MIC) => {
+            let on = with_model(|m| {
+                m.mic = !m.mic;
+                m.mic
+            });
+            refresh();
+            send(Event::Mic(on));
+        }
+        Some(VOICE) => {
+            let on = with_model(|m| {
+                m.voice = !m.voice;
+                m.voice
+            });
+            send(Event::Voice(on));
+        }
+        Some(SHOW) => send(Event::Show),
+        Some(TYPE) => take_keys(),
+        Some(FOG) => {
+            set_fog(!fog);
+            send(Event::Fog(!fog));
+        }
+        Some(SETTINGS) => crate::app::open_hireling_settings(),
+        Some(HIDE) => hide(),
+        _ => {}
+    }
+}
+
+/// Where a new cube goes: where the human left it on the monitor of the
+/// window in front, else the corner that window leaves most free.
+fn place_new() -> (i32, i32) {
+    let (front, monitor) = front();
+    let s = scale_of(monitor);
+    let size = ((CROP_W * s).ceil() as i32, (CROP_H * s).ceil() as i32);
+    let (work, device) = monitor_info(monitor);
+    match spots::get(&device) {
+        Some(offset) => place::kept(work, size, offset),
+        None => place::corner(
+            work,
+            size,
+            front.and_then(window_rect),
+            (MARGIN * s).round() as i32,
+        ),
+    }
+}
+
+/// Keeps where the human dragged it, for its monitor.
+fn keep_place(pos: (i32, i32)) {
+    let Some(mid) = with_float(|f| {
+        let m = f.middle();
+        (pos.0 + m.0, pos.1 + m.1)
+    }) else {
+        return;
+    };
+    let (work, device) = monitor_info(monitor_at(mid));
+    if !device.is_empty() {
+        spots::set(&device, (pos.0 - work[0], pos.1 - work[1]));
+    }
+}
+
+fn monitor_at(p: (i32, i32)) -> HMONITOR {
+    unsafe { MonitorFromPoint(POINT { x: p.0, y: p.1 }, MONITOR_DEFAULTTONEAREST) }
+}
+
+/// The monitor's work area and device name.
+fn monitor_info(monitor: HMONITOR) -> (Box4, String) {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        if GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+        {
+            let w = info.monitorInfo.rcWork;
+            let end = info
+                .szDevice
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(info.szDevice.len());
+            (
+                [w.left, w.top, w.right, w.bottom],
+                String::from_utf16_lossy(&info.szDevice[..end]),
+            )
+        } else {
+            ([0, 0, 1280, 720], String::new())
+        }
+    }
+}
+
+fn scale_of(monitor: HMONITOR) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    dx.max(96) as f32 / 96.0
+}
+
+/// The window in front, if one is shown and not minimized, and the
+/// monitor the cube goes on: that window's, else the pointer's.
+fn front() -> (Option<HWND>, HMONITOR) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let shown = !fg.is_invalid() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool();
+        if shown {
+            return (Some(fg), MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST));
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        (None, MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+fn window_rect(hwnd: HWND) -> Option<Box4> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+    Some([r.left, r.top, r.right, r.bottom])
 }
 
 thread_local! {
@@ -293,16 +892,71 @@ thread_local! {
     static UNSHOWN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Marks `orb.shown` in turn `turn` at the orb's next paint: how long
+/// Marks `orb.shown` in turn `turn` at the cube's next frame: how long
 /// after the human stopped speaking the orb first showed anything, which
 /// the work the app does before it returns to painting adds to.
 pub fn trace_shown(turn: &str) {
     UNSHOWN.with(|u| *u.borrow_mut() = Some(turn.to_string()));
 }
 
-/// The orb was painted.
+/// A frame reached the screen.
 fn painted() {
     if let Some(turn) = UNSHOWN.with(|u| u.borrow_mut().take()) {
         horadric_core::hireling_trace::mark(&turn, "orb.shown", None, "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_rest_the_cube_listens_hears_or_is_muted() {
+        let rest = |listening, hearing| mood_of(OrbState::Idle, listening, hearing);
+        assert_eq!(rest(true, false), Mood::Listening);
+        assert_eq!(rest(true, true), Mood::Hearing);
+        assert_eq!(rest(false, false), Mood::Muted);
+        // At work, the work shows, the microphone open or not.
+        assert_eq!(mood_of(OrbState::Thinking, false, false), Mood::Thinking);
+        assert_eq!(mood_of(OrbState::Acting, true, true), Mood::Acting);
+        assert_eq!(mood_of(OrbState::Speaking, true, false), Mood::Speaking);
+        assert_eq!(mood_of(OrbState::Paused, true, true), Mood::Paused);
+        assert_eq!(mood_of(OrbState::Error, true, false), Mood::Error);
+    }
+
+    #[test]
+    fn a_question_shows_over_typing_and_typing_over_the_work() {
+        assert_eq!(shown_state(OrbState::Thinking, true, true), OrbState::Asking);
+        assert_eq!(shown_state(OrbState::Thinking, false, true), OrbState::Typing);
+        assert_eq!(shown_state(OrbState::Thinking, false, false), OrbState::Thinking);
+        assert_eq!(mood_of(OrbState::Typing, false, false), Mood::Typing);
+    }
+
+    #[test]
+    fn the_line_is_the_caret_the_question_or_the_last_words_in_their_time() {
+        let now = Instant::now();
+        let mut m = Model {
+            line: Line {
+                text: "clicking reply".into(),
+                own: true,
+                until: Some(now + SAID_FOR),
+            },
+            ..Model::default()
+        };
+        assert_eq!(line_of(&m, now), ("clicking reply".to_string(), true));
+        assert_eq!(line_of(&m, now + SAID_FOR).0, "");
+        m.question = Some(Question {
+            id: 1,
+            text: "click Send?".into(),
+        });
+        assert_eq!(line_of(&m, now).0, "click Send?");
+        // Asked with the keyboard and nothing typed: the question stays.
+        m.keys = Some(HWND::default());
+        assert_eq!(line_of(&m, now).0, "click Send?");
+        m.typed = "move it to friday at ten please".into();
+        let (l, own) = line_of(&m, now);
+        assert!(!own);
+        assert!(l.ends_with(CARET));
+        assert!(l.chars().count() <= LINE_CHARS, "{l}");
     }
 }

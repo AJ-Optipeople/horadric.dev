@@ -13,7 +13,7 @@
 //! be cut mid sentence from another thread. The microphone already reads
 //! through the same `IAudioClient`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
@@ -62,6 +62,10 @@ static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// not go deaf while the voice loads at the orb's summons, which is when
 /// the human starts to speak.
 static WARMING: AtomicUsize = AtomicUsize::new(0);
+
+/// How loud what is heard now is, 0 to 1, as `f32` bits: the orb's cube
+/// moves with the voice.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
 
 /// When the last sentence stopped sounding.
 static QUIET_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -187,6 +191,38 @@ pub fn speaking() -> bool {
             .ok()
             .and_then(|q| *q)
             .is_some_and(|t| t.elapsed() < ECHO)
+}
+
+/// How loud the voice is this moment, 0 to 1: silent when it says
+/// nothing.
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+/// The loudness of 20 ms of `clip` from frame `from`, 0 to 1. Only 16 bit
+/// samples, the synthesizer's; its first channel is enough.
+fn loudness(clip: &Clip, from: usize) -> f32 {
+    let pcm = clip.pcm;
+    if pcm.bits != 16 {
+        return 0.0;
+    }
+    let frame = pcm.frame();
+    let n = (pcm.rate as usize / 50).max(1);
+    let (mut sum, mut count) = (0.0f32, 0usize);
+    for i in from..from + n {
+        let Some(b) = clip.data.get(i * frame..i * frame + 2) else {
+            break;
+        };
+        let x = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0;
+        sum += x * x;
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    // Speech sits near a tenth of full scale: lifted so a voice moves the
+    // cube well and a shout does not leave the scale.
+    ((sum / count as f32).sqrt() * 5.0).sqrt().min(1.0)
 }
 
 /// The settings as saved, read at start.
@@ -682,8 +718,11 @@ unsafe fn play(
                 }
             }
         }
+        let playing = at.saturating_sub(padding as usize);
+        LEVEL.store(loudness(clip, playing).to_bits(), Ordering::Relaxed);
         thread::sleep(Duration::from_millis(5));
     };
+    LEVEL.store(0, Ordering::Relaxed);
     let _ = o.client.Stop();
     let _ = o.client.Reset();
     played

@@ -164,6 +164,8 @@ pub enum Field {
     HirelingElevated,
     /// Whether the Hireling's actions land at once, with no glide.
     HirelingInstant,
+    /// Whether fog drifts round the Hireling's cube.
+    HirelingFog,
     /// When the Hireling asks before a risky action.
     HirelingAsk,
     /// A default for the sessions Horadric starts, the same value the
@@ -256,6 +258,7 @@ impl Field {
             Field::HirelingInstant => {
                 "Clicks land at once, with no glide; your touch, Esc twice and the chord stop it"
             }
+            Field::HirelingFog => "Soft fog round the cube; still while muted or saving battery",
             Field::HirelingAsk => "Your command is your yes; this asks before sending, deleting and the like",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
@@ -292,7 +295,9 @@ impl Field {
             }
             Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
             Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
-            Field::Key(Action::Hireling) => "Puts the helper on your screen up, listening, or away",
+            Field::Key(Action::Hireling) => {
+                "Puts the helper on your screen up, listening; again to type to it, once more away"
+            }
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
@@ -521,6 +526,8 @@ pub struct Hireling {
     pub speed: String,
     pub elevated: bool,
     pub instant: bool,
+    /// Fog round the cube.
+    pub fog: bool,
     /// When it asks before a risky action, by its label.
     pub ask: String,
 }
@@ -770,6 +777,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (voice, vc) = switch(h.voice);
             let (elevated, ec) = switch(h.elevated);
             let (instant, ic) = switch(h.instant);
+            let (fog, fc) = switch(h.fog);
             vec![
                 line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
                 line(Field::HirelingDoer, "Doer's model", &h.doer, Control::List),
@@ -782,6 +790,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     elevated,
                     ec,
                 ),
+                line(Field::HirelingFog, "Fog round the cube", fog, fc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
                 line(Field::HirelingAsk, "Ask before risky actions", &h.ask, Control::List),
             ]
@@ -2461,6 +2470,7 @@ mod tests {
                 Field::VoiceName,
                 Field::VoiceSpeed,
                 Field::HirelingElevated,
+                Field::HirelingFog,
                 Field::HirelingInstant,
                 Field::HirelingAsk
             ]

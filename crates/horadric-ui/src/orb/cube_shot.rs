@@ -67,20 +67,22 @@ fn voice(t: f64, seed: f64) -> f32 {
     (env * amp * (0.8 + 0.2 * (t * 41.0 + seed).sin().abs())).min(1.0) as f32
 }
 
-/// What a state says under the cube, as the prototype's lines, and
-/// whether it is its own.
-fn line(mood: Mood) -> (&'static str, bool) {
+/// What a state says under the cube, and whether it is its own: lines the
+/// Hireling really says, fitted as the orb fits them, so a line too long
+/// for the crop shows here first.
+fn line(mood: Mood) -> (String, bool) {
+    use horadric_core::cube::{heard_line, said_line, tail, LINE_CHARS};
+    let said = |s: &str| (said_line(s), true);
     match mood {
-        Mood::Listening => ("", false),
-        Mood::Hearing => ("say thursday at ten works", false),
-        Mood::Thinking => ("finding the acme mail", true),
-        Mood::Acting => ("clicking reply", true),
-        Mood::Speaking => ("drafted for thursday at", true),
-        Mood::Asking => ("send it? yes or no", true),
-        Mood::Typing => ("move it to fri", false),
-        Mood::Paused => ("paused while you work", true),
-        Mood::Muted => ("muted", true),
-        Mood::Error => ("outlook is not answering", true),
+        Mood::Listening | Mood::Muted => (String::new(), false),
+        Mood::Hearing => (heard_line("please move the meeting with acme to friday at ten"), false),
+        Mood::Thinking => said("On it."),
+        Mood::Acting => said("click reply button"),
+        Mood::Speaking => said("Drafted the reply for Thursday at ten. Shall I send it?"),
+        Mood::Asking => said("click Send?"),
+        Mood::Typing => (format!("{}\u{258F}", tail("move it to fri", LINE_CHARS - 1)), false),
+        Mood::Paused => said("Paused, since you took the mouse or keys."),
+        Mood::Error => said("That did not finish: Outlook is not answering"),
     }
 }
 
@@ -91,8 +93,7 @@ fn told(mood: Mood, t: f64) -> Cube {
     // cube at rest, as it would on screen.
     c.advance(0.0, 0.0);
     c.set_mood(mood, 0.0);
-    let (text, _) = line(mood);
-    c.set_line(!text.is_empty(), 0.0);
+    c.set_line(!line(mood).0.is_empty(), 0.0);
     let seed = if mood == Mood::Speaking { 9.0 } else { 1.0 };
     let level = |at: f64| match mood {
         Mood::Hearing | Mood::Speaking => voice(at, seed),
@@ -389,7 +390,7 @@ unsafe fn cell(
     let frame = cube.frame(treatment);
     let (text, own) = line(mood);
     let scene = Scene {
-        line: text.to_string(),
+        line: text,
         own,
         hint: false,
         luma,

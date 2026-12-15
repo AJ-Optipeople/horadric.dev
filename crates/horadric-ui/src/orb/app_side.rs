@@ -4,10 +4,11 @@ use super::App;
 use crate::orb::{self, Event};
 
 impl App {
-    /// The Hireling's chord: the orb up and listening, or away and deaf.
+    /// The Hireling's chord: the cube up and listening; up already, the
+    /// keyboard for typing to it; typing, away and deaf.
     pub(super) fn orb_chord(&mut self) {
         orb::init(&self.shared);
-        orb::toggle();
+        orb::chord();
     }
 
     /// What the human did on the orb. The Hireling's session takes the
@@ -27,6 +28,7 @@ impl App {
                 crate::voice::set_on(on);
                 self.save();
             }
+            Event::Fog(_) => self.save(),
             Event::Mic(true) => self.hireling_listen(),
             Event::Mic(false) => self.hireling_deaf(),
             Event::Show => self.hireling_show_own(),

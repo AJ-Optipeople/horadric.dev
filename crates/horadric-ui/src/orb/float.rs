@@ -14,17 +14,17 @@
 //!   is the desktop's. Layered at an alpha of 1 in 255, which takes clicks
 //!   where 0 would let them through and shows nothing.
 //!
-//! Neither is ever activated. It draws only while something moves, and no
-//! oftener than [`Cube::interval`] says a change shows: the calm turn and
-//! the fog at fifteen frames a second, a tumble or a snap at the timer's
-//! fastest (about the screen's rate), and nothing at all when still.
+//! Neither is activated by a click. The hand takes the keyboard only when
+//! the host asks ([`Float::take_keys`]), for the human typing to it. It
+//! draws only while something moves, and no oftener than
+//! [`Cube::interval`] says a change shows: the calm turn and the fog at
+//! fifteen frames a second, a tumble or a snap at the timer's fastest
+//! (about the screen's rate), and nothing at all when still.
 //!
-//! Not yet in use: the orb (`orb/window.rs`) swaps to it when the cube is
-//! wired in. See the module's `Float` for what each of its calls does.
-
-// Built ahead of the swap: until the orb uses it, only the shot's bench
-// reaches it.
-#![allow(dead_code)]
+//! No input a program sent reaches the host: a click or a key the
+//! Hireling's own engine could make is never the human's yes. Both
+//! windows have the class the orb always had, `HoradricOrb`, which the
+//! Hireling never operates and never takes for the window in front.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -61,15 +61,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_INJECTED, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -78,7 +80,9 @@ use windows_numerics::Matrix3x2;
 use super::cube::{Pen, Scene};
 use crate::render::Gpu;
 
-const CLASS: PCWSTR = w!("HoradricCube");
+/// The orb's class since before the cube: the Hireling's guards, the read
+/// of the window in front and the list of Horadric's popups know it.
+const CLASS: PCWSTR = w!("HoradricOrb");
 /// Not among the `windows` crate's constants in this version.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -105,6 +109,17 @@ pub enum Event {
     Moved((i32, i32)),
     /// The pointer came onto the cube, or left it.
     Hover(bool),
+    /// Right-clicked: the host's menu.
+    Menu,
+    /// A key went down while the hand has the keyboard: its virtual key.
+    Key(u16),
+    /// A character typed while the hand has the keyboard, a UTF-16 unit.
+    Char(u16),
+    /// The hand lost the keyboard: the human clicked elsewhere, or the
+    /// host gave it back.
+    KeysLost,
+    /// A frame reached the screen.
+    Painted,
 }
 
 /// What draws and composes.
@@ -115,8 +130,6 @@ struct Gfx {
     _root: IDCompositionVisual,
     surface: IDCompositionSurface,
     pen: Pen,
-    /// The surface's size in pixels.
-    px: (u32, u32),
 }
 
 unsafe fn d3d(hardware: bool) -> Result<ID3D11Device> {
@@ -179,7 +192,6 @@ impl Gfx {
             _root: root,
             surface,
             pen,
-            px,
         })
     }
 
@@ -472,6 +484,18 @@ impl Float {
         self.born.elapsed().as_secs_f64()
     }
 
+    /// The hand takes the keyboard, the human having asked: the window in
+    /// front loses it, and the host gives it back when done. False when
+    /// Windows would not.
+    pub fn take_keys(&self) -> bool {
+        let hand = self.hand.get();
+        unsafe {
+            let front = SetForegroundWindow(hand).as_bool();
+            let _ = SetFocus(Some(hand));
+            front
+        }
+    }
+
     /// The picture's window, for takeover's covered check to leave out.
     pub fn hwnd(&self) -> HWND {
         self.picture
@@ -570,6 +594,9 @@ impl Float {
         }
     }
 
+    // The cage and the shards are kept as a choice the human is not
+    // offered yet: the stone is the treatment decided.
+    #[allow(dead_code)]
     pub fn set_treatment(&self, t: Treatment) {
         if self.treatment.replace(t) != t {
             self.kick();
@@ -701,6 +728,9 @@ impl Float {
             Some(g) => unsafe { g.paint(scale, &frame, &scene) },
             None => Err(windows::core::Error::empty()),
         };
+        if painted.is_ok() {
+            (self.on_event)(Event::Painted);
+        }
         if painted.is_err() {
             // A lost device, or none yet: made anew, drawn next frame.
             let gpu = unsafe { &*self.gpu };
@@ -798,6 +828,34 @@ impl Float {
                 let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
                 Some(LRESULT(1))
             }
+            // A program's click, key or menu is dropped whole: the host
+            // never hears it.
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_KEYDOWN
+            | WM_CHAR
+                if sent_input() =>
+            {
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN => Some(LRESULT(0)),
+            WM_RBUTTONUP => {
+                (self.on_event)(Event::Menu);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                (self.on_event)(Event::Key(wparam.0 as u16));
+                Some(LRESULT(0))
+            }
+            WM_CHAR => {
+                (self.on_event)(Event::Char(wparam.0 as u16));
+                Some(LRESULT(0))
+            }
+            WM_KILLFOCUS => {
+                (self.on_event)(Event::KeysLost);
+                Some(LRESULT(0))
+            }
+            // Alt+F4 with the keyboard here would destroy the hand and
+            // leave the cube deaf to the mouse; the host hides it.
+            WM_CLOSE => Some(LRESULT(0)),
             WM_LBUTTONDOWN => {
                 let mut from = POINT::default();
                 let _ = GetCursorPos(&mut from);
@@ -929,6 +987,16 @@ impl Drop for Float {
             let _ = DestroyWindow(self.picture);
         }
     }
+}
+
+/// Whether the input message being handled was sent by a program
+/// (`SendInput`), not made by a device. Unknown counts as the device's, as
+/// Windows says for input it can not place.
+fn sent_input() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: plain call into a struct of ours.
+    let known = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok();
+    known && source.originId == IMO_INJECTED
 }
 
 /// The mean brightness (Rec. 709, 0 to 255) of a part of the screen, as

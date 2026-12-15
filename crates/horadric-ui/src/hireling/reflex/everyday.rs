@@ -93,7 +93,7 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
     if h.is_invalid()
         || crate::companion::front::never_read(hwnd)
         || crate::app::takeover::above_me(hwnd)
-        || orb::window().is_some_and(|o| o == h)
+        || orb::owns(h)
     {
         hwnd = 0;
     }
@@ -118,7 +118,7 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
         return miss("no reflex thread");
     }
     orb::set_state(OrbState::Acting);
-    orb::set_line(&format!("By reflex: {what}"));
+    orb::set_line(&what);
     Some(Some(Done { what }))
 }
 

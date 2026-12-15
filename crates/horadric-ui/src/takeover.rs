@@ -1662,8 +1662,13 @@ impl App {
             },
             false => None,
         };
-        // The orb takes clicks, so one landing under it would be refused
-        // as covered: it moves to another corner before the yes leaves.
+        // The cube snaps a quarter turn for each action of the Hireling's.
+        if yes_at.is_some() {
+            crate::orb::act();
+        }
+        // Only the cube takes clicks, so one landing on it would be
+        // refused as covered: it moves to another corner before the yes
+        // leaves.
         if let Some(at) = p.request.point.filter(|_| p.request.action == Action::Operate) {
             crate::orb::clear_of(at);
         }
@@ -1907,7 +1912,8 @@ impl App {
         self.takeover.orb_next += 1;
         let id = self.takeover.orb_next;
         crate::orb::show();
-        crate::orb::ask(&text, id);
+        // The cube's line holds a few words; the voice asks it whole.
+        crate::orb::ask(&format!("{}?", what_or(&q.pending.what(), "do this")), id);
         crate::orb::set_state(OrbState::Asking);
         crate::voice::speak(&text);
         self.takeover.orb = Some(OrbAsk {
@@ -1974,7 +1980,7 @@ impl App {
         };
         crate::orb::unask(ask.id);
         crate::orb::set_state(OrbState::Idle);
-        crate::orb::set_line("Nobody answered, so it was not done.");
+        crate::orb::set_line("Unanswered, so not done");
         self.orb_answered(ask.question, Answer::Unanswered);
     }
 

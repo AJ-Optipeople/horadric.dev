@@ -70,6 +70,12 @@ helper with no glide:
   "When I open the Hireling, it should just always listen unless I
   mute"). The chord puts the orb up listening or away; holding it to
   talk is gone. This brings open mic forward from later.
+- **The orb is one cube** (2026-12-15, "just a single awesome
+  animated cube, no background, floating in space with smoke or fog,
+  as little text and as little fluff as possible"). The dark panel
+  with its stone, pills, cross, field and Yes and No is gone: a click
+  mutes, a drag moves, a right click has the rest, the chord again
+  types, and a question is answered by voice or by keys. See The orb.
 
 Also on 2026-12-15, after the human tried it on their real desktop,
 reversing three decisions above: "If I'm using the Hireling to command,
@@ -222,10 +228,10 @@ control's state, and needs 51 percent fewer calls.
 Five parts, all built in code, the orb, the talker and the doer not yet
 tried on screen.
 
-- **The orb** (new, `crates/horadric-ui/src/hireling/`). A small
-  floating window, always on top, drawn with Direct2D like the ghost. It
-  takes voice and text and shows what the Hireling hears, says and is
-  about to do.
+- **The orb** (new, `crates/horadric-ui/src/orb/`). A rune cube
+  floating in fog, always on top, drawn with Direct2D through
+  DirectComposition. It hears voice and, when asked, typing, and shows
+  what the Hireling hears, says and does by its motion and one line.
 - **The talker** (new). One Folio session bound to the orb, started
   once and kept warm: the `claude` process stays alive between turns
   (`headless.rs`), and a new sentence goes in with `send_prompt`, which
@@ -300,61 +306,94 @@ says plainly that it can not see what the human did before.
 
 ### The orb
 
+The orb is one rune cube floating over whatever is open, with fog round
+it and one quiet line under it: no plate, no buttons, no labels
+(decided 2026-12-15, "just a single awesome animated cube, no
+background, floating in space with smoke or fog, as little text and as
+little fluff as possible"). The stone treatment. Motion is pure in
+`horadric_core::cube`, drawing in `orb/cube.rs`, the window in
+`orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
+`horadric hireling cube-shot` draws every state offscreen.
+
 - **Summoned by a chord** (a Horadric chord in `hotkey.rs`, set in
-  Settings, Keys). A tap puts it up, listening, or away, deaf. Held, it
-  is one press. Its text line takes typing at a click.
+  Settings, Keys). A tap puts it up, listening. Tapped again while it is
+  up, it takes the keyboard for typing to it; tapped while typing, it
+  goes away, deaf. Held, it is one press. While the Hireling acts the
+  chord is a stop first.
+- **What the cube shows.** Its mood is the state: listening (the mic
+  open), hearing (a voice heard, the cube moving with the mic's level),
+  thinking (it tumbles), acting (a quarter turn snaps for each action the
+  app lets through), speaking (moving with the voice's own level),
+  asking (amber), typing, paused (leaning), muted (dark runes, still
+  fog) and error (red until its line fades). Lamp colours as the tiles'.
+- **One line, only when there is something to say,** fading by itself:
+  the words as they are heard (the newest that fit, about 24
+  characters), a few words of what it does or says (the first sentence
+  in whole words, an ellipsis when cut; the voice says the rest), the
+  question, an error. The fitting is pure, `cube::said_line` and
+  `cube::heard_line`.
+- **The mouse.** A click on the cube mutes or unmutes the microphone. A
+  drag moves it; its place is kept per monitor (`orb.json`). A right
+  click opens a small menu: Mute microphone, Voice, Show what it is
+  doing (the doer at work, else the talker, on the stage: the
+  Hireling's sessions have no tile), Type to it, Fog, Settings, Hide. On
+  hover, one hint line. Only the cube itself takes the mouse: the fog
+  and the line let clicks through to what is under them.
+- **Typing.** No field is shown. The chord again, or Type to it, takes
+  the keyboard: a bare line with a caret under the cube, Enter sends it
+  as a sentence said, Esc leaves, and the keyboard goes back to the
+  window that had it. A click elsewhere takes the keyboard away and
+  keeps what was typed for the next time. It never takes the keyboard
+  unasked.
+- **Asking** (only when the `hireling_ask` setting asks). The cube turns
+  amber with the question's few words as its line, and the voice asks
+  it whole. Answered by saying yes or no, or, after a click on the cube
+  gives it the keyboard, by Y or Enter for yes and N or Esc for no. The
+  cube's window drops every click and key a program sent
+  (`GetCurrentInputMessageSource`), so the Hireling's own engine can
+  never give the yes.
 - **Where it sits.** On the monitor of the window in front when it is
   summoned, since that is where the work is, in a corner clear of that
-  window. With no window in front, on the pointer's monitor. It stays
-  there until summoned again.
+  window, or where the human last dragged it on that monitor. With no
+  window in front, on the pointer's monitor.
 - **It moves out of the way of a click.** The engine refuses a click
   whose point is covered by another program's window (`covered` in
-  `takeover.rs`), and the orb is such a window: it takes clicks itself,
-  so it can not be see-through as the ghost is. The app is told the
-  point with every `desktop.allow`. When the point is under the orb, or
-  within a margin of it, the app moves the orb to another corner before
-  it answers. The cover check is not loosened for it: a click let
-  through "because it is only the orb" would land on the orb.
-- **Never takes the focus while it listens.** The program in front stays
-  in front, so "this mail" means the mail. Typing into the orb does take
-  the focus; the window in front before it is still the one meant, and
-  the engine brings it forward before it acts, as it does now.
-- **Shows, in order:** the words as they are heard (dictation's drafts),
-  "On it", the talker's first line, the planned actions as a row of
-  small runes, one lit as each is done, and a question when one is
-  asked.
+  `takeover.rs`). The cube's hand takes clicks, so the app, told the
+  point with every `desktop.allow`, moves the cube to another corner
+  when the point is on the cube or near it, before it answers. A point
+  under its fog or its line is not covered. The cover check is not
+  loosened for it: a click let through "because it is only the orb"
+  would land on the orb. Both its windows have the class `HoradricOrb`,
+  which the Hireling never operates and never takes for the window in
+  front (`orb::owns` for the checks by handle).
 - **The Thinking plate's job, for its own session.** The plate stays for
-  every other session. For the Hireling the orb is the plate, so the
-  human has one thing to look at, not two. It has no glide slider and
-  no Bypass switch: the Hireling has neither. The mark and the frame
-  stay as they are.
-- **Says what failed, plainly.** One line, shown and spoken: what was
-  not done and why, from the engine's own refusal cut to a sentence
-  ("Reply is covered by Teams, nothing was clicked"). It never says
-  done unless the engine's result says so. A run stopped half way says
-  what was done and what was not.
+  every other session. For the Hireling the cube is the plate, so the
+  human has one thing to look at, not two. The mark and the frame stay
+  as they are.
+- **Says what failed, plainly.** Red, a few words on the line, and the
+  whole sentence spoken: what was not done and why. It never says done
+  unless the engine's result says so.
 - **Shows the tray's switch.** With the tray's Takeover on "Off" the
   Hireling has no hands: every takeover call is refused by the app, as
   for any session. The orb still listens and answers, and says that
-  takeover is off and where to turn it on.
-- **Show** (decided 2026-12-15). The Hireling's sessions have no tile,
-  so the orb has a Show button beside its mic switch: it puts the doer
-  at work, else the talker, on the stage as a Folio, to read what it
-  does. Nothing else shows them.
+  takeover is off.
+- **Limits.** Past 80 percent of an account's limit the line says so
+  once; there is no standing mark.
+- **Fog.** On by default, Settings, Hireling, "Fog round the cube", or
+  its menu (`hireling_fog`). Still while muted and while Windows saves
+  its battery.
 - **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`).
-  Its mic switch, beside the voice switch, mutes it; the switch is
-  filled while the microphone is open, and idle the orb says Listening,
-  its runes moving only while a voice is heard. Each sentence, ended by
-  a 0.9 s pause, goes to `say` as a sentence typed would. What keeps
-  cost and privacy in hand: nothing goes to Whisper with under 0.3 s of
-  speech in it or with speech under four tenths of it (a cough, the
-  keyboard), Whisper's lines for noise ("Thank you.", "[BLANK_AUDIO]")
-  are dropped, and it hears nothing while the voice speaks, while a
-  dictation records, and while the PC is locked. Nothing heard is kept
-  but the words. Heard while the Hireling acts, a sentence is a stop and
-  then the new command, as the chord was.
-- Runes, not glows: activity on the orb is runes cut and lit, never a
-  wash of light.
+  Muted by a click on the cube. Each sentence, ended by its pause, goes
+  to `say` as a sentence typed would. What keeps cost and privacy in
+  hand: nothing goes to Whisper with under 0.3 s of speech in it or
+  with speech under four tenths of it (a cough, the keyboard), Whisper's
+  lines for noise ("Thank you.", "[BLANK_AUDIO]") are dropped, and it
+  hears nothing while the voice speaks, while a dictation records, and
+  while the PC is locked. Nothing heard is kept but the words. Heard
+  while the Hireling acts, a sentence is a stop and then the new
+  command, as the chord was.
+- Runes, not glows: activity on the cube is runes cut and lit and the
+  cube's own motion, never a wash of light.
 
 ## Steps
 
@@ -511,8 +550,8 @@ the account reaches 80 percent ([companion](companion.md)). The
 Hireling does nothing unasked that costs tokens: reading ahead is
 local, rotation carries lines, nothing is sent to keep the cache warm.
 What it does is asked for, the human's own use, and goes on past 80
-percent as a take over does. The orb shows a small mark from then on
-(`usage::Limit`), so a long task is started knowingly.
+percent as a take over does. The orb says so once (`usage::Limit`),
+so a long task is started knowingly.
 
 **Why.** It removes 2 to 5 seconds from every sentence and most of the
 first prompt's tokens.
@@ -549,10 +588,10 @@ and the hand over allowed, every other `horadric mcp` tool denied, and
 `--permission-mode=dontAsk`, which denies a tool not allowed instead of
 asking (a question in a hidden session would hang it; checked against
 CLI 2.1.334). Rotation, the memory lines, the elevated refusal and the
-limits' mark (a rune on the orb) are in, as are the risky questions,
-asked on the orb with Yes and No when the `hireling_ask` setting asks
-(Never by default since 2026-12-15). Errors are said on the orb in a
-line.
+limits' line are in, as are the risky questions, asked on the orb
+when the `hireling_ask` setting asks (Never by default since
+2026-12-15). Errors turn the cube red with a line, and are spoken.
+The panel orb was swapped for the cube the same day (The orb).
 
 ### 2. A wider risk for the Hireling
 
@@ -962,7 +1001,7 @@ microphone deaf for that long.
 crate already in use, a feature of it and not a new crate. The first
 sentence of a reply is spoken as soon as it has arrived, the rest as it
 comes. Speech stops at the human's touch, at Esc and at the talk key.
-Off by a switch on the orb.
+Off from the orb's menu and in Settings.
 
 **Speech in.** A faster speech model than today's Whisper path, to cut
 the tail after release toward 0.1 s. Decided 2026-12-15: a new

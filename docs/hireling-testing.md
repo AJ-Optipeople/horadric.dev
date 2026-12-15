@@ -90,6 +90,41 @@ Anything that does not happen as written: note the step and what the
 orb said. Show on the orb puts the Hireling's own session on the stage
 to read what it did.
 
+## A2. The cube, by hand
+
+The orb is a floating cube with no buttons (2026-12-15). What was a
+button is now a click, the chord or its right click menu. To look at it
+without a dev instance: `target\debug\horadric.exe hireling cube-shot
+--out <dir>`. On a dev instance:
+
+1. **Up and muted.** Tap the chord: the cube comes up in a corner clear
+   of the window in front, blue and listening, no line. Click it: its
+   runes go dark (muted), and speech is not heard. Click again:
+   listening. Hover: one hint line, nothing else.
+2. **Hearing and speaking.** Speak: the cube moves with your voice and
+   the newest words show under it. Its answer spoken: it moves with the
+   voice, a few words on its line, gone a few seconds later.
+3. **Acting.** "type the numbers one to five in Notepad": the cube is
+   green and snaps a quarter turn per action. A click the Hireling
+   aims at a point on the cube moves the cube to another corner first.
+4. **Typing.** With Notepad in front, tap the chord again: a caret line
+   under the cube. Type "type hello in Notepad", Enter: Notepad is in
+   front again and it is done. Tap the chord twice and press Esc: the
+   keyboard goes back to Notepad, nothing sent. Tap the chord a third
+   time while typing: the cube goes away.
+5. **Asking.** Ask before risky actions "Always", say "save the file":
+   amber cube, a short question line, the question spoken. Click the
+   cube, press N: refused. Again, and say "yes": done. Set it back.
+6. **The menu.** Right click: Mute microphone, Voice, Show what it is
+   doing (the doer or the talker on the stage), Type to it, Fog,
+   Settings (opens at Hireling), Hide. Each does what it says; Fog off
+   holds after a restart.
+7. **Drag.** Drag it elsewhere, hide it, bring it back: it comes back
+   there on that monitor.
+8. **An error.** Start a dev instance with no speech model fetched:
+   the cube is red with "No speech model yet", the rest is spoken, and
+   it turns muted when the line fades.
+
 ## Z. After every test
 
 1. `Get-Process horadric | ? Path -like '*\target\*' | Stop-Process -Force`

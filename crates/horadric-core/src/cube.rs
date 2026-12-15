@@ -1088,6 +1088,64 @@ pub fn dark_under(luma: f32) -> bool {
     luma < 128.0
 }
 
+/// The most characters the line holds: the crop is 168 DIPs and the line's
+/// monospaced face takes about 6.4 a character, and what spills past the
+/// crop is cut off by the window's edge, mid letter.
+pub const LINE_CHARS: usize = 24;
+
+/// What the Hireling does or says, as the line shows it: its first
+/// sentence, then as many whole words as fit, an ellipsis saying more was
+/// cut. The voice says the rest.
+pub fn said_line(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|end| text.find(end).map(|i| i + 1))
+        .min()
+        .map_or(text.as_str(), |i| &text[..i]);
+    let first = first.strip_suffix('.').unwrap_or(first);
+    if first.chars().count() <= LINE_CHARS {
+        return first.to_string();
+    }
+    let mut kept = String::new();
+    for word in first.split(' ') {
+        let more = kept.chars().count() + usize::from(!kept.is_empty()) + word.chars().count();
+        if more + 1 > LINE_CHARS {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(word);
+    }
+    if kept.is_empty() {
+        kept = first.chars().take(LINE_CHARS - 1).collect();
+    }
+    let kept = kept.trim_end_matches([',', ';', ':']);
+    format!("{kept}…")
+}
+
+/// Words being heard, as the line shows them: the newest that fit, from
+/// a word's start, since the newest are what the human looks for.
+pub fn heard_line(text: &str) -> String {
+    tail(&text.split_whitespace().collect::<Vec<_>>().join(" "), LINE_CHARS)
+}
+
+/// The end of `text` in at most `most` characters, from a word's start
+/// when one is in reach, an ellipsis before it when cut.
+pub fn tail(text: &str, most: usize) -> String {
+    let n = text.chars().count();
+    if n <= most {
+        return text.to_string();
+    }
+    let cut: String = text.chars().skip(n - (most - 1)).collect();
+    let from_word = match cut.find(' ') {
+        Some(i) if i + 1 < cut.len() => &cut[i + 1..],
+        _ => cut.as_str(),
+    };
+    format!("…{from_word}")
+}
+
 // ---------------------------------------------------------------- fog
 
 /// One fog sprite: its middle in half edges from the cube's (y up), how
@@ -1226,6 +1284,35 @@ mod tests {
         c.set_mood(mood, 0.0);
         c.advance(t, 0.0);
         c
+    }
+
+    #[test]
+    fn the_line_says_the_first_sentence_in_whole_words_that_fit() {
+        assert_eq!(said_line("On it."), "On it");
+        assert_eq!(said_line("Stopped. Nothing more is done until you say."), "Stopped");
+        assert_eq!(said_line("Drafted the reply for Thursday at ten"), "Drafted the reply for…");
+        assert_eq!(said_line("clicking reply"), "clicking reply");
+        for s in [
+            "That did not finish: the window went away before it could be read",
+            "Paused, since you took the mouse or keys. Say go on to carry on.",
+            "Supercalifragilisticexpialidocious-and-more",
+        ] {
+            let l = said_line(s);
+            assert!(l.chars().count() <= LINE_CHARS, "{l}");
+            assert!(l.ends_with('…'), "{l}");
+        }
+        assert_eq!(said_line("Paused, since you took the mouse"), "Paused, since you took…");
+    }
+
+    #[test]
+    fn the_line_shows_the_newest_words_heard() {
+        assert_eq!(heard_line("move it to friday"), "move it to friday");
+        let l = heard_line("please move the meeting with acme to friday at ten");
+        assert!(l.chars().count() <= LINE_CHARS, "{l}");
+        assert!(l.ends_with("friday at ten"));
+        assert!(l.starts_with('…'));
+        // From a word's start, never half a word.
+        assert_eq!(l, "…acme to friday at ten");
     }
 
     #[test]

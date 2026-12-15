@@ -847,6 +847,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.hireling_talker_model.clone(),
         saved.hireling_doer_model.clone(),
     );
+    crate::orb::set_fog(saved.hireling_fog.unwrap_or(true));
     crate::takeover_mode::set_mode(saved.takeover);
     crate::hireling_touch::set_elevated_saved(saved.hireling_elevated);
     theme::set_accents(&saved.accents);
@@ -1913,6 +1914,11 @@ fn open_settings(at: Option<String>) {
 /// Settings at the identities, for a menu's Manage identities.
 pub(crate) fn open_identities() {
     open_settings_in(settings::Section::Identities, None);
+}
+
+/// Settings at the Hireling, for the orb's menu.
+pub(crate) fn open_hireling_settings() {
+    open_settings_in(settings::Section::Hireling, None);
 }
 
 /// [`open_settings`] at `section`, shown even when the window was open.
@@ -6683,6 +6689,7 @@ impl App {
                 .to_string(),
             elevated: crate::hireling_touch::elevated_saved(),
             instant: ghost::instant_saved(),
+            fog: crate::orb::fog(),
             ask: hireling::ask_setting().label().to_string(),
         }
     }
@@ -7445,6 +7452,10 @@ impl App {
             }
             Field::HirelingInstant => {
                 ghost::set_instant_saved(!ghost::instant_saved());
+                self.save();
+            }
+            Field::HirelingFog => {
+                crate::orb::set_fog(!crate::orb::fog());
                 self.save();
             }
             Field::DictationWords => crate::dictate::edit_words(),
@@ -9960,6 +9971,7 @@ impl App {
             desktop_glide_ms: ghost::speed_saved(),
             hireling_instant: (!ghost::instant_saved()).then_some(false),
             hireling_ask: hireling::ask_setting(),
+            hireling_fog: (!crate::orb::fog()).then_some(false),
             hireling_talker_model: hireling::doer::models_saved().0,
             hireling_doer_model: hireling::doer::models_saved().1,
             takeover: crate::takeover_mode::mode(),

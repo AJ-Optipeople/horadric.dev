@@ -64,7 +64,7 @@ impl App {
             if !(mine || class.starts_with("Horadric") || (horadric && w.0 as isize == hwnd)) {
                 continue;
             }
-            let kind = match crate::orb::window() == Some(w) {
+            let kind = match crate::orb::owns(w) {
                 true => Own::Orb,
                 false if owned_by_settings(w) => Own::Settings,
                 false => home::kind_of(&class),
