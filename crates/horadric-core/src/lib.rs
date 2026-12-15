@@ -95,6 +95,7 @@ pub mod standing;
 pub mod sworn;
 pub mod takeover_programs;
 pub mod tasks;
+pub mod takeover_script;
 pub mod team;
 pub mod title;
 pub mod towns;
