@@ -58,6 +58,15 @@ const ON_IT: &str = "On it.";
 /// is taken for one that died.
 const COMING_UP: Duration = Duration::from_secs(10);
 
+/// How long a sentence may wait for the talker to take it. A talker whose
+/// process runs but never gets ready would otherwise leave the orb on
+/// "On it." for good. A cold start of the CLI takes seconds, not this.
+const NOT_TAKEN_WITHIN: Duration = Duration::from_secs(45);
+
+/// What the orb says when the sentences waited that long.
+const NOT_TAKEN: &str = "The Hireling's session did not get ready, so nothing was done. Say it \
+    again and a new one starts.";
+
 /// What the orb says when the talker's process went away under a command.
 const GONE: &str = "The Hireling's session stopped before it answered. Say it again and a \
     new one starts.";
@@ -78,6 +87,9 @@ struct State {
     rotated: Option<String>,
     /// Sentences said before the talker could take them, in order.
     waiting: Vec<String>,
+    /// When the oldest of `waiting` was said, for giving up on a talker
+    /// that never takes them.
+    waiting_since: Option<Instant>,
     /// The command in flight, for the memory once its turn ends.
     current: Option<String>,
     /// A prompt went to the talker and its turn's end was not read yet.
@@ -234,7 +246,12 @@ pub(super) fn say(app: &mut App, text: String) {
         return;
     }
     app.hireling_rotate();
-    with(|s| s.waiting.push(text));
+    with(|s| {
+        if s.waiting.is_empty() {
+            s.waiting_since = Some(Instant::now());
+        }
+        s.waiting.push(text);
+    });
     orb::set_state(OrbState::Thinking);
     orb::set_line(ON_IT);
     speak(ON_IT);
@@ -498,6 +515,7 @@ impl App {
                 });
                 s.first_said = false;
                 s.turn_out = true;
+                s.waiting_since = None;
             });
         } else {
             // Not taken: it waits for the next wake, the reflexes' lines
@@ -602,6 +620,9 @@ impl App {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
         };
+        if self.hireling_not_taken(&id) {
+            return;
+        }
         let up = with(|s| s.started.is_some_and(|t| t.elapsed() < COMING_UP));
         if up || crate::folio::running(&id) {
             return;
@@ -618,6 +639,44 @@ impl App {
         if lost {
             tell(GONE);
         }
+    }
+
+    /// Gives up on sentences the talker `id` never took: its process runs
+    /// but never got ready, or the read of the window in front never came
+    /// back. The orb says so in a plain line. A talker that is not ready is
+    /// ended, so the human's next sentence starts a fresh one; nothing is
+    /// started again by itself, which a talker that can not come up would
+    /// turn into a loop. True when it gave up.
+    fn hireling_not_taken(&mut self, id: &str) -> bool {
+        let since = with(|s| s.waiting_since.filter(|_| !s.waiting.is_empty()));
+        if !waited_too_long(since, Instant::now()) {
+            return false;
+        }
+        let stuck = !crate::folio::ready(id) && !with(|s| s.turn_out);
+        let turn = with(|s| {
+            s.waiting.clear();
+            s.waiting_since = None;
+            s.front = None;
+            // A turn still out keeps its trace turn for its own end.
+            match s.turn_out {
+                true => None,
+                false => s.turn.take(),
+            }
+        });
+        if let Some(turn) = turn {
+            trace::mark(&turn, "dropped", None, "talker not ready");
+        }
+        if stuck {
+            // Ended as a rotation ends one: what the human allowed it is
+            // the next one's, since this end is the app's doing.
+            self.end(id);
+            with(|s| {
+                s.talker = None;
+                s.rotated = Some(id.to_string());
+            });
+        }
+        tell(NOT_TAKEN);
+        true
     }
 
     /// Once a second, beside the wakes: a sentence that waited, a talker
@@ -691,5 +750,27 @@ impl App {
         ids.into_iter().find(|id| {
             self.hireling_owns(id) && talker::is_talker(id) && crate::folio::running(id)
         })
+    }
+}
+
+/// Whether sentences waiting since `since` have waited past
+/// [`NOT_TAKEN_WITHIN`] at `now`. None waits for nothing.
+fn waited_too_long(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|t| now.saturating_duration_since(t) >= NOT_TAKEN_WITHIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentences_are_given_up_only_past_the_wait() {
+        let now = Instant::now();
+        let said = now.checked_sub(NOT_TAKEN_WITHIN).expect("the clock runs");
+        assert!(waited_too_long(Some(said), now));
+        assert!(!waited_too_long(Some(said + Duration::from_secs(1)), now));
+        assert!(!waited_too_long(None, now));
+        // Said after now (a wake before the push): not given up.
+        assert!(!waited_too_long(Some(now + Duration::from_secs(1)), now));
     }
 }
