@@ -458,6 +458,14 @@ fn serves_hireling() -> bool {
     touch::hireling()
 }
 
+/// Takes the app's word on whether this session is the Hireling's from
+/// any answer of its, `desktop.mode` included: that one comes when the
+/// tools are listed, so the word is here before the first action is
+/// judged, even when `HORADRIC_HIRELING` did not reach this process.
+pub(crate) fn app_said(answer: &Value) {
+    touch::told(answer);
+}
+
 /// The Hireling's judgement of `doing`, read off the same scene.
 pub fn wider_risk(doing: Doing, scene: &Scene) -> Option<String> {
     use horadric_core::hireling_risk::{risk, Around, Deed};
@@ -721,9 +729,28 @@ pub fn allow_act<A: FnMut(Value) -> Result<Value, String>>(
 ) -> Result<(), String> {
     let mut body = allow_body(window, "operate", what, risky, point, reason);
     body["act"] = act_json(act);
+    let knew = body["hireling"] == true;
     let answer = app(body)?;
     touch::heard(&answer);
+    told_late(knew)?;
     allowed(answer, what)
+}
+
+/// What the agent is told of a call refused because the app said only in
+/// its answer that this session is the Hireling's.
+const TOLD_LATE: &str = "Horadric said only now that this is the Hireling's session, after this \
+    call was judged without the Hireling's rules, so nothing was done; make the call again";
+
+/// Refuses a call the engine judged before it knew it serves the
+/// Hireling: its risk was weighed without the wider rules, and a look
+/// without the refusal of programs that run as administrator. The next
+/// call is judged under them; this one is not let through on the old
+/// judgement.
+fn told_late(knew: bool) -> Result<(), String> {
+    match horadric_core::hireling_stops::told_late(knew, serves_hireling()) {
+        true => Err(TOLD_LATE.into()),
+        false => Ok(()),
+    }
 }
 
 fn allowed(answer: Value, what: &str) -> Result<(), String> {
@@ -744,10 +771,14 @@ pub fn allow<A: FnMut(Value) -> Result<Value, String>>(
     point: Option<(i32, i32)>,
     reason: &str,
 ) -> Result<(), String> {
-    let answer = app(allow_body(window, action, what, risky, point, reason))?;
-    if action == "operate" {
-        touch::heard(&answer);
+    let body = allow_body(window, action, what, risky, point, reason);
+    let knew = body["hireling"] == true;
+    let answer = app(body)?;
+    match action {
+        "operate" => touch::heard(&answer),
+        _ => touch::told(&answer),
     }
+    told_late(knew)?;
     allowed(answer, what)
 }
 

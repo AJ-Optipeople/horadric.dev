@@ -28,6 +28,16 @@ pub fn is_hireling(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// Whether a call must be refused because the app's answer is where the
+/// engine first heard it serves the Hireling: `asked_as` says the engine
+/// asked as the Hireling, `now` that it knows it is one after the answer.
+/// What was judged before (the wider risk, the refusal of elevated
+/// windows) was judged without the Hireling's rules, so that one call
+/// does not go ahead; the app may say so, never unsay it.
+pub fn told_late(asked_as: bool, now: bool) -> bool {
+    now && !asked_as
+}
+
 /// The shared memory's name. `Local\` keeps it to this logon session, so
 /// another user's Hireling never reads this one's touches. A dev instance
 /// has its own, so a test beside the installed app reads its own hooks.
@@ -351,6 +361,15 @@ mod tests {
         assert!(!is_hireling(Some("0")));
         assert!(!is_hireling(Some("")));
         assert!(!is_hireling(None));
+    }
+
+    #[test]
+    fn a_hireling_word_heard_only_in_the_answer_refuses_that_call() {
+        assert!(told_late(false, true));
+        assert!(!told_late(true, true));
+        assert!(!told_late(false, false));
+        // Asked as the Hireling stays the Hireling's: never laxer.
+        assert!(!told_late(true, false));
     }
 
     #[test]

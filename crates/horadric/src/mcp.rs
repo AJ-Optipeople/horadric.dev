@@ -98,6 +98,10 @@ fn watch_mode(port: u16, session: String, listed: Arc<AtomicU8>) {
         }
         let asked = json!({ "op": "desktop.mode" });
         let said = ask_app_within(port, Some(&session), &asked, MODE_WAIT).ok();
+        #[cfg(windows)]
+        if let Some(said) = &said {
+            crate::takeover::app_said(said);
+        }
         let now = mode_byte(Mode::known(said.as_ref().and_then(|a| a["mode"].as_str())));
         if now == 0 || now == was {
             continue;
@@ -145,6 +149,10 @@ pub fn run() -> Result<(), String> {
         mode: Box::new(move || {
             let asked = json!({ "op": "desktop.mode" });
             let said = ask_app_within(owner, asker.as_deref(), &asked, MODE_WAIT).ok();
+            #[cfg(windows)]
+            if let Some(said) = &said {
+                crate::takeover::app_said(said);
+            }
             Mode::known(said.as_ref().and_then(|a| a["mode"].as_str()))
         }),
         listed,

@@ -196,6 +196,10 @@ pub(super) struct Allowed {
     pub trace: String,
     /// A Hireling session's call, by `App::hireling_owns`.
     pub hireling: bool,
+    /// What the call is answered with once it may go ahead
+    /// (`takeover::yes_answer`): the app's Hireling word and its stops'
+    /// time ride on it to the engine.
+    pub yes: serde_json::Value,
 }
 
 /// A click on its way, its answer held until the mark arrives. A hold is
@@ -214,6 +218,8 @@ struct Glide {
     what: String,
     /// The Hireling trace's turn, empty when none.
     trace: String,
+    /// What its reply is sent when it lands.
+    yes: serde_json::Value,
 }
 
 /// A click waiting for the one before it to land.
@@ -226,6 +232,7 @@ struct Queued {
     what: String,
     trace: String,
     hireling: bool,
+    yes: serde_json::Value,
 }
 
 thread_local! {
@@ -521,6 +528,7 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
     let mut started = true;
     let mut reply = Some(reply);
     let unasked = call.unasked;
+    let yes = call.yes.clone();
     with(shared, |o| {
         let now = Instant::now();
         started = !o.active(now);
@@ -561,6 +569,7 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
                 what: call.what,
                 trace: call.trace,
                 hireling: call.hireling,
+                yes: call.yes,
             });
             if o.glide.is_none() {
                 o.next_glide(now);
@@ -577,7 +586,7 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
                 bypass did not let it through; ask again" }),
             );
         } else {
-            r.send(json!({ "allowed": true }));
+            r.send(yes);
         }
     }
     started
@@ -862,6 +871,7 @@ impl Overlay {
                 let ms = g.takes.as_millis() as u64;
                 horadric_core::hireling_trace::mark(&q.trace, "glide.start", Some(ms), "ms");
                 g.trace = q.trace;
+                g.yes = q.yes;
             }
             // No glide: answered now, not at the next frame. Esc held this
             // moment still holds it, as it holds a glide that arrived.
@@ -880,7 +890,7 @@ impl Overlay {
         if let Some(g) = self.glide.take() {
             horadric_core::hireling_trace::mark(&g.trace, "glide.end", None, "");
             if let Some(r) = &g.reply {
-                r.send(json!({ "allowed": true }));
+                r.send(g.yes.clone());
             }
             if g.unasked {
                 note_unasked(&mut self.unasked, &g.what);
@@ -921,6 +931,7 @@ impl Overlay {
             reply,
             what,
             trace: String::new(),
+            yes: json!({ "allowed": true }),
         });
         // The plate gets its bar and its word on Esc.
         self.stale = true;

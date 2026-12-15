@@ -87,14 +87,26 @@ pub(super) fn may_act() -> Result<(), String> {
     ))
 }
 
-/// Takes the app's answer to an operate action: the yes is when this
-/// action's input may begin, and a touch from then on stops it. The app
-/// may say when it decided (`at`), which closes the gap of the answer's
-/// way here as well.
-pub(super) fn heard(answer: &Value) {
-    if answer["hireling"] == true {
+/// Takes the app's word that this session is the Hireling's, from any of
+/// its answers. The app knows by the folder the session started in, so
+/// its word holds even when `HORADRIC_HIRELING` never reached this
+/// process: without it the app would take this for the Hireling (no glide)
+/// while the engine skipped every one of the Hireling's checks.
+pub(crate) fn told(answer: &Value) {
+    // A reflex's thread is the Hireling's already, and the flag is the
+    // whole process's: in the app's process it would make every other
+    // use of the engine there the Hireling's too.
+    if answer["hireling"] == true && !REFLEX.get() {
         TOLD.store(true, Ordering::Release);
     }
+}
+
+/// Takes the app's answer to an operate action: the yes is when this
+/// action's input may begin, and a touch from then on stops it. The app
+/// says when it decided (`at`), which closes the gap of the answer's way
+/// here as well.
+pub(super) fn heard(answer: &Value) {
+    told(answer);
     if answer["allowed"] == true {
         let at = answer["at"].as_u64().unwrap_or_else(trace::now);
         GO_AHEAD.store(at, Ordering::Release);

@@ -510,6 +510,23 @@ pub(super) fn recheck_holds(own: Grant, level: Option<Level>, action: Action) ->
     action == Action::See && decide(effective(own, level), action, false) == Decision::Allow
 }
 
+/// The yes to a call. `hireling` is the app's own knowing by the folder
+/// (`App::hireling_owns`): the engine applies every Hireling rule on it,
+/// whether or not its env says so, since the app takes the call for the
+/// Hireling's (no glide with instant actions on). `at` is when the app's
+/// stops took this yes (`hireling_touch::act`), on the stops' clock, so a
+/// touch on the answer's way to the engine stops the action too.
+pub(super) fn yes_answer(hireling: bool, at: Option<u64>) -> Value {
+    let mut yes = json!({ "allowed": true });
+    if hireling {
+        yes["hireling"] = json!(true);
+    }
+    if let Some(at) = at {
+        yes["at"] = json!(at);
+    }
+    yes
+}
+
 /// A finished action, as `desktop.done` tells it.
 #[derive(Debug, PartialEq)]
 pub(super) struct Done {
@@ -1239,7 +1256,12 @@ impl App {
         let op = call.body.get("op").and_then(Value::as_str);
         if op == Some("desktop.mode") {
             let mode = crate::takeover_mode::mode().word();
-            return call.reply.send(json!({ "mode": mode }));
+            // Asked when the tools are listed: the engine has the word
+            // before it judges a first action, even with no env of it.
+            let hireling = self.hireling_owns(&call.session);
+            return call
+                .reply
+                .send(json!({ "mode": mode, "hireling": hireling }));
         }
         // A done still closes what an allowed action began before the
         // human turned takeover off. Everything else asks for something.
@@ -1338,8 +1360,9 @@ impl App {
             // session's call behind a question.
             let level = self.takeover.listed(&pending).level;
             let own = self.grant_of(&pending);
+            let yes = yes_answer(self.hireling_owns(&pending.session), None);
             return match recheck_holds(own, level, pending.request.action) {
-                true => pending.reply.send(json!({ "allowed": true })),
+                true => pending.reply.send(yes),
                 false => pending.reply.send(json!({ "error": RECHECK_GONE })),
             };
         }
@@ -1620,12 +1643,17 @@ impl App {
             return p.reply.send(json!({ "error": HIRELING_STOPPED }));
         }
         // The Hireling's stops watch before its yes leaves, or it is no.
-        if p.request.action == Action::Operate
-            && hireling
-            && crate::hireling_touch::act().is_none()
-        {
-            return p.reply.send(json!({ "error": crate::hireling_touch::UNWATCHED }));
-        }
+        let yes_at = match p.request.action == Action::Operate && hireling {
+            true => match crate::hireling_touch::act() {
+                Some(at) => Some(at),
+                None => {
+                    return p
+                        .reply
+                        .send(json!({ "error": crate::hireling_touch::UNWATCHED }))
+                }
+            },
+            false => None,
+        };
         // The orb takes clicks, so one landing under it would be refused
         // as covered: it moves to another corner before the yes leaves.
         if let Some(at) = p.request.point.filter(|_| p.request.action == Action::Operate) {
@@ -1639,8 +1667,11 @@ impl App {
         let ident = self.ident_of(&p.session);
         let program = shown_program(program_name(&p.request.exe), p.elevated);
         // The session's own word adds the Hireling's rules but never takes
-        // its glide away: only the app's knowing it does.
+        // its glide away: only the app's knowing it does. The same knowing
+        // goes back in the yes, so the engine holds to the Hireling's rules
+        // whenever the app treats the call as the Hireling's.
         let hireling = hireling && self.hireling_owns(&p.session);
+        let yes = yes_answer(hireling, yes_at);
         let r = p.request;
         if r.open && r.action == Action::Operate && !p.elevated {
             let exe = listed_name(&r.exe, &r.path).to_lowercase();
@@ -1675,6 +1706,7 @@ impl App {
             unasked,
             trace: r.trace,
             hireling,
+            yes,
         };
         let started = ghost::allowed(&self.shared, call, p.reply);
         if r.action == Action::Operate {
@@ -2756,6 +2788,20 @@ mod tests {
         );
         let bare = parse_done(&json!({"op": "desktop.done"}));
         assert!(bare.ok && bare.what.is_empty() && bare.outcome.is_empty());
+    }
+
+    #[test]
+    fn the_yes_carries_the_apps_own_hireling_word_and_its_time() {
+        assert_eq!(yes_answer(false, None), json!({ "allowed": true }));
+        assert_eq!(
+            yes_answer(true, Some(42)),
+            json!({ "allowed": true, "hireling": true, "at": 42 })
+        );
+        // A look takes no stops' time, but the word goes all the same.
+        assert_eq!(
+            yes_answer(true, None),
+            json!({ "allowed": true, "hireling": true })
+        );
     }
 
     #[test]
