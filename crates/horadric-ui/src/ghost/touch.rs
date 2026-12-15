@@ -53,8 +53,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// A run is in flight: a touch pauses it and Esc is swallowed.
 static ACTING: AtomicBool = AtomicBool::new(false);
-/// The hooks are in, as the hook thread last said.
-static HOOKS_IN: AtomicBool = AtomicBool::new(false);
 /// What the hooks heard and the Hireling has not been told: [`TOUCHED`]
 /// and [`STOPPED`] bits.
 static HEARD: AtomicU8 = AtomicU8::new(0);
@@ -287,7 +285,6 @@ fn hooks_in() -> bool {
     match (keys, mouse) {
         (Ok(k), Ok(m)) => {
             HOOKS.set(Some((k, m)));
-            HOOKS_IN.store(true, Ordering::Release);
             LAST_BEAT.set(0);
             beat();
             if BEAT_TIMER.get() == 0 {
@@ -314,7 +311,6 @@ fn hooks_out() {
             let _ = UnhookWindowsHookEx(m);
         }
     }
-    HOOKS_IN.store(false, Ordering::Release);
 }
 
 /// Out unless a run is in flight or a first Esc tap waits for its second,
