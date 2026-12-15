@@ -3360,7 +3360,8 @@ impl Takeover {
                 }
                 let mut what = format!("type {:?} into {}", short(typed, 60), aim.what());
                 if submit {
-                    what.push_str(" and press Enter");
+                    // Said in the one form the app reads back for the Hireling's ask.
+                    what.push_str(horadric_core::hireling_risk::AND_ENTER);
                 }
                 let doing = Doing::Type {
                     submit,

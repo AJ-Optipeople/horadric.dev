@@ -5,8 +5,10 @@
 //! [`try_reflex`] is asked first by [`super::say`] for every sentence. On
 //! the thread that draws it does only what is quick: the grammar
 //! (`horadric_core::reflex::parse`), whose session the act would be (the
-//! talker's), and whether the program in front is one the human let the
-//! talker operate, not elevated and not one the companion never reads.
+//! talker's), and whether the program in front may be acted in at all:
+//! not elevated, not the orb and not one the companion never reads. The
+//! talker is granted any other program at its first call, as the human's
+//! command is the approval, so a reflex needs no grant before it.
 //! What passes goes to the reflexes' own thread, which reads the window's
 //! elements, picks the one target (`reflex::decide`) and acts. That
 //! thread waits on the program and on the app's approval, which this
@@ -19,7 +21,9 @@
 //! the touch and the double Esc, the rune at the target. The one
 //! difference is that a reflex's call never puts a question: what the app
 //! would ask it refuses ([`crate::reflex_engine::WOULD_ASK`]), and the
-//! sentence goes to the talker, which asks.
+//! sentence goes to the talker, which asks. With the `hireling_ask`
+//! setting on Never, the default, nothing is asked, so a risky target is
+//! a reflex too (`reflex::decide_with`); only one match still counts.
 //!
 //! A sentence the reflex can not take goes back through
 //! [`super::heard`] and so to [`super::say`] again, marked so it is not
@@ -34,6 +38,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_risk::Ask;
 use horadric_core::hireling_trace as trace;
 use horadric_core::reflex::{self as rx, Act, Command, Dir, Element, Front, Win};
 use horadric_core::tree_diff::Item;
@@ -50,7 +55,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
-use super::super::App;
 use super::with;
 use crate::orb::{self, OrbState};
 use crate::reflex_engine::{self, WOULD_ASK};
@@ -75,6 +79,9 @@ struct Job {
     hwnd: isize,
     program: String,
     title: String,
+    /// The `hireling_ask` setting may not ask before a risky target: the
+    /// app judges the call by it as it judges the talker's.
+    risky_goes: bool,
 }
 
 /// The sentence a reflex last gave back, so [`super::say`] sends it to
@@ -127,7 +134,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Takes `text` on as a reflex, or None for the talker. On the thread
 /// that draws, from [`super::say`], with `turn` the sentence's trace
 /// turn. Returns at once: the act is the reflexes' thread's.
-pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
+pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
     // Each way out says why in the trace, so a sentence the talker took
     // shows whether a reflex could have.
     let miss = |why: &str| -> Option<Done> {
@@ -184,14 +191,6 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
         return miss("the orb in front");
     }
     let program = program_of(hwnd);
-    // A switch acts in no program; everything else acts in the one in
-    // front, which the human must have let the talker operate, since a
-    // reflex never asks.
-    let switch = matches!(command, Command::SwitchTo(_));
-    if !switch && !app.takeover.operates(&talker, &program) {
-        trace::mark(turn, "reflex.miss", None, "not granted");
-        return None;
-    }
     let what = said_as(&command);
     let job = Job {
         text: text.to_string(),
@@ -202,6 +201,7 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
         hwnd,
         program,
         title: title_of(hwnd),
+        risky_goes: super::ask_setting() != Ask::Always,
     };
     if !send(Work::Reflex(job)) {
         return miss("no reflex thread");
@@ -341,7 +341,7 @@ fn run(job: Job) {
         },
     };
     let shown: Vec<Win> = wins.iter().map(|(_, w)| w.clone()).collect();
-    let act = match rx::decide(&job.command, &front, &shown) {
+    let act = match rx::decide_with(&job.command, &front, &shown, job.risky_goes) {
         Ok(a) => a,
         Err(why) => {
             // "open Notepad" with nothing called Notepad in front.
@@ -587,6 +587,8 @@ mod tests {
             enabled: true,
             state: vec!["offscreen".into()],
             focused: false,
+            list: String::new(),
+            list_rows: None,
         };
         let e = element_of(&i);
         assert_eq!(e.ref_id.as_deref(), Some("e4k2"));

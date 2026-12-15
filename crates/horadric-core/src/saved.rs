@@ -238,11 +238,18 @@ pub struct SavedState {
     /// once the Thinking plate's slider moved it from the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_glide_ms: Option<u32>,
-    /// The Hireling acts with no glide. Off, the default, until its stops
-    /// have passed on screen (docs/plan/skydive.md, step 5). Set by hand
-    /// in the state file; the app reads it once, at its start.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hireling_instant: bool,
+    /// Whether the Hireling acts with no glide (docs/plan/skydive.md, step
+    /// 5). None is on, the default since 2026-12-15, so a state file that
+    /// never said is on too; only turning it off in Settings writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_instant: Option<bool>,
+    /// When the Hireling asks before a risky action, from Settings.
+    /// Never, the default, is not written.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::hireling_risk::Ask::is_never"
+    )]
+    pub hireling_ask: crate::hireling_risk::Ask,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.
     #[serde(
@@ -906,6 +913,26 @@ mod tests {
         assert_eq!(state(true, true).carry(true), Carry::Reload);
         assert!(!Carry::CrashLoop.resumes());
         assert!(Carry::Crash.resumes());
+    }
+
+    #[test]
+    fn the_hireling_acts_at_once_and_asks_nothing_unless_told_otherwise() {
+        use crate::hireling_risk::Ask;
+        let old = SavedState::from_json(br#"{"version":1,"sessions":[]}"#);
+        assert_eq!(old.hireling_instant, None);
+        assert_eq!(old.hireling_ask, Ask::Never);
+        let on = SavedState::from_json(br#"{"version":1,"hireling_instant":true}"#);
+        assert_eq!(on.hireling_instant, Some(true));
+        let set = SavedState {
+            hireling_instant: Some(false),
+            hireling_ask: Ask::Unasked,
+            ..SavedState::default()
+        };
+        let written = serde_json::to_string(&set).unwrap();
+        assert!(written.contains(r#""hireling_instant":false"#));
+        assert!(written.contains(r#""hireling_ask":"unasked""#));
+        let plain = serde_json::to_string(&SavedState::default()).unwrap();
+        assert!(!plain.contains("hireling_instant") && !plain.contains("hireling_ask"));
     }
 
     #[test]

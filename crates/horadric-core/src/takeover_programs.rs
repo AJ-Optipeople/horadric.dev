@@ -883,6 +883,12 @@ pub enum Source {
     /// The human's answer in the elevated helper's own window to whether
     /// a bypass the app claims holds in its program too, and until when.
     BypassAsked { yes: bool, until: String },
+    /// Granted to the Hireling at its first call, not asked: the human's
+    /// command is the approval (decided 2026-12-15).
+    Hireling,
+    /// A risky action of the Hireling's done unasked, and by what: the
+    /// `hireling_ask` setting, or the human's own sentence.
+    HirelingUnasked(&'static str),
 }
 
 /// One line of [`LOG_FILE`]: when, which session, how, which program, and
@@ -914,6 +920,8 @@ pub fn log_line(utc: &str, session: &str, source: Source, program: &str, what: &
         Source::BypassAsked { yes: false, until } => {
             format!("bypass until {until} refused by the human, asking each action")
         }
+        Source::Hireling => "operate for the Hireling, the human's command is the yes".into(),
+        Source::HirelingUnasked(by) => format!("risky action done unasked, {by}"),
     };
     let mut line = format!(
         "{utc}  {}  {how}  {}",

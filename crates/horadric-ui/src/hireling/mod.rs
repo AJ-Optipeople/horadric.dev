@@ -18,10 +18,11 @@
 //! The rules the session lives under are its start's ([`talker`]): only
 //! the takeover tools and the trail, Claude Code's own tools gone, no
 //! Bypass, `HORADRIC_HIRELING` in its environment. The app's side of
-//! them is [`guard`]: no programs that run as administrator, grants that
-//! end after 15 minutes with no command or when the PC locks, nothing
-//! done while the human has it stopped, and the plate's Bypass never
-//! reaching it.
+//! them is [`guard`]: no programs that run as administrator and nothing
+//! done while the human has it stopped. The human's command is the
+//! approval (decided 2026-12-15): a program is granted at the Hireling's
+//! first call (`App::hireling_grant` in `takeover.rs`), and a risky action
+//! is asked only as [`ask_setting`] says, judged against [`sentence`].
 //!
 //! The stops' hooks are in from the Hireling's first allowed action until
 //! nothing of it acts any more ([`App::hireling_rest_if_idle`]): a run
@@ -40,12 +41,12 @@ mod talker;
 
 pub(crate) use talker::{env_for, forget_saved, is_folder};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use horadric_core::hireling_grants::Program;
+use horadric_core::hireling_risk::Ask;
 use horadric_core::hireling_talk::{self as talk, Heard, Memory, Reply};
 use horadric_core::hireling_trace as trace;
 use horadric_core::tree_diff::Seen;
@@ -53,8 +54,10 @@ use horadric_core::tree_diff::Seen;
 use super::App;
 use crate::orb::{self, OrbState};
 
-/// What the orb says and the voice speaks the moment a sentence goes to
-/// the talker, before any model has answered.
+/// What the orb shows the moment a sentence goes to the talker, before
+/// any model has answered. Shown, not spoken: said aloud it held the
+/// talker's own first words back behind it, and the open microphone is
+/// deaf while the voice speaks.
 const ON_IT: &str = "On it.";
 
 /// How long a talker may take to come up before one that is not running
@@ -95,6 +98,10 @@ struct State {
     waiting_since: Option<Instant>,
     /// The command in flight, for the memory once its turn ends.
     current: Option<String>,
+    /// What the human said or typed for the command the Hireling acts on
+    /// now, sentences said while it worked joined to it: what the
+    /// `hireling_ask` setting judges a risky action by.
+    sentence: String,
     /// A prompt went to the talker and its turn's end was not read yet.
     turn_out: bool,
     /// The turn the command in flight is traced in.
@@ -117,9 +124,6 @@ struct State {
     /// The human stopped it (a touch, Esc twice, the talk chord): nothing
     /// of the Hireling's acts until their next sentence.
     paused: bool,
-    /// When the human last gave a command, or the Hireling last worked on
-    /// one, which the grants end by.
-    last_command: Option<Instant>,
     /// When the talker last finished a turn, which rotation goes by.
     last_turn: Option<Instant>,
     /// The orb showed the limits' mark since.
@@ -132,6 +136,23 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// The `hireling_ask` setting.
+    static ASK: Cell<Ask> = const { Cell::new(Ask::Never) };
+}
+
+/// When the Hireling asks before a risky action, as set.
+pub(crate) fn ask_setting() -> Ask {
+    ASK.get()
+}
+
+/// Sets it, from the state file at start or from Settings.
+pub(crate) fn set_ask(ask: Ask) {
+    ASK.set(ask);
+}
+
+/// What the human said for the command at hand, for [`Ask::Unasked`].
+pub(crate) fn sentence() -> String {
+    with(|s| s.sentence.clone())
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -219,6 +240,14 @@ pub(super) fn say(app: &mut App, text: String) {
         with(|s| s.chord_turn = None);
         return;
     }
+    // A yes or no while the orb asks is the answer, not a command: the
+    // talker it would go to can not pass it on, and the question would
+    // wait out its time.
+    if let Some((id, yes)) = answers_orb(app, &text) {
+        with(|s| s.chord_turn = None);
+        orb::set_heard(&text);
+        return app.takeover_orb_answer(id, yes);
+    }
     let turn = with(|s| s.chord_turn.take())
         .unwrap_or_else(|| trace::new_turn("app", trace::now()));
     if let Some(file) = talker::turn_file() {
@@ -235,11 +264,13 @@ pub(super) fn say(app: &mut App, text: String) {
         trace::end_current(&turn);
         return tell(why);
     }
-    // Before this command counts, so a quarter of an hour of quiet ends
-    // the grants it would otherwise renew.
-    app.hireling_grants_tend();
+    let busy = app.hireling_doer_acting().is_some();
     let idle = with(|s| {
-        s.last_command = Some(Instant::now());
+        let working = s.turn_out || !s.waiting.is_empty() || busy;
+        s.sentence = match working && !s.sentence.is_empty() {
+            true => format!("{}\n{text}", s.sentence),
+            false => text.clone(),
+        };
         s.turn = Some(turn.clone());
         s.paused = false;
         s.handed = false;
@@ -248,9 +279,9 @@ pub(super) fn say(app: &mut App, text: String) {
     // A reflex never acts beside a talker or a doer still at work. "Stop"
     // touches no program, and is wanted most while something works.
     let stop = horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop);
-    let may_reflex = stop || (idle && app.hireling_doer_acting().is_none());
+    let may_reflex = stop || (idle && !busy);
     if let Some(done) = may_reflex
-        .then(|| reflex::try_reflex(app, &text, &turn))
+        .then(|| reflex::try_reflex(&text, &turn))
         .flatten()
     {
         trace::mark(&turn, "reflex.taken", None, &done.what);
@@ -265,11 +296,17 @@ pub(super) fn say(app: &mut App, text: String) {
     });
     orb::set_state(OrbState::Thinking);
     orb::set_line(ON_IT);
-    speak(ON_IT);
     // After "On it", so the line saying a limit is near is seen once.
     app.hireling_mark_limits();
     app.hireling_summon();
     app.hireling_send();
+}
+
+/// The orb's question `text` answers, and how, when one is up and `text`
+/// is a bare yes or no.
+fn answers_orb(app: &App, text: &str) -> Option<(u64, bool)> {
+    let id = app.takeover_orb_asking()?;
+    horadric_core::hireling_risk::yes_no(text).map(|yes| (id, yes))
 }
 
 /// What the orb says when its microphone cannot open because the speech
@@ -509,7 +546,7 @@ impl App {
         if !crate::folio::ready(&id) || with(|s| s.waiting.is_empty()) || reflex::busy() {
             return;
         }
-        let Some(screen) = self.hireling_front(&id) else {
+        let Some(screen) = self.hireling_front() else {
             return;
         };
         let words = with(|s| std::mem::take(&mut s.waiting)).join("\n");
@@ -567,7 +604,7 @@ impl App {
     /// own since a slow program would hold up every window of the app.
     /// None while the read is under way: the app is woken when it is done.
     /// Some(None) when nothing is to be told of it.
-    fn hireling_front(&mut self, talker: &str) -> Option<Option<String>> {
+    fn hireling_front(&mut self) -> Option<Option<String>> {
         let polled = with(|s| s.front.as_ref().map(Receiver::try_recv));
         match polled {
             Some(Ok((seen, told))) => {
@@ -587,14 +624,14 @@ impl App {
             None => {}
         }
         let mut seen = with(|s| s.seen.take()).unwrap_or_default();
-        let may: Vec<Program> = self.takeover.looks_at(talker);
         let (tx, rx) = mpsc::channel();
         let read = std::thread::Builder::new()
             .name("hireling-sentence".into())
             .spawn(move || {
-                let told = crate::companion::front::front_state(&mut seen, |_, exe| {
-                    may.iter().any(|p| p.named_by(exe))
-                });
+                // Any program but those never read: the Hireling is granted
+                // whatever it is pointed at (decided 2026-12-15), and an
+                // elevated window in front has the sentence refused.
+                let told = crate::companion::front::front_state(&mut seen, |_, _| true);
                 let _ = tx.send((seen, told));
                 crate::app::wake();
             });
@@ -616,7 +653,11 @@ impl App {
         if let Some(draft) = crate::dictate::open::take_draft() {
             orb::set_heard(&draft);
         }
-        if inbox(|i| !i.heard.is_empty()) {
+        // A yes or no to the orb's question is its answer, never a stop.
+        let barge = inbox(|i| {
+            (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none())
+        });
+        if barge {
             // A sentence heard while the Hireling acts is a barge in, as
             // the talk chord was: the run stops first (its interrupt is in
             // the inbox now), then the sentence is said. "Stop" is a
@@ -668,7 +709,6 @@ impl App {
             say(self, text);
         }
         reflex::tend();
-        self.hireling_grants_tend();
         self.hireling_watch_talker();
         self.hireling_send();
         self.hireling_rest_if_idle();
@@ -786,8 +826,8 @@ impl App {
     }
 
     /// The orb says once when a limit of the account is at 80 percent,
-    /// and keeps its mark while it is: the Hireling goes on, since what
-    /// it does is asked.
+    /// and keeps its mark while it is: the Hireling goes on, since the
+    /// human asked for what it does.
     fn hireling_mark_limits(&mut self) {
         let mark = self.hireling_limit_mark();
         orb::set_limit(mark);

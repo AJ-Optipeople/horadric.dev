@@ -164,6 +164,8 @@ pub enum Field {
     HirelingElevated,
     /// Whether the Hireling's actions land at once, with no glide.
     HirelingInstant,
+    /// When the Hireling asks before a risky action.
+    HirelingAsk,
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
@@ -254,6 +256,7 @@ impl Field {
             Field::HirelingInstant => {
                 "Clicks land at once, with no glide; your touch, Esc twice and the chord stop it"
             }
+            Field::HirelingAsk => "Your command is your yes; this asks before sending, deleting and the like",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
             Field::Autostart => "Open Horadric when you sign in to Windows",
@@ -289,7 +292,7 @@ impl Field {
             }
             Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
             Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
-            Field::Key(Action::Hireling) => "Hold to talk to the helper on your screen, tap to type to it",
+            Field::Key(Action::Hireling) => "Puts the helper on your screen up, listening, or away",
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
@@ -518,6 +521,8 @@ pub struct Hireling {
     pub speed: String,
     pub elevated: bool,
     pub instant: bool,
+    /// When it asks before a risky action, by its label.
+    pub ask: String,
 }
 
 /// What the Backup section shows of the memory's backup.
@@ -778,6 +783,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     ec,
                 ),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
+                line(Field::HirelingAsk, "Ask before risky actions", &h.ask, Control::List),
             ]
         }
         Section::Memory => {
@@ -2455,7 +2461,8 @@ mod tests {
                 Field::VoiceName,
                 Field::VoiceSpeed,
                 Field::HirelingElevated,
-                Field::HirelingInstant
+                Field::HirelingInstant,
+                Field::HirelingAsk
             ]
         );
         assert_eq!(

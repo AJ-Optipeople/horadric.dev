@@ -26,7 +26,8 @@
 //! - Exactly one may match. Two are ambiguous, unless a role the human
 //!   said ("the Inbox folder", "knappen") leaves one.
 //! - The one found must be enabled, and neither the words said nor its
-//!   name may be risky ([`risky`]).
+//!   name may be risky ([`risky`]), unless the human's `hireling_ask`
+//!   setting does not ask before what is risky ([`decide_with`]).
 
 use crate::hireling_risk as risk;
 use crate::remote::parse_key;
@@ -897,19 +898,34 @@ fn judge(text: &str) -> Option<String> {
 /// wider judgement (`hireling_risk`) and [`risky`] together, since a
 /// reflex has no question to ask. The engine judges again as it acts.
 pub fn decide(cmd: &Command, front: &Front, wins: &[Win]) -> Result<Act, Refused> {
+    decide_with(cmd, front, wins, false)
+}
+
+/// [`decide`], with `risky_goes` letting a risky target through: the
+/// human's `hireling_ask` setting does not ask before it (decided
+/// 2026-12-15), and the app judges the call by that setting as it judges
+/// the talker's. The one match, an enabled target and never a program run
+/// by opening it hold either way.
+pub fn decide_with(
+    cmd: &Command,
+    front: &Front,
+    wins: &[Win],
+    risky_goes: bool,
+) -> Result<Act, Refused> {
     let els = &front.elements;
+    let judged = |text: &str| judge(text).filter(|_| !risky_goes);
     let pick = |t: &Target, roles: &[&str]| -> Result<usize, Refused> {
         for said in t.names.iter().chain(t.whole.iter()) {
-            if let Some(w) = judge(said) {
+            if let Some(w) = judged(said) {
                 return Err(Refused::Risky(w));
             }
         }
         let i = find(t, els, roles)?;
         let e = &els[i];
-        if let Some(w) = judge(&e.name) {
+        if let Some(w) = judged(&e.name) {
             return Err(Refused::Risky(w));
         }
-        if risk::is_risky_click(&e.name, &e.role, "") {
+        if !risky_goes && risk::is_risky_click(&e.name, &e.role, "") {
             return Err(Refused::Risky(format!("a click on {:?}", e.name)));
         }
         if !e.enabled {
@@ -919,9 +935,9 @@ pub fn decide(cmd: &Command, front: &Front, wins: &[Win]) -> Result<Act, Refused
     };
     let keys = |k: &'static str| -> Result<Act, Refused> {
         let chord = parse_key(k).map_err(Refused::Risky)?;
-        if risk::is_risky_key(&chord, &front.focus_role, &front.focus_name, &front.title)
-            || risk::unsaved(&front.title)
-        {
+        let risky = risk::is_risky_key(&chord, &front.focus_role, &front.focus_name, &front.title)
+            || risk::unsaved(&front.title);
+        if risky && !risky_goes {
             return Err(Refused::Risky(format!("{k} in {:?}", front.title)));
         }
         Ok(Act::Keys(k))
@@ -962,7 +978,7 @@ pub fn decide(cmd: &Command, front: &Front, wins: &[Win]) -> Result<Act, Refused
                 text,
                 submit: false,
             };
-            match risk::risk(deed, &at) {
+            match risk::risk(deed, &at).filter(|_| !risky_goes) {
                 Some(why) => Err(Refused::Risky(why)),
                 None => Ok(Act::Type(text.clone())),
             }

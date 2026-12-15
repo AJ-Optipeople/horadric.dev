@@ -3,7 +3,7 @@
 //! task and the programs it is about; the app starts the doer, a second
 //! Hireling session on a strong model in the same folder and under the
 //! same rules (the same tools but the hand over, `HORADRIC_HIRELING`, no
-//! Bypass), and lends it the talker's grants for those programs (see
+//! Bypass), and lends it the talker's hold on those programs (see
 //! [`horadric_core::hireling_grants`] for the rule, `takeover.rs` for
 //! where it is kept). While it works, each new line of its tile goes to
 //! the orb. When its turn ends, when it is stopped, when it has been quiet
@@ -246,18 +246,15 @@ impl App {
         orb::set_line(&line);
         let names: Vec<String> = lent.iter().map(loans::Program::name).collect();
         let may = match names.is_empty() {
-            true => "It asks the user before it uses a program.".to_string(),
-            false => format!(
-                "It may operate {} as you could; you may only look at them until it is done.",
-                names.join(", ")
-            ),
+            true => String::new(),
+            false => format!("You may only look at {} until it is done. ", names.join(", ")),
         };
         let before = match superseded {
             Some(t) => format!("Its task before, \"{t}\", was stopped for this one. "),
             None => String::new(),
         };
         Ok(format!(
-            "Handed to the doer. {before}{may} Tell the user in a few words that it is on it. \
+            "Handed to the doer. {before}{may}Tell the user in a few words that it is on it. \
              You will be told what it did when it is done."
         ))
     }

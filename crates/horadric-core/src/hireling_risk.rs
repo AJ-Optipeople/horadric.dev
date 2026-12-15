@@ -17,13 +17,20 @@
 //!   for a key pressed outside a dialog.
 //! - [`commit_word`]`(text)`: the commit word a text holds, for anything
 //!   that has only words (a spoken sentence, a button's label).
+//! - [`Ask`] and [`commanded`]`(sentence, &asked)`: whether the app asks
+//!   at all. Since 2026-12-15 the human's command is the approval: by
+//!   default nothing is asked, and in [`Ask::Unasked`] only what the
+//!   human's own sentence did not command.
 //!
 //! Words are matched whole, in any case and with or without accents, so
 //! "KØB NU", "Køb nu" and "Koeb nu" are one. Danish bends its verbs, so each
 //! form that commits is listed rather than found by stem: "Betaler" asks,
 //! "Betalingskort" does not.
 
+use serde::{Deserialize, Serialize};
+
 use crate::remote::{Chord, Key};
+use crate::takeover_programs::Kind;
 
 /// Words and phrases that commit wherever they stand in a name: what
 /// sends, pays, orders, publishes, signs or ends a session. Danish beside
@@ -333,11 +340,36 @@ fn dialog_risk(at: &Around) -> Option<String> {
 /// even though the field is a document. Shift+Enter there is a new line.
 fn enter_risk(at: &Around, shift: bool) -> Option<String> {
     if at.control != "Document" {
+        if goes_or_finds(at) {
+            return None;
+        }
         return Some(
             "Enter outside a document sends the form or presses the default button".into(),
         );
     }
     (!shift && message_field(at)).then(|| "Enter in a message field sends it".into())
+}
+
+/// Words that name a browser's address bar or a search box, where Enter
+/// goes to a page or searches: what the human asks for most ("go to
+/// linkedin.com"), and nothing is sent to anyone.
+const GO_FIELD_WORDS: &[&str] = &[
+    "address", "addressbar", "url", "urlbar", "omnibox", "location", "adresse", "adresselinje",
+    "search", "searchbar", "soeg", "soegning", "soegefelt",
+];
+
+/// Whether Enter in the field only goes to a page or searches: an edit
+/// field or combo box, outside a dialog, named as an address bar or a
+/// search box, and no message field ("Search or type a message" sends).
+fn goes_or_finds(at: &Around) -> bool {
+    let field = matches!(at.control, "Edit" | "ComboBox");
+    let named = |text: &str, camel: bool| {
+        words(text, camel)
+            .iter()
+            .any(|w| GO_FIELD_WORDS.contains(&w.as_str()))
+    };
+    let go = named(at.name, false) || named(at.automation_id, true);
+    field && !at.dialog && go && !message_field(at)
 }
 
 fn message_field(at: &Around) -> bool {
@@ -496,6 +528,319 @@ fn fold(c: char, out: &mut String) {
         c => c,
     };
     out.push(plain);
+}
+
+/// The `hireling_ask` setting: when the app asks the human before an
+/// action of the Hireling's that is judged risky. The human decided on
+/// 2026-12-15 that commanding the Hireling is the approval, so the
+/// default asks nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    #[default]
+    Never,
+    /// Only what the human's own sentence did not command (see
+    /// [`commanded`]).
+    Unasked,
+    /// Every risky action, as before 2026-12-15.
+    Always,
+}
+
+impl Ask {
+    /// In the order the Settings list shows them.
+    pub const ALL: [Ask; 3] = [Ask::Never, Ask::Unasked, Ask::Always];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ask::Never => "Never",
+            Ask::Unasked => "When I did not ask for it",
+            Ask::Always => "Always",
+        }
+    }
+
+    pub fn is_never(&self) -> bool {
+        *self == Ask::Never
+    }
+
+    /// Whether a risky action goes ahead unasked, with `sentence` what the
+    /// human said or typed for this command.
+    pub fn waives(self, sentence: &str, asked: &Asked) -> bool {
+        match self {
+            Ask::Never => true,
+            Ask::Unasked => commanded(sentence, asked),
+            Ask::Always => false,
+        }
+    }
+}
+
+/// Short answers that say yes, and that say no, in both languages.
+const YES_SAID: &[&str] = &[
+    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "do it", "go ahead", "go on", "ja",
+    "jep", "jo", "gør det", "fint",
+];
+const NO_SAID: &[&str] = &[
+    "no", "nope", "don't", "do not", "cancel", "nej", "nix", "lad være", "annuller",
+];
+
+/// The answer `text` gives to a question on the orb: yes, no, or None for
+/// a sentence that is more than an answer. Spoken or typed, a yes must
+/// answer the question itself: the model it would otherwise go to can
+/// not pass it on. Short only (four words at most), so "yes, and send it to
+/// Ann too" is a command, not a bare yes.
+pub fn yes_no(text: &str) -> Option<bool> {
+    let ws = words(text, false);
+    if ws.is_empty() || ws.len() > 4 {
+        return None;
+    }
+    let leads = |list: &[&str]| {
+        list.iter().any(|p| {
+            let p = words(p, false);
+            ws.starts_with(&p)
+        })
+    };
+    match (leads(YES_SAID), leads(NO_SAID)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// How the engine's sentence for a typing ends when Enter follows it, so
+/// the app can tell typing that submits from typing that does not.
+pub const AND_ENTER: &str = " and press Enter";
+
+/// A risky action as the app is told of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asked<'a> {
+    pub kind: Option<Kind>,
+    /// The element clicked, or for a key the one that has the keyboard.
+    pub name: &'a str,
+    /// The key pressed, as the agent named it ("ctrl+enter").
+    pub key: &'a str,
+    pub typed: &'a str,
+    /// Enter follows the typing.
+    pub submit: bool,
+    /// The window's title.
+    pub window: &'a str,
+    /// A small dialog's lines of text. Not empty means a dialog, whose
+    /// title and text say what pressing any of its buttons does.
+    pub texts: &'a [String],
+}
+
+/// The kinds of risky thing a human commands by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Does {
+    /// Sends, pays, buys, submits: what [`commit_word`] finds.
+    Commit,
+    Save,
+    Delete,
+    Close,
+    /// Enter outside a document: sends a form or presses a default button.
+    Enter,
+}
+
+/// Words that save, in a label or a sentence.
+const SAVE_SAID: &[&str] = &["save", "gem", "gemme", "store"];
+/// Words that delete.
+const DELETE_SAID: &[&str] = &[
+    "delete", "remove", "erase", "discard", "trash", "empty", "clear", "slet", "slette", "fjern",
+    "fjerne", "kassér", "tøm", "smid",
+];
+/// Words that close.
+const CLOSE_SAID: &[&str] = &["close", "quit", "exit", "luk", "lukke", "afslut"];
+/// What a human says for sending beside the commit words: "reply that
+/// Thursday works" commands the Send at its end.
+const SEND_SAID: &[&str] = &[
+    "reply", "respond", "answer", "forward", "order", "svar", "besvar", "bestil",
+];
+/// What a human says for Enter in a field: a search, an address, a form.
+const ENTER_SAID: &[&str] = &[
+    "enter", "return", "submit", "search", "find", "look up", "google", "go", "open", "søg",
+    "gå", "åbn", "slå op",
+];
+/// Words that may stand before a command's verb, left off before its
+/// first word is read as a lead ("please post it").
+const FILLERS: &[&str] = &[
+    "please", "ok", "okay", "now", "then", "and", "just", "hey", "so", "hireling", "så", "nu",
+    "og", "bare", "lige", "venligst",
+];
+/// Words a label holds that name nothing the human would say.
+const LABEL_FILLERS: &[&str] = &["the", "and", "button", "knap", "knappen", "now", "nu"];
+
+/// Whether the phrase `p` stands among `ws`, the folded words of a text.
+fn holds(ws: &[String], p: &str) -> bool {
+    let p = words(p, false);
+    !p.is_empty() && p.len() <= ws.len() && ws.windows(p.len()).any(|w| w == p.as_slice())
+}
+
+fn holds_any(ws: &[String], list: &[&str]) -> bool {
+    list.iter().any(|p| holds(ws, p))
+}
+
+/// What a label or a dialog's text says it does.
+fn does_by_words(text: &str, out: &mut Vec<Does>) {
+    let ws = words(text, false);
+    let mut add = |d| {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    if commit_word(text).is_some() {
+        add(Does::Commit);
+    }
+    if holds_any(&ws, SAVE_SAID) {
+        add(Does::Save);
+    }
+    if holds_any(&ws, DELETE_SAID) {
+        add(Does::Delete);
+    }
+    if holds_any(&ws, CLOSE_SAID) {
+        add(Does::Close);
+    }
+}
+
+/// What a key does, from the agent's name for it.
+fn does_by_key(key: &str, out: &mut Vec<Does>) {
+    let low = key.trim().to_lowercase();
+    let parts: Vec<&str> = low.split('+').map(str::trim).collect();
+    let Some((&base, mods)) = parts.split_last() else {
+        return;
+    };
+    let held = |m: &[&str]| mods.iter().any(|x| m.contains(x));
+    let (ctrl, alt) = (held(&["ctrl", "control"]), held(&["alt"]));
+    let does = match base {
+        "enter" | "return" if ctrl => Some(Does::Commit),
+        "enter" | "return" => Some(Does::Enter),
+        "s" if alt && !ctrl => Some(Does::Commit),
+        "s" if ctrl => Some(Does::Save),
+        "delete" | "del" => Some(Does::Delete),
+        "d" if ctrl => Some(Does::Delete),
+        "f4" if alt || ctrl => Some(Does::Close),
+        "w" if ctrl => Some(Does::Close),
+        _ => None,
+    };
+    if let Some(d) = does.filter(|d| !out.contains(d)) {
+        out.push(d);
+    }
+}
+
+/// What the action does, as far as a human would name it.
+fn does(a: &Asked) -> Vec<Does> {
+    let mut out = Vec::new();
+    match a.kind {
+        // A field's name says what it holds, not what typing does.
+        Some(Kind::Type) => {
+            if a.submit || a.typed.contains(['\n', '\r']) {
+                out.push(Does::Enter);
+            }
+        }
+        Some(Kind::Press) => does_by_key(a.key, &mut out),
+        _ => does_by_words(a.name, &mut out),
+    }
+    if !a.texts.is_empty() {
+        does_by_words(a.window, &mut out);
+        for t in a.texts {
+            does_by_words(t, &mut out);
+        }
+    }
+    out
+}
+
+/// The sentence's clauses, each without the fillers before its verb, so a
+/// lead word ("post", "share") is read where a command would put it.
+fn clauses(sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in sentence.split([',', '.', ';', '!', '?', '\n']) {
+        let mut clause: Vec<String> = Vec::new();
+        for w in words(part, false) {
+            let joins = ["and", "then", "og", "saa"].contains(&w.as_str());
+            if joins && !clause.is_empty() {
+                out.push(clause.join(" "));
+                clause.clear();
+                continue;
+            }
+            if clause.is_empty() && holds_any(std::slice::from_ref(&w), FILLERS) {
+                continue;
+            }
+            clause.push(w);
+        }
+        if !clause.is_empty() {
+            out.push(clause.join(" "));
+        }
+    }
+    out
+}
+
+/// Whether the human's sentence commands what `d` names.
+fn commands(sentence: &str, ws: &[String], d: Does) -> bool {
+    let commits = || {
+        clauses(sentence).iter().any(|c| commit_word(c).is_some()) || holds_any(ws, SEND_SAID)
+    };
+    match d {
+        Does::Commit => commits(),
+        Does::Save => holds_any(ws, SAVE_SAID),
+        Does::Delete => holds_any(ws, DELETE_SAID),
+        Does::Close => holds_any(ws, CLOSE_SAID),
+        Does::Enter => holds_any(ws, ENTER_SAID) || commits(),
+    }
+}
+
+/// Verbs a human puts before the name of what they want pressed.
+const PRESS_SAID: &[&str] = &[
+    "click", "press", "tap", "hit", "choose", "pick", "select", "klik", "tryk", "vaelg",
+];
+/// What may stand between such a verb and the name.
+const PRESS_THEN: &[&str] = &["on", "the", "paa", "knappen"];
+
+/// Whether the human named the element itself, as a command: its label
+/// is the verb that starts a clause ("restart the router") or follows a
+/// verb of pressing ("click Yes", "press Upload"). Merely mentioned ("read
+/// the blog post") is no command.
+fn named(sentence: &str, a: &Asked) -> bool {
+    let label = match a.kind {
+        Some(Kind::Press) => a.key,
+        Some(Kind::Type) => return false,
+        _ => a.name,
+    };
+    let own: Vec<String> = (words(label, false).into_iter())
+        .filter(|w| !holds_any(std::slice::from_ref(w), LABEL_FILLERS))
+        .collect();
+    if own.is_empty() {
+        return false;
+    }
+    clauses(sentence).iter().any(|c| {
+        let cw: Vec<&str> = c.split(' ').collect();
+        let mut starts = vec![0];
+        for (j, w) in cw.iter().enumerate() {
+            if PRESS_SAID.contains(w) {
+                let mut i = j + 1;
+                while cw.get(i).is_some_and(|w| PRESS_THEN.contains(w)) {
+                    i += 1;
+                }
+                starts.push(i);
+            }
+        }
+        starts.into_iter().any(|i| {
+            cw.get(i..).is_some_and(|rest| {
+                rest.len() >= own.len() && rest.iter().zip(&own).all(|(r, o)| *r == o.as_str())
+            })
+        })
+    })
+}
+
+/// Whether `sentence`, what the human said or typed for this command,
+/// commands the risky action `a`: it names each kind of risky thing the
+/// action does (send, save, delete, close, Enter), or names the element
+/// itself. An action whose kind can not be told (a bare point, a button
+/// with no name) is commanded only by name, so it is asked.
+pub fn commanded(sentence: &str, a: &Asked) -> bool {
+    let ws = words(sentence, false);
+    if ws.is_empty() {
+        return false;
+    }
+    let does = does(a);
+    let by_kind = !does.is_empty() && does.iter().all(|d| commands(sentence, &ws, *d));
+    by_kind || named(sentence, a)
 }
 
 #[cfg(test)]
@@ -770,7 +1115,7 @@ mod tests {
     #[test]
     fn enter_asks_outside_a_document() {
         for field in ["Edit", "ComboBox", "Button", "List", "Custom", ""] {
-            assert!(press("Enter", field, "Search").is_some(), "{field}");
+            assert!(press("Enter", field, "Subject").is_some(), "{field}");
             assert!(press("Shift+Enter", field, "").is_some(), "{field}");
         }
         assert_eq!(press("Enter", "Document", "Text editor"), None);
@@ -790,10 +1135,60 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_an_address_bar_or_a_search_box_does_not_ask() {
+        let field = |control, name, automation_id| Around {
+            control,
+            name,
+            automation_id,
+            ..Around::default()
+        };
+        let enter = parse_key("Enter").unwrap();
+        let typed = Deed::Type {
+            text: "linkedin.com",
+            submit: true,
+        };
+        for at in [
+            field("Edit", "Address and search bar", ""),
+            field("Edit", "Search or enter web address", ""),
+            field("ComboBox", "Adresse- og søgelinje", ""),
+            field("Edit", "Search", ""),
+            field("Edit", "Søg", ""),
+            field("Edit", "", "urlbar-input"),
+            field("Edit", "", "SearchBox"),
+        ] {
+            assert_eq!(risk(Deed::Press(&enter), &at), None, "{at:?}");
+            assert_eq!(risk(typed, &at), None, "{at:?}");
+        }
+        // Not where Enter may send or confirm.
+        let chat = field("Edit", "Search or type a message", "");
+        assert!(risk(Deed::Press(&enter), &chat).is_some());
+        let mut in_dialog = field("Edit", "Search", "");
+        in_dialog.dialog = true;
+        assert!(risk(Deed::Press(&enter), &in_dialog).is_some());
+        assert!(risk(Deed::Press(&enter), &field("Button", "Search", "")).is_some());
+        // Ctrl+Enter sends from anywhere.
+        let ctrl = parse_key("Ctrl+Enter").unwrap();
+        assert!(risk(Deed::Press(&ctrl), &field("Edit", "Search", "")).is_some());
+    }
+
+    #[test]
+    fn a_spoken_yes_or_no_is_read_as_the_answer() {
+        for yes in ["Yes", "yes.", "Yeah, do it", "ok", "Go ahead", "ja", "Ja tak", "gør det"] {
+            assert_eq!(yes_no(yes), Some(true), "{yes:?}");
+        }
+        for no in ["No", "no!", "Nope", "don't", "nej", "Nej tak", "lad være", "cancel"] {
+            assert_eq!(yes_no(no), Some(false), "{no:?}");
+        }
+        for neither in ["yes send it to Ann and then open Teams", "open linkedin", "", "know"] {
+            assert_eq!(yes_no(neither), None, "{neither:?}");
+        }
+    }
+
+    #[test]
     fn typing_with_submit_is_judged_as_enter() {
         let at = |control| Around {
             control,
-            name: "Search",
+            name: "Subject",
             ..Around::default()
         };
         let typed = |text, submit| Deed::Type { text, submit };
@@ -895,6 +1290,118 @@ mod tests {
             assert_eq!(press(key, "Edit", "Subject"), None, "{key}");
         }
         assert_eq!(press("Ctrl+W", "Document", ""), None);
+    }
+
+    fn clicked(name: &str) -> Asked<'_> {
+        Asked {
+            kind: Some(Kind::Click),
+            name,
+            ..Asked::default()
+        }
+    }
+
+    fn pressed(key: &str) -> Asked<'_> {
+        Asked {
+            kind: Some(Kind::Press),
+            key,
+            ..Asked::default()
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_by_default_and_everything_on_always() {
+        assert_eq!(Ask::default(), Ask::Never);
+        let send = clicked("Send");
+        assert!(Ask::Never.waives("", &send));
+        assert!(!Ask::Always.waives("send it now", &send));
+        assert!(Ask::Unasked.waives("send it now", &send));
+        assert!(!Ask::Unasked.waives("open the mail from Ann", &send));
+    }
+
+    #[test]
+    fn a_commit_is_commanded_by_a_commit_word_or_a_reply() {
+        let send = clicked("Send");
+        assert!(commanded("ok send it", &send));
+        assert!(commanded("reply that Thursday works", &send));
+        assert!(commanded("svar at torsdag passer", &send));
+        assert!(commanded("Send den til Ann", &send));
+        assert!(!commanded("what did Ann write", &send));
+        assert!(!commanded("", &send));
+        // A lead word counts where a command puts it, after the fillers.
+        let post = clicked("Post");
+        assert!(commanded("please post it", &post));
+        assert!(commanded("write hi and post it", &post));
+        assert!(!commanded("read the blog post", &post));
+        let buy = clicked("Place order");
+        assert!(commanded("buy the shoes", &buy));
+        assert!(commanded("order the shoes", &buy));
+    }
+
+    #[test]
+    fn save_delete_and_close_are_commanded_by_their_own_words() {
+        assert!(commanded("save it", &pressed("ctrl+s")));
+        assert!(commanded("gem dokumentet", &pressed("Ctrl+S")));
+        assert!(!commanded("send it", &pressed("ctrl+s")));
+        assert!(commanded("delete that file", &pressed("Delete")));
+        assert!(commanded("slet mailen", &pressed("ctrl+d")));
+        assert!(!commanded("open that file", &pressed("Delete")));
+        assert!(commanded("close it", &pressed("alt+f4")));
+        assert!(commanded("luk vinduet", &pressed("ctrl+w")));
+        assert!(!commanded("save it", &pressed("alt+f4")));
+        assert!(commanded("delete the draft", &clicked("Discard")));
+    }
+
+    #[test]
+    fn enter_is_commanded_by_a_search_an_address_or_a_send() {
+        let typed = |submit| Asked {
+            kind: Some(Kind::Type),
+            name: "Search",
+            typed: "shoes",
+            submit,
+            ..Asked::default()
+        };
+        assert!(commanded("search for shoes", &typed(true)));
+        assert!(commanded("go to acme.com", &typed(true)));
+        assert!(commanded("type hi and press enter", &typed(true)));
+        assert!(commanded("send hi to Ann", &typed(true)));
+        assert!(!commanded("write shoes", &typed(true)));
+        assert!(commanded("search for shoes", &pressed("Enter")));
+        // Ctrl+Enter sends, from a document too: only a send commands it.
+        assert!(!commanded("search for shoes", &pressed("ctrl+enter")));
+        assert!(commanded("send it", &pressed("ctrl+enter")));
+    }
+
+    #[test]
+    fn a_dialog_s_text_says_what_its_buttons_do() {
+        let texts = vec!["Do you want to send this message?".to_string()];
+        let yes = Asked {
+            texts: &texts,
+            window: "Acme Mail",
+            ..clicked("OK")
+        };
+        assert!(commanded("send it", &yes));
+        assert!(!commanded("close the reminder", &yes));
+        // Named outright, it is the human's own word.
+        assert!(commanded("click ok", &yes));
+    }
+
+    #[test]
+    fn what_can_not_be_told_is_commanded_only_by_name() {
+        assert!(!commanded("click the blue thing", &clicked("")));
+        assert!(commanded("press upload", &clicked("Upload")));
+        assert!(commanded("restart the router", &clicked("Restart")));
+        assert!(!commanded("open settings", &clicked("Reset")));
+        // A button's filler words need not be said.
+        assert!(commanded("click apply", &clicked("Apply button")));
+    }
+
+    #[test]
+    fn the_setting_is_kept_by_its_word() {
+        let word = |a: Ask| serde_json::to_string(&a).unwrap();
+        assert_eq!(word(Ask::Never), "\"never\"");
+        assert_eq!(word(Ask::Unasked), "\"unasked\"");
+        assert_eq!(word(Ask::Always), "\"always\"");
+        assert_eq!(Ask::ALL.map(Ask::label)[1], "When I did not ask for it");
     }
 
     #[test]

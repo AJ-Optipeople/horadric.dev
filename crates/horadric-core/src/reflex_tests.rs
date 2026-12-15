@@ -649,6 +649,22 @@ fn closing_an_unsaved_document_is_the_talkers() {
     assert_eq!(decide(&cmd, &f, &[]), Ok(Act::Keys("ctrl+w")));
     f.title = "*Notes.txt - Notepad".into();
     assert!(matches!(decide(&cmd, &f, &[]), Err(Refused::Risky(_))));
+    assert_eq!(decide_with(&cmd, &f, &[], true), Ok(Act::Keys("ctrl+w")));
+}
+
+#[test]
+fn with_no_question_set_a_risky_target_is_a_reflex_but_still_only_one() {
+    let els = outlook();
+    let sure = |said: &str| decide_with(&parse(said).unwrap(), &front(&els), &[], true);
+    assert!(matches!(sure("click send"), Ok(Act::Click { .. })));
+    assert!(matches!(sure("click delete"), Ok(Act::Click { .. })));
+    let two = [el("Send", "Button"), el("Send", "MenuItem")];
+    let got = decide_with(&parse("click send").unwrap(), &front(&two), &[], true);
+    assert_eq!(got, Err(Refused::Ambiguous(2)));
+    let mut off = el("Send", "Button");
+    off.enabled = false;
+    let got = decide_with(&parse("click send").unwrap(), &front(&[off]), &[], true);
+    assert_eq!(got, Err(Refused::Disabled));
 }
 
 #[test]

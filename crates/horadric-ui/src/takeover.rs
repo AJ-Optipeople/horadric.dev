@@ -63,6 +63,13 @@
 //! turns bypass off.
 //! A risky question on screen when bypass comes on is put away and its
 //! call decided again (see [`releasable`]); any other question stays.
+//!
+//! The Hireling is asked nothing about a program (decided 2026-12-15):
+//! the human's command is the approval, so its sessions are granted
+//! operate at their first call ([`App::hireling_grant`]), and its risky
+//! actions are asked only as the human's `hireling_ask` setting says
+//! ([`hireling_waiver`]), never by default. Ordinary sessions keep every
+//! question above.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -75,6 +82,7 @@ use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
 };
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
+use horadric_core::hireling_risk::{Ask, Asked, AND_ENTER};
 use horadric_core::hireling_trace as trace;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use serde_json::{json, Value};
@@ -510,6 +518,25 @@ pub(super) fn recheck_holds(own: Grant, level: Option<Level>, action: Action) ->
     action == Action::See && decide(effective(own, level), action, false) == Decision::Allow
 }
 
+/// Why the Hireling's risky call `r` goes ahead unasked, for the log, or
+/// None when the human is asked: as the `hireling_ask` setting `ask` says,
+/// with `sentence` what the human said or typed for this command.
+pub(super) fn hireling_waiver(ask: Ask, sentence: &str, r: &Request) -> Option<&'static str> {
+    let asked = Asked {
+        kind: r.act.kind,
+        name: &r.act.name,
+        key: &r.act.key,
+        typed: &r.act.typed,
+        submit: r.what.ends_with(AND_ENTER),
+        window: &r.act.window,
+        texts: &r.act.texts,
+    };
+    ask.waives(sentence, &asked).then_some(match ask {
+        Ask::Never => "the Hireling asks never, as set",
+        _ => "the human's own sentence asked for it",
+    })
+}
+
 /// The yes to a call. `hireling` is the app's own knowing by the folder
 /// (`App::hireling_owns`): the engine applies every Hireling rule on it,
 /// whether or not its env says so, since the app takes the call for the
@@ -850,36 +877,6 @@ pub(super) fn ours(hwnd: isize) -> bool {
 const ELEVATING_APART: Duration = Duration::from_secs(20);
 
 impl Takeover {
-    /// The programs `session` may look at by the human's own yes, not
-    /// elevated and not shown by a host: what the Hireling's sentence may
-    /// carry of the window in front.
-    pub(super) fn looks_at(&self, session: &str) -> Vec<Program> {
-        (self.grants.iter())
-            .filter(|(k, g)| k.session == session && **g != Grant::None)
-            .filter(|(k, _)| !k.elevated && k.hosted.is_empty())
-            .map(|(k, _)| Program::of(k))
-            .collect()
-    }
-
-    /// Whether `session` may operate the program whose file is `exe`, not
-    /// elevated and not shown by a host (whose file names every app it
-    /// shows), by the human's own yes: what a reflex needs, since it never
-    /// asks.
-    pub(super) fn operates(&self, session: &str, exe: &str) -> bool {
-        (self.grants.iter()).any(|(k, g)| {
-            let plain = !k.elevated && k.hosted.is_empty();
-            k.session == session && *g == Grant::Operate && plain && Program::of(k).named_by(exe)
-        })
-    }
-
-    /// Drops every grant of `session`, the Hireling's when its time is
-    /// up. How many went.
-    pub(super) fn drop_grants(&mut self, session: &str) -> usize {
-        let before = self.grants.len();
-        self.grants.retain(|k, _| k.session != session);
-        before - self.grants.len()
-    }
-
     /// Gives session `to` the grants of session `from`, which ended: the
     /// Hireling's talker started afresh to keep its context small. Moved,
     /// not copied: the grants' clock and the lock end only the talker's,
@@ -1340,6 +1337,9 @@ impl App {
                 return pending.reply.send(json!({ "error": why }));
             }
         }
+        if self.hireling_owns(&pending.session) {
+            self.hireling_grant(&pending);
+        }
         for notice in self.takeover.refresh() {
             if notice.unreadable {
                 let name = self.name_of(&pending.session);
@@ -1531,26 +1531,25 @@ impl App {
         true
     }
 
-    /// What the human answered for this session and program.
+    /// What the human answered for this session and program, or for the
+    /// Hireling what its first call was granted.
     fn grant_of(&self, p: &Pending) -> Grant {
-        let own = self.takeover.grants.get(&p.key()).copied();
-        own.unwrap_or_default().max(self.borrowed(p))
+        self.takeover.grants.get(&p.key()).copied().unwrap_or_default()
     }
 
-    /// What the Hireling's doer borrows of the talker's grant for this
-    /// program, read through the talker's grant as it is now so the doer
-    /// never has more than the talker.
-    fn borrowed(&self, p: &Pending) -> Grant {
-        let Some(h) = self.takeover.loan.as_ref() else {
-            return Grant::None;
-        };
-        let program = Program::of(&p.key());
-        let talker_has = match self.takeover.grants.get(&program.key_for(&h.talker)) {
-            Some(Grant::Operate) => Some(Level::Operate),
-            Some(Grant::See) => Some(Level::Look),
-            _ => None,
-        };
-        grant_of_level(loans::borrowed(Some(h), &p.session, &program, talker_has))
+    /// Grants the Hireling's session operate in the program of `p`, logged
+    /// once as an answer would be. The human's command is the approval
+    /// (decided 2026-12-15), so nothing is asked. Called only past the
+    /// Hireling's own refusals (`hireling_refuses`), which keep it out of
+    /// what it must not touch.
+    fn hireling_grant(&mut self, p: &Pending) {
+        let grant = self.takeover.grants.entry(p.key()).or_default();
+        if *grant == Grant::Operate {
+            return;
+        }
+        *grant = Grant::Operate;
+        let name = self.name_of(&p.session);
+        log(&name, Source::Hireling, &p.program(), &p.what());
     }
 
     /// The pattern on the administrators' list that lets this risky call
@@ -1600,7 +1599,15 @@ impl App {
             true => None,
             false => self.pre_approval(p, effective(own, level)),
         };
-        let risky = r.risky && pre.is_none() && !p.verified;
+        let mut risky = r.risky && pre.is_none() && !p.verified;
+        if risky && self.hireling_owns(&p.session) {
+            let ask = super::hireling::ask_setting();
+            if let Some(by) = hireling_waiver(ask, &super::hireling::sentence(), r) {
+                let name = self.name_of(&p.session);
+                log(&name, Source::HirelingUnasked(by), &p.program(), &p.what());
+                risky = false;
+            }
+        }
         let decision = decide(effective(own, level), r.action, risky);
         if let Some(pattern) = pre {
             let name = self.name_of(&p.session);
@@ -1716,7 +1723,9 @@ impl App {
             // bypass on.
             ghost::operated(&self.shared, &p.session);
         }
-        if started && r.action == Action::Operate {
+        // The Hireling's orb, where the human looks, says what it does: a
+        // toast beside it is one more thing on screen.
+        if started && r.action == Action::Operate && !hireling {
             self.toasts
                 .show(Kind::Info, &format!("{name} in {program}"), &r.what);
         }
@@ -1907,6 +1916,11 @@ impl App {
             until: Instant::now() + left,
         });
         None
+    }
+
+    /// The id of the question up on the orb, if one is.
+    pub(super) fn takeover_orb_asking(&self) -> Option<u64> {
+        self.takeover.orb.as_ref().map(|a| a.id)
     }
 
     /// The orb's Yes or No to its question `id`.
@@ -2791,6 +2805,34 @@ mod tests {
         );
         let bare = parse_done(&json!({"op": "desktop.done"}));
         assert!(bare.ok && bare.what.is_empty() && bare.outcome.is_empty());
+    }
+
+    #[test]
+    fn the_hireling_is_asked_about_a_risky_action_only_as_set() {
+        let body = |what: &str, act: Value| {
+            json!({
+                "op": "desktop.allow",
+                "window": { "hwnd": 1, "title": "Inbox", "exe": "olk.exe" },
+                "action": "operate", "what": what, "risky": true, "act": act,
+            })
+        };
+        let send = parse(&body(
+            "click Button \"Send\"",
+            json!({ "kind": "click", "control": "Button", "name": "Send" }),
+        ))
+        .unwrap();
+        assert!(hireling_waiver(Ask::Never, "", &send).is_some());
+        assert!(hireling_waiver(Ask::Always, "send it", &send).is_none());
+        assert!(hireling_waiver(Ask::Unasked, "send it", &send).is_some());
+        assert!(hireling_waiver(Ask::Unasked, "read me the mail", &send).is_none());
+        // Enter after typing is read back off the engine's sentence.
+        let typed = parse(&body(
+            &format!("type \"hi\" into Edit \"Subject\"{AND_ENTER}"),
+            json!({ "kind": "type", "control": "Edit", "name": "Subject", "typed": "hi" }),
+        ))
+        .unwrap();
+        assert!(hireling_waiver(Ask::Unasked, "search for hi", &typed).is_some());
+        assert!(hireling_waiver(Ask::Unasked, "write hi", &typed).is_none());
     }
 
     #[test]

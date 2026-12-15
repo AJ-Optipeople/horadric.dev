@@ -39,25 +39,30 @@ should be up while you talk: each hears you.
 
 1. Section A without `HORADRIC_AGENT`. In Settings, Hireling: the
    talker's model "Default, Haiku 5.5", the doer's "Default, Opus 5.5",
-   Voice on, Instant actions off (every action still glides).
+   Voice on, Instant actions on and Ask before risky actions "Never"
+   (both the defaults since 2026-12-15: your command is the approval).
 2. Open Notepad and click into it.
 3. Tap the chord: the orb says Listening and its mic switch is filled.
    Say "type hello in Notepad" and stop. Look for, in order: the
    sentence on the orb about a second after you stop, "On it." on the
-   orb and aloud, Horadric asking once whether the Hireling may use Notepad
-   (answer Operate), the text typed after the glide, the answer on the
-   orb and spoken.
+   orb (shown, not spoken), the text typed at once with no question
+   about Notepad and no glide, the answer on the orb and spoken in a few
+   words.
 4. Click the orb's field, type "press Enter", Enter. The keyboard goes
    back to Notepad and Enter lands there. Typing must not send anything
    by itself through the microphone.
-5. Say "click Edit". With Notepad allowed this is a
-   reflex: the orb says "By reflex: click edit" and no model is asked.
-6. Say "save the file". Saving is risky: the orb
-   asks "May I ...?" with Yes and No. Click No. Moving the mouse to No
-   must not pause it. Ask again, click Yes and move the mouse away from
-   the orb at once: the save goes ahead, since movement is no touch for
-   one second after a Yes on the orb. A click in that second still
-   pauses it.
+5. Say "click Edit". This is a reflex: the orb says "By reflex: click
+   edit" and no model is asked.
+6. Say "save the file". It saves at once, with no Yes or No: the
+   default asks nothing. Then in Settings, Hireling, set Ask before
+   risky actions to "Always" and say "save the file" again: the orb
+   asks "May I ...?" with Yes and No. Say "no": it is not done. Ask
+   again and say "yes": it saves, and the yes never reaches the talker.
+   Ask once more, click Yes on the orb and move the mouse away at once:
+   the save goes ahead, since movement is no touch for one second after
+   a Yes on the orb. A click in that second still pauses it. Set it to
+   "When I did not ask for it": "save the file" saves unasked, since
+   you said save. Set it back to "Never".
 7. Ask for something long ("type the numbers one to forty, one per
    line"). Move the mouse while it types: the orb says Paused and the
    typing stops. Say "go on": it carries on. Then press Esc twice

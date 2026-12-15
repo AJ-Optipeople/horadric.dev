@@ -46,13 +46,14 @@ Also on 2026-12-15, the human's answers to the open questions:
 Also on 2026-12-15, after a review found the safety too thin for a
 helper with no glide:
 
-- **What commits always asks first.** Send, pay, buy, submit, post,
-  publish and the like are asked before they happen, every time. Also
-  when the human commanded it by voice ("send it" still gets the
-  question), and also by reflex. Step 2 builds the judgement.
+- ~~**What commits always asks first.**~~ Replaced the same day, see
+  below. It said: send, pay, buy, submit, post, publish and the like
+  are asked before they happen, every time, also when commanded by
+  voice and also by reflex.
 - **The Hireling has no Bypass.** Bypass leans on the glide: what it
   lets through is held as long as a glide so Esc can stop it. With no
-  glide there is nothing to hold it by.
+  glide there is nothing to hold it by. (Moot since the reversal below:
+  with nothing asked there is nothing for a Bypass to skip.)
 - **No programs that run as administrator, unless switched on.** The
   Hireling refuses them unless `hireling_elevated` is on (Settings,
   Hireling, "Work in programs running as administrator", off by
@@ -69,6 +70,47 @@ helper with no glide:
   "When I open the Hireling, it should just always listen unless I
   mute"). The chord puts the orb up listening or away; holding it to
   talk is gone. This brings open mic forward from later.
+
+Also on 2026-12-15, after the human tried it on their real desktop,
+reversing three decisions above: "If I'm using the Hireling to command,
+it should bypass everything because I'm the one that's telling the AI
+agent what to do. It should be approved immediately with no extra
+steps."
+
+- **The human's command is the approval.** Commanding the Hireling is
+  frictionless: nothing it was told to do waits for a click.
+- **No per program question** (replaces "the first time in a program
+  it asks"). A Hireling call for a program, the talker's or the doer's,
+  is granted Operate at once (`App::hireling_grant` in
+  `crates/horadric-ui/src/takeover.rs`), logged once in `takeover.log`.
+  Ordinary sessions keep their questions exactly. The tray's Takeover
+  "Off" still takes the Hireling's hands away.
+- **No risky question by default** (replaces "what commits always asks
+  first"). A setting, Settings, Hireling, "Ask before risky actions"
+  (`hireling_ask`): Never, the default; When I did not ask for it, which
+  asks on the orb only when the human's own sentence for this command
+  does not command that kind of thing (`hireling_risk::commanded`: a
+  commit word or a reply for send and the like, save, delete, close, a
+  search or an address for Enter, or the element named outright); and
+  Always, the behaviour before. The engine still judges the risk; the
+  app decides whether to ask, since it knows the setting and the
+  sentence. Reflexes follow the same setting.
+- **No Bypass needed.** The Hireling has none and now needs none: with
+  nothing asked there is nothing for one to skip.
+- **Instant actions on by default** (`hireling_instant`, also for a
+  state file that never set it), with the Settings switch kept.
+- **A yes or no said or typed answers the orb's question** (in the two
+  asking modes), never goes to the talker, which can not pass it on.
+- **Enter in an address bar or a search box is not risky**: it goes to
+  a page or searches, and nothing is sent to anyone.
+
+What still stops it is the net left, and stays: a human touch pauses,
+Esc twice stops everything, "stop" by voice stops, the companion's never
+read list, the talker's tool fence (no shell, files or web), the fence
+round screen text, and the refusal of Horadric's own question windows
+and the orb's buttons. Programs that run as administrator stay refused
+unless `hireling_elevated` is on, since the app's stops may not see
+input there, with a short line.
 
 Also on 2026-12-15, after the human saw the Hireling come up as a tile:
 "The Hireling is something that sits on top of everything, almost like
@@ -104,9 +146,10 @@ that it isolates itself, sessions inside its own tile and project."
 
 The human taps a chord and says "reply that Thursday works". At the
 pause after their last word the orb lights a rune
-and says "On it", from Horadric itself, before any model has answered.
-The mail opens, the text goes in, and the orb asks before Send. They
-nudge the mouse and it stops at once, saying where it was.
+and shows "On it", from Horadric itself, before any model has answered.
+The mail opens, the text goes in, and Send is pressed: the human said
+reply, which is the approval. They nudge the mouse and it stops at
+once, saying where it was.
 
 Targets, honest ones. "After speech" is from the pause that ends the
 sentence (traced as `speech.end`) to the event.
@@ -121,8 +164,8 @@ sentence (traced as `speech.end`) to the event.
 | A step of a longer task, averaged | under 2 s per action | 6 to 12 s per action |
 | Stop after the human touches mouse or keys | no input sent later than 50 ms after the touch | held Esc only, 0.6 s |
 
-"Click Send" is not in the table: Send always asks (decided), so its
-time is the human's time to say yes.
+"Click Send" is a simple command like any other since the reversal of
+2026-12-15: it is not asked unless the human set the Hireling to ask.
 
 The 1 second reflex target needs the glide gone. With today's 2 second
 glide nothing on the human's screen can be under 2 seconds, so the
@@ -317,12 +360,13 @@ behind it is built on.
 
 - **Step 0 first.** Every later pass is read off its trace.
 - **Step 1 needs only step 0.** It ships with its safety rules (the few
-  tools, the fence, grants that end) and acts as any session does
-  today: with the glide and the held Esc.
-- **Steps 2, 3 and 4 gate step 5.** The glide is not removed until the
-  wider risk is tested (2), the touch, the double Esc and the talk
-  chord stop it on screen (3), and takeover's base has been tried on a
-  real program (4). The three do not wait for each other.
+  tools, the fence) and acts as any session does today: with the glide
+  and the held Esc.
+- **Steps 2, 3 and 4 gated step 5.** The glide was not to be removed
+  until the wider risk was tested (2), the touch, the double Esc and the
+  talk chord stopped it on screen (3), and takeover's base had been
+  tried on a real program (4). On 2026-12-15 the human turned instant
+  actions on by default ahead of those passes, with the stops in.
 - **Step 3's talk chord and step 6 gate step 7.** A script of eight
   actions is not built before "no, stop" can cut it short and before
   the hand over to the doer is settled.
@@ -433,11 +477,10 @@ levers for later, they come with the session:
   (`never::never`, password managers and the human's own
   `companion-never.txt`) is not named, read or kept, as `front_line`
   already does for a take over. The list holds with the companion off.
-- **Grants end.** A grant today lasts until Horadric restarts
-  ([takeover](takeover.md)), which is too long for a session that
-  never ends. The Hireling's grants end after 15 minutes with no
-  command, and when the PC locks. The orb lists what it may operate and
-  offers to drop them.
+- **Grants at once.** Since 2026-12-15 the Hireling's call for a
+  program is granted Operate at once, with no question (see Decided),
+  so grants that end would only cost a lookup: they no longer end
+  after 15 minutes or at a lock.
 - **No elevated programs** (decided), unless `hireling_elevated` is
   on, see Control and safety. The app refuses the Hireling's calls for
   a program that runs as administrator, look and operate both, and its
@@ -494,10 +537,11 @@ the state folder's `hireling` on the talker's model setting. Its flags:
 and the hand over allowed, every other `horadric mcp` tool denied, and
 `--permission-mode=dontAsk`, which denies a tool not allowed instead of
 asking (a question in a hidden session would hang it; checked against
-CLI 2.1.334). Rotation, the memory lines, grants that end, the elevated
-refusal and the limits' mark (a rune on the orb) are in, as are the
-risky questions, asked on the orb with Yes and No. Errors are said on
-the orb in a line.
+CLI 2.1.334). Rotation, the memory lines, the elevated refusal and the
+limits' mark (a rune on the orb) are in, as are the risky questions,
+asked on the orb with Yes and No when the `hireling_ask` setting asks
+(Never by default since 2026-12-15). Errors are said on the orb in a
+line.
 
 ### 2. A wider risk for the Hireling
 
@@ -558,7 +602,11 @@ as a search is the first exception to try if it does.
 engine to every Hireling action on top of `risk`, its word lists and
 look-alikes kept as tests. The app makes a call the Hireling's by the
 session's folder (`App::hireling_owns`); the session's own flag only
-adds. The 200 real names of each kind are not gathered yet.
+adds. The 200 real names of each kind are not gathered yet. Since
+2026-12-15 the judgement only marks a call risky: whether the human is
+asked is the `hireling_ask` setting's (`commanded`, `hireling_waiver`),
+Never by default, and Enter in an address bar or a search box is not
+risky.
 
 ### 3. The stops: touch, double Esc, the talk chord
 
@@ -717,7 +765,8 @@ waiting.
 
 **Built** (2026-12-15): the quiet wait (`hireling_waits`), and the
 glide cut for the Hireling only with Settings, Hireling, Instant actions
-on, which stays off until steps 2 to 4 have passed.
+on, which is on by default since 2026-12-15 (a state file that never
+set it reads as on).
 
 ### 6. The hand over to the doer
 
@@ -735,14 +784,14 @@ talker holds it.
   as long: it may still look. The doer is granted what it uses at its
   first call, as the talker is (2026-12-15), so nothing is asked.
 - **It comes back.** When the doer's turn ends, when the human stops
-  it, or when it has been quiet for the grants' 15 minutes, the grants
-  and the hold go back to the talker, which is told what was done in a
-  line. One doer at a time.
+  it, or when it has been quiet for 15 minutes, the hold goes back to
+  the talker, which is told what was done in a line. One doer at a
+  time.
 - **The stops reach it.** The touch, the double Esc and the talk chord
   stop whichever of the two is acting. The orb shows which one has the
   program.
-- What commits still asks, and the doer has no Bypass and no elevated
-  programs: it is the Hireling.
+- It asks what the talker asks, by the same `hireling_ask` setting,
+  and has no Bypass and no elevated programs: it is the Hireling.
 
 **Where.** The grants and the hold in
 `crates/horadric-ui/src/takeover.rs`; the rule for whose they are is
@@ -787,10 +836,11 @@ whose title holds RE:", "type into Body", "press Ctrl+Enter". Rust runs
 them in order, checks each expectation through the watcher (a window
 shown or gone, a title, a value, a name now present) and returns at the
 end, or at the first surprise, with what changed. Each action still
-asks the app as it does today. A risky one stops the run there and
-asks; a yes goes on. In the example the run stops before Ctrl+Enter,
-because that sends the mail, and the orb asks. Only after a yes is it
-pressed, and then the window is expected gone.
+asks the app as it does today. With the `hireling_ask` setting asking,
+a risky one stops the run there and asks; a yes goes on. In the example
+the run would stop before Ctrl+Enter, because that sends the mail, and
+the orb asks; by default (Never, since 2026-12-15) it is pressed at
+once, and then the window is expected gone.
 
 **Why.** Each model trip is 2 to 5 seconds and the trip between two
 obvious actions decides nothing. UFO2 and OSWorld-Human both found
@@ -890,9 +940,11 @@ Before reflexes, since a reflex under a second after speech needs the
 tail of speech to be short.
 
 **"On it", without the model.** The moment the sentence is final and
-goes to the talker, the orb shows and says "On it" itself. No model is
-waited for, so it lands well inside a second. A reflex says nothing:
-the click is the answer.
+goes to the talker, the orb shows "On it" itself. No model is waited
+for, so it lands well inside a second. A reflex says nothing: the
+click is the answer. Since 2026-12-15 it is shown, not spoken: spoken,
+it held the talker's own first words back behind it and made the open
+microphone deaf for that long.
 
 **Voice out.** Windows' own speech synthesis
 (`Windows.Media.SpeechSynthesis`, OneCore voices) through the `windows`
@@ -964,7 +1016,7 @@ command acts wrong. What commits asks anyway, and Whisper's path stays
 as the fallback, per language if need be.
 
 **Built** (2026-12-15): the voice out (`voice.rs`, Windows' own voices
-played through WASAPI), "On it." spoken the moment a sentence goes to
+played through WASAPI), "On it." shown the moment a sentence goes to
 the talker, the reply spoken as it streams, stopped by the chord, a
 touch and Esc twice, switched on the orb and in Settings, Hireling.
 Parakeet is dictation's engine for English (Settings, Dictation). The
@@ -994,10 +1046,12 @@ at once, without the model: the click lands, the rune flashes there, and
 the talker is told after, as a line in its next turn ("done by reflex:
 clicked Reply in Outlook"). Anything else goes to the talker as today.
 
-A reflex is for the harmless: Reply, Next, a tab, a folder, scroll.
-"Click Send" is never a reflex. "send", "save", "apply" and "stop" are
-in `RISKY_WHOLE_WORDS` already, and step 2 adds the rest: it goes to
-the talker, and the question is asked.
+A reflex was for the harmless: Reply, Next, a tab, a folder, scroll.
+Since 2026-12-15 it follows the `hireling_ask` setting: with Never, the
+default, "click Send" is a reflex too (`reflex::decide_with`); with
+Always, what step 2 or `RISKY_WHOLE_WORDS` calls risky goes to the
+talker, and the question is asked. A name that matches twice is never
+a reflex.
 
 **Why.** It is the only path under a second. A large share of what one
 says to such a helper is a single named click.
@@ -1006,10 +1060,9 @@ says to such a helper is a single named click.
 `horadric-core` with tests. The act goes through the engine's same
 path, with the app's same grant.
 
-**Never by reflex:** a program the session may not yet operate,
-anything `risk`, `key_risk`, `typed_refusal` or step 2's wider
-judgement calls risky, an elevated program, and a name that matches
-twice.
+**Never by reflex:** anything `typed_refusal` refuses, what the
+`hireling_ask` setting would ask about, an elevated program, a program
+opened by a double click in Explorer, and a name that matches twice.
 
 **Experiment.** The commands the human says in two weeks of real use of
 steps 1 to 9, recorded as text with the front window's kept model: at
@@ -1024,7 +1077,9 @@ the match, and step 5's click.
 **Risk.** A wrong click with no model to notice, and with no glide
 nobody sees the aim first. Nothing risky is done by reflex, a name that
 matches twice is refused, and the human's touch or a double Esc stops
-whatever follows (below). A route learned from step
+whatever follows (below). Since 2026-12-15 a risky name is a reflex
+when the setting asks nothing: the one match is what is left between a
+misheard name and the wrong button. A route learned from step
 7's runs (program plus goal, replayed) would reach further, and is held
 until reflexes have a clean month.
 
@@ -1079,9 +1134,12 @@ costs after step 8.
 
 ## Control and safety
 
-Takeover's rules all hold but two: the Hireling has no glide, and it
-has no Bypass. It adds three stops and a wider question in their place.
-Until steps 2, 3 and 4 have passed it keeps the glide.
+Since 2026-12-15 the human's command is the approval (see Decided):
+the Hireling is asked nothing about a program, and nothing about a
+risky action unless the human set it to ask. It has no glide (instant
+actions are on by default) and no Bypass, which it does not need. What
+is left to stop it are the three stops below, the fences and the
+refusals.
 
 - **The human's touch hands control back.** While the Hireling acts,
   low level mouse and keyboard hooks watch for the human's own input,
@@ -1112,21 +1170,22 @@ Until steps 2, 3 and 4 have passed it keeps the glide.
   the touch, the double Esc and the talk chord are what stop the
   Hireling, and all three must pass step 3 before it acts without a
   glide.
-- **What commits always asks first** (decided 2026-12-15). Send, pay,
-  buy, submit, post, publish and the like, by the wider judgement of
-  step 2 on top of `risk` and `key_risk`. Asked each time, before any
-  input is sent, never remembered. Also when the human said it aloud:
-  speech is heard wrong often enough that "send it" earns one yes. Also
-  by reflex, which means never by reflex.
-- **The first time in a program it asks**, as every session does. The
-  Hireling's grants end after 15 minutes with no command and when the
-  PC locks.
-- **No Bypass** (decided 2026-12-15). Bypass holds what it lets
-  through as long as a glide, so that a held Esc can stop it
-  (`allowed` in `ghost/mod.rs`, `may_glide` in `ghost/rules.rs`). The
-  Hireling has no glide to hold it by, so a risky action let through
-  would land at once with nothing to stop it. The orb has no such
-  switch, and the plate's Bypass does not reach a Hireling session.
+- **What commits asks only if the human set it to** (2026-12-15,
+  replacing "always asks"). The engine still judges send, pay, buy,
+  submit, post, publish and the like by step 2 on top of `risk` and
+  `key_risk`, and the app asks on the orb only as the `hireling_ask`
+  setting says: Never (the default), When I did not ask for it, or
+  Always. A yes or no said or typed while the orb asks answers it.
+  Reflexes follow the same setting.
+- **No question about a program** (2026-12-15, replacing "the first
+  time in a program it asks"). The talker and the doer are granted
+  Operate at their first call. Ordinary sessions are asked as ever.
+- **No Bypass** (decided 2026-12-15, and since then not needed).
+  Bypass holds what it lets through as long as a glide, so that a held
+  Esc can stop it (`allowed` in `ghost/mod.rs`, `may_glide` in
+  `ghost/rules.rs`). The orb has no such switch, and the plate's Bypass
+  does not reach a Hireling session; with nothing asked there is
+  nothing for it to skip.
 - **No programs that run as administrator, behind a switch** (decided
   2026-12-15). A hook in a process that is not elevated most likely
   sees no input while an elevated window is in front (not tested), so
@@ -1142,9 +1201,10 @@ Until steps 2, 3 and 4 have passed it keeps the glide.
   to say plainly that the human must answer it. When Windows asks to
   start the helper, the orb says so too.
 - **The trade-off, accepted.** The human no longer sees the aim before
-  an ordinary action lands, so a wrong harmless click happens and is
-  then stopped, not prevented. Speed was chosen over that warning; what
-  commits keeps its question.
+  an action lands, so a wrong click happens and is then stopped, not
+  prevented. Speed was chosen over that warning, and on 2026-12-15 the
+  human chose to drop the question before what commits too: their
+  command is the approval.
 - **What is read is not an order.** Text from the screen reaches the
   talker after the human's words and fenced as seen, as the trail is,
   and the session that reads it has no shell, no file tools and no web
@@ -1183,8 +1243,9 @@ watching. Then the human turns `hireling_elevated` on.
   keep using my PC" and works as today, by screenshot and coordinates.
 - **Not the companion's suggestions.** The Hireling acts when asked. It
   does not offer unasked; that is the companion's step 4.
-- **No Bypass, and elevated programs only behind a switch**, see
-  Control and safety.
+- **No elevated programs, unless switched on**, see Control and
+  safety. No Bypass either,
+  and none is needed.
 
 ## Others, for reference
 

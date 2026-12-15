@@ -1006,7 +1006,7 @@ fn char_key(key: &str, shift: bool) -> Option<(String, String, u32, String)> {
 pub(crate) fn tool_list(takeover: bool) -> Value {
     #[cfg(windows)]
     let takeover = if takeover {
-        takeover_tools()
+        for_hireling(takeover_tools(), serves_hireling())
     } else {
         Vec::new()
     };
@@ -1644,7 +1644,7 @@ pub(crate) const LORE: &str = "Horadric keeps notes shared by every session of t
 /// Its own tools are told of in its system prompt.
 fn served_instructions(browser: bool, hireling: bool) -> String {
     match (browser, hireling) {
-        (_, true) if cfg!(windows) => format!("{TAKEOVER} {TRAIL}"),
+        (_, true) if cfg!(windows) => format!("{HIRELING_TAKEOVER} {TRAIL}"),
         (true, _) => format!("{}\n\n{LORE}", instructions()),
         (false, _) => LORE.to_string(),
     }
@@ -1683,6 +1683,37 @@ with browser_screenshot. Refs from browser_snapshot are surer than guessed selec
 browser_close when you are done, unless the user is using it. It keeps one login profile with \
 the user's own use of it, so take care on sites where they are logged in.";
 
+/// What the Hireling is told of takeover in place of [`TAKEOVER`]: the
+/// human's command is the approval (decided 2026-12-15), so nothing waits
+/// on a question by default and no reason is asked for.
+const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and no risky action unless the user set the Hireling to ask, so act at once. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again.";
+
+/// The takeover tools as the Hireling is given them, when `hireling`: no
+/// `reason`, which nothing shows the human now that their command is the
+/// approval, and `risky` told as the setting has it. Unchanged otherwise.
+#[cfg(windows)]
+fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
+    if !hireling {
+        return tools;
+    }
+    for t in &mut tools {
+        let schema = &mut t["inputSchema"];
+        if let Some(p) = schema["properties"].as_object_mut() {
+            p.remove("reason");
+            if let Some(r) = p.get_mut("risky") {
+                r["description"] = json!(
+                    "Set it for anything that sends, pays, deletes or changes something that \
+                     matters. The user is asked only if they set the Hireling to ask."
+                );
+            }
+        }
+        if let Some(r) = schema["required"].as_array_mut() {
+            r.retain(|x| x != "reason");
+        }
+    }
+    tools
+}
+
 /// What a Windows session is told of takeover, after the desk.
 const TAKEOVER: &str = "The takeover_ tools (not listed while the user has takeover off) operate a program on the user's own desktop and take their mouse and keyboard while they act: only for a program that is open there or works only there (it runs as administrator, or is bound to hardware or a licence). When the program you need there is not open, takeover_open starts it, with the user's approval. A closed desk is never a reason to take over: say the desk is closed and ask. The user approves each program once per session and confirms each risky action, so give every takeover call but takeover_windows a reason: one short sentence, in the user's language, saying what you are about to do and why. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again.";
 
@@ -1691,6 +1722,24 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_hireling_is_given_the_takeover_tools_with_no_reason() {
+        let ordinary = for_hireling(takeover_tools(), false);
+        let click = |tools: &[Value]| {
+            tools.iter().find(|t| t["name"] == "takeover_click").cloned().unwrap()
+        };
+        assert!(!click(&ordinary)["inputSchema"]["properties"]["reason"].is_null());
+        let hireling = for_hireling(takeover_tools(), true);
+        for t in &hireling {
+            assert!(t["inputSchema"]["properties"]["reason"].is_null(), "{}", t["name"]);
+            let required = t["inputSchema"]["required"].as_array().unwrap();
+            assert!(!required.iter().any(|r| r == "reason"), "{}", t["name"]);
+        }
+        let risky = &click(&hireling)["inputSchema"]["properties"]["risky"]["description"];
+        assert!(risky.as_str().unwrap().contains("only if they set the Hireling to ask"));
+    }
 
     #[test]
     fn the_hireling_is_told_only_of_takeover_and_the_trail() {
@@ -1705,6 +1754,9 @@ mod tests {
             }
             // The same bytes at every start, for the prompt cache.
             assert_eq!(hireling, served_instructions(false, true));
+            // Its command is the approval: no per program question, no reason.
+            assert!(hireling.contains("The user's command is the approval"));
+            assert!(!hireling.contains("approves each program") && !hireling.contains("reason"));
         }
     }
 
