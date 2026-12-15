@@ -345,8 +345,40 @@ pub fn init_at(proc: &'static str, path: &Path) {
     }
 }
 
+/// What a rolling turn starts with: the rest is the file that holds the
+/// turn now. A session the app keeps warm (the Hireling's talker) has one
+/// environment for all its prompts, yet each prompt is a turn of its own,
+/// so its processes are given the file and read the turn at each mark.
+pub const ROLLING: char = '@';
+
+/// The rolling turn that reads `file`, for [`TURN_ENV`].
+pub fn rolling(file: &Path) -> String {
+    format!("{ROLLING}{}", file.display())
+}
+
+/// Starts turn `turn` in the rolling turn's `file`. Before the prompt
+/// goes, so every mark of the prompt's is in it.
+pub fn roll(file: &Path, turn: &str) -> std::io::Result<()> {
+    std::fs::write(file, turn)
+}
+
+/// The turn `turn` stands for now: itself, or for a rolling one what its
+/// file holds, empty when it holds nothing.
+pub fn resolved(turn: &str) -> std::borrow::Cow<'_, str> {
+    match turn.strip_prefix(ROLLING) {
+        Some(file) => std::borrow::Cow::Owned(
+            std::fs::read_to_string(file)
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default(),
+        ),
+        None => std::borrow::Cow::Borrowed(turn),
+    }
+}
+
 /// Marks `stage` in turn `turn`.
 pub fn mark(turn: &str, stage: &str, n: Option<u64>, note: &str) {
+    let turn = resolved(turn);
+    let turn = turn.as_ref();
     if turn.is_empty() {
         return;
     }
@@ -465,5 +497,20 @@ mod tests {
         assert_eq!(see(&mut s, result)[0].0, "tool_result");
         assert!(is_prompt(r#"{"type":"user","message":{"role":"user","content":"hi"}}"#));
         assert!(!is_prompt(r#"{"type":"control_response"}"#));
+    }
+
+    #[test]
+    fn a_rolling_turn_is_what_its_file_holds_at_each_mark() {
+        let dir = std::env::temp_dir().join(format!("horadric-rolling-{}", now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("turn");
+        let turn = rolling(&file);
+        assert_eq!(resolved(&turn), "");
+        roll(&file, "app-1").unwrap();
+        assert_eq!(resolved(&turn), "app-1");
+        roll(&file, "app-2").unwrap();
+        assert_eq!(resolved(&turn), "app-2");
+        assert_eq!(resolved("call-3"), "call-3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

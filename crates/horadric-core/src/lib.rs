@@ -50,6 +50,7 @@ pub mod heavy;
 pub mod hireling;
 pub mod hireling_grants;
 pub mod hireling_stops;
+pub mod hireling_talk;
 pub mod hireling_trace;
 pub mod history;
 pub mod joining;
