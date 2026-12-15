@@ -79,6 +79,8 @@ pub enum Section {
     Secrets,
     Keys,
     Dictation,
+    /// The helper on the human's own screen, and its voice.
+    Hireling,
     Memory,
     Backup,
     About,
@@ -86,7 +88,7 @@ pub enum Section {
 
 impl Section {
     /// Most used first, About last, as Windows' own Settings has it.
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Section::General,
         Section::Appearance,
         Section::Sessions,
@@ -96,6 +98,7 @@ impl Section {
         Section::Secrets,
         Section::Keys,
         Section::Dictation,
+        Section::Hireling,
         Section::Memory,
         Section::Backup,
         Section::About,
@@ -112,6 +115,7 @@ impl Section {
             Section::Secrets => "Secrets",
             Section::Keys => "Keys",
             Section::Dictation => "Dictation",
+            Section::Hireling => "Hireling",
             Section::Memory => "Memory",
             Section::Backup => "Backup",
             Section::About => "About",
@@ -146,6 +150,18 @@ pub enum Field {
     TidyDictation,
     /// Whether the companion follows the work in other programs.
     Companion,
+    /// The model the Hireling's talker runs on.
+    HirelingTalker,
+    /// The model of the doer it hands hard tasks to.
+    HirelingDoer,
+    /// Whether the Hireling speaks its answers.
+    Voice,
+    /// Which of Windows' voices it speaks with.
+    VoiceName,
+    /// How fast it speaks.
+    VoiceSpeed,
+    /// Whether the Hireling's actions land at once, with no glide.
+    HirelingInstant,
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
@@ -225,6 +241,14 @@ impl Field {
             Field::Default(Setting::Effort) => "How long new sessions think before they answer",
             Field::Default(Setting::Permissions) => "What new sessions may do without asking",
             Field::Default(Setting::Workflow) => "The model of the agents a workflow starts",
+            Field::HirelingTalker => "Answers you and does the quick things; from its next start",
+            Field::HirelingDoer => "Takes the tasks of many steps; from the next task",
+            Field::Voice => "Says its answers aloud; the orb has the same switch",
+            Field::VoiceName => "Windows' own voices; add one in Windows' speech settings",
+            Field::VoiceSpeed => "How fast it speaks",
+            Field::HirelingInstant => {
+                "Clicks land at once, with no glide; your touch, Esc twice and the chord stop it"
+            }
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
             Field::Autostart => "Open Horadric when you sign in to Windows",
@@ -474,6 +498,20 @@ pub struct Values {
     pub projects: Vec<String>,
     /// The one picked, None when there are none.
     pub project: Option<Project>,
+    pub hireling: Hireling,
+}
+
+/// What the Hireling section shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Hireling {
+    /// The talker's and the doer's models, by their labels.
+    pub talker: String,
+    pub doer: String,
+    pub voice: bool,
+    /// The voice it speaks with, and how fast, by their labels.
+    pub voice_name: String,
+    pub speed: String,
+    pub instant: bool,
 }
 
 /// What the Backup section shows of the memory's backup.
@@ -716,6 +754,19 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             rows
         }
         Section::Backup => backup_lines(&v.backup),
+        Section::Hireling => {
+            let h = &v.hireling;
+            let (voice, vc) = switch(h.voice);
+            let (instant, ic) = switch(h.instant);
+            vec![
+                line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
+                line(Field::HirelingDoer, "Doer's model", &h.doer, Control::List),
+                line(Field::Voice, "Voice", voice, vc),
+                line(Field::VoiceName, "Speaks with", &h.voice_name, Control::List),
+                line(Field::VoiceSpeed, "Speed", &h.speed, Control::List),
+                line(Field::HirelingInstant, "Instant actions", instant, ic),
+            ]
+        }
         Section::Memory => {
             let sc = &v.scroll;
             let (across, a) = switch(v.recall_across);
@@ -2294,6 +2345,7 @@ mod tests {
             }),
             listening: None,
             keys_note: None,
+            hireling: Hireling::default(),
             projects: vec!["app".into(), "site".into()],
             project: Some(Project {
                 index: 1,
@@ -2381,6 +2433,17 @@ mod tests {
             ]
         );
         assert_eq!(fields(Section::About, &v), [Field::Version, Field::Updates]);
+        assert_eq!(
+            fields(Section::Hireling, &v),
+            [
+                Field::HirelingTalker,
+                Field::HirelingDoer,
+                Field::Voice,
+                Field::VoiceName,
+                Field::VoiceSpeed,
+                Field::HirelingInstant
+            ]
+        );
         assert_eq!(
             fields(Section::Sessions, &v),
             [

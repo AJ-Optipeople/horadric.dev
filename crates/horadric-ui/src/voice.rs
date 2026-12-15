@@ -221,6 +221,39 @@ pub struct Voice {
     pub language: String,
 }
 
+/// The speeds the Settings window offers, by name.
+pub const SPEEDS: [(&str, f64); 5] = [
+    ("Slow", 0.8),
+    ("Normal", 1.0),
+    ("Quick", 1.25),
+    ("Quicker", 1.5),
+    ("Fast", 2.0),
+];
+
+/// The place in [`SPEEDS`] nearest `rate`.
+pub fn speed_at(rate: f64) -> usize {
+    let off = |i: usize| (SPEEDS[i].1 - rate).abs();
+    (0..SPEEDS.len())
+        .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+        .unwrap_or(1)
+}
+
+/// The voices last listed, for the Settings row's name without asking
+/// Windows at every redraw.
+static KNOWN: Mutex<Option<Vec<Voice>>> = Mutex::new(None);
+
+/// The name of the voice it speaks with, as the Settings row shows it.
+pub fn voice_label() -> String {
+    let Some(id) = setting().voice else {
+        return "Windows default".into();
+    };
+    let known = KNOWN.lock().ok().and_then(|k| k.clone());
+    let known = known.unwrap_or_else(|| voices().0);
+    (known.iter())
+        .find(|v| v.id == id)
+        .map_or("A voice no longer installed".into(), |v| v.name.clone())
+}
+
 /// The voices installed, and Windows' default by its id. On a thread of
 /// its own, since COM there is ours to set up whatever the caller's
 /// thread has done with it.
@@ -244,6 +277,12 @@ pub fn voices() -> (Vec<Voice>, Option<String>) {
         (out, default)
     })
     .join()
+    .map(|(out, default)| {
+        if let Ok(mut k) = KNOWN.lock() {
+            *k = Some(out.clone());
+        }
+        (out, default)
+    })
     .unwrap_or_default()
 }
 

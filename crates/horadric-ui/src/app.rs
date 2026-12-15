@@ -6652,6 +6652,23 @@ impl App {
             keys_note: self.keys_note.clone(),
             projects: projects.into_iter().map(|(_, name)| name).collect(),
             project,
+            hireling: self.hireling_values(),
+        }
+    }
+
+    /// What the Settings window's Hireling section shows.
+    fn hireling_values(&self) -> settings::Hireling {
+        use horadric_core::hireling_models::{DOER_MODEL, TALKER_MODEL};
+        let (talker, doer) = hireling::doer::models_saved();
+        settings::Hireling {
+            talker: hireling::doer::model_shown(talker.as_deref(), TALKER_MODEL),
+            doer: hireling::doer::model_shown(doer.as_deref(), DOER_MODEL),
+            voice: crate::voice::is_on(),
+            voice_name: crate::voice::voice_label(),
+            speed: crate::voice::SPEEDS[crate::voice::speed_at(crate::voice::setting().rate)]
+                .0
+                .to_string(),
+            instant: ghost::instant_saved(),
         }
     }
 
@@ -7238,6 +7255,35 @@ impl App {
                         .position(|l| now.model.is_multilingual() && *l == now.language)),
                 )
             }
+            Field::HirelingTalker | Field::HirelingDoer => {
+                use horadric_core::hireling_models::{DOER_MODEL, TALKER_MODEL};
+                let (talker, doer) = hireling::doer::models_saved();
+                let (saved, default) = match field {
+                    Field::HirelingDoer => (doer, DOER_MODEL),
+                    _ => (talker, TALKER_MODEL),
+                };
+                let (labels, current) = hireling::doer::model_list(saved.as_deref(), default);
+                list("A fast one answers sooner, a strong one gets more right", labels, current)
+            }
+            Field::VoiceName => {
+                let (voices, _) = crate::voice::voices();
+                let now = crate::voice::setting().voice;
+                let current = now
+                    .and_then(|id| voices.iter().position(|v| v.id == id))
+                    .map_or(0, |i| i + 1);
+                list(
+                    "Each sentence in another language takes a voice of its own",
+                    std::iter::once("Windows default".to_string())
+                        .chain(voices.into_iter().map(|v| v.name))
+                        .collect(),
+                    current,
+                )
+            }
+            Field::VoiceSpeed => list(
+                "From the next sentence",
+                crate::voice::SPEEDS.iter().map(|(n, _)| n.to_string()).collect(),
+                crate::voice::speed_at(crate::voice::setting().rate),
+            ),
             Field::Discord => list(
                 "What your Discord profile may show",
                 Discord::ALL.iter().map(|d| d.label().to_string()).collect(),
@@ -7309,7 +7355,11 @@ impl App {
             | Field::Project
             | Field::Colour
             | Field::BackupTo
-            | Field::WorkMode => {
+            | Field::WorkMode
+            | Field::HirelingTalker
+            | Field::HirelingDoer
+            | Field::VoiceName
+            | Field::VoiceSpeed => {
                 self.settings_list_for = Some((field, row));
                 post(self.notify.0 as isize, WM_HORADRIC_SETTINGS_LIST, 0);
             }
@@ -7355,6 +7405,16 @@ impl App {
             }
             Field::TerminalSessions => {
                 self.chat_sessions = !self.chat_sessions;
+                self.save();
+            }
+            Field::Voice => {
+                let on = !crate::voice::is_on();
+                crate::voice::set_on(on);
+                crate::orb::set_voice(on);
+                self.save();
+            }
+            Field::HirelingInstant => {
+                ghost::set_instant_saved(!ghost::instant_saved());
                 self.save();
             }
             Field::DictationWords => crate::dictate::edit_words(),
@@ -7459,6 +7519,23 @@ impl App {
             Field::Discord => {
                 if let Some(d) = Discord::ALL.get(i) {
                     self.set_discord(*d);
+                }
+            }
+            Field::HirelingTalker | Field::HirelingDoer => {
+                let doer = field == Field::HirelingDoer;
+                hireling::doer::set_model(doer, hireling::doer::model_picked(i));
+                self.save();
+            }
+            Field::VoiceName => {
+                let (voices, _) = crate::voice::voices();
+                let picked = i.checked_sub(1).and_then(|i| voices.get(i)).map(|v| v.id.clone());
+                crate::voice::set_voice(picked);
+                self.save();
+            }
+            Field::VoiceSpeed => {
+                if let Some((_, rate)) = crate::voice::SPEEDS.get(i) {
+                    crate::voice::set_rate(*rate);
+                    self.save();
                 }
             }
             Field::DictationEngine => {
