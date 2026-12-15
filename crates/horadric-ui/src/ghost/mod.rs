@@ -192,6 +192,8 @@ pub(super) struct Allowed {
     pub hwnd: isize,
     /// Only bypass let it through: held for Esc even without a point.
     pub unasked: bool,
+    /// The Hireling trace's turn, empty when none.
+    pub trace: String,
 }
 
 /// A click on its way, its answer held until the mark arrives. A hold is
@@ -208,6 +210,8 @@ struct Glide {
     /// None for a show, which nobody waits on.
     reply: Option<Reply>,
     what: String,
+    /// The Hireling trace's turn, empty when none.
+    trace: String,
 }
 
 /// A click waiting for the one before it to land.
@@ -218,6 +222,7 @@ struct Queued {
     reply: Reply,
     name: String,
     what: String,
+    trace: String,
 }
 
 thread_local! {
@@ -527,6 +532,7 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
                 reply: r,
                 name: call.name,
                 what: call.what,
+                trace: call.trace,
             });
             if o.glide.is_none() {
                 o.next_glide(now);
@@ -817,6 +823,11 @@ impl Overlay {
                 q.name,
                 q.what,
             );
+            if let Some(g) = &mut self.glide {
+                let ms = g.takes.as_millis() as u64;
+                horadric_core::hireling_trace::mark(&q.trace, "glide.start", Some(ms), "ms");
+                g.trace = q.trace;
+            }
             return;
         }
         self.watch = None;
@@ -850,6 +861,7 @@ impl Overlay {
             serial: self.glides,
             reply,
             what,
+            trace: String::new(),
         });
         // The plate gets its bar and its word on Esc.
         self.stale = true;
@@ -863,6 +875,7 @@ impl Overlay {
         let Some(g) = self.glide.take() else {
             return;
         };
+        horadric_core::hireling_trace::mark(&g.trace, "glide.halted", None, "");
         if let Some(r) = &g.reply {
             r.send(json!({ "error": error }));
         }
@@ -1340,6 +1353,7 @@ impl Overlay {
             self.ghost_at = Some(glide_at(g.from, g.to, elapsed, g.takes));
             if may_land(elapsed >= g.takes, input::esc_down()) {
                 if let Some(g) = self.glide.take() {
+                    horadric_core::hireling_trace::mark(&g.trace, "glide.end", None, "");
                     if let Some(r) = &g.reply {
                         r.send(json!({ "allowed": true }));
                     }

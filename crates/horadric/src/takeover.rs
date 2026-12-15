@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace::mark_here;
 use horadric_core::remote::{parse_key, Chord, Key, FRAME_WIDTH};
 use horadric_core::screen_share::{self as share, Typed};
 use horadric_core::takeover_programs::{is_horadric, Act, Kind};
@@ -2123,9 +2124,12 @@ fn hand_back(before: Option<&Window>, w: &Window) -> String {
 /// through, since a dialog it opened may have taken the front meanwhile.
 fn after_action(before: Option<&Window>, w: &Window, settle: Duration, ok: bool) -> String {
     let mut said = hand_back(before, w);
+    mark_here("handed_back", None, "");
     if ok {
         thread::sleep(settle);
+        mark_here("settled", Some(settle.as_millis() as u64), "ms");
         let again = hand_back(before, w);
+        mark_here("handed_back.again", None, "");
         if !again.is_empty() {
             said = again;
         }
@@ -2936,7 +2940,9 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                mark_here("input.start", None, "click");
                 let acted = same_window(&w).and_then(|()| self.click(&w, &aim, button, double));
+                mark_here("input.sent", None, "click");
                 let back = after_action(front.as_ref(), &w, settle, acted.is_ok());
                 let result = acted.map(|mut said| {
                     said.push_str(&came_of(&before, &w, mark));
@@ -2978,7 +2984,9 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                mark_here("input.start", Some(typed.len() as u64), "type");
                 let acted = same_window(&w).and_then(|()| self.type_in(&w, &aim, typed, submit));
+                mark_here("input.sent", None, "type");
                 let back = after_action(front.as_ref(), &w, settle, acted.is_ok());
                 let result = acted.map(|mut said| {
                     said.push_str(&came_of(&before, &w, mark));
@@ -3018,9 +3026,11 @@ impl Takeover {
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
                 // The human may have taken a minute and a half to answer.
+                mark_here("input.start", None, "press");
                 let pressed = same_window(&w)
                     .and_then(|()| bring_forward(&w))
                     .and_then(|()| send_strokes(w.pid, &chord_input(&chord)));
+                mark_here("input.sent", None, "press");
                 let back = after_action(front.as_ref(), &w, settle, pressed.is_ok());
                 let result = pressed.map(|()| {
                     let mut said = format!("Pressed {key} in {:?}.", w.title);
@@ -3568,12 +3578,14 @@ impl Takeover {
     }
 
     fn snapshot(&mut self, w: &Window) -> Result<String, String> {
+        mark_here("snapshot.start", None, "");
         let com = self.com()?;
         let (uia, tree, id) = (Sent(com.uia.clone()), Sent(com.tree.clone()), w.hwnd);
         let root = timed(TREE_WAIT, &w.title, move || {
             unsafe { uia.get().ElementFromHandleBuildCache(hwnd(id), tree.get()) }.map(Sent)
         })?;
         let root = root.get();
+        mark_here("snapshot.cached", None, "");
         let origin = window_rect(w.hwnd);
         let mut nodes = Vec::new();
         let mut elements = Vec::new();
@@ -3589,11 +3601,18 @@ impl Takeover {
             origin.right - origin.left,
             origin.bottom - origin.top
         );
+        let count = elements.len();
         self.snap = Some(Snap {
             hwnd: w.hwnd,
             elements,
         });
-        Ok(tree_text(&head, &nodes, more, crate::mcp::MOST_TEXT))
+        let tree = tree_text(&head, &nodes, more, crate::mcp::MOST_TEXT);
+        mark_here(
+            "snapshot.end",
+            Some(tree.len() as u64),
+            &format!("bytes, {count} elements, {} nodes", nodes.len()),
+        );
+        Ok(tree)
     }
 
     fn by_ref(&mut self, w: &Window, r: &str) -> Result<Aim, String> {
@@ -3624,6 +3643,13 @@ impl Takeover {
     /// The element `args` names by `ref`, or by `name` from a fresh search,
     /// one that takes text first when `typing`.
     fn aim(&mut self, w: &Window, args: &Value, typing: bool) -> Result<Aim, String> {
+        mark_here("aim.start", None, "");
+        let aim = self.aim_untimed(w, args, typing);
+        mark_here("aim.found", None, if aim.is_ok() { "" } else { "not found" });
+        aim
+    }
+
+    fn aim_untimed(&mut self, w: &Window, args: &Value, typing: bool) -> Result<Aim, String> {
         if let Some(r) = args.get("ref").and_then(Value::as_str) {
             return self.by_ref(w, r);
         }
@@ -4179,7 +4205,9 @@ fn act_of(kind: Kind, w: &Window, said: &Said, control: &str, name: &str, key: &
 /// on, or by the windows that are new since `before` when it has nothing.
 fn came_of(before: &[Window], w: &Window, mark: u64) -> String {
     if watch::following(w.pid) {
+        mark_here("watch.flush", None, "");
         watch::flush();
+        mark_here("watch.flushed", None, "");
         let (list, _, _) = watch::since(mark, Some(w.pid));
         let said = digest(&list, 2);
         if !said.is_empty() {

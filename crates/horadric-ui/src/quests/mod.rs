@@ -202,6 +202,9 @@ pub(crate) struct SessionSpec {
     /// Started by automation, which tells of a failure its own way: no
     /// dialog waits for a human who may be away, once per retry.
     pub quiet: bool,
+    /// The Hireling trace's turn it runs in, see docs/plan/skydive.md
+    /// step 0. Only a Folio is traced.
+    pub trace: Option<String>,
 }
 
 impl SessionSpec {
@@ -219,6 +222,7 @@ impl SessionSpec {
             chat,
             show: false,
             quiet: false,
+            trace: None,
         }
     }
 }

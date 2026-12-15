@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace as trace;
 use serde::{Deserialize, Serialize};
 
 use crate::headless::{control_request, prompt_line, Headless, Options};
@@ -135,6 +136,8 @@ struct Shared {
     claude: Mutex<Headless>,
     /// What [`welcome`] says, but for the conversation, which can change.
     info: HostInfo,
+    /// The turn the app traces this session in, None when it does not.
+    turn: Option<String>,
 }
 
 struct State {
@@ -197,6 +200,9 @@ impl Host {
         }));
         let (stdout_end, stdout_ended) = mpsc::channel::<()>();
         let lines = Arc::clone(&state);
+        let turn = traced(spec);
+        let shared_turn = turn.clone();
+        let mut stream = trace::Stream::default();
         let claude = Headless::start_with(
             &spec.cwd,
             spec.resume.as_deref(),
@@ -206,6 +212,14 @@ impl Host {
                     let _ = stdout_end.send(());
                     return;
                 };
+                if let Some(turn) = &turn {
+                    // Only a traced session pays for reading every line.
+                    if let Ok(v) = serde_json::from_str(&line) {
+                        for (stage, note) in stream.see(&v) {
+                            trace::mark(turn, stage, None, &note);
+                        }
+                    }
+                }
                 let line = if line.len() > MAX_LINE {
                     too_long(line.len())
                 } else {
@@ -232,6 +246,7 @@ impl Host {
             state,
             claude: Mutex::new(claude),
             info,
+            turn: shared_turn,
         });
 
         let (ended_tx, ended) = mpsc::channel();
@@ -274,6 +289,21 @@ impl Host {
             ended,
         })
     }
+}
+
+/// The turn a session the app traces runs in, with the trace opened for
+/// it: None, and nothing opened, for every other session.
+fn traced(spec: &HeadlessSpec) -> Option<String> {
+    let given = |name: &str| {
+        (spec.options.env_set.iter())
+            .find(|(k, v)| k == name && !v.is_empty())
+            .map(|(_, v)| v.clone())
+    };
+    let turn = given(trace::TURN_ENV)?;
+    let file = given(trace::FILE_ENV)?;
+    trace::init_at("host", Path::new(&file));
+    trace::mark(&turn, "host.start", None, "");
+    Some(turn)
 }
 
 /// claude's exit code once its stdout has ended, ending it if it lingers.
@@ -375,6 +405,11 @@ fn listen(pipe: &Pipe, shared: &Arc<Shared>, id: u64) {
         loop {
             match decoder.take() {
                 Ok(Some(LineMessage::Send(line))) => {
+                    if let Some(turn) = &shared.turn {
+                        if trace::is_prompt(&line) {
+                            trace::mark(turn, "prompt.sent", Some(line.len() as u64), "");
+                        }
+                    }
                     if let Ok(mut st) = shared.state.lock() {
                         st.log.push(Logged::Sent(line.clone()));
                     }

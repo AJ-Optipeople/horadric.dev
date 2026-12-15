@@ -336,6 +336,8 @@ impl App {
     /// another program and stays there.
     pub(super) fn companion_start(&mut self) {
         for ready in takeover::ready() {
+            let turn = ready.turn;
+            horadric_core::hireling_trace::mark(&turn, "session.start", None, "");
             let started = takeover::folder()
                 .ok_or_else(|| "it has no folder to work in".to_string())
                 .and_then(|dir| {
@@ -352,9 +354,12 @@ impl App {
                         place: Workplace::Here,
                         show: false,
                         quiet: true,
+                        trace: Some(turn.clone()),
                         ..SessionSpec::new(dir, self.chat_sessions)
                     })
                 });
+            let how = if started.is_ok() { "" } else { "failed" };
+            horadric_core::hireling_trace::mark(&turn, "session.started", None, how);
             match started {
                 Ok(_) => {
                     self.toasts

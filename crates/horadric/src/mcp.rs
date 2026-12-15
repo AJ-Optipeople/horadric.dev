@@ -28,6 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::glow::{self, Touch};
+use horadric_core::hireling_trace as trace;
 use horadric_core::takeover_programs::{Mode, OFF};
 use horadric_core::vault::web::page::{self, FIND, FOCUS, INTO_VIEW, POINT, RECT, SELECT};
 use horadric_hooks::{
@@ -369,10 +370,19 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match self.tool(name, &args) {
+                trace::set_current(call_turn(name));
+                trace::mark_here("mcp.call", None, name);
+                let answer = match self.tool(name, &args) {
                     Ok(content) => json!({ "content": content, "isError": false }),
                     Err(e) => json!({ "content": [text(e)], "isError": true }),
-                })
+                };
+                if trace::current().is_some() {
+                    let bytes = answer["content"].to_string().len() as u64;
+                    let how = if answer["isError"] == true { "error" } else { "" };
+                    trace::mark_here("mcp.result", Some(bytes), how);
+                    trace::set_current(None);
+                }
+                Ok(answer)
             }
             _ => Err(json!({ "code": -32601, "message": format!("no method {method}") })),
         };
@@ -520,13 +530,21 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                     Some(Mode::Off) => Err(OFF.into()),
                     None => Err(MODE_UNKNOWN.into()),
                     #[cfg(windows)]
-                    Some(Mode::Ask) => self.takeover.tool(n, args, &mut self.app, self.settle),
+                    Some(Mode::Ask) => {
+                        let app = &mut self.app;
+                        let mut app = |body| traced_ask(app, body);
+                        self.takeover.tool(n, args, &mut app, self.settle)
+                    }
                     #[cfg(not(windows))]
                     Some(Mode::Ask) => Err(format!("there is no tool {name}")),
                 }
             }
             #[cfg(windows)]
-            n if is_takeover(n) => self.takeover.tool(n, args, &mut self.app, self.settle),
+            n if is_takeover(n) => {
+                let app = &mut self.app;
+                let mut app = |body| traced_ask(app, body);
+                self.takeover.tool(n, args, &mut app, self.settle)
+            }
             _ => Err(format!("there is no tool {name}")),
         }
     }
@@ -1182,6 +1200,37 @@ fn tools() -> Vec<Value> {
         ),
     ];
     list
+}
+
+/// The turn a tool call is traced in: the session's, when the app traces
+/// it, else a turn of the call's own for a takeover tool, whose stages are
+/// what step 0 of docs/plan/skydive.md measures. None for the rest.
+fn call_turn(name: &str) -> Option<String> {
+    match std::env::var(trace::TURN_ENV) {
+        Ok(turn) if !turn.is_empty() => Some(turn),
+        _ => is_takeover(name).then(|| trace::new_turn("call", trace::now())),
+    }
+}
+
+/// Asks the app through `app`, marking the ask and the answer in the
+/// current turn, which goes with the body so the app marks its own
+/// stages (the human's answer, the glide) in it too.
+fn traced_ask<A: FnMut(Value) -> Result<Value, String>>(
+    app: &mut A,
+    mut body: Value,
+) -> Result<Value, String> {
+    let Some(turn) = trace::current() else {
+        return app(body);
+    };
+    let op = body["op"].as_str().unwrap_or_default().to_string();
+    if let Some(o) = body.as_object_mut() {
+        o.insert("trace".into(), json!(turn));
+    }
+    trace::mark(&turn, "app.ask", None, &op);
+    let answer = app(body);
+    let how = if answer.is_ok() { op.as_str() } else { "refused" };
+    trace::mark(&turn, "app.answer", None, how);
+    answer
 }
 
 /// Whether `name` is a takeover tool, by either family of names: the

@@ -983,6 +983,7 @@ dependencies = [
 name = "horadric-pty"
 version = "0.45.1"
 dependencies = [
+ "horadric-core",
  "libc",
  "serde",
  "serde_json",

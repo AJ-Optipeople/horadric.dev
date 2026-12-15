@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace::mark_here;
 use horadric_memory::speech::{self, words::Words, Listener, Model};
 
 use crate::hotkey::{Action, Chord};
@@ -795,6 +796,9 @@ fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
     tick(true);
     let heard = record(stop, &mut |chunk: &[f32]| {
         let at = pcm.len();
+        if at == 0 {
+            mark_here("mic.open", None, "");
+        }
         pcm.extend_from_slice(chunk);
         if let Some(phrase) = ear.hear(at, chunk) {
             send(Job::Phrase {
@@ -829,6 +833,7 @@ fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
         ear.hushed(end)
     });
     LEVEL.store(0, Ordering::Relaxed);
+    mark_here("mic.closed", Some(pcm.len() as u64), "samples");
     tick(false);
     if !keep.load(Ordering::Acquire) {
         return;
@@ -1132,6 +1137,7 @@ fn writer() -> &'static Sender<Job> {
                         if let Some(take) = takes.get_mut(&id) {
                             let prompt = take.prompt();
                             if let Ok(text) = l.transcribe_from(&pcm, &prompt, &take.settled) {
+                                mark_here("whisper.draft", Some(pcm.len() as u64), "samples");
                                 note(pane, Note::Draft(id, take.words.apply(&take.with(&text))));
                                 take.drafted(text);
                             }
@@ -1142,11 +1148,14 @@ fn writer() -> &'static Sender<Job> {
                         let Some(take) = takes.get_mut(&id) else {
                             continue;
                         };
+                        let which = if last.is_some() { "last" } else { "" };
+                        mark_here("whisper.phrase.start", Some(pcm.len() as u64), which);
                         let text = if pcm.is_empty() {
                             Ok(String::new())
                         } else {
                             l.transcribe_from(&pcm, &take.prompt(), &take.settled)
                         };
+                        mark_here("whisper.phrase", None, which);
                         match text {
                             Ok(text) => take.phrase_done(&text),
                             Err(e) => {
@@ -1164,10 +1173,20 @@ fn writer() -> &'static Sender<Job> {
                                     (false, _) if tidies() => {
                                         // Haiku takes seconds, and the next
                                         // dictation should not wait on it.
+                                        let turn = horadric_core::hireling_trace::current();
                                         thread::spawn(move || {
+                                            let mark = |stage: &str| {
+                                                if let Some(t) = &turn {
+                                                    horadric_core::hireling_trace::mark(
+                                                        t, stage, None, "",
+                                                    );
+                                                }
+                                            };
+                                            mark("tidy.start");
                                             let tidied = tidy(&said)
                                                 .map(|t| take.words.apply(&t))
                                                 .unwrap_or(said);
+                                            mark("tidy.end");
                                             note(pane, Note::Done(Ok(tidied)));
                                         });
                                     }

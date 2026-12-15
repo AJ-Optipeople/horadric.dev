@@ -892,6 +892,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         }
         let mut asked = Asked::default();
         for t in rx {
+            crate::companion::takeover::hook_heard(&t.horadric_id, &t.event.hook_event_name);
             // What a lore tool showed a session lights the sanctuary and
             // is no news of the session itself.
             if t.event.hook_event_name == HookEvent::GLOW {
@@ -8853,6 +8854,7 @@ impl App {
             chat,
             show,
             quiet,
+            trace,
         } = spec;
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
@@ -8881,7 +8883,7 @@ impl App {
             self.tasks.prompts.insert(id.clone(), prompt);
         }
         let started = match chat {
-            true => self.open_chat(&id, &name, dir, resume, own, existed, quiet),
+            true => self.open_chat(&id, &name, dir, resume, own, existed, quiet, trace),
             false => self.launch(&id, &name, dir, own, Run::Agent(Agent::Claude), false),
         };
         if let Err(e) = started {
@@ -8923,6 +8925,7 @@ impl App {
         own: Vec<String>,
         existed: bool,
         quiet: bool,
+        trace: Option<String>,
     ) -> Result<(), String> {
         let fresh = self.new_trees.remove(id);
         if fresh.is_none() {
@@ -8985,6 +8988,17 @@ impl App {
             "1".into(),
         ));
         env_set.extend(self.shared.defaults().env());
+        // The host, claude and `horadric mcp` all mark in the turn, and in
+        // this app's file whatever their own state folder would be.
+        let file = horadric_core::hireling_trace::path(horadric_hooks::state_dir().as_deref());
+        if let (Some(turn), Some(file)) = (&trace, file) {
+            env_set.push((horadric_core::hireling_trace::TURN_ENV.into(), turn.clone()));
+            env_set.push((
+                horadric_core::hireling_trace::FILE_ENV.into(),
+                file.to_string_lossy().into_owned(),
+            ));
+            crate::companion::takeover::traced(id, turn);
+        }
         let mut options = horadric_pty::headless::Options {
             args: flags,
             env_set,

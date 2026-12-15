@@ -189,6 +189,40 @@ percent of the total. It replaces the estimates above.
 **Risk.** Small. The trace holds window names, so it lives with the
 trail's rules: kept a day, never sent anywhere.
 
+**Built** (2026-12-15), the trace and its table; the experiment is not
+run yet. `horadric_core::hireling_trace` writes and joins the lines. They
+hold stage names, tools and sizes, no window names or typed text, and are
+kept a day. The take over's chord starts a turn; the app hands it to the
+Folio it starts as `HORADRIC_TURN` (with `HORADRIC_TRACE`, the file), and
+the host, claude and `horadric mcp` inherit it. A takeover call in a
+session that is not traced gets a turn of its own, so the fixed script
+is measured too. Marked:
+
+- app: `chord.down`, `mic.open`, `whisper.draft`, `chord.up` or
+  `chord.again`, `mic.closed`, `whisper.phrase.start` and
+  `whisper.phrase` (the last one is the tail), `tidy.start` and
+  `tidy.end`, `text.final`, `trail.read`, `session.start` and
+  `session.started`, `hook.<event>` as each hook arrives,
+  `allow.arrived`, `allow.decided` or `allow.refused`, `glide.start`
+  (with its length), `glide.end` or `glide.halted`.
+- host: `host.start`, `prompt.sent`, `claude.init`, `model.start`,
+  `model.first_token`, `model.tool_use`, `tool_use.emitted`,
+  `tool_result`, `model.stop`, `turn.end`.
+- mcp: `mcp.call`, `app.ask` and `app.answer` (each op), `aim.start`
+  and `aim.found`, `snapshot.start`, `snapshot.cached`, `snapshot.end`
+  (bytes, elements, nodes), `input.start` and `input.sent`,
+  `handed_back`, `settled`, `handed_back.again`, `watch.flush` and
+  `watch.flushed`, `mcp.result` (bytes).
+
+Corrections to the above: Horadric's hooks are HTTP posts from claude,
+not processes, so the hook cost per tool call is the gap from
+`tool_use.emitted` through `hook.PreToolUse` to `mcp.call`, and from
+`mcp.result` through `hook.PostToolUse` to `tool_result`. Not measured
+yet: first audio (there is no speech out), the test command that runs
+the fixed script, and a terminal session's turn (only a Folio is
+traced). A session traced keeps one turn for all its prompts; the warm
+talker of step 1 needs a turn per prompt.
+
 ### 1. The orb and a warm talker
 
 **What.** The orb window and one Folio session behind it, started when

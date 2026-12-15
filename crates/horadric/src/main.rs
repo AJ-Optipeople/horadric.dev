@@ -178,6 +178,9 @@ Usage:
                                Code's JSON on stdin and passes it to the app
   horadric mcp                   The MCP server Horadric gives its sessions: the tools
                                that open, drive and close the project's browser pane
+  horadric hireling trace [N]    The last N (5) traced turns as tables of gaps: each stage
+                               of a command from the chord to the click, then where the
+                               time went
   horadric open-url URL          Open URL in the browser pane of this terminal's project
                                (what BROWSER runs in Horadric's terminals), else in the
                                system browser
@@ -316,6 +319,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("app") => {
             applog::start();
+            horadric_core::hireling_trace::init("app", horadric_hooks::state_dir().as_deref());
             horadric_ui::sanctuary::set_source(lore::graph_at);
             horadric_ui::memory::set_code_source(lore::code_files);
             horadric_ui::memory::set_piece_source(code::pieces);
@@ -331,7 +335,11 @@ fn main() -> ExitCode {
         Some("release") => release::run(&args[1..]),
         Some("status") => status::run(),
         Some("name") => name_command(&args[1..]),
-        Some("mcp") => mcp::run(),
+        Some("mcp") => {
+            horadric_core::hireling_trace::init("mcp", horadric_hooks::state_dir().as_deref());
+            mcp::run()
+        }
+        Some("hireling") => hireling(&args[1..]),
         Some("remote") => remote::run(&args[1..]),
         #[cfg(windows)]
         Some("desk") => desk_command(&args[1..]),
@@ -395,6 +403,26 @@ fn desk_command(args: &[String]) -> Result<(), String> {
         ["hand"] => horadric_ui::desk::hand::run(),
         _ => Err("usage: horadric desk enable | horadric desk hand [--dev]".into()),
     }
+}
+
+/// `horadric hireling trace [N]`: the last N turns of the trace, see
+/// docs/plan/skydive.md step 0.
+fn hireling(args: &[String]) -> Result<(), String> {
+    use horadric_core::hireling_trace as trace;
+    let usage = "usage: horadric hireling trace [N]";
+    let most = match args {
+        [t] if t == "trace" => 5,
+        [t, n] if t == "trace" => n.parse().map_err(|_| usage.to_string())?,
+        _ => return Err(usage.into()),
+    };
+    let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    print!("{}", trace::table(&trace::turns(&text, most)));
+    Ok(())
 }
 
 /// `horadric name`: says the name this machine chose, or chooses one. A

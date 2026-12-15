@@ -6,6 +6,7 @@ license.workspace = true
 description = "Child processes in pseudo consoles, for Horadric terminals"
 
 [dependencies]
+horadric-core = { path = "../horadric-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

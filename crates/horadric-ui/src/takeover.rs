@@ -74,6 +74,7 @@ use std::time::Duration;
 use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
 };
+use horadric_core::hireling_trace as trace;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use serde_json::{json, Value};
 use windows::core::GUID;
@@ -487,6 +488,8 @@ pub(super) struct Request {
     pub open: bool,
     /// The packaged app a start is for, empty otherwise.
     pub app_id: String,
+    /// The Hireling trace's turn the call is part of, empty when none.
+    pub trace: String,
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -621,6 +624,7 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         recheck: body.get("recheck").and_then(Value::as_bool) == Some(true),
         open: body.get("open").and_then(Value::as_bool) == Some(true),
         app_id: text(body.get("app_id")).trim().to_string(),
+        trace: text(body.get("trace")),
     })
 }
 
@@ -1127,6 +1131,7 @@ impl App {
             Ok(r) => r,
             Err(e) => return call.reply.send(json!({ "error": e })),
         };
+        trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides.
         if request.open && listed::is_horadric(listed_name(&request.exe, &request.path)) {
             return call
@@ -1418,6 +1423,8 @@ impl App {
     /// the toast comes once, as control begins. `unasked` is a call only
     /// bypass let through, held for Esc before it is answered.
     fn allow(&mut self, p: Pending, unasked: bool) {
+        let how = if unasked { "bypass" } else { "" };
+        trace::mark(&p.request.trace, "allow.decided", None, how);
         if unasked {
             let name = self.name_of(&p.session);
             log(&name, Source::Bypass, &p.program(), &p.what());
@@ -1457,6 +1464,7 @@ impl App {
             point: r.point,
             hwnd: r.hwnd,
             unasked,
+            trace: r.trace,
         };
         let started = ghost::allowed(&self.shared, call, p.reply);
         if r.action == Action::Operate {
@@ -1473,6 +1481,7 @@ impl App {
 
     /// Refuses a call, and keeps it in the history.
     fn refuse(&mut self, p: Pending, why: Refusal) {
+        trace::mark(&p.request.trace, "allow.refused", None, "");
         ghost::refused(&self.shared, &p.request.what, refusal_word(why));
         p.refuse(why);
     }
@@ -2252,6 +2261,7 @@ mod tests {
                 recheck: false,
                 open: false,
                 app_id: String::new(),
+                trace: String::new(),
             })
         );
     }

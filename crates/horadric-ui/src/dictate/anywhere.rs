@@ -23,6 +23,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace::mark_here;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -82,7 +83,10 @@ pub fn press(shared: &Rc<Shared>, key: u16, purpose: Purpose) {
     unsafe {
         SetTimer(Some(hwnd), UP, 30, None);
     }
-    if super::shown(hwnd).is_none() {
+    if super::shown(hwnd).is_some() {
+        // A tap's second press, which stops the listening.
+        mark_here("chord.again", None, "");
+    } else {
         PURPOSE.with(|p| p.set(purpose));
         if purpose == Purpose::HandOver {
             // Before the plate shows, so the window in front is still
@@ -167,6 +171,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_TIMER if wparam.0 == POLL => {
             if !is_down(KEY.with(Cell::get)) {
+                mark_here("chord.up", None, "");
                 // A hold ends here; a tap waits for the next press.
                 super::release(hwnd);
                 let _ = KillTimer(Some(hwnd), POLL);

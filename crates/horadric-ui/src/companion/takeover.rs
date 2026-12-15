@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace as trace;
 use horadric_hooks::listener::Reply;
 use serde_json::{json, Value};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -208,6 +209,8 @@ pub(crate) fn recall(who: String, asker: Asker, body: &Value, reply: Reply) {
 /// What was in front when the take over's key went down, before the
 /// plate or anything else of Horadric's showed.
 struct Taken {
+    /// The turn the trace follows it in, from the key to the last click.
+    turn: String,
     /// What the prompt says of the window in front.
     front: String,
     /// The last minutes of the trail as text, read meanwhile.
@@ -222,6 +225,7 @@ static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);
 pub(crate) struct Ready {
     pub instruction: String,
     pub prompt: String,
+    pub turn: String,
 }
 
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
@@ -236,18 +240,52 @@ const APART: std::time::Duration = std::time::Duration::from_secs(5);
 /// The take over's key went down and the microphone opens: remembers the
 /// window in front and reads the trail as it is now.
 pub(crate) fn begin() {
+    let turn = trace::new_turn("app", trace::now());
+    trace::mark(&turn, "chord.down", None, "");
+    // The dictation's stages go to it until it ends.
+    trace::set_current(Some(turn.clone()));
     let front = front();
     let now = crate::app::unix_now();
     let read = std::thread::Builder::new()
         .name("trail-taken".into())
         .spawn(move || trail::render(&trail::recent(TAKEN_MINUTES, now), now, TAKEN_CHARS));
     let Ok(trail) = read else { return };
-    *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Taken { front, trail });
+    *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Taken { turn, front, trail });
 }
 
 /// Esc, or the dictation ended with nothing to end on: no take over.
 pub(crate) fn dropped() {
-    *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(t) = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        trace::mark(&t.turn, "dropped", None, "");
+    }
+    trace::set_current(None);
+}
+
+/// The sessions a take over started, each with its turn, so the hooks
+/// they fire are marked in it.
+static TRACED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Session `id` runs turn `turn`.
+pub(crate) fn traced(id: &str, turn: &str) {
+    let mut t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+    // A few a day at most, but nothing keeps them past this.
+    if t.len() >= 64 {
+        t.remove(0);
+    }
+    t.push((id.to_string(), turn.to_string()));
+}
+
+/// A hook event `event` came from session `id`: marked when it is one a
+/// take over started. Hooks are posted over HTTP by claude, so the gap
+/// before this mark is what a hook costs a tool call.
+pub(crate) fn hook_heard(id: &str, event: &str) {
+    let turn = {
+        let t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+        t.iter().find(|(s, _)| s == id).map(|(_, turn)| turn.clone())
+    };
+    if let Some(turn) = turn {
+        trace::mark(&turn, &format!("hook.{event}"), None, "");
+    }
 }
 
 /// The sentence is written down, None when nothing was said: the app is
@@ -256,6 +294,8 @@ pub(crate) fn said(words: Option<String>) {
     let Some(taken) = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    let heard = words.as_ref().map(|w| w.len() as u64);
+    trace::mark(&taken.turn, "text.final", heard, "");
     let instruction = words
         .map(|w| w.trim().to_string())
         .filter(|w| !w.is_empty())
@@ -263,6 +303,7 @@ pub(crate) fn said(words: Option<String>) {
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|at| at.elapsed() < APART) {
+            trace::mark(&taken.turn, "dropped", None, "a second press");
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -271,10 +312,12 @@ pub(crate) fn said(words: Option<String>) {
     // trail may still be being read from the disk.
     let hand_on = move || {
         let trail = taken.trail.join().unwrap_or_default();
+        trace::mark(&taken.turn, "trail.read", Some(trail.len() as u64), "");
         let prompt = prompt(&instruction, &taken.front, &trail);
         READY.lock().unwrap_or_else(|e| e.into_inner()).push(Ready {
             instruction,
             prompt,
+            turn: taken.turn,
         });
         crate::app::wake();
     };
