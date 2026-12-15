@@ -156,6 +156,9 @@ pub struct SavedState {
     /// None is English.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation_language: Option<String>,
+    /// The Hireling's voice: on or off, which voice and how fast.
+    #[serde(default, skip_serializing_if = "crate::speak_split::VoiceSetting::is_default")]
+    pub voice: crate::speak_split::VoiceSetting,
     /// Tristram's tile was hidden, from before there were several towns.
     /// Read once into [`SavedState::towns`] and never written again.
     #[serde(default, skip_serializing)]

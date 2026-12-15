@@ -131,6 +131,8 @@ mod titler;
 #[cfg(windows)]
 pub mod vault;
 #[cfg(windows)]
+pub mod voice;
+#[cfg(windows)]
 pub use dialog::error_alone;
 /// The app's question window, for the elevated takeover helper, which
 /// asks with no app around it.

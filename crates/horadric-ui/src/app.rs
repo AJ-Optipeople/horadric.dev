@@ -1083,6 +1083,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::backdrop::set_still(saved.still);
     crate::dictate::use_microphone(saved.microphone.clone());
     crate::dictate::use_tidy(saved.dictation_tidy);
+    crate::voice::use_setting(saved.voice.clone());
     crate::dictate::use_voice(crate::dictate::saved_voice(
         saved.dictation_model.as_deref(),
         saved.dictation_language.as_deref(),
@@ -9748,6 +9749,7 @@ impl App {
             sounds: self.sounds,
             microphone: self.microphone.clone(),
             dictation_tidy: crate::dictate::tidies(),
+            voice: crate::voice::setting(),
             companion: crate::companion::link::is_on(),
             companion_paused: crate::companion::link::paused(),
             dictation_model: Some(crate::dictate::voice().model)

@@ -76,6 +76,16 @@ impl Feed {
         out
     }
 
+    /// What is held is taken as complete, the reply's count kept: for a
+    /// stream paused just after a full stop, whose next word may be long
+    /// in coming.
+    pub fn flush(&mut self) -> Vec<String> {
+        if self.hushed || self.fence {
+            return Vec::new();
+        }
+        self.cut(true)
+    }
+
     /// Drops the rest of this reply, so a voice the human cut off does not
     /// pick up again at the next sentence that streams in.
     pub fn hush(&mut self) {
