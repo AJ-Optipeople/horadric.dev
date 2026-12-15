@@ -890,6 +890,8 @@ impl Orb {
         if !ok {
             // The device was lost: made again on the next paint.
             *self.gfx.borrow_mut() = None;
+        } else {
+            super::painted();
         }
     }
 }

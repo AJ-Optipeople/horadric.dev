@@ -282,3 +282,22 @@ fn set_text(kept: &mut String, text: &str) -> bool {
 fn redraw() {
     window::redraw();
 }
+
+thread_local! {
+    /// The trace turn whose next paint is the first the human sees of it.
+    static UNSHOWN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Marks `orb.shown` in turn `turn` at the orb's next paint: how long
+/// after the human stopped speaking the orb first showed anything, which
+/// the work the app does before it returns to painting adds to.
+pub fn trace_shown(turn: &str) {
+    UNSHOWN.with(|u| *u.borrow_mut() = Some(turn.to_string()));
+}
+
+/// The orb was painted.
+fn painted() {
+    if let Some(turn) = UNSHOWN.with(|u| u.borrow_mut().take()) {
+        horadric_core::hireling_trace::mark(&turn, "orb.shown", None, "");
+    }
+}

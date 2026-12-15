@@ -24,12 +24,16 @@ pub(crate) fn folder() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Whether `dir` is the Hireling's folder.
+/// Whether `dir` is the Hireling's folder, by its project key as
+/// [`App::hireling_owns`] goes by a session's.
 pub(crate) fn is_folder(dir: &Path) -> bool {
-    let Some(ours) = horadric_hooks::state_dir().map(|d| d.join(talk::FOLDER)) else {
-        return false;
-    };
-    folder_key(&dir.to_string_lossy()) == folder_key(&ours.to_string_lossy())
+    is_key(&folder_key(&dir.to_string_lossy()))
+}
+
+/// Whether project key `key` is the Hireling's folder: the rule the hook
+/// listener knows its sessions by too ([`talk::is_folder`]).
+fn is_key(key: &str) -> bool {
+    horadric_hooks::state_dir().is_some_and(|state| talk::is_folder(key, &state))
 }
 
 /// Whether session `id` is the talker, not the doer beside it.
@@ -53,10 +57,7 @@ impl App {
     pub(crate) fn hireling_owns(&self, id: &str) -> bool {
         // Not by `folder`, which makes the folder: a make that failed for a
         // moment would take every Hireling rule off its sessions.
-        let Some(ours) = horadric_hooks::state_dir().map(|d| d.join(talk::FOLDER)) else {
-            return false;
-        };
-        self.project_of(id) == Some(folder_key(&ours.to_string_lossy()))
+        self.project_of(id).is_some_and(|key| is_key(&key))
     }
 
     /// Starts the talker: hidden, quiet, a Folio with only the takeover
@@ -76,7 +77,10 @@ impl App {
             name: Some(NAME.into()),
             // The talker's fence on its setting's model, with the hand
             // over to the doer allowed.
-            args: horadric_core::hireling_models::talker_args(&super::doer::talker_model()),
+            args: horadric_core::hireling_models::talker_args(
+                &super::doer::talker_model(),
+                &horadric_hooks::install::enabled_plugins(),
+            ),
             place: Workplace::Here,
             chat: true,
             show: false,

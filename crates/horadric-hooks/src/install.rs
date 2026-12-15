@@ -184,6 +184,22 @@ fn write(path: &Path, settings: &Value) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// The plugins the user's settings turn on, by the name `enabledPlugins`
+/// gives them, so a session that wants none can turn each off. Empty when
+/// the file can not be read.
+pub fn enabled_plugins() -> Vec<String> {
+    let settings = settings_path().and_then(|p| read(&p).ok());
+    settings.as_ref().map(plugins_on).unwrap_or_default()
+}
+
+fn plugins_on(settings: &Value) -> Vec<String> {
+    let on = settings.get("enabledPlugins").and_then(Value::as_object);
+    (on.into_iter().flatten())
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// Installs the hooks and the mod beside the user's settings file.
 /// Idempotent.
 pub fn install(path: &Path, port: u16) -> io::Result<()> {
@@ -455,6 +471,13 @@ pub fn restore(path: &Path, keys: &[&str], was: &[Option<Value>]) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_plugins_turned_on_are_named() {
+        let s = json!({"enabledPlugins": {"a@m": true, "b@m": false, "c@m": "yes"}});
+        assert_eq!(plugins_on(&s), vec!["a@m".to_string()]);
+        assert!(plugins_on(&json!({})).is_empty());
+    }
 
     #[test]
     fn a_switch_saved_as_the_default_is_put_back() {

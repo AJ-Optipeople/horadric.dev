@@ -106,39 +106,57 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// that draws, from [`super::say`], with `turn` the sentence's trace
 /// turn. Returns at once: the act is the reflexes' thread's.
 pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
+    // Each way out says why in the trace, so a sentence the talker took
+    // shows whether a reflex could have.
+    let miss = |why: &str| -> Option<Done> {
+        trace::mark(turn, "reflex.miss", None, why);
+        None
+    };
     {
         let mut missed = lock(&MISSED);
         if missed.as_deref() == Some(text) {
             *missed = None;
-            return None;
+            return miss("given back");
         }
     }
-    let command = rx::parse(text)?;
+    let Some(command) = rx::parse(text) else {
+        return miss("no grammar");
+    };
     if command == Command::Stop {
         trace::mark(turn, "reflex.match", None, "stop");
         // The stops' own way: every queued action refused, the turn ended.
         super::interrupt();
         trace::mark(turn, "reflex.done", None, "stop");
+        trace::end_current(turn);
         return Some(Done {
             what: "stop".into(),
         });
     }
-    let talker = with(|s| s.talker.clone())?;
-    let key = crate::vault::run::key_of(&talker)?;
-    reflex_engine::engine()?;
+    let Some(talker) = with(|s| s.talker.clone()) else {
+        return miss("no talker");
+    };
+    let Some(key) = crate::vault::run::key_of(&talker) else {
+        return miss("no key");
+    };
+    if reflex_engine::engine().is_none() {
+        return miss("no engine");
+    }
     // SAFETY: plain calls.
     let h = unsafe { GetForegroundWindow() };
     if h.is_invalid() {
-        return None;
+        return miss("no window in front");
     }
     let root = unsafe { GetAncestor(h, GA_ROOT) };
     let h = if root.is_invalid() { h } else { root };
     let hwnd = h.0 as isize;
-    if crate::companion::front::never_read(hwnd)
-        || super::super::takeover::above_me(hwnd)
-        || orb::window().is_some_and(|o| o == h)
-    {
-        return None;
+    if crate::companion::front::never_read(hwnd) {
+        return miss("never read");
+    }
+    if super::super::takeover::above_me(hwnd) {
+        return miss("elevated");
+    }
+    if orb::window().is_some_and(|o| o == h) {
+        return miss("the orb in front");
     }
     let program = program_of(hwnd);
     // A switch acts in no program; everything else acts in the one in
@@ -165,7 +183,7 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
     *lock(&SENT_AT) = Some(Instant::now());
     if lock(jobs).send(job).is_err() {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-        return None;
+        return miss("no reflex thread");
     }
     orb::set_state(OrbState::Acting);
     orb::set_line(&format!("By reflex: {what}"));
@@ -240,7 +258,9 @@ fn give_back(text: &str) {
     super::heard(text.to_string());
 }
 
-fn finish(line: String) {
+/// Sentence `turn` is over, done or failed, with `line` for the orb.
+fn finish(turn: &str, line: String) {
+    trace::end_current(turn);
     lock(&OUT).push(line);
     one_done();
     crate::app::wake();
@@ -345,7 +365,7 @@ fn run(job: Job) {
             if let Some(c) = said.get_mut(0..1) {
                 c.make_ascii_uppercase();
             }
-            finish(said);
+            finish(turn, said);
         }
         // The app would have asked: the talker asks instead.
         Err(e) if e.contains(WOULD_ASK) => {
@@ -360,7 +380,7 @@ fn run(job: Job) {
             let what = rx::told(&act, &front.elements, &shown, &program);
             let what = what.strip_prefix("done by reflex: ").unwrap_or(&what);
             lock(&TOLD).push(format!("a reflex tried and failed: {what}: {e}"));
-            finish(format!("That did not work: {e}"));
+            finish(turn, format!("That did not work: {e}"));
         }
     }
 }

@@ -438,6 +438,16 @@ fn sentence_end(text: &str) -> Option<usize> {
     None
 }
 
+/// Whether `dir` is the Hireling's folder, [`FOLDER`] in state folder
+/// `state`: the one rule its sessions are known by, in the app and in the
+/// hook listener alike. Spelled as the app's project keys spell a folder,
+/// so a project key of its passes too.
+pub fn is_folder(dir: &str, state: &std::path::Path) -> bool {
+    let spelled = |d: &str| d.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let ours = spelled(&state.join(FOLDER).to_string_lossy());
+    !dir.trim().is_empty() && spelled(dir) == ours
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +622,16 @@ mod tests {
         assert!(c.contains("command 2 -> answer 2"));
         assert!(c.contains("command 11 -> answer 11"));
         assert_eq!(m.lines().count(), KEPT);
+    }
+
+    #[test]
+    fn the_hireling_folder_is_known_however_it_is_spelled() {
+        let state = std::path::Path::new(r"C:\Users\Ann\AppData\Roaming\Horadric");
+        assert!(is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric\hireling", state));
+        assert!(is_folder("c:/users/ann/appdata/roaming/horadric/hireling/", state));
+        assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric", state));
+        assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric\hireling\x", state));
+        assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric-dev\hireling", state));
+        assert!(!is_folder("", state));
     }
 }

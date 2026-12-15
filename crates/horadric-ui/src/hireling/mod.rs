@@ -225,9 +225,12 @@ pub(super) fn say(app: &mut App, text: String) {
     // The voice and the screen's read mark in it from their own threads.
     trace::set_current(Some(turn.clone()));
     trace::mark(&turn, "text.final", Some(text.len() as u64), "hireling");
+    // The orb's next paint is the first the human sees of it.
+    orb::trace_shown(&turn);
     orb::set_heard(&text);
     if let Some(why) = guard::front_refused() {
         trace::mark(&turn, "dropped", None, "elevated in front");
+        trace::end_current(&turn);
         return tell(why);
     }
     // Before this command counts, so a quarter of an hour of quiet ends
@@ -364,6 +367,9 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
                 });
                 if let Some(turn) = turn {
                     trace::mark(&turn, "reply.end", None, if ok { "" } else { "failed" });
+                    // Left current, every dictation after it would be
+                    // timed as part of this turn.
+                    trace::end_current(&turn);
                 }
                 if !paused {
                     orb::set_state(OrbState::Idle);
@@ -708,6 +714,7 @@ impl App {
         });
         if let Some(turn) = turn {
             trace::mark(&turn, "dropped", None, "talker not ready");
+            trace::end_current(&turn);
         }
         if stuck {
             // Ended as a rotation ends one: what the human allowed it is

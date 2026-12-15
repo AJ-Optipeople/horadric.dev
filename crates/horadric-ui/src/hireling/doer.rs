@@ -184,12 +184,15 @@ impl App {
         let started = self.start_session(SessionSpec {
             id: Some(id),
             name: Some(DOER_NAME.into()),
-            args: models::doer_args(&doer_model()),
+            args: models::doer_args(&doer_model(), &horadric_hooks::install::enabled_plugins()),
             prompt: Some(loans::doer_prompt(&task, &lent)),
             place: Workplace::Here,
             chat: true,
             show: false,
             quiet: true,
+            // The talker's rolling turn: a task is a step of the sentence
+            // that handed it over, and its model calls are timed in it.
+            trace: talker::rolling_turn(),
             ..SessionSpec::new(dir, true)
         });
         let id = match started {

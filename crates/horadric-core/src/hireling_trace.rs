@@ -408,6 +408,17 @@ pub fn current() -> Option<String> {
     CURRENT.lock().ok().and_then(|c| c.clone())
 }
 
+/// Turn `turn` is over in this process: marks after it, an ordinary
+/// dictation's, are no longer counted in it. A newer turn set since
+/// stays.
+pub fn end_current(turn: &str) {
+    if let Ok(mut c) = CURRENT.lock() {
+        if c.as_deref() == Some(turn) {
+            *c = None;
+        }
+    }
+}
+
 /// Marks `stage` in the current turn, if there is one.
 pub fn mark_here(stage: &str, n: Option<u64>, note: &str) {
     if let Some(turn) = current() {
@@ -512,5 +523,16 @@ mod tests {
         assert_eq!(resolved(&turn), "app-2");
         assert_eq!(resolved("call-3"), "call-3");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_that_ended_is_no_longer_marked_in_but_a_newer_one_is() {
+        set_current(Some("app-1".into()));
+        end_current("app-1");
+        assert_eq!(current(), None);
+        set_current(Some("app-2".into()));
+        end_current("app-1");
+        assert_eq!(current().as_deref(), Some("app-2"));
+        set_current(None);
     }
 }

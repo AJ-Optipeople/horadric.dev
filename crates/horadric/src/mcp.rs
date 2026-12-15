@@ -355,13 +355,7 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 // off, and the client is told (see `watch_mode`).
                 "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": { "name": "horadric", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": if self.browser {
-                    format!("{}
-
-{LORE}", instructions())
-                } else {
-                    LORE.to_string()
-                },
+                "instructions": served_instructions(self.browser, serves_hireling()),
             })),
             "ping" => Ok(json!({})),
             "tools/list" if self.browser => {
@@ -1627,6 +1621,28 @@ pub(crate) fn tool(name: &str, description: &str, properties: Value, required: &
 
 pub(crate) const LORE: &str = "Horadric keeps notes shared by every session of this project, the lore. Before you explore a part of the code, ask lore_recall about it (words or files): another session may already have found out what you need. When you find out something the next session would otherwise have to find out again, leave it with lore_note, naming its files and, in backticks, the functions and types it is about. A note marked maybe stale is a lead, not a fact: check it, and when it is wrong or outdated leave the right one with replaces. It also keeps an index of the project's code: ask lore_find where a name is defined, lore_calls who calls it, and lore_outline what a file holds, before you grep or read whole files. Every line a Read returns stays in your context window for the rest of the session, and whole files are most of what fills it: outline a file first, then Read the lines you need with offset and limit, and send a search that would read many files to a subagent, whose window dies with it.";
 
+/// What the `initialize` reply tells the session, `browser` when it is
+/// one Horadric started. The Hireling's is told only of the tools it may
+/// use, takeover and the trail: the browser, the desk and the lore are
+/// denied it, and their story cost every one of its turns and misled it.
+/// Its own tools are told of in its system prompt.
+fn served_instructions(browser: bool, hireling: bool) -> String {
+    match (browser, hireling) {
+        (_, true) if cfg!(windows) => format!("{TAKEOVER} {TRAIL}"),
+        (true, _) => format!("{}\n\n{LORE}", instructions()),
+        (false, _) => LORE.to_string(),
+    }
+}
+
+/// Whether this server serves one of the Hireling's sessions, by the mark
+/// the app starts them with. Read at `initialize`, before the app has
+/// said anything, so only the environment can tell.
+fn serves_hireling() -> bool {
+    horadric_core::hireling_stops::is_hireling(
+        std::env::var(horadric_core::hireling_stops::HIRELING_ENV).ok().as_deref(),
+    )
+}
+
 /// What a session Horadric started is told: the browser, and on Windows
 /// the agent's desk and takeover, which exist only there.
 pub(crate) fn instructions() -> String {
@@ -1659,6 +1675,22 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn the_hireling_is_told_only_of_takeover_and_the_trail() {
+        let ordinary = served_instructions(true, false);
+        assert!(ordinary.contains("browser_open") && ordinary.contains("lore_recall"));
+        assert_eq!(served_instructions(false, false), LORE);
+        if cfg!(windows) {
+            let hireling = served_instructions(true, true);
+            assert!(hireling.contains("takeover_snapshot") && hireling.contains("trail_recall"));
+            for gone in ["browser_", "desk_", "lore_"] {
+                assert!(!hireling.contains(gone), "{gone}");
+            }
+            // The same bytes at every start, for the prompt cache.
+            assert_eq!(hireling, served_instructions(false, true));
+        }
+    }
 
     /// Every call the app was given.
     type Calls = Rc<RefCell<Vec<Value>>>;

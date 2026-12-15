@@ -7,6 +7,15 @@
 //! are the talker's ([`crate::hireling_talk::args`]) with only the model
 //! changed and the hand over taken away, since one doer at a time means
 //! the doer has nobody to hand to.
+//!
+//! Both start without what the human's own setup adds to every session:
+//! no plugins, no CLAUDE.md, no auto memory ([`quiet_settings`]). Seen
+//! 2026-12-15, those were about 45 percent of a 15.4k token prefix, cost
+//! a plugin's 1.4 to 3.2 s profiler at every doer start, and misled the
+//! model. The user settings themselves stay read: Horadric's hooks, which
+//! drive the tiles' state, live there.
+
+use serde_json::{json, Map, Value};
 
 use crate::hireling_talk;
 
@@ -70,25 +79,69 @@ fn with_listed(mut args: Vec<String>, flag: &str, tool: &str) -> Vec<String> {
     args
 }
 
-/// The talker's arguments: its fence, on `model`, allowed to hand over.
-pub fn talker_args(model: &str) -> Vec<String> {
-    let args = with_model(hireling_talk::args(), model);
-    with_listed(
+/// The talker's effort. A talker turn is a click or a sentence, and its
+/// thinking took up to 2.4 s of one (seen 2026-12-15). The fast models
+/// always think, so this is as little as it goes.
+pub const TALKER_EFFORT: &str = "low";
+
+/// The CLAUDE.md files a Hireling session leaves out: the human's own,
+/// written for coding sessions, and any a folder above the Hireling's
+/// holds. The CLI matches them against each file's whole path, slashes
+/// forward, so `**/` reaches the user's folder too.
+const NO_INSTRUCTIONS: &[&str] = &["**/CLAUDE.md", "**/CLAUDE.local.md", "**/.claude/rules/**"];
+
+/// The talker's arguments: its fence, on `model` at low effort, allowed to
+/// hand over, with every one of `plugins` off.
+pub fn talker_args(model: &str, plugins: &[String]) -> Vec<String> {
+    let mut args = with_model(hireling_talk::args(), model);
+    args.push(format!("--effort={TALKER_EFFORT}"));
+    let args = with_listed(
         args,
         "--allowedTools",
         &hireling_talk::mcp_tool(HAND_OVER_TOOL),
-    )
+    );
+    quiet_settings(args, plugins)
 }
 
 /// The doer's arguments: the talker's fence on `model`, with the hand over
-/// denied.
-pub fn doer_args(model: &str) -> Vec<String> {
+/// denied and every one of `plugins` off. Its effort stays the human's
+/// default: it is there for the hard tasks.
+pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
     let args = with_model(hireling_talk::args(), model);
-    with_listed(
+    let args = with_listed(
         args,
         "--disallowedTools",
         &hireling_talk::mcp_tool(HAND_OVER_TOOL),
-    )
+    );
+    quiet_settings(args, plugins)
+}
+
+/// `args` with their `--settings=` JSON (added when missing) also turning
+/// off each of `plugins` (as `enabledPlugins` names them), the account's
+/// synced plugins, the CLAUDE.md files and auto memory. The plugins go in
+/// sorted, so the same setup always starts the same session.
+pub fn quiet_settings(mut args: Vec<String>, plugins: &[String]) -> Vec<String> {
+    const LEAD: &str = "--settings=";
+    let at = args.iter().position(|a| a.starts_with(LEAD));
+    let mut settings = (at.map(|i| &args[i][LEAD.len()..]))
+        .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+        .unwrap_or_default();
+    let mut names: Vec<&String> = plugins.iter().collect();
+    names.sort();
+    names.dedup();
+    let off: Map<String, Value> = (names.into_iter())
+        .map(|p| (p.clone(), Value::Bool(false)))
+        .collect();
+    settings.insert("enabledPlugins".into(), Value::Object(off));
+    settings.insert("syncClaudeAiPlugins".into(), json!(false));
+    settings.insert("claudeMdExcludes".into(), json!(NO_INSTRUCTIONS));
+    settings.insert("autoMemoryEnabled".into(), json!(false));
+    let flag = format!("{LEAD}{}", Value::Object(settings));
+    match at {
+        Some(i) => args[i] = flag,
+        None => args.push(flag),
+    }
+    args
 }
 
 #[cfg(test)]
@@ -118,9 +171,9 @@ mod tests {
 
     #[test]
     fn each_runs_on_its_own_model_once() {
-        let t = talker_args("claude-haiku-5-5");
+        let t = talker_args("claude-haiku-5-5", &[]);
         assert_eq!(models(&t), vec!["--model=claude-haiku-5-5"]);
-        let d = doer_args("claude-opus-5-5");
+        let d = doer_args("claude-opus-5-5", &[]);
         assert_eq!(models(&d), vec!["--model=claude-opus-5-5"]);
         assert_eq!(
             with_model(vec!["--model".into(), "x".into(), "--y".into()], "m"),
@@ -137,17 +190,17 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let t = talker_args(TALKER_MODEL);
+        let t = talker_args(TALKER_MODEL, &[]);
         assert!(list(&t, "--allowedTools").contains(&tool));
         assert!(!list(&t, "--disallowedTools").contains(&tool));
-        let d = doer_args(DOER_MODEL);
+        let d = doer_args(DOER_MODEL, &[]);
         assert!(list(&d, "--disallowedTools").contains(&tool));
         assert!(!list(&d, "--allowedTools").contains(&tool));
     }
 
     #[test]
     fn the_doer_has_the_talkers_fence_and_no_bypass() {
-        let d = doer_args(DOER_MODEL);
+        let d = doer_args(DOER_MODEL, &[]);
         for flag in [
             "--tools=",
             "--strict-mcp-config",
@@ -160,6 +213,44 @@ mod tests {
             .any(|a| a.contains("bypass") || a.contains("skip-permissions")));
         let allowed = d.iter().find(|a| a.starts_with("--allowedTools=")).unwrap();
         assert!(!allowed.contains("Bash") && !allowed.contains("browser_"));
+    }
+
+    #[test]
+    fn only_the_talker_thinks_little() {
+        let effort = |a: &[String]| a.iter().filter(|x| x.starts_with("--effort")).count();
+        let t = talker_args(TALKER_MODEL, &[]);
+        assert!(t.contains(&"--effort=low".to_string()));
+        assert_eq!(effort(&t), 1);
+        assert_eq!(effort(&doer_args(DOER_MODEL, &[])), 0);
+    }
+
+    fn settings_of(args: &[String]) -> Value {
+        let all: Vec<&String> = args.iter().filter(|a| a.starts_with("--settings")).collect();
+        assert_eq!(all.len(), 1, "one --settings, or the CLI keeps only the last");
+        serde_json::from_str(all[0].strip_prefix("--settings=").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_plugin_is_off_and_no_claude_md_is_read() {
+        let plugins = ["vercel@market".to_string(), "github@market".to_string()];
+        for args in [talker_args(TALKER_MODEL, &plugins), doer_args(DOER_MODEL, &plugins)] {
+            let s = settings_of(&args);
+            assert_eq!(s["enabledPlugins"]["vercel@market"], false);
+            assert_eq!(s["enabledPlugins"]["github@market"], false);
+            assert_eq!(s["syncClaudeAiPlugins"], false);
+            assert_eq!(s["autoMemoryEnabled"], false);
+            assert!(s["claudeMdExcludes"][0].as_str().unwrap().ends_with("CLAUDE.md"));
+            // What the talker's own settings said still holds.
+            assert_eq!(s["disableClaudeAiConnectors"], true);
+        }
+    }
+
+    #[test]
+    fn the_same_setup_starts_the_same_session() {
+        let a = ["b@m".to_string(), "a@m".to_string(), "a@m".to_string()];
+        let b = ["a@m".to_string(), "b@m".to_string()];
+        assert_eq!(doer_args(DOER_MODEL, &a), doer_args(DOER_MODEL, &b));
+        assert_eq!(quiet_settings(vec![], &[]).len(), 1);
     }
 
     #[test]

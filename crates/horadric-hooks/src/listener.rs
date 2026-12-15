@@ -963,23 +963,28 @@ fn handle(
     // prompt's reply waits for the memory instead, after the event is
     // handed on, so the tile turns to working at once.
     let parsed = HookEvent::from_json(&body).ok().and_then(sane);
+    // The Hireling's sessions have no files to rewind and no project to
+    // recall from: both were waits before every one of their prompts (a
+    // git start in a folder that is no repository, and 1.5 s of memory).
+    let hireling = parsed.as_ref().is_some_and(is_hireling);
     // A turn's checkpoint is taken before the agent hears back, so its
     // first edit cannot come before it. Only the app keeps them, and only
     // for sessions it holds: an event passed on is the owner's to keep.
     // Not where the sessions are another user's: a checkpoint runs git
     // over their folder as this one, under the attributes they wrote.
     let own_folders = !horadric_core::apart::on();
-    if let (Some(event), Some(_), false, true) = (
+    if let (Some(event), Some(_), false, true, false) = (
         &parsed,
         commands,
         owner.is_some_and(|o| o != port),
         own_folders,
+        hireling,
     ) {
         checkpoint::hear(&horadric_id, event);
     }
     let prompt = parsed
         .as_ref()
-        .filter(|_| !horadric_id.is_empty())
+        .filter(|_| !horadric_id.is_empty() && !hireling)
         .and_then(|e| prompt_recall(&horadric_id, e, &body));
     let overlap = match &parsed {
         Some(event) => claims()
@@ -1109,6 +1114,12 @@ fn sane(mut event: HookEvent) -> Option<HookEvent> {
         event.agent_transcript_path = None;
     }
     Some(event)
+}
+
+/// Whether `event` is from one of the Hireling's sessions, by the folder
+/// it runs in, the rule the app knows them by.
+fn is_hireling(event: &HookEvent) -> bool {
+    crate::state_dir().is_some_and(|d| horadric_core::hireling_talk::is_folder(&event.cwd, &d))
 }
 
 /// What the memory is asked on a Claude Code prompt of session
