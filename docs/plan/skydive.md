@@ -63,17 +63,21 @@ helper with no glide:
   leaving the orb does not refuse what it just approved. Buttons, the
   wheel and keys still count, and Esc twice still stops everything. Only
   a Yes on the orb opens that second, never the app's ordinary yes.
+- **The orb always listens while it is up, unless muted** (2026-12-15,
+  "When I open the Hireling, it should just always listen unless I
+  mute"). The chord puts the orb up listening or away; holding it to
+  talk is gone. This brings open mic forward from later.
 
 ## What done feels like
 
-The human presses a chord and says "reply that Thursday works". The orb
-shows the words as they come. At their last word the orb lights a rune
+The human taps a chord and says "reply that Thursday works". At the
+pause after their last word the orb lights a rune
 and says "On it", from Horadric itself, before any model has answered.
 The mail opens, the text goes in, and the orb asks before Send. They
 nudge the mouse and it stops at once, saying where it was.
 
-Targets, honest ones. "After speech" is from the release of the
-talk key (or the last word, once open mic exists) to the event.
+Targets, honest ones. "After speech" is from the pause that ends the
+sentence (traced as `speech.end`) to the event.
 
 | What | Target | Today (estimated) |
 |---|---|---|
@@ -181,8 +185,8 @@ says plainly that it can not see what the human did before.
 ### The orb
 
 - **Summoned by a chord** (a Horadric chord in `hotkey.rs`, set in
-  Settings, Keys). The same chord held is push-to-talk; a tap opens
-  the text line.
+  Settings, Keys). A tap puts it up, listening, or away, deaf. Held, it
+  is one press. Its text line takes typing at a click.
 - **Where it sits.** On the monitor of the window in front when it is
   summoned, since that is where the work is, in a corner clear of that
   window. With no window in front, on the pointer's monitor. It stays
@@ -217,10 +221,18 @@ says plainly that it can not see what the human did before.
   Hireling has no hands: every takeover call is refused by the app, as
   for any session. The orb still listens and answers, and says that
   takeover is off and where to turn it on.
-- **Open mic is later.** Push-to-talk first. Listening all the time costs
-  privacy and a CPU core for Whisper (see [dictation](dictation.md)), and
-  needs the speech filter the [companion](companion.md) plan names as
-  missing. It comes after push-to-talk has proved the rest.
+- **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`).
+  Its mic switch, beside the voice switch, mutes it; the switch is
+  filled while the microphone is open, and idle the orb says Listening,
+  its runes moving only while a voice is heard. Each sentence, ended by
+  a 0.9 s pause, goes to `say` as a sentence typed would. What keeps
+  cost and privacy in hand: nothing goes to Whisper with under 0.3 s of
+  speech in it or with speech under four tenths of it (a cough, the
+  keyboard), Whisper's lines for noise ("Thank you.", "[BLANK_AUDIO]")
+  are dropped, and it hears nothing while the voice speaks, while a
+  dictation records, and while the PC is locked. Nothing heard is kept
+  but the words. Heard while the Hireling acts, a sentence is a stop and
+  then the new command, as the chord was.
 - Runes, not glows: activity on the orb is runes cut and lit, never a
   wash of light.
 
@@ -873,10 +885,11 @@ as the fallback, per language if need be.
 played through WASAPI), "On it." spoken the moment a sentence goes to
 the talker, the reply spoken as it streams, stopped by the chord, a
 touch and Esc twice, switched on the orb and in Settings, Hireling.
-Parakeet is dictation's engine for English (Settings, Dictation). Not
-yet: the microphone ignoring the voice's own echo; the chord stops the
-voice before it opens the microphone, which leaves the echo's last
-quarter second.
+Parakeet is dictation's engine for English (Settings, Dictation). The
+microphone hears silence while the voice speaks and a quarter second
+after. Since 2026-12-15 the orb's microphone is open while it is up
+(see The orb), so the tail is the 0.9 s pause that ends a sentence plus
+the writing, not a key's release.
 
 ### 10. Reflexes
 
