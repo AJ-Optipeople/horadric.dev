@@ -194,6 +194,8 @@ pub(super) struct Allowed {
     pub unasked: bool,
     /// The Hireling trace's turn, empty when none.
     pub trace: String,
+    /// A Hireling session's call, by `App::hireling_owns`.
+    pub hireling: bool,
 }
 
 /// A click on its way, its answer held until the mark arrives. A hold is
@@ -223,11 +225,15 @@ struct Queued {
     name: String,
     what: String,
     trace: String,
+    hireling: bool,
 }
 
 thread_local! {
     /// How long a glide takes, from the plate's slider.
     static SPEED: Cell<Duration> = const { Cell::new(GLIDE) };
+    /// The `hireling_instant` setting: the Hireling's calls take no glide.
+    /// Off until the stops it leans on have passed on screen.
+    static INSTANT: Cell<bool> = const { Cell::new(false) };
     /// The sessions bypass is on for, none while it is off: the one the
     /// plate showed when the human turned it on. Here and not on the
     /// overlay, since deciding a call reads it too, and never saved.
@@ -274,6 +280,16 @@ pub(super) fn set_speed_saved(ms: Option<u32>) {
 /// The glide speed for the state file.
 pub(super) fn speed_saved() -> Option<u32> {
     glide_to_saved(SPEED.get())
+}
+
+/// The `hireling_instant` setting from the state file, at the app's start.
+pub(super) fn set_instant_saved(on: bool) {
+    INSTANT.set(on);
+}
+
+/// The `hireling_instant` setting for the state file.
+pub(super) fn instant_saved() -> bool {
+    INSTANT.get()
 }
 
 /// The plate as it was last painted whole: where, and where its moving
@@ -544,6 +560,7 @@ pub(super) fn allowed(shared: &Rc<Shared>, call: Allowed, reply: Reply) -> bool 
                 name: call.name,
                 what: call.what,
                 trace: call.trace,
+                hireling: call.hireling,
             });
             if o.glide.is_none() {
                 o.next_glide(now);
@@ -816,11 +833,17 @@ impl Overlay {
                 self.stale = true;
                 continue;
             }
-            let from = self.ghost_at.unwrap_or_else(|| {
-                let mut p = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut p) };
-                (p.x as f32, p.y as f32)
-            });
+            let takes = glide_for(SPEED.get(), q.hireling, INSTANT.get(), q.unasked);
+            let to = q.to.map(|(x, y)| (x as f32, y as f32));
+            let from = match to.filter(|_| takes.is_zero()) {
+                // The mark shows nowhere but the target, not on its way.
+                Some(at) => at,
+                None => self.ghost_at.unwrap_or_else(|| {
+                    let mut p = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut p) };
+                    (p.x as f32, p.y as f32)
+                }),
+            };
             if self.watch.is_none() {
                 self.watch = Some(guard::watch(self.clock, GUARD_MSG));
             }
@@ -828,20 +851,45 @@ impl Overlay {
             self.start_glide(
                 now,
                 from,
-                q.to.map(|(x, y)| (x as f32, y as f32)),
+                to,
                 q.unasked,
                 Some(q.reply),
                 q.name,
                 q.what,
             );
             if let Some(g) = &mut self.glide {
+                g.takes = takes;
                 let ms = g.takes.as_millis() as u64;
                 horadric_core::hireling_trace::mark(&q.trace, "glide.start", Some(ms), "ms");
                 g.trace = q.trace;
             }
+            // No glide: answered now, not at the next frame. Esc held this
+            // moment still holds it, as it holds a glide that arrived.
+            if takes.is_zero() && may_land(true, input::esc_down()) {
+                self.land(now);
+                continue;
+            }
             return;
         }
         self.watch = None;
+    }
+
+    /// The glide on its way has arrived: its call is answered, and the mark
+    /// flashes where it is.
+    fn land(&mut self, now: Instant) {
+        if let Some(g) = self.glide.take() {
+            horadric_core::hireling_trace::mark(&g.trace, "glide.end", None, "");
+            if let Some(r) = &g.reply {
+                r.send(json!({ "allowed": true }));
+            }
+            if g.unasked {
+                note_unasked(&mut self.unasked, &g.what);
+            }
+        }
+        self.ghost_acted = now;
+        self.landed = Some(now);
+        self.ghost_stale = true;
+        self.stale = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1363,19 +1411,7 @@ impl Overlay {
             let elapsed = now.duration_since(g.began);
             self.ghost_at = Some(glide_at(g.from, g.to, elapsed, g.takes));
             if may_land(elapsed >= g.takes, input::esc_down()) {
-                if let Some(g) = self.glide.take() {
-                    horadric_core::hireling_trace::mark(&g.trace, "glide.end", None, "");
-                    if let Some(r) = &g.reply {
-                        r.send(json!({ "allowed": true }));
-                    }
-                    if g.unasked {
-                        note_unasked(&mut self.unasked, &g.what);
-                    }
-                }
-                self.ghost_acted = now;
-                self.landed = Some(now);
-                self.ghost_stale = true;
-                self.stale = true;
+                self.land(now);
                 self.next_glide(now);
             }
         }

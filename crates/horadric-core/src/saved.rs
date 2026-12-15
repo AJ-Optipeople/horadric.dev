@@ -234,6 +234,11 @@ pub struct SavedState {
     /// once the Thinking plate's slider moved it from the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_glide_ms: Option<u32>,
+    /// The Hireling acts with no glide. Off, the default, until its stops
+    /// have passed on screen (docs/plan/skydive.md, step 5). Set by hand
+    /// in the state file; the app reads it once, at its start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_instant: bool,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.
     #[serde(

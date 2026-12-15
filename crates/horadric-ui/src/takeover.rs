@@ -1587,6 +1587,7 @@ impl App {
             hwnd: r.hwnd,
             unasked,
             trace: r.trace,
+            hireling: self.hireling_owns(&p.session),
         };
         let started = ghost::allowed(&self.shared, call, p.reply);
         if r.action == Action::Operate {

@@ -56,6 +56,7 @@ pub mod hireling_stops;
 pub mod hireling_talk;
 pub mod hireling_tally;
 pub mod hireling_trace;
+pub mod hireling_waits;
 pub mod history;
 pub mod joining;
 pub mod journal;

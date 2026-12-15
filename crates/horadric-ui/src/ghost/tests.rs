@@ -1011,3 +1011,15 @@ fn only_the_humans_own_press_on_the_slider_moves_it() {
     assert!(!slider_follows(Some(Control::Bypass), true));
     assert!(!slider_follows(Some(Control::Shells), true));
 }
+
+#[test]
+fn hireling_glides_not_at_all_only_with_instant_on_and_never_for_bypass() {
+    let speed = Duration::from_millis(1500);
+    assert_eq!(glide_for(speed, true, true, false), Duration::ZERO);
+    // The switch off, the default: the Hireling glides as any session.
+    assert_eq!(glide_for(speed, true, false, false), speed);
+    // Another session keeps its glide with the switch on.
+    assert_eq!(glide_for(speed, false, true, false), speed);
+    // What only bypass let through keeps the glide Esc can stop.
+    assert_eq!(glide_for(speed, true, true, true), speed);
+}

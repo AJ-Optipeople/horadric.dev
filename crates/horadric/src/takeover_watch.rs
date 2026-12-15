@@ -58,6 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, GA_ROOT, MSG, PM_NOREMOVE, WM_APP,
 };
 
+use horadric_core::hireling_waits::{quiet_next, Quiet, FLUSH_MOST};
+
 use crate::takeover::{info, short, Window};
 
 /// How many changes are kept. An agent asks every few seconds, and a
@@ -998,10 +1000,11 @@ struct Shared {
     dropped: Vec<u32>,
     /// The programs that could not be watched, by name, and why.
     failed: HashMap<u32, (String, String)>,
-    /// How many times the thread has caught up, for waiting on it.
-    rounds: u64,
     /// Whether the last round left events unread, its time being up.
     behind: bool,
+    /// The newest [`flush`] a round has answered: every event that came
+    /// before that flush's poke has been read.
+    flushed: u64,
     /// Whether the thread was started.
     spawned: bool,
 }
@@ -1027,8 +1030,8 @@ fn watch() -> &'static Watch {
                 asked: Vec::new(),
                 dropped: Vec::new(),
                 failed: HashMap::new(),
-                rounds: 0,
                 behind: false,
+                flushed: 0,
                 spawned: false,
             }),
             Condvar::new(),
@@ -1194,18 +1197,56 @@ pub fn mark() -> u64 {
     newest()
 }
 
+/// The last flush's number, each flush's poke carrying its own.
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
 /// Waits until the thread has read what the programs said so far.
 pub fn flush() {
     let Some(w) = WATCH.get() else { return };
+    let thread = w.thread.load(Ordering::Acquire);
+    // No thread, no events: nothing is unread.
+    if thread == 0 {
+        return;
+    }
     let (lock, changed) = &*w.shared;
     let Ok(s) = lock.lock() else { return };
-    let from = s.rounds;
-    poke_watch(w);
-    // One round may be under way already with older events in hand, and
-    // a round whose time ran out leaves the rest to the next.
-    let _ = changed.wait_timeout_while(s, Duration::from_millis(600), |s| {
-        s.rounds < from + 2 || s.behind
-    });
+    let token = FLUSHES.fetch_add(1, Ordering::Relaxed) + 1;
+    // Windows hands the hooks every event queued before the poke by the
+    // time the thread takes the poke, so the round after it has them all.
+    // Counting two rounds instead waited for the timer's next tick, up to
+    // 100 ms, on every flush. A round whose time ran out leaves the rest
+    // to the next.
+    let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(token as usize), LPARAM(0)) };
+    let _ = changed.wait_timeout_while(s, FLUSH_MOST, |s| s.flushed < token || s.behind);
+}
+
+/// Waits until the programs watched have said nothing for a moment, at
+/// most a while (the rules are [`quiet_next`]), and says how that went and
+/// how long it took.
+pub fn wait_quiet() -> (Quiet, Duration) {
+    let begun = Instant::now();
+    let Some(w) = WATCH.get() else {
+        return (Quiet::Still, Duration::ZERO);
+    };
+    let (lock, changed) = &*w.shared;
+    let Ok(mut s) = lock.lock() else {
+        return (Quiet::Still, Duration::ZERO);
+    };
+    let (mut seen, mut last, mut any) = (s.ring.newest(), begun, false);
+    loop {
+        let now = Instant::now();
+        let (waited, still) = (now - begun, now - last);
+        let Some(most) = quiet_next(waited, still, s.behind) else {
+            return (Quiet::of(any, waited, still, s.behind), waited);
+        };
+        let Ok((held, _)) = changed.wait_timeout_while(s, most, |s| s.ring.newest() <= seen) else {
+            return (Quiet::Busy, begun.elapsed());
+        };
+        s = held;
+        if s.ring.newest() > seen {
+            (seen, last, any) = (s.ring.newest(), Instant::now(), true);
+        }
+    }
 }
 
 /// For how many seconds the watching thread has not come round, when
@@ -1484,6 +1525,8 @@ struct Local {
     /// Events worth a read that the last round had no time for.
     pending: VecDeque<Raw>,
     beat: Arc<AtomicU64>,
+    /// The newest [`flush`] whose poke the thread has taken.
+    flush: u64,
 }
 
 impl Local {
@@ -1542,6 +1585,7 @@ fn run(
             hooked: HashMap::new(),
             pending: VecDeque::new(),
             beat,
+            flush: 0,
         };
         local.beat();
         id.store(GetCurrentThreadId(), Ordering::Release);
@@ -1552,6 +1596,9 @@ fn run(
         // ten times a second, which is its heartbeat too.
         SetTimer(None, 0, 100, None);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_APP {
+                local.flush = local.flush.max(msg.wParam.0 as u64);
+            }
             round(&shared, &mut local);
         }
         let pids: Vec<u32> = local.hooked.keys().copied().collect();
@@ -1719,8 +1766,8 @@ fn round(shared: &Arc<(Mutex<Shared>, Condvar)>, local: &mut Local) {
         for (pid, exe, why) in failed {
             s.failed.insert(pid, (exe, why));
         }
-        s.rounds += 1;
         s.behind = behind;
+        s.flushed = local.flush;
     }
     changed.notify_all();
 }

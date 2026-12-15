@@ -418,6 +418,19 @@ pub(crate) fn glide_at(
     (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
 }
 
+/// How long a call's glide takes, `speed` being the slider's. The
+/// Hireling's takes none once `instant` (the `hireling_instant` setting)
+/// is on: its action goes at once and the mark flashes at the target as it
+/// lands (docs/plan/skydive.md, step 5). One only bypass let through keeps
+/// its glide, since Esc on the way is all that stops it.
+pub(crate) fn glide_for(speed: Duration, hireling: bool, instant: bool, unasked: bool) -> Duration {
+    if hireling && instant && !unasked {
+        Duration::ZERO
+    } else {
+        speed
+    }
+}
+
 /// How much of a glide is left, 1 to 0, for the bar that counts it down.
 pub(crate) fn left_of_glide(elapsed: Duration, takes: Duration) -> f32 {
     1.0 - motion::progress(elapsed, takes)

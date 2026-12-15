@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace::mark_here;
+use horadric_core::hireling_waits::{Quiet, KEYS_LAND, QUIET_MOST};
 use horadric_core::remote::{parse_key, Chord, Key, FRAME_WIDTH};
 use horadric_core::screen_share::{self as share, Typed};
 use horadric_core::takeover_programs::{is_horadric, Act, Kind};
@@ -2172,14 +2173,39 @@ fn hand_back(before: Option<&Window>, w: &Window) -> String {
 }
 
 /// Gives the keyboard back after an action, at once so the program holds
-/// it as briefly as can be, and again after `settle` when the action went
-/// through, since a dialog it opened may have taken the front meanwhile.
+/// it as briefly as can be, and again once the program has settled when
+/// the action went through, since a dialog it opened may have taken the
+/// front meanwhile.
+///
+/// Every session but the Hireling waits `settle` by the clock. The
+/// Hireling waits for its watched program to go quiet, and hands back
+/// again only when something changed: a quiet wait can end before a slow
+/// dialog comes, which the plan takes for the Hireling's speed and the
+/// watcher tells on the next call.
 fn after_action(before: Option<&Window>, w: &Window, settle: Duration, ok: bool) -> String {
     let mut said = hand_back(before, w);
     mark_here("handed_back", None, "");
-    if ok {
+    if !ok {
+        return said;
+    }
+    let by_quiet = serves_hireling() && watch::following(w.pid) && watch::stalled().is_none();
+    let again = if by_quiet {
+        let (quiet, took) = watch::wait_quiet();
+        mark_here("settled", Some(took.as_millis() as u64), quiet.note());
+        if quiet == Quiet::Busy {
+            said.push_str(&format!(
+                " The program was still changing after {} ms, which was not waited out; \
+                 takeover_changes tells what came after.",
+                QUIET_MOST.as_millis()
+            ));
+        }
+        quiet.hand_back_again()
+    } else {
         thread::sleep(settle);
         mark_here("settled", Some(settle.as_millis() as u64), "ms");
+        true
+    };
+    if again {
         let again = hand_back(before, w);
         mark_here("handed_back.again", None, "");
         if !again.is_empty() {
@@ -4011,8 +4037,6 @@ impl Takeover {
             } else {
                 self.focus(w, aim)?;
                 type_keys(w.pid, typed)?;
-                // The program takes typed keys in its own time.
-                thread::sleep(Duration::from_millis(120));
                 format!(
                     "Typed {} characters into {thing} at its caret",
                     typed.chars().count()
@@ -4020,7 +4044,13 @@ impl Takeover {
             };
         // Read back before Enter, which may close the field's dialog, so
         // the agent knows whether the text is where it meant.
-        let held = landed(typed, value_now(&aim.el));
+        let mut held = landed(typed, value_now(&aim.el));
+        // The program takes typed keys in its own time. A field that holds
+        // them all at once has had them; any other is given the time.
+        if !aim.writable && !matches!(held, Landed::Holds(_)) {
+            thread::sleep(KEYS_LAND);
+            held = landed(typed, value_now(&aim.el));
+        }
         if submit && matches!(held, Landed::Elsewhere(_)) {
             return Err(format!(
                 "{said}.{} So Enter was not pressed. Find where the keyboard is with \
