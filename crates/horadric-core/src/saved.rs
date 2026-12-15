@@ -250,6 +250,13 @@ pub struct SavedState {
         skip_serializing_if = "crate::takeover_programs::Mode::is_ask"
     )]
     pub takeover: crate::takeover_programs::Mode,
+    /// Whether the Hireling works in programs that run as administrator,
+    /// through the elevated helper and its own hooks
+    /// (`hireling_stops::ELEVATED_SETTING`). Off, the default, until the
+    /// human has tried those (docs/hireling-testing.md); the engine reads
+    /// it from this file too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_elevated: bool,
     /// The Hireling's talker's model, once set from the default
     /// ([`crate::hireling_models::TALKER_MODEL`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4,10 +4,12 @@
 //! front; and grants that end. No Bypass is the plate's own rule
 //! (`ghost::bypass_covers_for`).
 //!
-//! The elevated rule holds until the elevated helper has a stop of its
-//! own: a hook in a process that is not elevated most likely sees no
-//! input while an elevated window is in front, so the touch and the
-//! double Esc could both be blind there.
+//! The elevated rule holds unless the human turned on `hireling_elevated`:
+//! a hook in a process that is not elevated most likely sees no input
+//! while an elevated window is in front, so the app's touch and double Esc
+//! could both be blind there. The elevated helper has hooks of its own for
+//! that (`takeover_helper/hooks.rs`), which the human tries before the
+//! setting goes on.
 
 use std::time::Instant;
 
@@ -36,6 +38,9 @@ const GRANTS_ENDED: &str = "I need your yes again before I use a program: it has
 /// Why the Hireling does nothing now, when a program that runs as
 /// administrator is in front.
 pub(super) fn front_refused() -> Option<&'static str> {
+    if crate::hireling_touch::elevated_saved() {
+        return None;
+    }
     // SAFETY: plain call.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid() {
@@ -55,7 +60,7 @@ impl App {
             return None;
         }
         self.hireling_grants_tend();
-        if elevated {
+        if elevated && !crate::hireling_touch::elevated_saved() {
             return Some(ELEVATED);
         }
         if super::paused() {

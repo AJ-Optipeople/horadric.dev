@@ -55,6 +55,14 @@
 //! synchronous pipe serialises everything on one file object, so a write
 //! sharing it with that waiting read would wait for ever.
 //!
+//! For the Hireling, which acts with no glide, the helper also hooks the
+//! human's mouse and keys itself while it acts ([`hooks`]): a hook in the
+//! app, which is not elevated, most likely hears nothing while a program
+//! that runs as administrator is in front, so the touch and the double Esc
+//! that stop the Hireling are the helper's own here. It sends nothing for
+//! the Hireling unless its own hooks are in and heard nothing since the
+//! yes, whatever memory a program that is not elevated could write says.
+//!
 //! Windows' question is the human's to answer, so it is announced first
 //! (the app shows why it comes) and never holds the session hostage: the
 //! start runs on a thread of its own, a call waits for it only so long,
@@ -116,6 +124,9 @@ use crate::takeover::{
     file_name_field, list_windows, looks_risky, pick_window, typed_risk, Takeover,
 };
 use crate::takeover_programs::takeover_admin;
+
+/// The helper's own touch and double Esc, for the Hireling.
+pub(crate) mod hooks;
 
 /// How long the helper may take to connect once Windows has started it.
 /// The user's answer to Windows' question comes before, and is timed by
@@ -291,7 +302,8 @@ pub fn asking_other_text(asked_for: &str, wanted: &str) -> String {
 pub fn still_asking_text(program: &str, asked: Duration) -> String {
     format!(
         "Windows is still asking the human whether Horadric's helper may run as administrator, \
-         to reach {program} (asked {} s ago). Nothing was done. Call again once they have \
+         to reach {program} (asked {} s ago). Only the human can answer that: tell them plainly \
+         that Windows is waiting for them. Nothing was done. Call again once they have \
          answered: the helper is picked up then, without asking again",
         asked.as_secs()
     )
@@ -382,9 +394,35 @@ impl Starting {
     }
 }
 
-/// A desktop call as the MCP process sends it.
+/// A desktop call as the MCP process sends it. It says whether the call
+/// is the Hireling's, so the helper holds it to the Hireling's stops from
+/// its first action, and whether this is a dev instance, whose stops
+/// memory has its own name: an elevated process does not inherit the
+/// session's environment. Neither word can loosen anything: the first
+/// only adds the stops, and a wrong second names memory that is not there,
+/// which refuses.
 pub fn request_line(name: &str, args: &Value, settle: Duration) -> String {
-    json!({ "name": name, "args": args, "settle_ms": settle.as_millis() as u64 }).to_string()
+    json!({
+        "name": name,
+        "args": args,
+        "settle_ms": settle.as_millis() as u64,
+        "hireling": crate::takeover::touch::hireling(),
+        "dev": horadric_hooks::dev(),
+    })
+    .to_string()
+}
+
+/// Takes a request's word on serving the Hireling and on the dev instance,
+/// before the call is served.
+fn take_word(req: &Value) {
+    if req.get("dev") == Some(&json!(true)) {
+        hooks::set_dev(true);
+    }
+    if req.get("hireling") == Some(&json!(true)) {
+        crate::takeover::app_said(&json!({ "hireling": true }));
+        // When this fails the stops say why at the first send.
+        hooks::serve();
+    }
 }
 
 /// The names of the two pipes to the helper: the one the session writes
@@ -809,6 +847,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mut writer = up;
     let mut reader = BufReader::new(down);
+    // From here every input of the Hireling's needs this process's own
+    // hooks, even should they never go in.
+    hooks::in_helper();
     let mut takeover = Takeover::for_helper();
     let mut gate = Gate::new(program, parent);
     loop {
@@ -817,6 +858,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         let req: Value = serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
+        take_word(&req);
         let name = req.get("name").and_then(Value::as_str).unwrap_or_default();
         let call_args = req.get("args").cloned().unwrap_or(Value::Null);
         let settle =
@@ -1320,7 +1362,7 @@ impl Gate {
         };
         let answer = match time.as_secs() {
             0..=4 => ask::Answer::Unanswered,
-            _ => ask::ask(title, text, yes, "Refuse", time, near),
+            _ => asked(|| ask::ask(title, text, yes, "Refuse", time, near)),
         };
         let (source, said) = match (answer, risky) {
             // Not the human's no, and nothing to hold against the next call.
@@ -1403,14 +1445,16 @@ impl Gate {
         let text = bypass_question(&self.program, what, &shown, within);
         let answer = match time_left(within, since).as_secs() {
             0..=4 => ask::Answer::Unanswered,
-            secs => ask::ask(
-                "Horadric's helper (administrator): bypass here too?",
-                &text,
-                &format!("Allow until {shown}"),
-                "Ask each time",
-                Duration::from_secs(secs),
-                near,
-            ),
+            secs => asked(|| {
+                ask::ask(
+                    "Horadric's helper (administrator): bypass here too?",
+                    &text,
+                    &format!("Allow until {shown}"),
+                    "Ask each time",
+                    Duration::from_secs(secs),
+                    near,
+                )
+            }),
         };
         let asked = |yes| Source::BypassAsked {
             yes,
@@ -1548,6 +1592,26 @@ impl Gate {
             _ => return peer(body),
         }
         self.answered = false;
+        // The human may answer a question now, the helper's or the app's,
+        // and their click is no touch; their yes's action is counted from
+        // the yes on.
+        hooks::hold(true);
+        let decided = self.through_allow(body, peer);
+        hooks::hold(false);
+        decided
+    }
+
+    /// [`Gate::through`] for an `allow` body.
+    fn through_allow<P: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        body: Value,
+        peer: &mut P,
+    ) -> Result<Value, String> {
+        let what = body
+            .get("what")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if let Err(why) = self.decide(&body, peer) {
             if !self.answered {
                 self.note(&format!("refused by the helper: {why}"), &what);
@@ -1565,6 +1629,20 @@ impl Gate {
         }
         peer(body)
     }
+}
+
+/// Runs the helper's own question `ask`, with the app told it is on
+/// screen, so the app's hooks, should they hear the answer, do not take it
+/// for the human's touch; a yes spares the hand moving off it for a
+/// moment, as a yes on the orb does.
+fn asked(ask: impl FnOnce() -> ask::Answer) -> ask::Answer {
+    hooks::asking(true);
+    let answer = ask();
+    hooks::asking(false);
+    if answer == ask::Answer::Yes {
+        hooks::said_yes();
+    }
+    answer
 }
 
 /// Adds a line to the helper's own log. A line that could not be written
@@ -2242,5 +2320,8 @@ mod tests {
         assert_eq!(v["name"], "takeover_click");
         assert_eq!(v["args"]["ref"], "e3");
         assert_eq!(v["settle_ms"], 250);
+        // The word on the Hireling is always there, so the helper never
+        // judges a Hireling call by an ordinary session's rules.
+        assert!(v["hireling"].is_boolean() && v["dev"].is_boolean());
     }
 }

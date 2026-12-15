@@ -53,10 +53,12 @@ helper with no glide:
 - **The Hireling has no Bypass.** Bypass leans on the glide: what it
   lets through is held as long as a glide so Esc can stop it. With no
   glide there is nothing to hold it by.
-- **No programs that run as administrator.** The Hireling refuses them
-  until the elevated helper has a stop of its own (its own hooks) and
-  that has been tried on a real program. Control and safety has the
-  experiment that would lift this.
+- **No programs that run as administrator, unless switched on.** The
+  Hireling refuses them unless `hireling_elevated` is on (Settings,
+  Hireling, "Work in programs running as administrator", off by
+  default). The elevated helper now has a stop of its own (its own
+  hooks, built 2026-12-15); the human turns the setting on once it has
+  been tried on a real program. Control and safety has the experiment.
 - **Moving away from the orb after Yes is no touch** (2026-12-15).
   For one second after the human answers Yes to a risky question on the
   orb, movement of the mouse does not pause the Hireling, so the hand
@@ -368,9 +370,10 @@ levers for later, they come with the session:
   never ends. The Hireling's grants end after 15 minutes with no
   command, and when the PC locks. The orb lists what it may operate and
   offers to drop them.
-- **No elevated programs** (decided). The app refuses the Hireling's
-  calls for a program that runs as administrator, look and operate
-  both, and its calls while such a window is in front.
+- **No elevated programs** (decided), unless `hireling_elevated` is
+  on, see Control and safety. The app refuses the Hireling's calls for
+  a program that runs as administrator, look and operate both, and its
+  calls while such a window is in front.
 
 **The talker's context is rotated.** A session kept all day fills its
 context, and every turn gets slower and dearer. The app keeps the last
@@ -1036,13 +1039,20 @@ Until steps 2, 3 and 4 have passed it keeps the glide.
   Hireling has no glide to hold it by, so a risky action let through
   would land at once with nothing to stop it. The orb has no such
   switch, and the plate's Bypass does not reach a Hireling session.
-- **No programs that run as administrator** (decided 2026-12-15). The
-  elevated helper installs no hook of its own, and a hook in a process
-  that is not elevated most likely sees no input while an elevated
-  window is in front (not tested). So there the touch and the double
-  Esc may both be blind. The Hireling refuses such a program, look and
-  operate both, and does not act while one is in front. The orb says so
-  and offers an ordinary session, which has the glide.
+- **No programs that run as administrator, behind a switch** (decided
+  2026-12-15). A hook in a process that is not elevated most likely
+  sees no input while an elevated window is in front (not tested), so
+  there the app's touch and double Esc may both be blind. With
+  `hireling_elevated` off, the default, the Hireling refuses such a
+  program, look and operate both, and does not act while one is in
+  front; the orb says so. With it on, the Hireling works there through
+  the elevated helper, which hooks the human's input itself (below).
+- **Windows' own question is never touched** (2026-12-15). While
+  Windows asks for administrator rights, on its secure desktop or as a
+  `consent.exe` window in front, or the PC is locked, no session sends
+  any input (`uac_up` in `takeover/touch.rs`), and the session is told
+  to say plainly that the human must answer it. When Windows asks to
+  start the helper, the orb says so too.
 - **The trade-off, accepted.** The human no longer sees the aim before
   an ordinary action lands, so a wrong harmless click happens and is
   then stopped, not prevented. Speed was chosen over that warning; what
@@ -1052,14 +1062,24 @@ Until steps 2, 3 and 4 have passed it keeps the glide.
   and the session that reads it has no shell, no file tools and no web
   (step 1).
 
-**The experiment that would lift the elevated rule.** First measure
-what is only believed: with an elevated window in front, whether the
-app's hooks are called at all. Then give the helper hooks of its own
-(an elevated process sees all input) and its own touch flag, read by
-its own engine before every `SendInput`, with the double Esc beside
-it. Pass: step 3's runs 2 and 4 repeated on a real program that runs
-as administrator, the human watching, 20 of 20 stops with nothing sent
-after. Then the human decides again.
+**The experiment that would lift the elevated rule.** Built
+(2026-12-15): while it acts for the Hireling, the helper puts low level
+hooks in itself (`takeover_helper/hooks.rs`; an elevated process hears
+all input), tells human from sent input by the same flags, and keeps
+the touch and the double Esc in its own process's memory. Its engine
+sends only when that memory and the app's both say nothing happened
+since the yes (`hireling_stops::helper_may_send`), counted from the
+app's yes but never later than when the helper had it. The app's memory
+can be written by any program of the user, so in the helper it only
+ever refuses more. The helper also publishes what it heard in named
+memory it labels high, which nothing that is not elevated can write;
+the app reads it before every yes and with every beat, pauses or stops
+the Hireling as for its own hooks, and spares the human's answer to the
+helper's own question. Still to see: whether the app's hooks hear
+anything with an elevated window in front, and the pass: section I of
+[the test steps](../hireling-testing.md), 20 of 20 stops with nothing
+sent after, on a real program that runs as administrator, the human
+watching. Then the human turns `hireling_elevated` on.
 
 ## Not doing
 
@@ -1075,7 +1095,8 @@ after. Then the human decides again.
   keep using my PC" and works as today, by screenshot and coordinates.
 - **Not the companion's suggestions.** The Hireling acts when asked. It
   does not offer unasked; that is the companion's step 4.
-- **No Bypass and no elevated programs**, see Control and safety.
+- **No Bypass, and elevated programs only behind a switch**, see
+  Control and safety.
 
 ## Others, for reference
 

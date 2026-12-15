@@ -1293,6 +1293,10 @@ impl App {
             if !lately {
                 let (title, text) = elevating_notice(&self.name_of(&call.session), &call.body);
                 self.toasts.show(Kind::Waiting, &title, &text);
+                // Windows' question is the human's alone; the orb says so.
+                if self.hireling_owns(&call.session) {
+                    crate::orb::set_line(crate::hireling_touch::WINDOWS_ASKS);
+                }
             }
             return call.reply.send(json!({}));
         }

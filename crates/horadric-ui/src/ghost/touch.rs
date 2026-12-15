@@ -26,6 +26,14 @@
 //! as control is on, which is not the run's life. Each callback reads the
 //! flags, compares a point, stores a number; what the Hireling does about
 //! a touch is done after it returns.
+//!
+//! In a program that runs as administrator these hooks most likely hear
+//! nothing, and the elevated helper hooks the human's input itself. What
+//! it hears it publishes in memory of its own ([`stops::helper_flag_name`]),
+//! labelled high so nothing that is not elevated can write it. The app
+//! reads it ([`from_helper`]) to pause the Hireling as for its own touch,
+//! before every yes and with every beat, and takes its word on what to
+//! spare: the human answering the helper's own question.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -33,13 +41,22 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use horadric_core::hireling_stops::{self as stops, EscTaps, Input, Movement, Tap};
+use horadric_core::hireling_stops::{self as stops, EscTaps, HelperFlag, Input, Movement, Tap};
 use horadric_core::hireling_trace as trace;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+use windows::Win32::Security::{
+    GetAce, GetSidSubAuthority, GetSidSubAuthorityCount, ACE_HEADER, ACL,
+    LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SYSTEM_MANDATORY_LABEL_ACE,
+};
+use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE,
+    PAGE_READWRITE,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -83,6 +100,22 @@ static ON_ORB_YES: AtomicBool = AtomicBool::new(false);
 
 /// The shared memory's first word, 0 until it was made.
 static MEMORY: AtomicUsize = AtomicUsize::new(0);
+
+/// The `hireling_elevated` setting: the Hireling works in programs that
+/// run as administrator, through the elevated helper and its own hooks.
+/// Off until the human has tried those (docs/hireling-testing.md).
+static ELEVATED: AtomicBool = AtomicBool::new(false);
+
+/// The elevated helper's memory, mapped read only, 0 until it was found.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+/// Its label says only an elevated process could have written it.
+static HELPER_TRUSTED: AtomicBool = AtomicBool::new(false);
+/// When the helper's memory was last looked for, so a missing one costs
+/// a call at most twice a second.
+static HELPER_LOOKED: AtomicU64 = AtomicU64::new(0);
+/// The helper's touch and stop the Hireling was last told of.
+static HELPER_SEEN: Mutex<(u64, u64)> = Mutex::new((0, 0));
+const HELPER_LOOK_US: u64 = 500_000;
 /// The hook thread, made once and kept: idle in `GetMessageW` it costs
 /// nothing, and starting it again for every run would cost each first
 /// action a thread's start.
@@ -103,6 +136,11 @@ const READY_WAIT: Duration = Duration::from_millis(500);
 /// dropped its hooks for it.
 const STALLED_US: u64 = 250_000;
 
+/// Said on the orb when Windows asks the human to let the elevated helper
+/// run: only they may answer it, and the Hireling never touches it.
+pub(crate) const WINDOWS_ASKS: &str =
+    "Windows is asking you for administrator rights for my helper. Only you can answer it.";
+
 /// Why a Hireling action is refused when [`act`] could not watch it.
 pub(crate) const UNWATCHED: &str = "Horadric could not watch the human's mouse and keys, and \
     the Hireling does not act without that watch; nothing was done";
@@ -116,6 +154,8 @@ pub(crate) const UNWATCHED: &str = "Horadric could not watch the human's mouse a
 /// act unwatched.
 pub(crate) fn act() -> Option<u64> {
     memory()?;
+    // Found now if it is up, so its touches count from this run on.
+    from_helper();
     let pump = pump()?;
     let (tx, rx) = mpsc::channel();
     if let Ok(mut ready) = READY.lock() {
@@ -170,9 +210,176 @@ pub(crate) fn acting() -> bool {
 }
 
 /// Whether the hooks heard a touch or a stop the Hireling has not been
-/// told of yet: it is stopped already, the telling is on its way.
+/// told of yet: it is stopped already, the telling is on its way. The
+/// elevated helper's are looked at here too, so a yes is never given
+/// after a touch only the helper heard.
 pub(crate) fn heard_pending() -> bool {
+    from_helper();
     HEARD.load(Ordering::Acquire) != 0
+}
+
+/// The `hireling_elevated` setting from the state file, at the app's
+/// start, or from Settings.
+pub(crate) fn set_elevated_saved(on: bool) {
+    ELEVATED.store(on, Ordering::Release);
+}
+
+/// The `hireling_elevated` setting, for the state file and the rule that
+/// keeps the Hireling out of programs that run as administrator.
+pub(crate) fn elevated_saved() -> bool {
+    ELEVATED.load(Ordering::Acquire)
+}
+
+/// Takes in what the elevated helper's hooks heard since last time: a
+/// touch pauses the Hireling and a double Esc stops it, as the app's own
+/// hooks would. Written into the app's memory too, so the engine's look
+/// between a script's actions sees it.
+fn from_helper() {
+    let Some(h) = helper_flag() else {
+        return;
+    };
+    let Ok(mut seen) = HELPER_SEEN.lock() else {
+        return;
+    };
+    let (touched, stopped) = stops::helper_news(*seen, &h);
+    if !touched && !stopped {
+        return;
+    }
+    *seen = (h.touch.max(seen.0), h.stop.max(seen.1));
+    drop(seen);
+    let mut bits = 0;
+    if touched {
+        write(stops::W_TOUCH, h.touch);
+        bits |= TOUCHED;
+    }
+    if stopped {
+        write(stops::W_STOP, h.stop);
+        bits |= STOPPED;
+    }
+    heard_from_helper(bits);
+}
+
+/// Hands the helper's news to the hook thread, as its own hooks do, or
+/// straight to the Hireling when there is no hook thread yet.
+fn heard_from_helper(bits: u8) {
+    if HEARD.fetch_or(bits, Ordering::AcqRel) & bits == bits {
+        return;
+    }
+    match pump_id() {
+        Some(pump) => unsafe {
+            let _ = PostThreadMessageW(pump, HEARD_MSG, WPARAM(0), LPARAM(0));
+        },
+        None => {
+            let bits = HEARD.swap(0, Ordering::AcqRel);
+            if bits != 0 {
+                ACTING.store(false, Ordering::Release);
+                told(bits);
+            }
+        }
+    }
+}
+
+/// The helper's memory as it is now, None while no helper made one.
+fn helper_flag() -> Option<HelperFlag> {
+    let at = helper_view()?;
+    Some(read_helper(at))
+}
+
+/// The helper's memory, read in a hook's callback too: only loads.
+fn read_helper(at: usize) -> HelperFlag {
+    let mut w = [0u64; stops::HELPER_WORDS];
+    for (i, word) in w.iter_mut().enumerate() {
+        // The view is HELPER_SIZE long and stays mapped for the app's life.
+        *word = unsafe { (*(at as *const AtomicU64).add(i)).load(Ordering::Acquire) };
+    }
+    HelperFlag::from_words(w)
+}
+
+/// Whether the helper says to spare the human's `input` at `now`: they are
+/// answering its own question, or moving off its yes.
+fn helper_spares(input: Input, now: u64) -> bool {
+    let at = HELPER.load(Ordering::Acquire);
+    at != 0
+        && stops::helper_spares(
+            &read_helper(at),
+            HELPER_TRUSTED.load(Ordering::Acquire),
+            input,
+            now,
+        )
+}
+
+/// Maps the helper's memory once it is there, kept for the app's life:
+/// a later helper finds it and writes on. What was in it before counts as
+/// seen.
+fn helper_view() -> Option<usize> {
+    let at = HELPER.load(Ordering::Acquire);
+    if at != 0 {
+        return Some(at);
+    }
+    let now = clock();
+    let last = HELPER_LOOKED.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < HELPER_LOOK_US {
+        return None;
+    }
+    HELPER_LOOKED.store(now, Ordering::Release);
+    let name = HSTRING::from(stops::helper_flag_name(horadric_hooks::dev()));
+    let (at, trusted) = unsafe {
+        let mapping = OpenFileMappingW(FILE_MAP_READ.0 | READ_CONTROL.0, false, &name).ok()?;
+        let trusted = labelled_high(mapping);
+        let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, stops::HELPER_SIZE).Value as usize;
+        // The view keeps the memory, the handle is not needed.
+        let _ = CloseHandle(mapping);
+        (at, trusted)
+    };
+    if at == 0 {
+        return None;
+    }
+    let h = read_helper(at);
+    if let Ok(mut seen) = HELPER_SEEN.lock() {
+        *seen = (h.touch, h.stop);
+    }
+    HELPER_TRUSTED.store(trusted, Ordering::Release);
+    HELPER.store(at, Ordering::Release);
+    Some(at)
+}
+
+/// Whether the object `handle` carries a label only an elevated process
+/// could have put on it (`hireling_stops::labelled_high`). The elevated
+/// helper checks the same of this memory before it writes in it.
+unsafe fn labelled_high(handle: HANDLE) -> bool {
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let read = GetSecurityInfo(
+        handle,
+        SE_KERNEL_OBJECT,
+        LABEL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        Some(&mut sacl),
+        Some(&mut sd),
+    );
+    let mut high = false;
+    if read.is_ok() && !sacl.is_null() {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        if GetAce(sacl, 0, &mut ace).is_ok() && !ace.is_null() {
+            let header = &*(ace as *const ACE_HEADER);
+            // SYSTEM_MANDATORY_LABEL_ACE_TYPE
+            if header.AceType == 0x11 {
+                let label = &*(ace as *const SYSTEM_MANDATORY_LABEL_ACE);
+                let sid = PSID(&label.SidStart as *const u32 as *mut _);
+                let count = *GetSidSubAuthorityCount(sid);
+                if count > 0 {
+                    let rid = *GetSidSubAuthority(sid, u32::from(count) - 1);
+                    high = stops::labelled_high(rid, label.Mask);
+                }
+            }
+        }
+    }
+    if !sd.0.is_null() {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    high
 }
 
 /// The talk chord went down. While the Hireling acts it is a stop: a
@@ -398,6 +605,7 @@ fn end_timer(timer: &'static std::thread::LocalKey<Cell<usize>>) {
 /// this thread stalled, and Windows may have taken a hook out for being
 /// slow without saying so: both go in again, to be sure.
 fn beat() {
+    from_helper();
     let now = clock();
     if ACTING.load(Ordering::Acquire)
         && now.saturating_sub(LAST_ACT.load(Ordering::Acquire)) > RUN_IDLE_US
@@ -452,8 +660,9 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if !stops::key_injected(k.flags.0) {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let acting = ACTING.load(Ordering::Acquire);
             let now = clock();
+            // Answering the helper's own question: Esc there is its no.
+            let acting = ACTING.load(Ordering::Acquire) && !helper_spares(Input::Key, now);
             if k.vkCode == u32::from(VK_ESCAPE.0) {
                 let swallow = TAPS.with(|t| {
                     let mut t = t.borrow_mut();
@@ -491,7 +700,11 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 // grace is measured from where the pointer is then.
                 let moved = MOVES.with(|v| v.borrow_mut().see(now, m.pt.x, m.pt.y, injected));
                 let orb_yes = ORB_YES.load(Ordering::Acquire);
-                if moved && acting && stops::is_touch(Input::Move, now, orb_yes) {
+                if moved
+                    && acting
+                    && stops::is_touch(Input::Move, now, orb_yes)
+                    && !helper_spares(Input::Move, now)
+                {
                     touch(now);
                 }
             }
@@ -500,7 +713,9 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 if !injected && acting =>
             {
                 let now = clock();
-                if stops::is_touch(Input::Button, now, ORB_YES.load(Ordering::Acquire)) {
+                if stops::is_touch(Input::Button, now, ORB_YES.load(Ordering::Acquire))
+                    && !helper_spares(Input::Button, now)
+                {
                     touch(now);
                 }
             }

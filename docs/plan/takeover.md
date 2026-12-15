@@ -128,6 +128,13 @@ it the call over two named pipes.
 - It checks every window itself, asks in a window of its own, judges
   risk itself and keeps its own log. The next section says why.
 - For such a program the helper also does the watching.
+- For the Hireling, which has no glide, it also hooks the human's mouse
+  and keys itself while it acts, and sends nothing unless its own hooks
+  heard no touch or double Esc since the yes. See
+  [the Hireling's plan](skydive.md), Control and safety.
+- No session sends input while Windows asks for administrator rights or
+  the PC is locked: the human answers Windows' question, never a
+  session.
 - It ends with the session that started it. A no from Windows, or a
   helper that failed or was lost, is remembered for 2 minutes, so the
   agent can not have the human asked over and over.

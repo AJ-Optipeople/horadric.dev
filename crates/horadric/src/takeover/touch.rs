@@ -1,6 +1,7 @@
 //! The engine's half of the Hireling's stops (docs/plan/skydive.md, step
-//! 3): a look at the human's touch right before every `SendInput`, and no
-//! programs that run as administrator.
+//! 3): a look at the human's touch right before every `SendInput`, and
+//! programs that run as administrator only behind the `hireling_elevated`
+//! setting, through the elevated helper and its own hooks.
 //!
 //! The app's hooks tell the human's input from sent input; this process
 //! can not, since all it has is `GetAsyncKeyState`. And after the app says
@@ -12,7 +13,14 @@
 //! again.
 //!
 //! None of this applies to any session but the Hireling's: every other
-//! keeps its glide, which the held Esc stops.
+//! keeps its glide, which the held Esc stops. Windows asking for
+//! administrator rights is the one exception: no session sends input while
+//! it does ([`uac_up`]).
+//!
+//! In the elevated helper this runs too, and there the helper's own hooks
+//! (`takeover_helper/hooks.rs`) must also say nothing happened since the
+//! yes: the app's memory can be written by any program of the user, so in
+//! an elevated process it may only ever refuse more.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,10 +35,17 @@ use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+    DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, SetCursorPos};
+
+use crate::takeover_helper::hooks;
 
 use super::{absolute, foreground, integrity, mouse, reach, send, Integrity, Reach, BLOCKED};
 
@@ -42,6 +57,10 @@ static TOLD: AtomicBool = AtomicBool::new(false);
 /// When the app said yes to the action under way, on the stops' clock
 /// ([`clock`]).
 static GO_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// In the elevated helper: when the app's yes reached it, on its own
+/// clock, which the session it came through can not move.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Why the last send of this action was refused, for its result. On
@@ -113,12 +132,23 @@ pub(super) fn heard(answer: &Value) {
         let at = answer["at"].as_u64().unwrap_or_else(clock);
         GO_AHEAD.store(at, Ordering::Release);
         REFUSED.set(None);
+        // The helper's hooks count from when it had the yes. Hooks that
+        // would not go in leave their beat out, and every send refuses.
+        if hooks::is_helper() && hireling() {
+            RECEIVED.store(clock(), Ordering::Release);
+            hooks::watch();
+        }
     }
 }
 
 /// Whether `send` may go on, asked right before every `SendInput`. Always
 /// for any session but the Hireling's.
 pub(super) fn may_send() -> bool {
+    if let Some(why) = uac_up() {
+        mark_here("input.refused", None, "uac");
+        REFUSED.set(Some(why));
+        return false;
+    }
     if !hireling() {
         return true;
     }
@@ -153,13 +183,63 @@ pub(super) fn stopped() -> Option<&'static str> {
 }
 
 fn check() -> Result<(), Refusal> {
-    stops::may_send(read(), GO_AHEAD.load(Ordering::Acquire), clock())
+    let go_ahead = GO_AHEAD.load(Ordering::Acquire);
+    if hooks::is_helper() {
+        let received = RECEIVED.load(Ordering::Acquire);
+        return stops::helper_may_send(&hooks::own(), read(), go_ahead, received, clock());
+    }
+    stops::may_send(read(), go_ahead, clock())
+}
+
+/// Why no input may be sent while Windows asks for administrator rights,
+/// for any session: on the secure desktop the input desktop is Windows'
+/// own, and with that turned off its question is a window of
+/// `consent.exe` in front. That question is the human's alone, so it is
+/// never clicked or typed in, and the session is told to say so.
+fn uac_up() -> Option<&'static str> {
+    let mine = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+        .ok()
+        .and_then(|d| desktop_name(d));
+    let input = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
+        .ok()
+        .and_then(|d| {
+            let name = desktop_name(d);
+            let _ = unsafe { CloseDesktop(d) };
+            name
+        });
+    if !stops::input_desktop_ours(input.as_deref(), mine.as_deref()) {
+        return Some(stops::UAC_PROMPT);
+    }
+    let (id, pid) = foreground()?;
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(super::hwnd(id), &mut buf) };
+    let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    let (_, path) = super::exe_of(pid);
+    stops::consent_window(&class, &path).then_some(stops::UAC_PROMPT)
+}
+
+/// A desktop's name, as Windows keeps it.
+fn desktop_name(d: HDESK) -> Option<String> {
+    let mut buf = [0u16; 64];
+    let mut needed = 0u32;
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(d.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        )
+        .ok()?;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 /// Now on the stops' clock, the one the app stamps the memory with:
 /// `QueryPerformanceCounter`, one counter for the whole machine that
 /// never goes back, where the wall clock does when Windows sets it.
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     static PER_SECOND: OnceLock<i64> = OnceLock::new();
     let per_second = *PER_SECOND.get_or_init(|| {
         let mut f = 0;
@@ -201,13 +281,15 @@ pub(super) fn explain<T>(result: Result<T, String>) -> Result<T, String> {
     }
 }
 
-/// What a Hireling session hears of a window whose program runs above it.
-/// The elevated helper installs no hook of its own, and a hook in a
-/// process that is not elevated most likely sees no input while an
-/// elevated window is in front, so there the touch and the double Esc may
-/// both be blind. The Hireling neither looks nor operates there.
+/// What a Hireling session hears of a window whose program runs above it,
+/// unless the human turned on `hireling_elevated`. A hook in a process
+/// that is not elevated most likely sees no input while an elevated window
+/// is in front, so there the app's touch and double Esc may both be
+/// blind; the elevated helper's own hooks are what stop the Hireling
+/// there, and they are used only once the human has tried them and turned
+/// the setting on. The app refuses the same by its own copy of it.
 pub(super) fn refuse_walled(walled: Option<&str>) -> Option<String> {
-    let why = walled.filter(|_| hireling())?;
+    let why = walled.filter(|_| hireling() && !elevated_allowed())?;
     Some(format!(
         "The Hireling does not work in programs that run as administrator, nor in ones Windows \
          will not say how they run: there it could not tell the human's touch or Esc from its \
@@ -216,8 +298,31 @@ pub(super) fn refuse_walled(walled: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Whether the `hireling_elevated` setting is on in the app's state file,
+/// read again at most every two seconds. The file is the user's to write,
+/// so this is no wall: it only spares the call a trip, and the app's own
+/// copy and the helper's hooks decide.
+fn elevated_allowed() -> bool {
+    static READ: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let Ok(mut read) = READ.lock() else {
+        return false;
+    };
+    if let Some((at, on)) = *read {
+        if at.elapsed() < std::time::Duration::from_secs(2) {
+            return on;
+        }
+    }
+    let on = horadric_hooks::state_dir()
+        .and_then(|dir| std::fs::read(dir.join("state.json")).ok())
+        .is_some_and(|state| stops::elevated_on(&state));
+    *read = Some((std::time::Instant::now(), on));
+    on
+}
+
 /// Why nothing may be sent while the window in front runs as
-/// administrator, for the same reason as [`refuse_walled`].
+/// administrator, for the same reason as [`refuse_walled`]. In the
+/// elevated helper such a window is no higher than the helper, so this
+/// never refuses there: its own hooks hear the human.
 fn elevated_in_front() -> Option<&'static str> {
     static ME: OnceLock<Integrity> = OnceLock::new();
     let (_, pid) = foreground()?;
@@ -277,7 +382,7 @@ fn open() -> Option<()> {
 
 /// Maps the app's memory, read only.
 fn map() -> Option<View> {
-    let name = HSTRING::from(stops::flag_name(horadric_hooks::dev()));
+    let name = HSTRING::from(stops::flag_name(horadric_hooks::dev() || hooks::dev()));
     unsafe {
         let mapping = OpenFileMappingW(FILE_MAP_READ.0, false, &name).ok()?;
         let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, stops::SIZE).Value;

@@ -843,6 +843,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.hireling_doer_model.clone(),
     );
     crate::takeover_mode::set_mode(saved.takeover);
+    crate::hireling_touch::set_elevated_saved(saved.hireling_elevated);
     theme::set_accents(&saved.accents);
     web::set_docks(&saved.page_docks);
     sanctuary::set_docks(&saved.sky_docks);
@@ -9911,6 +9912,7 @@ impl App {
             hireling_talker_model: hireling::doer::models_saved().0,
             hireling_doer_model: hireling::doer::models_saved().1,
             takeover: crate::takeover_mode::mode(),
+            hireling_elevated: crate::hireling_touch::elevated_saved(),
             stones_hidden: self.tome.hidden.clone(),
             stones_order: self.tome.order.clone(),
             errands: self.tome.errands.clone(),

@@ -230,6 +230,203 @@ pub fn stopped_since(f: &Flag, go_ahead: u64) -> Option<Refusal> {
     None
 }
 
+/// The setting that lets the Hireling into programs that run as
+/// administrator, in the app's state file. Off unless it says true: there
+/// the stops rest on the elevated helper's own hooks, which the human has
+/// to have tried first (docs/hireling-testing.md).
+pub const ELEVATED_SETTING: &str = "hireling_elevated";
+
+/// Whether the state file `state` turns [`ELEVATED_SETTING`] on. Anything
+/// but a plain true, a file that does not parse included, is off.
+pub fn elevated_on(state: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(state)
+        .ok()
+        .and_then(|v| v.get(ELEVATED_SETTING).and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
+// The elevated helper's own memory. A program that runs as administrator
+// is reached only through the helper (`takeover_helper.rs`), and a hook in
+// the app, which is not elevated, most likely hears nothing while such a
+// program is in front. So while the helper acts for the Hireling it hooks
+// the mouse and keys itself, and keeps what it hears in memory of its own
+// process: that is what lets it send, and nothing outside it can write
+// there. What it heard it also publishes here, for the app to pause the
+// Hireling and show it, and what the helper asks the human in its own
+// window, so the app's hooks take neither the answer nor the hand moving
+// off it for a touch.
+//
+// Which way each piece goes is the whole of its safety. The helper runs
+// high, the app medium. The helper reads the app's memory, which any
+// program of the user can write, but only ever to refuse more: a touch or
+// stop there refuses, and a forged "nothing happened" there changes
+// nothing, since its own hooks must say so too ([`helper_may_send`]). The
+// app reads this memory, which the helper labels high, so no program that
+// is not elevated can write it: the app may be told to spare the human's
+// input here, and only an elevated process can tell it so.
+
+/// The helper's memory's name, beside [`flag_name`].
+pub fn helper_flag_name(dev: bool) -> String {
+    if dev {
+        "Local\\HoradricHirelingHelper-dev".into()
+    } else {
+        "Local\\HoradricHirelingHelper".into()
+    }
+}
+
+/// The helper's memory: little endian u64 words, each written whole.
+pub const HELPER_WORDS: usize = 6;
+pub const HELPER_SIZE: usize = HELPER_WORDS * 8;
+pub const H_MAGIC: usize = 0;
+/// The last human touch the helper's hooks heard.
+pub const H_TOUCH: usize = 1;
+/// The last double Esc they heard.
+pub const H_STOP: usize = 2;
+/// The helper's beat, while it serves the Hireling: the app spares
+/// nothing on the word of a helper that is gone.
+pub const H_BEAT: usize = 3;
+/// Since when the helper's own question is on screen, 0 when none is.
+pub const H_ASKING: usize = 4;
+/// When the human last said yes in the helper's own question.
+pub const H_YES: usize = 5;
+pub const HELPER_MAGIC: u64 = u64::from_le_bytes(*b"HRDHLP01");
+
+/// The longest the helper's question counts as up, past its own longest
+/// wait (`ASKING_MOST`, 135 s): a helper stuck in it must not leave the
+/// app's hooks sparing the human's input for good.
+pub const ASKING_MOST_US: u64 = 150_000_000;
+
+/// What the app read of the helper's memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelperFlag {
+    pub magic: u64,
+    pub touch: u64,
+    pub stop: u64,
+    pub beat: u64,
+    pub asking: u64,
+    pub yes: u64,
+}
+
+impl HelperFlag {
+    pub fn from_words(w: [u64; HELPER_WORDS]) -> HelperFlag {
+        HelperFlag {
+            magic: w[H_MAGIC],
+            touch: w[H_TOUCH],
+            stop: w[H_STOP],
+            beat: w[H_BEAT],
+            asking: w[H_ASKING],
+            yes: w[H_YES],
+        }
+    }
+}
+
+/// When the helper counts the human's touch from for an action: the app's
+/// yes `app_at`, which covers the answer's way to it, but never later than
+/// `received`, when the helper had it. The app's time comes through the
+/// session, which is not elevated and could say a later one to hide a
+/// touch; the helper's own clock it can not move.
+pub fn helper_go_ahead(app_at: u64, received: u64) -> u64 {
+    match app_at {
+        0 => received,
+        at => at.min(received),
+    }
+}
+
+/// Whether the elevated helper may send, for the Hireling. `own` is what
+/// its own hooks heard, from memory of its own process; `app` the app's
+/// memory, `app_at` the app's yes and `received` when the helper had it.
+/// Both must allow: the app's memory can add a touch, a stop or a dead
+/// hook, but a program that writes it can never stand in for the helper's
+/// own hooks, which must be in and have heard nothing since the yes.
+pub fn helper_may_send(
+    own: &Flag,
+    app: Option<Flag>,
+    app_at: u64,
+    received: u64,
+    now: u64,
+) -> Result<(), Refusal> {
+    let own = Flag {
+        magic: MAGIC,
+        yes: 0,
+        ..*own
+    };
+    may_send(Some(own), helper_go_ahead(app_at, received), now)?;
+    may_send(app, app_at, now)
+}
+
+/// What is new in the helper's memory since the app last looked, `seen`
+/// being the touch and stop it looked at then: a touch, a stop, both or
+/// neither. The app pauses the Hireling for a touch and ends the turn for
+/// a stop, as it does for its own hooks.
+pub fn helper_news(seen: (u64, u64), h: &HelperFlag) -> (bool, bool) {
+    if h.magic != HELPER_MAGIC {
+        return (false, false);
+    }
+    (h.touch > seen.0, h.stop > seen.1)
+}
+
+/// Whether the app's hooks spare the human's `input` at `at`, by the
+/// helper's word: while the helper's own question is up the human is
+/// answering it, and in the second after their yes there the hand moving
+/// off it is no touch either, as after a yes on the orb. Only a live
+/// helper is heard, and only for so long: `trusted` says its memory is
+/// labelled so that nothing but an elevated process could have written it.
+pub fn helper_spares(h: &HelperFlag, trusted: bool, input: Input, at: u64) -> bool {
+    if !trusted || h.magic != HELPER_MAGIC {
+        return false;
+    }
+    if h.beat == 0 || at.saturating_sub(h.beat) > BEAT_STALE_US {
+        return false;
+    }
+    let asking = h.asking != 0 && at >= h.asking && at - h.asking < ASKING_MOST_US;
+    asking || !is_touch(input, at, h.yes)
+}
+
+/// The mandatory label Windows needs on the helper's memory before the
+/// app takes its word: high or above (`rid`, the label's last part), and
+/// not writable from below (`policy`). A program that is not elevated can
+/// not label anything above itself, so such a label says an elevated
+/// process made it.
+pub fn labelled_high(rid: u32, policy: u32) -> bool {
+    const HIGH_RID: u32 = 0x3000;
+    const NO_WRITE_UP: u32 = 0x1;
+    rid >= HIGH_RID && policy & NO_WRITE_UP != 0
+}
+
+/// Whether the desktop that takes input now is the one this process draws
+/// on. When Windows asks for administrator rights on its secure desktop,
+/// or the PC is locked, input goes to Windows' own desktop, which a
+/// program is not even let open (`input` None). `mine` None is a desktop
+/// this process could not name, which tells nothing either way.
+pub fn input_desktop_ours(input: Option<&str>, mine: Option<&str>) -> bool {
+    match (input, mine) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(i), Some(m)) => i.eq_ignore_ascii_case(m),
+    }
+}
+
+/// Whether a window is Windows asking for administrator rights on the
+/// ordinary desktop, as it does when the secure desktop is turned off: by
+/// its class, which any program may read, or its program's file when
+/// Windows says it.
+pub fn consent_window(class: &str, exe: &str) -> bool {
+    const CLASSES: &[&str] = &[
+        "Credential Dialog Xaml Host",
+        "$$$Secure UAP Dummy Window Class For Interim Dialog",
+    ];
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    CLASSES.contains(&class) || file.eq_ignore_ascii_case("consent.exe")
+}
+
+/// What every session is told while Windows asks for administrator rights
+/// or the PC is locked. Nothing is ever clicked or typed there: that
+/// question is the human's alone, and saying so is the session's to do.
+pub const UAC_PROMPT: &str = "Windows is asking for administrator rights (or the screen is \
+    locked), and only the human may answer that. Nothing was sent: no session ever clicks or \
+    types in Windows' own question. Tell the human plainly that Windows is waiting for their \
+    answer, and go on only once they have given it";
+
 /// The human's movement of the pointer, for telling a touch from a hand
 /// resting on the mouse. Each move counts by its own distance from where
 /// the pointer was just before it, so the engine's jump to a target and
@@ -645,6 +842,188 @@ mod tests {
         // Not a first tap in flight, so no stop waits on it.
         assert_eq!(e.down(100_000, false), (Tap::First, false));
         assert!(!e.pending(100_000));
+    }
+
+    #[test]
+    fn only_a_plain_true_lets_the_hireling_into_elevated_programs() {
+        assert!(elevated_on(br#"{"version":1,"hireling_elevated":true}"#));
+        assert!(!elevated_on(br#"{"version":1,"hireling_elevated":false}"#));
+        assert!(!elevated_on(br#"{"version":1,"hireling_elevated":"true"}"#));
+        assert!(!elevated_on(br#"{"version":1}"#));
+        assert!(!elevated_on(b"not json"));
+        assert!(!elevated_on(b""));
+    }
+
+    fn own(touch: u64, stop: u64, beat: u64) -> Flag {
+        // Not stamped: the helper's own words carry no magic.
+        Flag {
+            magic: 0,
+            touch,
+            stop,
+            beat,
+            yes: 0,
+        }
+    }
+
+    #[test]
+    fn the_helper_sends_when_its_own_hooks_and_the_apps_allow() {
+        let now = 10_000_000;
+        let at = now - 3000;
+        let got = now - 2000;
+        assert_eq!(
+            helper_may_send(&own(0, 0, now), flag(0, 0, now), at, got, now),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_clean_app_flag_never_stands_in_for_the_helpers_own_hooks() {
+        let now = 10_000_000;
+        let at = now - 3000;
+        let got = now - 2000;
+        let clean = flag(0, 0, now);
+        // A touch only the helper heard, the app's memory saying nothing.
+        assert_eq!(
+            helper_may_send(&own(got + 1, 0, now), clean, at, got, now),
+            Err(Refusal::Touched)
+        );
+        assert_eq!(
+            helper_may_send(&own(got + 1, got + 1, now), clean, at, got, now),
+            Err(Refusal::Stopped)
+        );
+        // The helper's hooks are not in: no app beat makes up for that.
+        assert_eq!(
+            helper_may_send(&own(0, 0, 0), clean, at, got, now),
+            Err(Refusal::DeadHook)
+        );
+        assert_eq!(
+            helper_may_send(&own(0, 0, now - BEAT_STALE_US - 1), clean, at, got, now),
+            Err(Refusal::DeadHook)
+        );
+    }
+
+    #[test]
+    fn the_apps_flag_still_adds_its_touches_and_stops() {
+        let now = 10_000_000;
+        let at = now - 3000;
+        let got = now - 2000;
+        assert_eq!(
+            helper_may_send(&own(0, 0, now), flag(at + 1, 0, now), at, got, now),
+            Err(Refusal::Touched)
+        );
+        assert_eq!(
+            helper_may_send(&own(0, 0, now), flag(0, at + 1, now), at, got, now),
+            Err(Refusal::Stopped)
+        );
+        assert_eq!(
+            helper_may_send(&own(0, 0, now), None, at, got, now),
+            Err(Refusal::NoFlag)
+        );
+    }
+
+    #[test]
+    fn a_later_yes_said_through_the_session_hides_no_touch_from_the_helper() {
+        let now = 10_000_000;
+        let got = now - 5000;
+        // The helper heard a touch after it had the yes; the session said
+        // the app's yes came later still, after the touch.
+        let touch = got + 100;
+        let forged = touch + 100;
+        assert_eq!(helper_go_ahead(forged, got), got);
+        assert_eq!(
+            helper_may_send(&own(touch, 0, now), flag(0, 0, now), forged, got, now),
+            Err(Refusal::Touched)
+        );
+        // An earlier yes only counts more touches.
+        assert_eq!(helper_go_ahead(got - 400, got), got - 400);
+        assert_eq!(helper_go_ahead(0, got), got);
+    }
+
+    fn helper(beat: u64, asking: u64, yes: u64) -> HelperFlag {
+        HelperFlag {
+            magic: HELPER_MAGIC,
+            touch: 0,
+            stop: 0,
+            beat,
+            asking,
+            yes,
+        }
+    }
+
+    #[test]
+    fn the_app_hears_what_is_new_in_the_helpers_memory() {
+        let h = HelperFlag {
+            touch: 50,
+            stop: 40,
+            ..helper(60, 0, 0)
+        };
+        assert_eq!(helper_news((0, 0), &h), (true, true));
+        assert_eq!(helper_news((50, 0), &h), (false, true));
+        assert_eq!(helper_news((50, 40), &h), (false, false));
+        let other = HelperFlag { magic: 9, ..h };
+        assert_eq!(helper_news((0, 0), &other), (false, false));
+    }
+
+    #[test]
+    fn the_app_spares_the_answer_to_the_helpers_question() {
+        let now = 10_000_000;
+        let up = helper(now - 50_000, now - 2_000_000, 0);
+        assert!(helper_spares(&up, true, Input::Button, now));
+        assert!(helper_spares(&up, true, Input::Key, now));
+        // The hand moving off the helper's yes, but not a click after it.
+        let said = helper(now - 50_000, 0, now - 300_000);
+        assert!(helper_spares(&said, true, Input::Move, now));
+        assert!(!helper_spares(&said, true, Input::Button, now));
+        assert!(!helper_spares(&said, true, Input::Move, now - 300_000 + ORB_YES_GRACE_US));
+        assert!(!helper_spares(&helper(now, 0, 0), true, Input::Move, now));
+    }
+
+    #[test]
+    fn the_app_spares_nothing_on_a_word_it_can_not_trust() {
+        let now = 1_000_000_000;
+        let up = helper(now - 50_000, now - 1000, 0);
+        // Memory a program that is not elevated could have written.
+        assert!(!helper_spares(&up, false, Input::Key, now));
+        // A helper that went quiet.
+        let gone = helper(now - BEAT_STALE_US - 1, now - 1000, 0);
+        assert!(!helper_spares(&gone, true, Input::Key, now));
+        // A question up past any the helper asks.
+        let stuck = helper(now, now - ASKING_MOST_US, 0);
+        assert!(!helper_spares(&stuck, true, Input::Key, now));
+        let wrong = HelperFlag { magic: 1, ..up };
+        assert!(!helper_spares(&wrong, true, Input::Key, now));
+    }
+
+    #[test]
+    fn only_a_high_label_not_writable_from_below_is_trusted() {
+        assert!(labelled_high(0x3000, 0x1));
+        assert!(labelled_high(0x4000, 0x3));
+        assert!(!labelled_high(0x2000, 0x1));
+        assert!(!labelled_high(0x3000, 0x0));
+        assert!(!labelled_high(0, 0x1));
+    }
+
+    #[test]
+    fn input_on_windows_own_desktop_is_not_ours() {
+        assert!(input_desktop_ours(Some("Default"), Some("Default")));
+        assert!(input_desktop_ours(Some("default"), Some("Default")));
+        assert!(!input_desktop_ours(Some("Winlogon"), Some("Default")));
+        // Not let open: the secure desktop.
+        assert!(!input_desktop_ours(None, Some("Default")));
+        assert!(input_desktop_ours(None, None));
+    }
+
+    #[test]
+    fn windows_question_for_administrator_rights_is_known() {
+        assert!(consent_window("Credential Dialog Xaml Host", ""));
+        assert!(consent_window(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            ""
+        ));
+        assert!(consent_window("Whatever", r"C:\Windows\System32\consent.exe"));
+        assert!(consent_window("Whatever", r"C:\WINDOWS\system32\Consent.EXE"));
+        assert!(!consent_window("Notepad", r"C:\Windows\System32\notepad.exe"));
+        assert!(!consent_window("Notepad", "notconsent.exe"));
     }
 
     #[test]
