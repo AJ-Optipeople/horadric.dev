@@ -93,6 +93,23 @@ pub(super) fn may_send() -> bool {
     false
 }
 
+/// Why the human stopped the Hireling since the app's last yes, if they
+/// touched the mouse or keyboard, pressed Esc twice or the talk chord: for
+/// `takeover_do` to drop the rest of a script between actions, before the
+/// next is even asked about. None for any other session, and when the
+/// memory can not be read (then `send` refuses anyway).
+pub(super) fn stopped() -> Option<&'static str> {
+    if !hireling() {
+        return None;
+    }
+    let f = read()?;
+    let go_ahead = GO_AHEAD.load(Ordering::Acquire);
+    match stops::may_send(Some(f), go_ahead, f.beat) {
+        Err(r @ (Refusal::Touched | Refusal::Stopped)) => Some(r.says()),
+        _ => None,
+    }
+}
+
 fn check() -> Result<(), Refusal> {
     stops::may_send(read(), GO_AHEAD.load(Ordering::Acquire), trace::now())
 }
