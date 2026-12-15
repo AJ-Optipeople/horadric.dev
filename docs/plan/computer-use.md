@@ -24,6 +24,13 @@ The rule that joins them:
   closed, the agent says so and asks the human to open it. It does not
   reach for the human's own desktop in its place.
 
+**Changed 2026-12-15, for the Hireling only.** The human decided that
+the [Hireling](skydive.md), the helper on screen they talk or type to,
+works on their own screen by default, through takeover's engine: they
+ask for something there and watch it done there. The desk stays its
+choice for work while the human keeps using the PC. For every other
+session the rule above holds.
+
 The rest of this page is the desk.
 
 ## Why a second Windows session
