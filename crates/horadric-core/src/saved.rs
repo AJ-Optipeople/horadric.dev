@@ -265,6 +265,11 @@ pub struct SavedState {
     /// ([`crate::hireling_models::DOER_MODEL`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_doer_model: Option<String>,
+    /// Whether the Hireling's cube floats in fog (orb/float.rs). None is
+    /// on, the default, so a state file that never said is on too; only
+    /// turning it off in Settings writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_fog: Option<bool>,
     /// The built in stones the human put away, by label, which the tome
     /// leaves out until they are shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -901,6 +906,21 @@ mod tests {
         assert_eq!(state(true, true).carry(true), Carry::Reload);
         assert!(!Carry::CrashLoop.resumes());
         assert!(Carry::Crash.resumes());
+    }
+
+    #[test]
+    fn the_cube_floats_in_fog_unless_turned_off() {
+        let old = SavedState::from_json(br#"{"version":1,"sessions":[]}"#);
+        assert_eq!(old.hireling_fog, None);
+        let off = SavedState {
+            hireling_fog: Some(false),
+            ..SavedState::default()
+        };
+        let written = serde_json::to_string(&off).unwrap();
+        assert!(written.contains(r#""hireling_fog":false"#));
+        assert!(!serde_json::to_string(&SavedState::default())
+            .unwrap()
+            .contains("hireling_fog"));
     }
 
     #[test]

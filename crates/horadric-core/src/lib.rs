@@ -29,6 +29,7 @@ pub mod checkpoint;
 pub mod chronicle;
 pub mod cloud;
 pub mod context;
+pub mod cube;
 pub mod desk;
 pub mod desk_apps;
 pub mod diff;

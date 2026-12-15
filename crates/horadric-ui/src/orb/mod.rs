@@ -45,6 +45,9 @@
 //! makes it the foreground window so the keys reach it, and Enter or Esc
 //! gives the focus back to the window that had it.
 
+pub mod cube;
+pub mod cube_shot;
+pub mod float;
 mod place;
 pub mod shot;
 mod spots;

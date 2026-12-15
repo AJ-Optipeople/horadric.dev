@@ -192,6 +192,10 @@ Usage:
   horadric hireling orb-shot [--out DIR] [--scale 1|1.5|2] [--theme NAME]
                                The orb drawn offscreen, a PNG per state and a contact
                                sheet; no window, microphone or session
+  horadric hireling cube-shot [--out DIR] [--bench]
+                               The Hireling's cube drawn offscreen, every state at
+                               several moments over dark and light, fog on and off;
+                               --bench prints what a frame costs
   horadric open-url URL          Open URL in the browser pane of this terminal's project
                                (what BROWSER runs in Horadric's terminals), else in the
                                system browser
@@ -429,6 +433,7 @@ fn hireling(args: &[String]) -> Result<(), String> {
         [b, rest @ ..] if b == "bench" => return hireling_bench::run(rest),
         [s, text] if s == "say" => return hireling_say(text),
         [o, rest @ ..] if o == "orb-shot" => return orb_shot(rest),
+        [c, rest @ ..] if c == "cube-shot" => return cube_shot(rest),
         _ => return Err(usage.into()),
     };
     let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
@@ -470,6 +475,19 @@ fn orb_shot(args: &[String]) -> Result<(), String> {
     {
         let _ = args;
         Err("the orb is Windows only".into())
+    }
+}
+
+/// `horadric hireling cube-shot`: the Hireling's cube drawn to PNG files
+/// offscreen, every state at several moments, or with `--bench` what a
+/// frame of it costs.
+fn cube_shot(args: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    return horadric_ui::cube_shot(args);
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("the cube is Windows only".into())
     }
 }
 
