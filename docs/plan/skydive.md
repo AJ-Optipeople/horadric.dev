@@ -10,8 +10,11 @@ stops when you move the mouse and stops everything at Esc twice.
 The name: in Diablo II a hireling walks beside you and acts on your
 word. That is this feature. The window on screen is the orb.
 
-Only step 0's trace is built. The file is named after the inspiration
-so it is easy to find; the feature is the Hireling everywhere else.
+Built in code on 2026-12-15, steps 0 to 3 and 5 to 10, and joined end
+to end; none of it has been tried on screen yet and no experiment has
+run, so no pass below is claimed. Each step says what is built. The file
+is named after the inspiration so it is easy to find; the feature is the
+Hireling everywhere else.
 
 ## Decided
 
@@ -126,7 +129,8 @@ control's state, and needs 51 percent fewer calls.
 
 ## The shape
 
-Five parts, three of them built.
+Five parts, all built in code, the orb, the talker and the doer not yet
+tried on screen.
 
 - **The orb** (new, `crates/horadric-ui/src/hireling/`). A small
   floating window, always on top, drawn with Direct2D like the ghost. It
@@ -392,6 +396,20 @@ first command after a long quiet pays for a fresh cache. That is
 accepted. A fence is words, and a model can still be talked round: the
 fence is why the tools are few and why what commits always asks.
 
+**Built** (2026-12-15), not yet tried on screen: the orb
+(`crates/horadric-ui/src/orb/`), held chord to talk and tapped to type,
+and the talker (`crates/horadric-ui/src/hireling/`), a hidden Folio in
+the state folder's `hireling` on the talker's model setting. Its flags:
+`--tools=` and Claude Code's own tools denied by name,
+`--strict-mcp-config`, the takeover tools, `takeover_do`, `trail_recall`
+and the hand over allowed, every other `horadric mcp` tool denied, and
+`--permission-mode=dontAsk`, which denies a tool not allowed instead of
+asking (a question in a hidden session would hang it; checked against
+CLI 2.1.334). Rotation, the memory lines, grants that end, the elevated
+refusal and the limits' mark (a rune on the orb) are in, as are the
+risky questions, asked on the orb with Yes and No. Errors are said on
+the orb in a line.
+
 ### 2. A wider risk for the Hireling
 
 **What.** Today's `risk` in `takeover.rs` was tuned to an engineering
@@ -446,6 +464,12 @@ still slips by, which is why step 3's stops are needed as well. Too
 many questions is the other way to fail: Enter in a search box will
 ask. The 10 percent figure is there to catch that, and a field named
 as a search is the first exception to try if it does.
+
+**Built** (2026-12-15): `horadric_core::hireling_risk`, applied by the
+engine to every Hireling action on top of `risk`, its word lists and
+look-alikes kept as tests. The app makes a call the Hireling's by the
+session's folder (`App::hireling_owns`); the session's own flag only
+adds. The 200 real names of each kind are not gathered yet.
 
 ### 3. The stops: touch, double Esc, the talk chord
 
@@ -544,6 +568,16 @@ and `SendInput`, and a click is sent whole, so one click can follow a
 touch. That is what the 50 ms says. A hook removed by Windows is
 caught by the beat, and then the Hireling does not act at all.
 
+**Built** (2026-12-15), not yet tried on real input: the hooks and the
+touch flag (`ghost/touch.rs` in the app, `takeover/touch.rs` in the
+engine), reaching the talker, the doer and a running `takeover_do`,
+which drops its rest at the next action or while it waits on an
+expectation. The hooks rest once nothing of the Hireling acts (no turn
+out, no doer at work, no reflex under way) and while one of its
+questions is up, so the hand on its way to Yes is no touch. After a
+stop the app refuses the Hireling's calls until the human's next
+sentence, a question answered since included.
+
 ### 4. Gate: takeover's base, tried on a real program
 
 Not a build step. [Takeover](takeover.md) lists, under "Not yet tried
@@ -590,6 +624,10 @@ dialog) is reported as unchanged. The changes are kept by the watcher
 anyway, so the next call tells them; the result says it stopped
 waiting.
 
+**Built** (2026-12-15): the quiet wait (`hireling_waits`), and the
+glide cut for the Hireling only with Settings, Hireling, Instant actions
+on, which stays off until steps 2 to 4 have passed.
+
 ### 6. The hand over to the doer
 
 **What.** How a task passes from the talker to a session on a stronger
@@ -632,6 +670,11 @@ program again in 3 of 3.
 single click. It has the same few tools, the same stops and the same
 questions, and it is on the stage.
 
+**Built** (2026-12-15): `hireling_hand_over`, the doer on its own model
+setting, the loan of the talker's grants (`hireling_grants`) and the
+line back to the talker. A doer at work keeps the grants' clock from
+running out.
+
 ### 7. Do several things per call: `takeover_do`
 
 Gated by step 3's talk chord and by step 6.
@@ -671,6 +714,10 @@ looked at. Each action checks the one before it, a run stops at the
 first surprise, risky actions are asked each time as before, and the
 touch or the talk chord drops the rest. The model writes the
 expectations; a script with none is refused.
+
+**Built** (2026-12-15): `takeover_do`, allowed to the talker and the
+doer, whose prompt tells them to prefer it with an expectation per
+action.
 
 ### 8. The screen rides along
 
@@ -728,6 +775,12 @@ Refs there are then keyed by name, type and place in the tree.
 target again before it lands and refuses one that is gone or covered,
 and that stays. Reading ahead is reading, so it happens only where the
 session may already look.
+
+**Built** (2026-12-15): refs from the element's runtime id, a lean
+snapshot for the Hireling, the diff after every action, and with every
+sentence the window in front as a diff of what that talker saw there,
+read on a thread of its own (`companion::front::front_state`). The
+browser timings are not measured.
 
 ### 9. Ears and a voice
 
@@ -808,6 +861,15 @@ heard under 1 s after speech.
 command acts wrong. What commits asks anyway, and Whisper's path stays
 as the fallback, per language if need be.
 
+**Built** (2026-12-15): the voice out (`voice.rs`, Windows' own voices
+played through WASAPI), "On it." spoken the moment a sentence goes to
+the talker, the reply spoken as it streams, stopped by the chord, a
+touch and Esc twice, switched on the orb and in Settings, Hireling.
+Parakeet is dictation's engine for English (Settings, Dictation). Not
+yet: the microphone ignoring the voice's own echo; the chord stops the
+voice before it opens the microphone, which leaves the echo's last
+quarter second.
+
 ### 10. Reflexes
 
 Gated by steps 8 and 9.
@@ -853,6 +915,12 @@ matches twice is refused, and the human's touch or a double Esc stops
 whatever follows (below). A route learned from step
 7's runs (program plus goal, replayed) would reach further, and is held
 until reflexes have a clean month.
+
+**Built** (2026-12-15): the grammar and the match
+(`horadric_core::reflex`), tried for each sentence before the talker
+while nothing else of the Hireling acts, acting as the talker through
+the engine and refused rather than asked. What a reflex did opens the
+talker's next prompt. A sentence it can not take goes to the talker.
 
 ### 11. Which fast model for the talker
 
