@@ -61,10 +61,11 @@ pub const RIDE_LINES: usize = 40;
 pub const RIDE_BYTES: usize = 6_000;
 
 /// Whether this server serves the Hireling, which the app says when it
-/// starts the session.
+/// starts the session, read as the stops read it.
 pub fn is_hireling() -> bool {
+    use horadric_core::hireling_stops::{is_hireling, HIRELING_ENV};
     static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS.get_or_init(|| std::env::var("HORADRIC_HIRELING").is_ok_and(|v| v == "1"))
+    *IS.get_or_init(|| is_hireling(std::env::var(HIRELING_ENV).ok().as_deref()))
 }
 
 /// Whether the tool `name` acts on the screen, so its answer carries
