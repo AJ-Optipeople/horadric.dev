@@ -52,6 +52,47 @@ frame.
 
 `libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 
+## Parakeet's runtime
+
+`ort` 2.0.0-rc.15 in `horadric-memory`, pinned exactly since it is a
+release candidate, without its default features and with `std`,
+`directml`, `load-dynamic` and `api-24` (decided 2026-12-15, see step 9
+of [skydive](plan/skydive.md)). It runs NVIDIA's Parakeet TDT 0.6B v3
+for English dictation, as good as Whisper large and many times faster:
+8.6 s of speech in 0.39 s on this desktop's CPU, where Whisper's small
+English model takes about 2 s. Candle has no Parakeet, and running one
+on the GPU through it needs the CUDA toolkit. `ort` brings `ort-sys`, the bindings, and
+`libloading`; `load-dynamic` means nothing is downloaded or linked at
+build time. The features and the decoding are written here
+(`crates/horadric-memory/src/parakeet/`); only the encoder and the
+decoder's one step run in ONNX Runtime.
+
+Not crates but native code it loads: `onnxruntime.dll` 1.24.4 from
+Microsoft's `Microsoft.ML.OnnxRuntime.DirectML` NuGet package and
+`DirectML.dll` 1.15.4 from `Microsoft.AI.DirectML` (MIT both, about 36
+MB together). They sit beside `horadric.exe` and are loaded by full path
+(`parakeet::runtime_dir`), DirectML first, never from System32, which may
+hold older ones. Without them dictation stays on Whisper. DirectML
+runs the encoder on any DirectX 12 GPU, but measured slower than the CPU
+so far, so the CPU goes first (`parakeet::PREFERRED` has the numbers). The model
+itself (670 MB, eight bit) is fetched on first use and pinned by hash
+like Whisper's.
+
+- **Dev builds.** `tools\onnxruntime\fetch.ps1` downloads both packages,
+  checks them and the two DLLs by SHA-256, and copies the DLLs into
+  `target\debug` and `target\release`. Run it once per clean `target`.
+- **Release, not done yet.** The updater and the install know two files,
+  `horadric.exe` and `horadricw.exe` (`BINARIES` in
+  `crates/horadric-core/src/release.rs` and
+  `crates/horadric/src/install.rs`). For Parakeet to reach installs:
+  run the script with `-To target\release` before signing, add the two
+  DLLs to what `release sign` hashes and what the updater downloads
+  (fetched only when their hash changed, since they rarely do) and to
+  what `install` copies, put them in `horadric-x64.zip` and on the
+  GitHub release. An installed Horadric holds them loaded while dictation
+  is up, so the updater must replace them the way it replaces the
+  running exe.
+
 ## The Forge's artefact runtime
 
 Not crates: JavaScript bundled into `crates/horadric-ui/assets/forge/runtime/`
