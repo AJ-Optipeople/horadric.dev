@@ -21,9 +21,14 @@ use std::thread;
 use std::time::Duration;
 
 use horadric_core::hireling_trace::mark_here;
-use horadric_core::tree_diff::{self, Item, Seen};
+use horadric_core::takeover_programs::is_horadric;
+use horadric_core::tree_diff::{self, Item, Layer, Seen};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, IsWindowVisible,
+    GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
 
 use super::{never, watch};
 
@@ -66,21 +71,69 @@ pub fn never_read(hwnd: isize) -> bool {
     watch::unresolved(&program) || never::never(&program, &title)
 }
 
-/// The front window's state for the Hireling's next sentence, fenced,
-/// to go after the human's words. `seen` is what this talker was told of
+/// The most windows looked at under the one in front for the human's.
+const UNDER_MOST: usize = 64;
+
+/// The window the human was using: the one in front, or, when Horadric's
+/// orb, a question or a plate took the front, the first window under it
+/// that is not one of those nor floating (`tree_diff::human_window`). The
+/// sentence is about what the human was looking at, never the orb.
+fn human_front() -> Option<HWND> {
+    // SAFETY: plain calls on window handles, which may die meanwhile and
+    // then only answer nothing.
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let front = if root.is_invalid() { h } else { root };
+        let mut hs = vec![front];
+        let mut at = front;
+        while hs.len() < UNDER_MOST {
+            match GetWindow(at, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => at = next,
+                _ => break,
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(at, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            if IsWindowVisible(at).as_bool() && cloaked == 0 {
+                hs.push(at);
+            }
+        }
+        let seen: Vec<(String, bool, u32)> = hs
+            .iter()
+            .map(|&h| {
+                let mut buf = [0u16; 128];
+                let n = GetClassNameW(h, &mut buf);
+                let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let (_, program) = watch::program_of(h);
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                (class, is_horadric(&program), ex)
+            })
+            .collect();
+        let layers: Vec<Layer> = seen
+            .iter()
+            .map(|(class, horadric, ex)| Layer {
+                class,
+                horadric: *horadric,
+                topmost: ex & WS_EX_TOPMOST.0 != 0,
+                tool: ex & WS_EX_TOOLWINDOW.0 != 0,
+            })
+            .collect();
+        tree_diff::human_window(&layers).map(|i| hs[i])
+    }
+}
+
+/// The state of the window the human was using ([`human_front`]) for the
+/// Hireling's next sentence, fenced, to go after the human's words. `seen` is what this talker was told of
 /// each window before; keep one per talker session and pass it each time.
 /// `may_read` says whether the session may look at a program, by its
 /// process id and file name (its grants). None when there is nothing to
 /// tell: no window, one never read or not granted, no reader, or a read
 /// that did not come in time.
 pub fn front_state(seen: &mut Seen, may_read: impl Fn(u32, &str) -> bool) -> Option<String> {
-    // SAFETY: plain calls.
-    let h = unsafe { GetForegroundWindow() };
-    if h.is_invalid() {
-        return None;
-    }
-    let root = unsafe { GetAncestor(h, GA_ROOT) };
-    let h = if root.is_invalid() { h } else { root };
+    let h = human_front()?;
     let id = h.0 as isize;
     if never_read(id) {
         return None;
@@ -116,7 +169,7 @@ pub fn front_state(seen: &mut Seen, may_read: impl Fn(u32, &str) -> bool) -> Opt
     let n = items.len();
     let (told, lines) = tree_diff::tell(seen, id, items, MOST_LINES, MOST_BYTES);
     let title = watch::title_of(h);
-    let out = format!("{FRAMING}\n\nThe window in front is {program}, {title:?}. {told}");
+    let out = format!("{FRAMING}\n\nThe window the human is in: {title:?} id={id} ({program}). {told}");
     mark_here(
         "ride.front.end",
         Some(out.len() as u64),

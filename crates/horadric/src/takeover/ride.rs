@@ -1,7 +1,7 @@
 //! The screen rides along (docs/plan/skydive.md, step 8): for the
-//! Hireling, every action's answer carries what changed in the window in
-//! front, so the model need not call `takeover_snapshot` before its next
-//! click. The engine's other sessions are not changed by any of this.
+//! Hireling, every action's answer carries what the action changed, so the
+//! model need not call `takeover_snapshot` before its next click. The
+//! engine's other sessions are not changed by any of this.
 //!
 //! How it holds together:
 //!
@@ -10,44 +10,68 @@
 //!   in every read of its window, here and in the app. An action by a ref
 //!   no read of the window has any more is refused with what to do
 //!   instead, never aimed at a look-alike (`Takeover::by_ref`).
+//! - **The window acted on, not the one in front.** After an action the
+//!   keyboard goes back to the human's own window, so the window in front
+//!   is often theirs. What rides along is what the action opened first
+//!   (a dialog, a menu, a popup another window owns), each told whole, then
+//!   the window acted on as a diff, or its program's main window when the
+//!   action closed it ([`Acted`]).
 //! - **A diff, not the tree.** What the session was told of each window is
-//!   kept (`Snap::seen`), and after an action only the actionable elements
-//!   added, removed or changed are told, with where the keyboard went.
-//!   Past [`RIDE_LINES`] lines or [`RIDE_BYTES`] bytes, or when most of the
-//!   window changed, the window is told whole instead, lean and cut.
-//! - **Read after the program is quiet.** This runs after the tool's own
-//!   answer, which for the Hireling has waited for the watched program to
-//!   go quiet (`after_action`).
-//! - **Only where the session may look.** The window in front must be of
-//!   a program the app let this session into, and not one the companion
-//!   never reads (`companion::front::never_read`: password managers,
-//!   private windows, the human's own list). One that is not is not read
-//!   at all, and not even its title is told.
+//!   kept (`Snap::seen`), and only the actionable elements added, removed
+//!   or changed are told, after where the keyboard is. Past [`RIDE_LINES`]
+//!   lines, or when most of the window changed, the window is told whole
+//!   instead, a long list as its rows in view and a count.
+//! - **Complete, whenever the quiet wait ended.** The diff is between two
+//!   whole reads, never built from the watcher's events, so a burst the
+//!   watcher folded into one is all in it. What comes after the read is in
+//!   the next one, and a window that opened while this one was read is
+//!   looked for again before answering.
+//! - **Quick.** The read is the lean one (only what is on screen, the
+//!   program leaving the rest out), each window is given [`RIDE_WAIT`]
+//!   and all of it [`RIDE_BUDGET`], and a window that waits behind a
+//!   dialog the action opened is not read at all. `ride.end` in the
+//!   trace says how long it took, and how many elements and windows.
+//! - **Only where the session may look.** A window is read only when it
+//!   is of the program acted on, or of one the app let this session into,
+//!   and not one the companion never reads (`companion::front::never_read`:
+//!   password managers, private windows, the human's own list). One that
+//!   is not is not read at all, and not even its title is told.
 //! - **On demand only.** Nothing stays connected to a program between
 //!   actions. A UI Automation client that stays connected switches on the
 //!   accessibility mode of Edge, Chrome and every Electron program (the
 //!   new Outlook among them), which is known to slow them
-//!   (docs/plan/companion.md, step 0). So a browser is read once after
-//!   each action, as `takeover_snapshot` reads it, and no more.
+//!   (docs/plan/companion.md, step 0).
 //!
 //! # For the Hireling's session worker
 //!
-//! Each new sentence gets the front window's state from the app side, in
-//! one call: `horadric_ui::companion::front::front_state(&mut seen,
-//! may_read)`. It returns the text to put after the human's words inside
-//! the fence (it starts with the companion's `FRAMING`), or None when
-//! there is nothing to tell. Keep one `tree_diff::Seen` per talker session
-//! and pass it every time, so a sentence carries a diff of what that
-//! talker saw before; start a fresh one with a fresh session. `may_read`
-//! is the session's grant check, by process id and program file name.
-//! The read itself is this file's [`read_items`], handed to the app by
-//! [`register`] when it starts.
+//! Each new sentence gets the state of the window the human was using
+//! from the app side, in one call:
+//! `horadric_ui::companion::front::front_state(&mut seen, may_read)`. It
+//! returns the text to put after the human's words inside the fence (it
+//! starts with the companion's `FRAMING`), or None when there is nothing
+//! to tell. Keep one `tree_diff::Seen` per talker session and pass it
+//! every time, so a sentence carries a diff of what that talker saw
+//! before; start a fresh one with a fresh session. `may_read` is the
+//! session's grant check, by process id and program file name. The read
+//! itself is this file's [`read_items`], handed to the app by [`register`]
+//! when it starts.
+
+use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace::mark_here;
 use horadric_core::tree_diff::{self, Item};
 use serde_json::Value;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+};
 
-use super::{info, items_of, out_of_reach, recheck, text, Takeover, Window};
+use super::{
+    each, hwnd, info, items_of, out_of_reach, recheck, root_owner, text, window_rect, Takeover,
+    Window, TREE_WAIT,
+};
 
 /// The most bytes a lean `takeover_snapshot` holds for the Hireling: about
 /// two thousand tokens, where a whole tree is up to seventeen thousand.
@@ -57,8 +81,19 @@ pub const LEAN_TEXT: usize = 8_000;
 /// whole instead.
 pub const RIDE_LINES: usize = 40;
 
-/// The most bytes of what rides along.
+/// The most bytes of what rides along, all windows together.
 pub const RIDE_BYTES: usize = 6_000;
+
+/// How long one window's read after an action may take. A program that
+/// does not answer in this costs the answer its screen, not its speed.
+pub const RIDE_WAIT: Duration = Duration::from_millis(1_500);
+
+/// How long all the reads after an action may take together.
+pub const RIDE_BUDGET: Duration = Duration::from_millis(2_500);
+
+/// The most windows an action opened that are read: a dialog and a menu,
+/// or a menu and its submenu.
+const OPENED_MOST: usize = 3;
 
 /// Whether this server serves the Hireling, which the app says when it
 /// starts the session, read as the stops read it.
@@ -117,26 +152,13 @@ fn acts(name: &str) -> bool {
     matches!(verb, "click" | "type" | "press" | "do")
 }
 
-/// The window in front, as a top level window.
-fn front() -> Option<Window> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
-    // SAFETY: plain calls.
-    let h = unsafe { GetForegroundWindow() };
-    if h.is_invalid() {
-        return None;
-    }
-    let root = unsafe { GetAncestor(h, GA_ROOT) };
-    let h = if root.is_invalid() { h } else { root };
-    Some(info(h.0 as isize))
-}
-
 /// Reads window `hwnd`'s actionable elements with a takeover of its own,
 /// for the app's sentence path ([`register`]). Nothing of it is kept, and
 /// its COM is set up on whichever thread calls.
 pub fn read_items(hwnd: isize) -> Result<Vec<Item>, String> {
     let w = info(hwnd);
     let mut t = Takeover::default();
-    let read = t.read_tree(&w)?;
+    let read = t.read_tree(&w, true, TREE_WAIT)?;
     Ok(items_of(&read.nodes, &read.refs))
 }
 
@@ -146,9 +168,122 @@ pub fn register() {
     horadric_ui::companion::front::set_reader(read_items);
 }
 
+/// A top level window shown now, as [`opened_by`] weighs it.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    pub hwnd: isize,
+    pub pid: u32,
+    /// The end of its chain of owners: the program's main window for a
+    /// dialog, the window a popup belongs to.
+    pub root: isize,
+    pub class: String,
+}
+
+/// Every top level window shown now, frontmost first, untitled and tool
+/// windows too: a menu (`#32768`) or a popup has no title, and Office's
+/// and WinUI's are tool windows.
+fn shown_now() -> Vec<Shown> {
+    let mut all: Vec<isize> = Vec::new();
+    // SAFETY: the callback only pushes into `all`, alive for the call.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+    }
+    all.into_iter()
+        .filter(|&id| unsafe {
+            let h = hwnd(id);
+            if !IsWindowVisible(h).as_bool() {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            let r = window_rect(id);
+            cloaked == 0 && r.right > r.left && r.bottom > r.top
+        })
+        .map(|id| {
+            let h = hwnd(id);
+            let mut pid = 0;
+            let mut buf = [0u16; 128];
+            // SAFETY: plain calls into a buffer of ours.
+            let class = unsafe {
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let n = GetClassNameW(h, &mut buf);
+                String::from_utf16_lossy(&buf[..n.max(0) as usize])
+            };
+            Shown {
+                hwnd: id,
+                pid,
+                root: root_owner(h).0 as isize,
+                class,
+            }
+        })
+        .collect()
+}
+
+/// The windows shown now, by handle, for what an action is measured from.
+pub fn shown_hwnds() -> Vec<isize> {
+    shown_now().into_iter().map(|s| s.hwnd).collect()
+}
+
+/// What only floats over a program and is never acted on.
+fn passing(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.contains("tooltip") || c == "sysshadow" || (c.contains("ime") && c.contains("default"))
+}
+
+/// Whether `class` is a menu's window.
+fn is_menu(class: &str) -> bool {
+    class == "#32768" || class.contains("Menu") || class.contains("Popup")
+}
+
+/// The windows of `open` (frontmost first) that the action on window
+/// `acted` of process `pid`, whose main window is `root`, opened: shown
+/// now and not in `before`, of that program or owned by its windows (a
+/// popup another top level window owns), tooltips and shadows left out.
+/// Menus come first, since a menu open is what the next action picks from.
+pub fn opened_by(open: &[Shown], before: &[isize], acted: isize, pid: u32, root: isize) -> Vec<isize> {
+    let mut new: Vec<&Shown> = open
+        .iter()
+        .filter(|s| s.hwnd != acted && !before.contains(&s.hwnd) && !passing(&s.class))
+        .filter(|s| s.pid == pid || (root != 0 && s.root == root))
+        .collect();
+    new.sort_by_key(|s| !is_menu(&s.class));
+    new.into_iter().map(|s| s.hwnd).collect()
+}
+
+/// The window an action was sent to, kept by `Snap::acting` just before
+/// the input went, so what rides along after it is that window and what
+/// it opened, not the window in front once the keyboard went back.
+#[derive(Clone, Debug)]
+pub struct Acted {
+    pub window: Window,
+    /// Its program's main window, told instead when the action closed it.
+    pub main: isize,
+    /// The top level windows shown before the action (before the first
+    /// action, for a script).
+    pub before: Vec<isize>,
+}
+
+impl Acted {
+    pub fn now(w: &Window) -> Acted {
+        Acted {
+            window: w.clone(),
+            main: root_owner(hwnd(w.hwnd)).0 as isize,
+            before: shown_hwnds(),
+        }
+    }
+}
+
+/// What the reads after one action came to, for the trace.
+#[derive(Default)]
+struct Tally {
+    elements: usize,
+    lines: usize,
+    windows: usize,
+}
+
 impl Takeover {
-    /// Adds to `out`, the answer of tool `name`, what changed in the
-    /// window in front, when this is the Hireling and the tool acted.
+    /// Adds to `out`, the answer of tool `name`, what the action changed,
+    /// when this is the Hireling and the tool acted.
     pub fn ride_along<A: FnMut(Value) -> Result<Value, String>>(
         &mut self,
         name: &str,
@@ -158,70 +293,161 @@ impl Takeover {
         if !is_hireling() || self.part || !acts(name) {
             return;
         }
-        if let Some(told) = self.front_told(app) {
-            out.push(text(told));
+        if let Some(told) = self.after_action_told(app) {
+            out.push(text(format!(
+                "{}\n\n{told}",
+                horadric_ui::companion::front::FRAMING
+            )));
         }
     }
 
-    /// What the session is told of the window in front now, fenced as
-    /// seen, or a line saying why it is not read.
-    fn front_told<A: FnMut(Value) -> Result<Value, String>>(&mut self, app: &mut A) -> Option<String> {
-        let w = front()?;
-        // Not even its title: a window never read leaves nothing.
-        if horadric_ui::companion::front::never_read(w.hwnd) {
-            self.snap.seen.forget(w.hwnd);
-            return Some("The window in front now is one Horadric never reads.".into());
-        }
-        let not_let_in = || {
-            Some(
-                "The window in front now is of a program this session was not let into, so it \
-                 is not read; takeover_windows names it."
-                    .to_string(),
-            )
-        };
-        if !self.granted.contains_key(&w.pid) {
-            return not_let_in();
-        }
-        // What this process keeps of the grants may be older than the
-        // app's: the Hireling's end after a quiet while and when the PC
-        // locks. The app is asked, from its grants alone and with no
-        // question, before anything of the window is read.
-        if recheck(app, &w, "read the window in front after an action").is_err() {
-            self.revoke(w.pid);
-            self.snap.seen.forget(w.hwnd);
-            return not_let_in();
-        }
-        if out_of_reach(&w, false).is_some() {
-            return Some(
-                "The window in front now runs as administrator, so it is not read.".into(),
-            );
-        }
+    /// What the last action changed: what it opened, then the window it
+    /// was sent to. None when no action was sent since the last telling.
+    pub(super) fn after_action_told<A: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        app: &mut A,
+    ) -> Option<String> {
+        let acted = self.snap.acted.take()?;
+        let begun = Instant::now();
         mark_here("ride.start", None, "");
-        let read = match self.read_kept(&w) {
-            Ok(read) => read,
-            Err(why) => {
-                mark_here("ride.end", None, "not read");
-                return Some(format!("The window in front now could not be read: {why}."));
+        let mut tally = Tally::default();
+        let mut parts: Vec<String> = Vec::new();
+        let mut used = 0;
+        let mut done: Vec<isize> = Vec::new();
+        // Twice: a window that opened while the others were read is looked
+        // for again, since the quiet wait may have ended before it came.
+        for round in 0..2 {
+            let open = shown_now();
+            let new = opened_by(&open, &acted.before, acted.window.hwnd, acted.window.pid, acted.main);
+            let new: Vec<isize> = new.into_iter().filter(|h| !done.contains(h)).collect();
+            for h in new.into_iter().take(OPENED_MOST) {
+                done.push(h);
+                if begun.elapsed() >= RIDE_BUDGET {
+                    parts.push("More windows opened than could be read in time: takeover_windows lists them.".into());
+                    break;
+                }
+                let most = (RIDE_BYTES * 2 / 3).saturating_sub(used).max(800);
+                let w = info(h);
+                let menu = is_menu(&w.class);
+                let what = if menu { "a menu the action opened" } else { "opened by the action" };
+                // A window shown anew is told whole, even one Windows
+                // reuses, like a menu's.
+                self.snap.seen.forget(h);
+                let told = self.window_told(&w, &acted, what, most, &mut tally, app);
+                used += told.len();
+                parts.push(told);
             }
-        };
-        let (nodes, refs, _, _) = read;
-        let items = items_of(&nodes, &refs);
-        let n = items.len();
-        let (told, lines) =
-            tree_diff::tell(&mut self.snap.seen, w.hwnd, items, RIDE_LINES, RIDE_BYTES);
-        let out = format!(
-            "{}\n\nThe window in front now: {:?} id={}, {}. {told}",
-            horadric_ui::companion::front::FRAMING,
-            w.title,
-            w.hwnd,
-            w.exe
-        );
+            if round == 0 {
+                parts.push(self.acted_told(&acted, &mut used, &mut tally, begun, app));
+            }
+        }
+        let out = parts.join("\n\n");
         mark_here(
             "ride.end",
             Some(out.len() as u64),
-            &format!("bytes, {n} elements, {lines} lines"),
+            &format!(
+                "bytes, {} ms, {} elements, {} lines, {} windows",
+                begun.elapsed().as_millis(),
+                tally.elements,
+                tally.lines,
+                tally.windows
+            ),
         );
         Some(out)
+    }
+
+    /// The window acted on, as a diff of what the session saw of it; its
+    /// program's main window when the action closed it; a line only when
+    /// it waits behind a dialog, which can be acted on first.
+    fn acted_told<A: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        acted: &Acted,
+        used: &mut usize,
+        tally: &mut Tally,
+        begun: Instant,
+        app: &mut A,
+    ) -> String {
+        let alive = |h: isize| unsafe {
+            IsWindow(Some(hwnd(h))).as_bool() && IsWindowVisible(hwnd(h)).as_bool()
+        };
+        let (h, what, closed) = if alive(acted.window.hwnd) {
+            (acted.window.hwnd, "the window acted on", false)
+        } else if acted.main != acted.window.hwnd && acted.main != 0 && alive(acted.main) {
+            (acted.main, "its program's main window", true)
+        } else {
+            self.snap.seen.forget(acted.window.hwnd);
+            return format!("The window acted on, {:?}, closed.", acted.window.title);
+        };
+        let w = info(h);
+        let mut head = String::new();
+        if closed {
+            self.snap.seen.forget(acted.window.hwnd);
+            head = format!("The window acted on, {:?}, closed.\n", acted.window.title);
+        }
+        // SAFETY: a plain call.
+        if !unsafe { IsWindowEnabled(HWND(h as *mut _)) }.as_bool() {
+            return format!(
+                "{head}Window {:?} id={} waits behind a dialog, which takes the input first.",
+                w.title, w.hwnd
+            );
+        }
+        if begun.elapsed() >= RIDE_BUDGET {
+            return format!(
+                "{head}Window {:?} id={}, {what}: not read in time, takeover_snapshot reads it.",
+                w.title, w.hwnd
+            );
+        }
+        let most = RIDE_BYTES.saturating_sub(*used).max(1_500);
+        let told = self.window_told(&w, acted, what, most, tally, app);
+        *used += told.len();
+        format!("{head}{told}")
+    }
+
+    /// One window told: a heading and what can be acted on in it, as a
+    /// diff of what the session saw of it, or a line saying why it is not
+    /// read.
+    fn window_told<A: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        w: &Window,
+        acted: &Acted,
+        what: &str,
+        most: usize,
+        tally: &mut Tally,
+        app: &mut A,
+    ) -> String {
+        // Not even its title: a window never read leaves nothing.
+        if horadric_ui::companion::front::never_read(w.hwnd) {
+            self.snap.seen.forget(w.hwnd);
+            return format!("A window Horadric never reads is {what}.");
+        }
+        // The program acted on was let in for this action; any other is
+        // asked about, from the app's grants alone and with no question,
+        // since what this process keeps may be older than the app's.
+        if w.pid != acted.window.pid {
+            let let_in = self.granted.contains_key(&w.pid)
+                && recheck(app, w, "read a window the action opened").is_ok();
+            if !let_in {
+                return format!(
+                    "A window of a program this session was not let into is {what}, so it is not \
+                     read; takeover_windows names it."
+                );
+            }
+        }
+        if out_of_reach(w, false).is_some() {
+            return format!("A window that runs as administrator is {what}, so it is not read.");
+        }
+        let head = format!("Window {:?} id={} ({}), {what}.", w.title, w.hwnd, w.exe);
+        let (nodes, refs, _, _) = match self.read_kept_within(w, RIDE_WAIT) {
+            Ok(read) => read,
+            Err(why) => return format!("{head} It could not be read: {why}."),
+        };
+        let items = items_of(&nodes, &refs);
+        tally.elements += items.len();
+        tally.windows += 1;
+        let budget = most.saturating_sub(head.len() + 1);
+        let (told, lines) = tree_diff::tell(&mut self.snap.seen, w.hwnd, items, RIDE_LINES, budget);
+        tally.lines += lines;
+        format!("{head} {told}")
     }
 }
 
@@ -248,5 +474,35 @@ mod tests {
         for name in ["takeover_windows", "takeover_open", "takeover_screenshot"] {
             assert!(!reads_screen(name), "{name}");
         }
+    }
+
+    fn shown(hwnd: isize, pid: u32, root: isize, class: &str) -> Shown {
+        Shown {
+            hwnd,
+            pid,
+            root,
+            class: class.into(),
+        }
+    }
+
+    #[test]
+    fn what_an_action_opened_is_its_program_s_new_windows_menus_first() {
+        let open = [
+            shown(9, 7, 9, "tooltips_class32"),
+            shown(5, 7, 1, "#32770"),
+            shown(6, 7, 6, "#32768"),
+            shown(8, 3, 1, "Chrome_WidgetWin_1"),
+            shown(4, 3, 4, "Notepad"),
+            shown(1, 7, 1, "OpusApp"),
+            shown(2, 7, 1, "Old dialog"),
+        ];
+        // The dialog and the menu are new; the tooltip only floats; a
+        // popup of another process owned by the program's window counts;
+        // the human's Notepad does not, nor what was open before.
+        assert_eq!(opened_by(&open, &[1, 2, 4], 1, 7, 1), vec![6, 5, 8]);
+        // Nothing new: nothing opened.
+        assert!(opened_by(&open, &[1, 2, 4, 5, 6, 8, 9], 1, 7, 1).is_empty());
+        // The window acted on is never taken for one it opened.
+        assert_eq!(opened_by(&open[1..2], &[], 5, 7, 1), Vec::<isize>::new());
     }
 }

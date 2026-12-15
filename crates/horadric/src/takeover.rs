@@ -1143,6 +1143,16 @@ pub struct Node {
     pub actions: Vec<&'static str>,
     /// What it is: checked, expanded, selected, focused, offscreen.
     pub state: Vec<&'static str>,
+    /// For a row of a list, a table or a tree: the place in the read of
+    /// that list, so a long one is told as its rows in view and a count.
+    pub list: Option<usize>,
+    /// Inside a row and no row itself: a cell, which its row stands for
+    /// unless it does something of its own.
+    pub cell: bool,
+    /// For a list: how many rows it says it holds (its grid).
+    pub rows: Option<u32>,
+    /// For a list that scrolls: how much of it is in view, in percent.
+    pub view: Option<f64>,
 }
 
 /// `s` on one line, cut to `most` characters.
@@ -1208,17 +1218,52 @@ pub fn item_of(n: &Node, r: &str) -> Item {
             .map(|s| s.to_string())
             .collect(),
         focused: n.state.contains(&"focused"),
+        ..Item::default()
     }
 }
 
-/// The elements of a read a session acts on, as the diff knows them.
+/// The elements of a read a session acts on, as the diff knows them. A
+/// cell that does nothing of its own is left to its row: a file's name,
+/// size, date and type are one row, not four lines.
 pub fn items_of(nodes: &[Node], refs: &[String]) -> Vec<Item> {
+    // Each list's rows: all read, and those on screen.
+    let mut rows: HashMap<usize, (u32, u32)> = HashMap::new();
+    for n in nodes {
+        if let Some(l) = n.list {
+            let e = rows.entry(l).or_default();
+            e.0 += 1;
+            e.1 += u32::from(!n.state.contains(&"offscreen"));
+        }
+    }
     nodes
         .iter()
         .zip(refs)
         .filter(|(n, _)| actionable(n))
-        .map(|(n, r)| item_of(n, r))
+        .filter(|(n, _)| !n.cell || !n.actions.is_empty() || n.state.contains(&"focused"))
+        .map(|(n, r)| {
+            let mut i = item_of(n, r);
+            if let Some(l) = n.list {
+                i.list = refs.get(l).cloned().unwrap_or_default();
+                let (read, in_view) = rows.get(&l).copied().unwrap_or_default();
+                i.list_rows = list_rows(nodes.get(l), read, in_view);
+            }
+            i
+        })
         .collect()
+}
+
+/// How many rows `list` holds: what its grid says, else worked out from
+/// the rows in view and how much of the list is in view, and never fewer
+/// than were `read`.
+pub fn list_rows(list: Option<&Node>, read: u32, in_view: u32) -> Option<u32> {
+    let said = list.and_then(|l| l.rows).filter(|&r| r > 0);
+    let worked = list
+        .and_then(|l| l.view)
+        .filter(|v| *v > 0.0 && *v < 100.0)
+        .map(|v| (f64::from(in_view) * 100.0 / v).round() as u32);
+    said.or(worked)
+        .map(|n| n.max(read))
+        .or(Some(read).filter(|&r| r > 0))
 }
 
 /// A window's tree as text: `head`, then a line per node with its ref
@@ -1684,6 +1729,10 @@ struct Com {
     uia: IUIAutomation,
     /// Everything a snapshot shows, for a window's whole tree.
     tree: IUIAutomationCacheRequest,
+    /// The same for only what is on screen, for the Hireling's reads:
+    /// the program leaves out what is scrolled away, so a folder of five
+    /// hundred files is read as the rows in view.
+    lean: IUIAutomationCacheRequest,
     /// The same for one element, or each element a search finds.
     one: IUIAutomationCacheRequest,
 }
@@ -1700,6 +1749,10 @@ struct Snap {
     /// The newest read of each window, newest last, a few windows only.
     reads: Vec<WindowRead>,
     seen: tree_diff::Seen,
+    /// The window the last action was sent to, and what was open before
+    /// it, so what rides along is that window and what the action opened
+    /// rather than whatever is in front once the keyboard went back.
+    acted: Option<ride::Acted>,
 }
 
 /// One read of a window: its elements, each beside its ref.
@@ -1710,6 +1763,10 @@ struct WindowRead {
     /// Each element's control type and name as read, so a ref whose
     /// element turned into another is caught (see [`Takeover::by_ref`]).
     looks: Vec<(&'static str, String)>,
+    /// Each one's automation id and value as read, for what an
+    /// expectation of `takeover_do` was before its action.
+    ids: Vec<String>,
+    values: Vec<Option<String>>,
 }
 
 /// What a ref finds in the kept reads.
@@ -1730,10 +1787,30 @@ impl Snap {
             refs,
             elements,
             looks: nodes.iter().map(|n| (n.control, n.name.clone())).collect(),
+            ids: nodes.iter().map(|n| n.automation_id.clone()).collect(),
+            values: nodes.iter().map(|n| n.value.clone()).collect(),
         });
         if self.reads.len() > tree_diff::SEEN_WINDOWS {
             self.reads.remove(0);
         }
+    }
+
+    /// An action is about to be sent to `w`. Only the Hireling's answers
+    /// carry what it changed, so only it pays for the look.
+    fn acting(&mut self, w: &Window) {
+        if ride::is_hireling() {
+            self.acted = Some(ride::Acted::now(w));
+        }
+    }
+
+    /// The element named like `wanted` in the newest read of `hwnd`, with
+    /// its name and value as read: None when the window was not read,
+    /// Some(None) when nothing there was named so.
+    fn named_like(&self, hwnd: isize, wanted: &str) -> Option<Option<(String, Option<String>)>> {
+        let k = self.reads.iter().find(|k| k.hwnd == hwnd)?;
+        let names: Vec<String> = k.looks.iter().map(|(_, n)| n.clone()).collect();
+        let i = pick_name(&names, &k.ids, &vec![true; names.len()], wanted);
+        Some(i.map(|i| (names[i].clone(), k.values.get(i).cloned().flatten())))
     }
 
     fn find(&self, hwnd: isize, r: &str) -> Found {
@@ -1875,7 +1952,7 @@ fn looked<T, A: FnMut(Value) -> Result<Value, String>>(
     read
 }
 
-const PROPERTIES: [UIA_PROPERTY_ID; 18] = [
+const PROPERTIES: [UIA_PROPERTY_ID; 20] = [
     UIA_NamePropertyId,
     // What a ref is made of, cached so a read of two thousand elements
     // does not ask the program two thousand times more.
@@ -1896,6 +1973,10 @@ const PROPERTIES: [UIA_PROPERTY_ID; 18] = [
     UIA_ToggleToggleStatePropertyId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId,
     UIA_SelectionItemIsSelectedPropertyId,
+    // How many rows a list holds, and how much of it is in view, so a long
+    // one is told as a count rather than read whole.
+    UIA_GridRowCountPropertyId,
+    UIA_ScrollVerticalViewSizePropertyId,
 ];
 
 fn win_err(e: windows::core::Error) -> String {
@@ -2924,8 +3005,16 @@ impl Takeover {
                     r.SetTreeScope(scope)?;
                     Ok(r)
                 };
+                let lean = || -> windows::core::Result<IUIAutomationCacheRequest> {
+                    let r = request(TreeScope_Subtree)?;
+                    let shown = uia
+                        .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+                    r.SetTreeFilter(&uia.CreateAndCondition(&uia.ControlViewCondition()?, &shown)?)?;
+                    Ok(r)
+                };
                 Com {
                     tree: request(TreeScope_Subtree).map_err(win_err)?,
+                    lean: lean().map_err(win_err)?,
                     one: request(TreeScope_Element).map_err(win_err)?,
                     uia,
                 }
@@ -3243,6 +3332,7 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                self.snap.acting(&w);
                 mark_here("input.start", None, "click");
                 let acted = same_window(&w).and_then(|()| self.click(&w, &aim, button, double));
                 mark_here("input.sent", None, "click");
@@ -3287,6 +3377,7 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                self.snap.acting(&w);
                 mark_here("input.start", Some(typed.len() as u64), "type");
                 let acted = same_window(&w).and_then(|()| self.type_in(&w, &aim, typed, submit));
                 mark_here("input.sent", None, "type");
@@ -3328,6 +3419,7 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                self.snap.acting(&w);
                 // The human may have taken a minute and a half to answer.
                 mark_here("input.start", None, "press");
                 let pressed = same_window(&w)
@@ -3881,11 +3973,13 @@ impl Takeover {
     }
 
     /// Every element of `w`, read in one go from a cached tree, each with
-    /// its ref.
-    fn read_tree(&mut self, w: &Window) -> Result<Tree, String> {
+    /// its ref: only what is on screen when `lean`, and given up after
+    /// `limit`.
+    fn read_tree(&mut self, w: &Window, lean: bool, limit: Duration) -> Result<Tree, String> {
         let com = self.com()?;
-        let (uia, tree, id) = (Sent(com.uia.clone()), Sent(com.tree.clone()), w.hwnd);
-        let root = timed(TREE_WAIT, &w.title, move || {
+        let request = if lean { &com.lean } else { &com.tree };
+        let (uia, tree, id) = (Sent(com.uia.clone()), Sent(request.clone()), w.hwnd);
+        let root = timed(limit, &w.title, move || {
             unsafe { uia.get().ElementFromHandleBuildCache(hwnd(id), tree.get()) }.map(Sent)
         })?;
         let root = root.get();
@@ -3898,14 +3992,23 @@ impl Takeover {
             more: false,
             origin,
         };
-        walk(&root, 0, "", &mut read);
+        walk(&root, 0, "", &mut read, None, false);
         Ok(read)
     }
 
     /// Reads `w` whole and keeps its elements by ref, giving back the read
-    /// as the diff knows it.
+    /// as the diff knows it. The Hireling's reads are of what is on screen.
     fn read_kept(&mut self, w: &Window) -> Result<(Vec<Node>, Vec<String>, bool, RECT), String> {
-        let t = self.read_tree(w)?;
+        self.read_kept_within(w, TREE_WAIT)
+    }
+
+    /// [`Takeover::read_kept`], given up after `limit`.
+    fn read_kept_within(
+        &mut self,
+        w: &Window,
+        limit: Duration,
+    ) -> Result<(Vec<Node>, Vec<String>, bool, RECT), String> {
+        let t = self.read_tree(w, ride::is_hireling(), limit)?;
         self.snap.keep(w.hwnd, t.refs.clone(), t.elements, &t.nodes);
         Ok((t.nodes, t.refs, t.more, t.origin))
     }
@@ -4011,10 +4114,12 @@ impl Takeover {
         if let Some(r) = args.get("ref").and_then(Value::as_str) {
             return self.by_ref(w, r);
         }
-        let wanted = args
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or("say which element: a ref from takeover_snapshot, or its name")?;
+        let Some(wanted) = args.get("name").and_then(Value::as_str) else {
+            if typing {
+                return self.focused_aim(w);
+            }
+            return Err("say which element: a ref from takeover_snapshot, or its name".into());
+        };
         let found = self.all(w)?;
         let names: Vec<String> = found.iter().map(|a| a.name.clone()).collect();
         let apt: Vec<bool> = found
@@ -4028,11 +4133,26 @@ impl Takeover {
             })
             .collect();
         let ids: Vec<String> = found.iter().map(|a| a.automation_id.clone()).collect();
-        let i = pick_name(&names, &ids, &apt, wanted).ok_or(format!(
-            "nothing in {:?} has a name or automation id like {wanted:?}; take a takeover_snapshot",
-            w.title
-        ))?;
+        let i = pick_name(&names, &ids, &apt, wanted)
+            .ok_or_else(|| not_named(&w.title, &found, wanted))?;
         Ok(found.into_iter().nth(i).expect("picked from these"))
+    }
+
+    /// What has the keyboard in `w`, for typing that names no element: the
+    /// field a click or a key before it focused, like the address bar after
+    /// Control+L. A window keeps its focused element while behind, but UI
+    /// Automation tells it only in front, so `w` is brought forward first
+    /// when it is not.
+    fn focused_aim(&mut self, w: &Window) -> Result<Aim, String> {
+        if let Some(el) = self.focused_element(w) {
+            return Ok(aim_of(el));
+        }
+        bring_forward(w)?;
+        self.focused_element(w).map(aim_of).ok_or(format!(
+            "nothing in {:?} has the keyboard, so say which element to type into: its name, or a \
+             ref",
+            w.title
+        ))
     }
 
     /// Every element in `w`, each with what an action needs to know.
@@ -4644,6 +4764,31 @@ fn aim_of(el: IUIAutomationElement) -> Aim {
     }
 }
 
+/// Why no element of window `title` is named like `wanted`, with the
+/// names there most like it and their refs, so the model can correct the
+/// name in one step rather than read the window first.
+fn not_named(title: &str, found: &[Aim], wanted: &str) -> String {
+    let names: Vec<String> = found.iter().map(|a| a.name.clone()).collect();
+    let near = tree_diff::closest(&names, wanted, 5);
+    let mut why = format!("nothing in {title:?} has a name or automation id like {wanted:?}");
+    if near.is_empty() {
+        why.push_str("; take a takeover_snapshot");
+        return why;
+    }
+    let near: Vec<String> = near
+        .iter()
+        .map(|&i| match runtime_id(&found[i].el).filter(|id| !id.is_empty()) {
+            Some(id) => format!("{} [{}]", found[i].what(), tree_diff::ref_of(&id)),
+            None => found[i].what(),
+        })
+        .collect();
+    why.push_str(&format!(
+        ". Closest there: {}. Act by one of these, or take a takeover_snapshot",
+        near.join(", ")
+    ));
+    why
+}
+
 fn node_of(el: &IUIAutomationElement, depth: usize, origin: RECT) -> Node {
     unsafe {
         let r = el.CachedBoundingRectangle().unwrap_or_default();
@@ -4692,9 +4837,11 @@ fn node_of(el: &IUIAutomationElement, depth: usize, origin: RECT) -> Node {
         if has(UIA_IsOffscreenPropertyId) {
             state.push("offscreen");
         }
+        let control = control_name(el.CachedControlType().map(|c| c.0).unwrap_or(0));
+        let list = LISTS.contains(&control);
         Node {
             depth,
-            control: control_name(el.CachedControlType().map(|c| c.0).unwrap_or(0)),
+            control,
             name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
             value: if value {
                 cached_string(el, UIA_ValueValuePropertyId)
@@ -4714,6 +4861,15 @@ fn node_of(el: &IUIAutomationElement, depth: usize, origin: RECT) -> Node {
             ],
             actions,
             state,
+            list: None,
+            cell: false,
+            rows: list
+                .then(|| cached_i32(el, UIA_GridRowCountPropertyId))
+                .flatten()
+                .and_then(|n| u32::try_from(n).ok()),
+            view: list
+                .then(|| cached_f64(el, UIA_ScrollVerticalViewSizePropertyId))
+                .flatten(),
         }
     }
 }
@@ -4748,10 +4904,30 @@ fn runtime_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
     }
 }
 
+/// What holds rows: a list, a table, a tree.
+const LISTS: [&str; 4] = ["List", "DataGrid", "Tree", "Table"];
+
+/// What a row of one is.
+const ROWS: [&str; 3] = ["ListItem", "DataItem", "TreeItem"];
+
+fn cached_f64(el: &IUIAutomationElement, p: UIA_PROPERTY_ID) -> Option<f64> {
+    unsafe { el.GetCachedPropertyValue(p) }
+        .ok()
+        .and_then(|v: VARIANT| f64::try_from(&v).ok())
+}
+
 /// The cached children of `el` into `read`, each with its element and its
 /// ref. `place` is where `el` is in the tree, for an element that gives no
-/// runtime id.
-fn walk(el: &IUIAutomationElement, depth: usize, place: &str, read: &mut Tree) {
+/// runtime id; `list` is the place in the read of the list `el` is in, and
+/// `in_row` says `el` is a row or inside one.
+fn walk(
+    el: &IUIAutomationElement,
+    depth: usize,
+    place: &str,
+    read: &mut Tree,
+    list: Option<usize>,
+    in_row: bool,
+) {
     let Ok(kids) = (unsafe { el.GetCachedChildren() }) else {
         return;
     };
@@ -4764,7 +4940,18 @@ fn walk(el: &IUIAutomationElement, depth: usize, place: &str, read: &mut Tree) {
         let Ok(kid) = (unsafe { kids.GetElement(i) }) else {
             continue;
         };
-        let node = node_of(&kid, depth, read.origin);
+        let mut node = node_of(&kid, depth, read.origin);
+        let row = ROWS.contains(&node.control);
+        if row {
+            node.list = list;
+        } else {
+            node.cell = in_row;
+        }
+        let inner = if LISTS.contains(&node.control) {
+            Some(read.nodes.len())
+        } else {
+            list
+        };
         let here = format!("{place}/{i}{}", node.control);
         let r = match runtime_id(&kid) {
             Some(id) if !id.is_empty() => tree_diff::ref_of(&id),
@@ -4773,7 +4960,7 @@ fn walk(el: &IUIAutomationElement, depth: usize, place: &str, read: &mut Tree) {
         read.nodes.push(node);
         read.refs.push(r);
         read.elements.push(kid.clone());
-        walk(&kid, depth + 1, &here, read);
+        walk(&kid, depth + 1, &here, read, inner, in_row || row);
     }
 }
 
@@ -5898,6 +6085,7 @@ mod tests {
             rect: [10, 20, 80, 24],
             actions: vec!["invoke"],
             state: vec!["focused"],
+            ..Default::default()
         };
         assert_eq!(
             node_line(&n, "e1234567"),
@@ -5947,6 +6135,68 @@ mod tests {
     }
 
     #[test]
+    fn a_row_s_cells_are_told_by_the_row_and_a_list_says_its_size() {
+        let node = |control: &'static str, name: &str| Node {
+            control,
+            name: name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let list = Node {
+            view: Some(10.0),
+            ..node("List", "Items")
+        };
+        let row = |name: &str| Node {
+            list: Some(0),
+            actions: vec!["select"],
+            ..node("ListItem", name)
+        };
+        // A read-only cell, a box to tick in the row, and a field focused
+        // for a rename.
+        let cell = Node {
+            cell: true,
+            ..node("Edit", "Size")
+        };
+        let tick = Node {
+            cell: true,
+            actions: vec!["toggle"],
+            ..node("CheckBox", "Done")
+        };
+        let rename = Node {
+            cell: true,
+            state: vec!["focused"],
+            ..node("Edit", "Name")
+        };
+        let nodes = vec![list, row("a.txt"), cell, tick, row("b.txt"), rename];
+        let refs: Vec<String> = (0..6).map(|i| format!("e000000{i}")).collect();
+        let items = items_of(&nodes, &refs);
+        let named: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(named, ["a.txt", "Done", "b.txt", "Name"]);
+        assert_eq!(items[0].list, "e0000000");
+        // Two rows in view, a tenth of the list: twenty rows in all.
+        assert_eq!(items[0].list_rows, Some(20));
+        assert!(items[1].list.is_empty());
+    }
+
+    #[test]
+    fn a_list_s_size_is_its_grid_s_else_worked_out_from_the_view() {
+        let list = |rows: Option<u32>, view: Option<f64>| Node {
+            control: "List",
+            rows,
+            view,
+            ..Default::default()
+        };
+        assert_eq!(list_rows(Some(&list(Some(500), Some(5.0))), 25, 25), Some(500));
+        assert_eq!(list_rows(Some(&list(None, Some(5.0))), 25, 25), Some(500));
+        // A view of all of it, or none said: as many as were read.
+        assert_eq!(list_rows(Some(&list(None, Some(100.0))), 25, 25), Some(25));
+        assert_eq!(list_rows(Some(&list(None, None)), 40, 25), Some(40));
+        // Never fewer than were read, whatever the list says.
+        assert_eq!(list_rows(Some(&list(Some(3), None)), 40, 25), Some(40));
+        assert_eq!(list_rows(None, 0, 0), None);
+    }
+
+    #[test]
     fn a_lean_read_keeps_only_what_is_acted_on() {
         let text = Node {
             control: "Text",
@@ -5972,8 +6222,7 @@ mod tests {
         let lean = lean_text("Head.", &[text, button.clone(), hidden], &refs, false, 10_000);
         assert_eq!(
             lean,
-            "Head. Only what can be acted on is listed.\nButton \"Reply\" [e1111111]\nfocus: \
-             Button \"Reply\" [e1111111]"
+            "Head. Only what can be acted on is listed.\nfocus: Button \"Reply\" [e1111111]"
         );
         let item = item_of(&button, "e1111111");
         assert!(item.focused);

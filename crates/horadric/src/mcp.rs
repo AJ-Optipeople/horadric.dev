@@ -1436,9 +1436,21 @@ fn takeover_tools() -> Vec<Value> {
              acted on has a title containing this), element (an element named like this \
              exists, with value: its value contains this, and in: part of the title of the \
              window to look in when not the one acted on). Give several and all must hold. \
-             A ref names the same element in every read while that element lives, so a ref \
-             from an earlier snapshot or answer still works; one whose element is gone is \
-             refused, never aimed elsewhere.",
+             Each is compared with before the action: appears and gone must be its doing; a \
+             title or element that was so already only checks the state, and when every part \
+             was so already the program must be seen to change too, else the run stops there. \
+             So expect what the action makes true. A type or press with no name or ref goes \
+             to what has the keyboard in the window, like the field the click before it \
+             focused. A ref names the same element in every read while that element lives, so \
+             a ref from an earlier snapshot or answer still works; one whose element is gone \
+             is refused, never aimed elsewhere. Go to a page: {\"window\": \"Edge\", \
+             \"actions\": [{\"do\": \"press\", \"key\": \"Control+L\", \"expect\": {\"element\": \
+             \"Address\"}}, {\"do\": \"type\", \"text\": \"acme.com\", \"submit\": true, \
+             \"expect\": {\"title\": \"Acme\"}}]}. Fill a field and press a button: \
+             {\"window\": \"Notepad\", \"actions\": [{\"do\": \"type\", \"name\": \"File name\", \
+             \"text\": \"notes.txt\", \"expect\": {\"element\": \"File name\", \"value\": \
+             \"notes.txt\"}}, {\"do\": \"click\", \"name\": \"Save\", \"expect\": {\"gone\": \
+             \"Save as\"}}]}.",
             json!({
                 "window": {
                     "anyOf": [{ "type": "string" }, { "type": "number" }],

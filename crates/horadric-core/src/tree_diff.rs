@@ -111,6 +111,13 @@ pub struct Item {
     /// line, not two changes.
     pub state: Vec<String>,
     pub focused: bool,
+    /// For a row of a list, a table or a tree: the ref of that list, so a
+    /// long one is told as its rows in view and a count ([`whole`]). Empty
+    /// for anything else.
+    pub list: String,
+    /// For a row: how many rows its list holds in all, out of view too,
+    /// when the list says so or its scroll bar lets it be worked out.
+    pub list_rows: Option<u32>,
 }
 
 /// `s` on one line, cut to `most` characters.
@@ -191,45 +198,67 @@ pub enum Told {
     Whole,
 }
 
+/// How many gone elements are named one by one; the rest are counted.
+/// A gone element can not be acted on, so its line only says what left.
+pub const GONE_NAMED: usize = 8;
+
+/// The most rows of one list that are listed. A list of five hundred
+/// files is told as the rows in view, up to this, and a count.
+pub const ROWS_SHOWN: usize = 30;
+
+/// The line every telling carries, so a model knows where a key pressed
+/// now lands without asking.
+pub fn focus_line(items: &[Item]) -> String {
+    match items.iter().find(|i| i.focused) {
+        Some(i) => format!("focus: {}", item_line(i)),
+        None => "focus: none of these has the keyboard".to_string(),
+    }
+}
+
 /// The lines of what changed from `before` to `after`, both as read in
-/// the same window: `+` added, `-` removed, `~` changed with what it was,
-/// and `focus:` where the keyboard went. [`Told::Whole`] when that is more
-/// than `most_lines` lines or `most_bytes` bytes, or more than half of the
-/// window changed.
+/// the same window: where the keyboard is first, then `+` added, `~`
+/// changed with what it was and `-` removed. [`Told::Whole`] when that is
+/// more than `most_lines` lines or `most_bytes` bytes, or more than half
+/// of the window changed.
+///
+/// It is made from two whole reads and from nothing the watcher said, so
+/// it holds every change between them however many events a program
+/// fired, or folded into one, and whenever the quiet wait ended.
 pub fn diff(before: &[Item], after: &[Item], most_lines: usize, most_bytes: usize) -> Told {
     use std::collections::HashMap;
     let old: HashMap<&str, &Item> = before.iter().map(|i| (i.key.as_str(), i)).collect();
     let new: HashMap<&str, &Item> = after.iter().map(|i| (i.key.as_str(), i)).collect();
-    let mut lines = Vec::new();
+    let (mut added, mut changed) = (Vec::new(), Vec::new());
     // In the window's own order, so a dialog's buttons read together.
     for i in after {
         match old.get(i.key.as_str()) {
-            None => lines.push(format!("+ {}", item_line(i))),
+            None => added.push(format!("+ {}", item_line(i))),
             Some(b) if what(b) != what(i) => {
-                lines.push(format!("~ {} (was {})", item_line(i), was(b, i)));
+                changed.push(format!("~ {} (was {})", item_line(i), was(b, i)));
             }
             Some(_) => {}
         }
     }
-    for i in before {
-        if !new.contains_key(i.key.as_str()) {
-            lines.push(format!("- {}", item_line(i)));
-        }
-    }
+    let gone: Vec<&Item> = before
+        .iter()
+        .filter(|i| !new.contains_key(i.key.as_str()))
+        .collect();
     let focus_before = before.iter().find(|i| i.focused).map(|i| &i.key);
-    let focus_after = after.iter().find(|i| i.focused);
-    if focus_after.map(|i| &i.key) != focus_before {
-        lines.push(match focus_after {
-            Some(i) => format!("focus: {}", item_line(i)),
-            None => "focus: nothing of the window has the keyboard".to_string(),
-        });
-    }
-    if lines.is_empty() {
+    let moved = after.iter().find(|i| i.focused).map(|i| &i.key) != focus_before;
+    let count = added.len() + changed.len() + gone.len() + usize::from(moved);
+    if count == 0 {
         return Told::Same;
+    }
+    let mut lines = vec![focus_line(after)];
+    lines.extend(added);
+    lines.extend(changed);
+    lines.extend(gone.iter().take(GONE_NAMED).map(|i| format!("- {}", what(i))));
+    if gone.len() > GONE_NAMED {
+        lines.push(format!("- and {} more", gone.len() - GONE_NAMED));
     }
     let text = lines.join("\n");
     let big = after.len().max(before.len());
-    let most_of_it = big >= 10 && lines.len() * 2 > big;
+    let most_of_it = big >= 10 && count * 2 > big;
     if lines.len() > most_lines || text.len() > most_bytes || most_of_it {
         return Told::Whole;
     }
@@ -239,25 +268,104 @@ pub fn diff(before: &[Item], after: &[Item], most_lines: usize, most_bytes: usiz
     }
 }
 
-/// A window's items, a line each, cut to `most_bytes`. The second value
-/// says it was cut.
-pub fn whole(items: &[Item], most_bytes: usize) -> (String, bool) {
-    let mut out = String::new();
+fn is_row(i: &Item) -> bool {
+    !i.list.is_empty()
+}
+
+fn selected(i: &Item) -> bool {
+    i.state.iter().any(|s| s == "selected")
+}
+
+/// Which of `items` [`whole`] lists: all but the focused one, which has a
+/// line of its own, and the rows of a list past [`ROWS_SHOWN`], where the
+/// selected rows count first so a selection is never left out.
+fn shown(items: &[Item]) -> Vec<bool> {
+    use std::collections::HashMap;
+    let mut show = vec![true; items.len()];
+    let mut per: HashMap<&str, usize> = HashMap::new();
     for (n, i) in items.iter().enumerate() {
-        let line = item_line(i);
+        if i.focused {
+            show[n] = false;
+        } else if is_row(i) && selected(i) {
+            *per.entry(i.list.as_str()).or_default() += 1;
+        }
+    }
+    for (n, i) in items.iter().enumerate() {
+        if i.focused || !is_row(i) || selected(i) {
+            continue;
+        }
+        let c = per.entry(i.list.as_str()).or_default();
+        if *c >= ROWS_SHOWN {
+            show[n] = false;
+        } else {
+            *c += 1;
+        }
+    }
+    show
+}
+
+/// What follows the last row listed of a list whose rows are not all
+/// listed: how many it holds and how to reach the rest. `listed` rows were
+/// listed of `read` read, and the list says it holds `total`. None when
+/// every row is listed.
+pub fn list_note(listed: usize, read: usize, total: Option<u32>) -> Option<String> {
+    let total = total.map(|t| t as usize).filter(|&t| t > read);
+    match total {
+        Some(t) => Some(format!(
+            "  ({listed} of {t} rows listed, the rest out of view: click one by its name, or \
+             scroll)"
+        )),
+        None if read > listed => Some(format!(
+            "  ({} more rows in view not listed: click one by its name)",
+            read - listed
+        )),
+        None => None,
+    }
+}
+
+/// A window's items, a line each after the focus line, a long list as its
+/// first rows and a count, cut to `most_bytes`. The second value says it
+/// was cut.
+pub fn whole(items: &[Item], most_bytes: usize) -> (String, bool) {
+    use std::collections::HashMap;
+    let show = shown(items);
+    // Per list: rows read, rows listed, and the place of the last listed.
+    let mut lists: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+    for (n, i) in items.iter().enumerate().filter(|(_, i)| is_row(i)) {
+        let e = lists.entry(i.list.as_str()).or_default();
+        e.0 += 1;
+        if show[n] || i.focused {
+            e.1 += 1;
+        }
+        if show[n] {
+            e.2 = n;
+        }
+    }
+    let mut out = focus_line(items);
+    out.push('\n');
+    let to_tell = show.iter().filter(|s| **s).count();
+    let mut told = 0;
+    for (n, i) in items.iter().enumerate() {
+        if !show[n] {
+            continue;
+        }
+        let mut line = item_line(i);
+        if let Some(&(read, listed, last)) = lists.get(i.list.as_str()).filter(|_| is_row(i)) {
+            let note = list_note(listed, read, i.list_rows).filter(|_| last == n);
+            if let Some(note) = note {
+                line.push('\n');
+                line.push_str(&note);
+            }
+        }
         if out.len() + line.len() + 1 > most_bytes {
             out.push_str(&format!(
-                "(cut short here, {} of {} told: takeover_snapshot for the rest)",
-                n,
-                items.len()
+                "(cut short here, {told} of {to_tell} told: takeover_snapshot for the rest)"
             ));
             return (out, true);
         }
         out.push_str(&line);
         out.push('\n');
-    }
-    if let Some(f) = items.iter().find(|i| i.focused) {
-        out.push_str(&format!("focus: {}\n", item_line(f)));
+        told += 1;
     }
     (out.trim_end().to_string(), false)
 }
@@ -298,6 +406,7 @@ impl Seen {
 /// What to tell of `after`, read now in window `hwnd`, given what `seen`
 /// has of it, and `seen` brought up to date. The text has no heading; the
 /// second value is how many lines of elements it holds, for the trace.
+/// Where the keyboard is, is always told.
 pub fn tell(
     seen: &mut Seen,
     hwnd: isize,
@@ -310,19 +419,155 @@ pub fn tell(
         None => Told::Whole,
     };
     let out = match told {
-        Told::Same => ("Nothing you can act on changed since you last saw it.".to_string(), 0),
+        Told::Same => (
+            format!(
+                "Nothing you can act on changed since you last saw it.\n{}",
+                focus_line(&after)
+            ),
+            1,
+        ),
         Told::Changes { text, lines } => (
-            format!("What changed since you last saw it (+ new, - gone, ~ changed):\n{text}"),
+            format!("Changed since you last saw it (+ new, ~ changed, - gone):\n{text}"),
             lines,
         ),
         Told::Whole => {
             let (text, _) = whole(&after, most_bytes);
             let n = text.lines().count();
-            (format!("What you can act on now:\n{text}"), n)
+            (format!("All you can act on:\n{text}"), n)
         }
     };
     seen.put(hwnd, after);
     out
+}
+
+/// How alike a name on screen is to the name wanted, from 0 to 1: the
+/// better of their edit distance against the longer of the two, and the
+/// share of the words wanted that begin a word of the name ("save" and
+/// "Save as...", "reply all" and "Reply to all").
+pub fn likeness(name: &str, wanted: &str) -> f32 {
+    let low = |s: &str| -> Vec<char> { s.trim().to_lowercase().chars().take(64).collect() };
+    let (a, b) = (low(name), low(wanted));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let longer = a.len().max(b.len()) as f32;
+    let by_letters = 1.0 - edits(&a, &b) as f32 / longer;
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (have, want) = (words(name), words(wanted));
+    let by_words = if want.is_empty() {
+        0.0
+    } else {
+        let met = want
+            .iter()
+            .filter(|w| have.iter().any(|h| h.starts_with(w.as_str()) || w.starts_with(h.as_str())))
+            .count();
+        met as f32 / want.len().max(have.len()) as f32
+    };
+    by_letters.max(by_words)
+}
+
+/// Edits (put in, take out, swap) from `a` to `b`.
+fn edits(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut last = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let keep = row[j + 1];
+            row[j + 1] = if ca == cb {
+                last
+            } else {
+                1 + last.min(row[j]).min(row[j + 1])
+            };
+            last = keep;
+        }
+    }
+    row[b.len()]
+}
+
+/// How alike a name must be to be offered.
+const LIKE_ENOUGH: f32 = 0.4;
+
+/// The places in `names` of at most `most` names most like `wanted`, best
+/// first, one place per name, none that is hardly alike. A click by a name
+/// that matched nothing answers with these, so the model corrects itself
+/// in one step instead of reading the window first.
+pub fn closest(names: &[String], wanted: &str, most: usize) -> Vec<usize> {
+    let mut scored: Vec<(f32, usize)> = Vec::new();
+    let mut had: Vec<String> = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let key = name.trim().to_lowercase();
+        if key.is_empty() || had.contains(&key) {
+            continue;
+        }
+        let like = likeness(name, wanted);
+        if like >= LIKE_ENOUGH {
+            had.push(key);
+            scored.push((like, n));
+        }
+    }
+    // Stable, so of two alike names the one earlier in the window leads.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(most).map(|(_, n)| n).collect()
+}
+
+/// Horadric's windows that come up over the human's work on their own:
+/// the orb, its questions, plates, tips, menus. None of them is the window
+/// the human means by "this".
+pub const HORADRIC_POPUPS: &[&str] = &[
+    "HoradricOrb",
+    "HoradricGhost",
+    "HoradricAsk",
+    "HoradricDialog",
+    "HoradricToast",
+    "HoradricTip",
+    "HoradricDictationPlate",
+    "HoradricDictateAnywhere",
+    "HoradricSuggest",
+    "HoradricAway",
+    "HoradricGaps",
+    "HoradricMenu",
+    "HoradricDropdown",
+];
+
+/// One top level window as [`human_window`] weighs it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Layer<'a> {
+    pub class: &'a str,
+    /// Of Horadric itself.
+    pub horadric: bool,
+    /// Always on top.
+    pub topmost: bool,
+    /// A tool window, which is never in the taskbar. Horadric's tiles and
+    /// stage are, so it marks floating only in other programs.
+    pub tool: bool,
+}
+
+/// Which of the windows on the desktop the human was using, given them
+/// from the one in front down in Windows' order: the one in front, unless
+/// it is one of Horadric's own that came up over the human's work (the
+/// orb, a question, a plate). Then it is the first below that is neither
+/// that nor floating (always on top, another program's tool window). A
+/// Horadric window the human works in, the stage or a terminal, is theirs
+/// like any other.
+pub fn human_window(layers: &[Layer]) -> Option<usize> {
+    let popup = |l: &Layer| l.horadric && HORADRIC_POPUPS.contains(&l.class);
+    let front = layers.first()?;
+    if !popup(front) {
+        return Some(0);
+    }
+    layers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, l)| !popup(l) && !l.topmost && !(l.tool && !l.horadric))
+        .map(|(n, _)| n)
 }
 
 /// Which elements a ref names in one read of a window, for refusing what
@@ -439,11 +684,16 @@ mod tests {
         let Told::Changes { text, lines } = diff(&before, &after, 40, 4000) else {
             panic!("a diff")
         };
-        assert_eq!(lines, 4);
+        assert_eq!(lines, 5);
+        assert!(text.starts_with("focus: none of these"), "{text}");
         assert!(text.contains("~ Button \"B0\" value=\"x\" [e0] (was no value)"), "{text}");
         assert!(text.contains("~ Button \"B1\" checked [e1] (was no state)"), "{text}");
         assert!(text.contains("+ Button \"Send\" [enew]"), "{text}");
-        assert!(text.contains("- Button \"B3\" [e3]"), "{text}");
+        // A gone element's ref names nothing, so it is not told.
+        assert!(text.ends_with("- Button \"B3\""), "{text}");
+        // New before changed before gone, so what opened reads first.
+        let (plus, tilde) = (text.find("+ ").unwrap(), text.find("~ ").unwrap());
+        assert!(plus < tilde, "{text}");
     }
 
     #[test]
@@ -464,7 +714,7 @@ mod tests {
         let Told::Changes { text, .. } = diff(&before, &after, 40, 4000) else {
             panic!("a diff")
         };
-        assert!(text.contains("nothing of the window"));
+        assert!(text.contains("none of these has the keyboard"));
     }
 
     #[test]
@@ -493,7 +743,8 @@ mod tests {
         assert!(text.contains("takeover_snapshot for the rest"));
         let (all, cut) = whole(&items[..2], 3000);
         assert!(!cut);
-        assert_eq!(all.lines().count(), 2);
+        // The focus line, then the two.
+        assert_eq!(all.lines().count(), 3);
     }
 
     #[test]
@@ -501,18 +752,19 @@ mod tests {
         let mut seen = Seen::default();
         let a = vec![item("ea", "Button", "Reply")];
         let (first, n) = tell(&mut seen, 7, a.clone(), 40, 4000);
-        assert!(first.starts_with("What you can act on now"));
-        assert_eq!(n, 1);
+        assert!(first.starts_with("All you can act on"));
+        assert_eq!(n, 2);
         let (again, n) = tell(&mut seen, 7, a.clone(), 40, 4000);
         assert!(again.starts_with("Nothing"));
-        assert_eq!(n, 0);
+        assert!(again.contains("focus: "), "{again}");
+        assert_eq!(n, 1);
         let mut b = a.clone();
         b.push(item("eb", "Button", "Send"));
         let (then, _) = tell(&mut seen, 7, b, 40, 4000);
         assert!(then.contains("+ Button \"Send\" [eb]"), "{then}");
         // Another window is its own.
         let (other, _) = tell(&mut seen, 8, a, 40, 4000);
-        assert!(other.starts_with("What you can act on now"));
+        assert!(other.starts_with("All you can act on"));
     }
 
     #[test]
@@ -525,5 +777,144 @@ mod tests {
         assert!(seen.get(SEEN_WINDOWS as isize + 1).is_some());
         seen.forget(SEEN_WINDOWS as isize + 1);
         assert!(seen.get(SEEN_WINDOWS as isize + 1).is_none());
+    }
+
+    #[test]
+    fn many_gone_are_counted_not_named() {
+        let before: Vec<Item> = (0..12)
+            .map(|n| item(&format!("e{n}"), "Button", &format!("B{n}")))
+            .chain((0..30).map(|n| item(&format!("k{n}"), "Button", "Keep")))
+            .collect();
+        let after: Vec<Item> = before[12..].to_vec();
+        let Told::Changes { text, .. } = diff(&before, &after, 40, 4000) else {
+            panic!("a diff")
+        };
+        assert_eq!(text.matches("\n- Button").count(), GONE_NAMED, "{text}");
+        assert!(text.ends_with("- and 4 more"), "{text}");
+    }
+
+    #[test]
+    fn a_whole_read_states_focus_first_and_once() {
+        let mut items = vec![item("ea", "Edit", "To"), item("eb", "Button", "Send")];
+        items[0].focused = true;
+        let (text, cut) = whole(&items, 4000);
+        assert!(!cut);
+        assert_eq!(text, "focus: Edit \"To\" [ea]\nButton \"Send\" [eb]");
+        // Cut short, the focus is still told.
+        let (text, cut) = whole(&items, 30);
+        assert!(cut);
+        assert!(text.starts_with("focus: Edit \"To\" [ea]"), "{text}");
+    }
+
+    fn row(n: usize, list: &str, total: Option<u32>) -> Item {
+        Item {
+            list: list.into(),
+            list_rows: total,
+            ..item(&format!("r{n:04}"), "ListItem", &format!("file{n}.txt"))
+        }
+    }
+
+    #[test]
+    fn a_long_list_is_its_rows_in_view_and_a_count() {
+        // A folder of 500 files, 40 rows in view, the 35th selected.
+        let mut items = vec![item("eup", "Button", "Up")];
+        items.extend((0..40).map(|n| row(n, "elist", Some(500))));
+        items[35].state = vec!["selected".into()];
+        items.push(item("eok", "Button", "Open"));
+        let (text, cut) = whole(&items, 6_000);
+        assert!(!cut);
+        let rows = text.lines().filter(|l| l.starts_with("ListItem")).count();
+        assert_eq!(rows, ROWS_SHOWN, "{text}");
+        assert!(text.contains("file34.txt\" selected"), "{text}");
+        assert!(!text.contains("file33.txt"), "{text}");
+        assert!(
+            text.contains("(30 of 500 rows listed, the rest out of view: click one by its name, or scroll)"),
+            "{text}"
+        );
+        // What comes after the list is still told, not cut away by it.
+        assert!(text.ends_with("Button \"Open\" [eok]"), "{text}");
+        assert!(text.len() < 2_000, "{}", text.len());
+    }
+
+    #[test]
+    fn a_list_note_says_only_what_is_so() {
+        assert_eq!(list_note(10, 10, None), None);
+        assert_eq!(list_note(10, 10, Some(10)), None);
+        assert!(list_note(30, 40, None).unwrap().contains("10 more rows in view"));
+        assert!(list_note(30, 40, Some(500)).unwrap().contains("30 of 500 rows"));
+        // A count below what was read is no count.
+        assert!(list_note(30, 40, Some(12)).unwrap().contains("10 more rows in view"));
+    }
+
+    #[test]
+    fn rapid_changes_folded_into_one_event_are_all_in_the_diff() {
+        // The watcher may fold a burst into one change and end the quiet
+        // wait early; the diff is between two whole reads, so everything
+        // between them is told, and what came after the read is told next.
+        let mut seen = Seen::default();
+        let base: Vec<Item> = (0..12)
+            .map(|n| item(&format!("e{n}"), "Button", &format!("B{n}")))
+            .collect();
+        tell(&mut seen, 1, base.clone(), 40, 6000);
+        let mut burst = base.clone();
+        burst[0].name = "Saved".into();
+        burst[1].enabled = false;
+        burst.push(item("enew", "Button", "Undo"));
+        let (told, _) = tell(&mut seen, 1, burst.clone(), 40, 6000);
+        for line in ["~ Button \"Saved\"", "~ Button \"B1\" disabled", "+ Button \"Undo\""] {
+            assert!(told.contains(line), "{line} in {told}");
+        }
+        let mut later = burst.clone();
+        later[2].value = Some("late".into());
+        let (told, _) = tell(&mut seen, 1, later, 40, 6000);
+        assert!(told.contains("~ Button \"B2\" value=\"late\""), "{told}");
+        assert!(!told.contains("Undo"), "{told}");
+    }
+
+    #[test]
+    fn closest_names_are_offered_best_first() {
+        let names: Vec<String> = ["Reply", "Reply all", "Forward", "", "Delete", "Reply all", "Archive"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(closest(&names, "Reply to all", 3), vec![1, 0]);
+        assert_eq!(closest(&names, "Fwd", 3), vec![2]);
+        assert_eq!(closest(&names, "Forwad", 3), vec![2]);
+        assert_eq!(closest(&names, "archive it", 1), vec![6]);
+        assert!(closest(&names, "zzzz", 3).is_empty());
+        assert!(likeness("Save as...", "save") >= 0.5);
+        assert_eq!(likeness("", "x"), 0.0);
+    }
+
+    #[test]
+    fn the_human_s_window_is_never_the_orb() {
+        let l = |class, horadric, topmost, tool| Layer {
+            class,
+            horadric,
+            topmost,
+            tool,
+        };
+        let mail = l("rctrl_renwnd32", false, false, false);
+        // The human's own window in front.
+        assert_eq!(human_window(&[mail]), Some(0));
+        // The orb took the focus: the first window under it that does not
+        // float, past a picture in picture and Horadric's ghost.
+        let under = [
+            l("HoradricOrb", true, true, true),
+            l("HoradricGhost", true, true, true),
+            l("PiP", false, true, false),
+            mail,
+        ];
+        assert_eq!(human_window(&under), Some(3));
+        // A question took it while the human worked in the stage: the
+        // stage is theirs (and never read, so nothing is told).
+        let stage = [l("HoradricAsk", true, true, false), l("HoradricApp", true, false, true), mail];
+        assert_eq!(human_window(&stage), Some(1));
+        // The human typing in a Horadric terminal is in that terminal.
+        assert_eq!(human_window(&[l("HoradricTerminal", true, false, true), mail]), Some(0));
+        // Another program's tool window under the orb floats.
+        let floats = [l("HoradricOrb", true, true, true), l("Palette", false, false, true), mail];
+        assert_eq!(human_window(&floats), Some(2));
+        assert_eq!(human_window(&[l("HoradricOrb", true, true, true)]), None);
+        assert_eq!(human_window(&[]), None);
     }
 }

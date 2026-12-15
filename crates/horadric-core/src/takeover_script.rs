@@ -106,7 +106,7 @@ impl Action {
         let target = s("name")
             .map(|n| format!("{n:?}"))
             .or_else(|| s("ref").map(str::to_string))
-            .unwrap_or_default();
+            .unwrap_or_else(|| "what has the keyboard".to_string());
         match self.verb {
             Verb::Click => format!("click {target}"),
             Verb::Type => format!("type {:?} into {target}", cut(s("text").unwrap_or_default(), 40)),
@@ -135,9 +135,12 @@ pub fn parse(args: &Value) -> Result<Script, String> {
     let list = args
         .get("actions")
         .and_then(Value::as_array)
-        .ok_or("give actions: a list of what to do, each with what to expect after it")?;
+        .ok_or(format!(
+            "give actions: a list of what to do, each with what to expect after it, like \
+             {{\"window\": \"Notepad\", \"actions\": [{EXAMPLE_CLICK}, {EXAMPLE_TYPE}]}}"
+        ))?;
     if list.is_empty() {
-        return Err("actions is empty: give at least one".into());
+        return Err(format!("actions is empty: give at least one, like [{EXAMPLE_CLICK}]"));
     }
     if list.len() > MOST {
         return Err(format!(
@@ -156,28 +159,121 @@ pub fn parse(args: &Value) -> Result<Script, String> {
     Ok(Script { actions })
 }
 
-fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Action, String> {
-    let a = a.as_object().ok_or("each action is an object")?;
-    if let Some(k) = a.keys().find(|k| !ACTION_KEYS.contains(&k.as_str())) {
-        return Err(format!(
-            "{k:?} is not known; an action takes {}",
-            ACTION_KEYS.join(", ")
-        ));
+/// Two actions as they are sent, for the refusals to show.
+const EXAMPLE_CLICK: &str =
+    r#"{"do": "click", "name": "Reply", "expect": {"appears": "RE:"}}"#;
+const EXAMPLE_TYPE: &str =
+    r#"{"do": "type", "name": "Subject", "text": "Hello", "expect": {"element": "Subject", "value": "Hello"}}"#;
+
+/// The key a model most likely meant by `k`, a key no action takes.
+fn meant(k: &str) -> Option<&'static str> {
+    Some(match k.to_ascii_lowercase().as_str() {
+        "action" | "verb" | "kind" | "op" | "type" | "tool" => "do",
+        "element" | "target" | "label" | "field" | "control" => "name",
+        "expects" | "expected" | "expectation" | "then" | "check" => "expect",
+        "keys" | "chord" | "shortcut" | "hotkey" => "key",
+        "value" | "input" | "content" | "string" => "text",
+        "enter" | "press_enter" => "submit",
+        "wait" | "timeout" | "timeout_ms" | "wait_for" => "wait_ms",
+        "title" | "in" | "win" | "app" => "window",
+        _ => return None,
+    })
+}
+
+/// `a` as it should have been sent, with `set` put in and `drop` taken
+/// out, as one line of JSON.
+fn like(a: &Map<String, Value>, set: &[(&str, Value)], drop: &[&str]) -> String {
+    let mut fixed = a.clone();
+    for k in drop {
+        fixed.remove(*k);
     }
-    let verb = a
-        .get("do")
-        .and_then(Value::as_str)
-        .and_then(Verb::of)
-        .ok_or("say what it does: do is click, type or press")?;
+    for (k, v) in set {
+        fixed.insert((*k).to_string(), v.clone());
+    }
+    Value::Object(fixed).to_string()
+}
+
+/// The expectation to suggest for an action that gave none: the value
+/// typed into the field named, else a title to look for.
+fn expect_for(a: &Map<String, Value>) -> Value {
+    let s = |k: &str| a.get(k).and_then(Value::as_str);
+    match (s("do"), s("name"), s("text")) {
+        (Some("type"), Some(name), Some(text)) => {
+            serde_json::json!({ "element": name, "value": cut(text, 20) })
+        }
+        _ => serde_json::json!({ "title": "part of the window's title after it" }),
+    }
+}
+
+fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Action, String> {
+    let a = a
+        .as_object()
+        .ok_or(format!("each action is an object, like {EXAMPLE_CLICK}"))?;
+    if let Some(k) = a.keys().find(|k| !ACTION_KEYS.contains(&k.as_str())) {
+        let v = a[k.as_str()].clone();
+        let verb = v.as_str().and_then(Verb::of).is_some();
+        // `"type": "Hello"` is the verb taken for the key, with the text.
+        let fixed: Option<Vec<(&str, Value)>> = match meant(k) {
+            Some("do") if k == "type" && !verb && a.get("text").is_none() => {
+                Some(vec![("do", serde_json::json!("type")), ("text", v)])
+            }
+            Some(m) if a.get(m).is_none() => Some(vec![(m, v)]),
+            _ => None,
+        };
+        return Err(match fixed {
+            Some(set) => format!(
+                "{k:?} is not known, send {} instead: {}",
+                set.iter().map(|(m, _)| format!("{m:?}")).collect::<Vec<_>>().join(" and "),
+                like(a, &set, &[k.as_str()])
+            ),
+            None => format!(
+                "{k:?} is not known; an action takes {}. Send it without: {}",
+                ACTION_KEYS.join(", "),
+                like(a, &[], &[k.as_str()])
+            ),
+        });
+    }
+    let guess = if a.get("text").is_some() {
+        "type"
+    } else if a.get("key").is_some() {
+        "press"
+    } else {
+        "click"
+    };
+    let verb = match a.get("do").and_then(Value::as_str) {
+        Some(v) => Verb::of(v).ok_or(format!(
+            "do is click, type or press, not {v:?}. Send: {}",
+            like(a, &[("do", serde_json::json!(guess))], &[])
+        ))?,
+        None => {
+            return Err(format!(
+                "say what it does with do (click, type or press). Send: {}",
+                like(a, &[("do", serde_json::json!(guess))], &[])
+            ))
+        }
+    };
     let has = |k: &str| a.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
     match verb {
-        Verb::Click | Verb::Type if !has("ref") && !has("name") => {
-            return Err("say which element: name, or a ref from takeover_snapshot".into())
+        // Typing with neither goes to what has the keyboard in the window,
+        // as takeover_type does: a field the click before focused.
+        Verb::Click if !has("ref") && !has("name") => {
+            return Err(format!(
+                "say which element to click with name (its name or automation id) or ref. Send: {}",
+                like(a, &[("name", serde_json::json!("OK"))], &[])
+            ))
         }
         Verb::Type if a.get("text").and_then(Value::as_str).is_none() => {
-            return Err("say what to type: text".into())
+            return Err(format!(
+                "say what to type with text. Send: {}",
+                like(a, &[("text", serde_json::json!("what to type"))], &[])
+            ))
         }
-        Verb::Press if !has("key") => return Err("say which key".into()),
+        Verb::Press if !has("key") => {
+            return Err(format!(
+                "say which key with key, like Enter or Control+S. Send: {}",
+                like(a, &[("key", serde_json::json!("Enter"))], &[])
+            ))
+        }
         _ => {}
     }
     let mut args: Map<String, Value> = a
@@ -186,7 +282,11 @@ fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Acti
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if args.get("window").is_none_or(Value::is_null) {
-        let w = window.ok_or("say which window, on the action or on the script")?;
+        let w = window.ok_or(format!(
+            "say which window, as window on the script for every action or on this action. \
+             Send: {}",
+            like(a, &[("window", serde_json::json!("part of its title"))], &[])
+        ))?;
         args.insert("window".into(), w.clone());
     }
     if args.get("reason").is_none_or(Value::is_null) {
@@ -194,13 +294,20 @@ fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Acti
             args.insert("reason".into(), r.clone());
         }
     }
-    let expect = expect_of(a.get("expect"))?;
+    let expect = expect_of(a.get("expect")).map_err(|why| {
+        let suggested = match a.get("expect") {
+            Some(Value::Object(_)) => why,
+            _ => format!("{why}. Send: {}", like(a, &[("expect", expect_for(a))], &[])),
+        };
+        suggested
+    })?;
     let wait_ms = match a.get("wait_ms") {
         None | Some(Value::Null) => WAIT_DEFAULT_MS,
-        Some(v) => v
-            .as_u64()
-            .ok_or("wait_ms is a number of milliseconds")?
-            .min(WAIT_MOST_MS),
+        Some(v) => v.as_u64().ok_or(format!(
+            "wait_ms is a number of milliseconds. Send: {}",
+            like(a, &[("wait_ms", serde_json::json!(WAIT_DEFAULT_MS))], &[])
+        ))?
+        .min(WAIT_MOST_MS),
     };
     Ok(Action {
         verb,
@@ -213,18 +320,34 @@ fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Acti
 fn expect_of(v: Option<&Value>) -> Result<Expect, String> {
     let e = v
         .and_then(Value::as_object)
-        .ok_or("say what to expect after it: expect, with appears, gone, title or element")?;
+        .ok_or("say what is seen after it with expect: appears, gone, title or element")?;
     if let Some(k) = e.keys().find(|k| !EXPECT_KEYS.contains(&k.as_str())) {
+        let mut fixed = e.clone();
+        let v = fixed.remove(k.as_str()).unwrap_or(Value::Null);
+        let m = match k.to_ascii_lowercase().as_str() {
+            "opens" | "opened" | "window" | "dialog" | "shows" => Some("appears"),
+            "closes" | "closed" | "disappears" => Some("gone"),
+            "name" | "exists" | "control" => Some("element"),
+            "contains" | "text" | "holds" => Some("value"),
+            "titled" | "window_title" => Some("title"),
+            _ => None,
+        };
+        if let Some(m) = m.filter(|m| !fixed.contains_key(*m)) {
+            fixed.insert(m.to_string(), v);
+        }
         return Err(format!(
-            "expect has no {k:?}; it takes {}",
-            EXPECT_KEYS.join(", ")
+            "expect has no {k:?}; it takes {}. Send expect as {}",
+            EXPECT_KEYS.join(", "),
+            Value::Object(fixed)
         ));
     }
     let text = |k: &str| -> Result<Option<String>, String> {
         match e.get(k) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-            Some(_) => Err(format!("expect's {k} is a text that is not empty")),
+            Some(_) => Err(format!(
+                "expect's {k} is a text that is not empty, like {{\"{k}\": \"Save\"}}"
+            )),
         }
     };
     let gone = match e.get("gone") {
@@ -232,9 +355,9 @@ fn expect_of(v: Option<&Value>) -> Result<Expect, String> {
         Some(Value::Bool(true)) => Some(Gone::Window),
         Some(Value::String(s)) if !s.trim().is_empty() => Some(Gone::Titled(s.clone())),
         Some(_) => {
-            return Err(
-                "expect's gone is true (the window acted on closes) or part of a title".into(),
-            )
+            return Err("expect's gone is true (the window acted on closes) or part of a title \
+                 no open window has any more, like {\"gone\": true} or {\"gone\": \"Save As\"}"
+                .into())
         }
     };
     let (value, inside) = (text("value")?, text("in")?);
@@ -245,7 +368,9 @@ fn expect_of(v: Option<&Value>) -> Result<Expect, String> {
             window: inside,
         }),
         None if value.is_some() || inside.is_some() => {
-            return Err("expect's value and in go with element: say which element".into())
+            return Err("expect's value and in go with element: say which element, like \
+                 {\"element\": \"Subject\", \"value\": \"Hello\"}"
+                .into())
         }
         None => None,
     };
@@ -256,7 +381,9 @@ fn expect_of(v: Option<&Value>) -> Result<Expect, String> {
         element,
     };
     if expect.is_empty() {
-        return Err("expect is empty: say what should be seen after it".into());
+        return Err("expect is empty: say what should be seen after it, like {\"appears\": \
+             \"Save As\"}, {\"gone\": true}, {\"title\": \"Notepad\"} or {\"element\": \"Send\"}"
+            .into());
     }
     Ok(expect)
 }
@@ -269,6 +396,9 @@ pub enum Found {
     NoWindow(String),
     Missing {
         window: String,
+        /// The names there most like the one wanted, best first, so the
+        /// model can correct itself in one step.
+        near: Vec<String>,
     },
     Present {
         window: String,
@@ -293,6 +423,17 @@ pub struct Seen {
     pub acted: Option<String>,
     /// The element expected, when one is.
     pub element: Option<Found>,
+    /// The title of the window acted on before the action.
+    pub title_before: Option<String>,
+    /// The element expected as it was before the action, when that is
+    /// known (from the newest read of its window).
+    pub element_before: Option<Found>,
+    /// Whether the program was seen to change after the action, none when
+    /// it is not watched and so can not be told.
+    pub changed: Option<bool>,
+    /// The action may do nothing but move the keyboard, which the watcher
+    /// does not see ([`moves_focus`]).
+    pub focus_only: bool,
 }
 
 /// An expectation held against what was seen: what held, and what did not
@@ -313,9 +454,27 @@ fn has(s: &str, part: &str) -> bool {
     s.to_lowercase().contains(&part.trim().to_lowercase())
 }
 
+/// What is said of an expectation that was so before the action already
+/// and after which nothing changed.
+pub const NO_EFFECT: &str = "all of it was so before the action already, and nothing in the \
+     program changed after it, so nothing shows the action did anything";
+
 /// Checks `e` against `seen`.
+///
+/// `appears` and `gone` are about what the action changed: a window open
+/// before is no window that appeared. `title` and `element` may be either
+/// a change (the title now holds "RE:", a field now holds what was typed)
+/// or a state that should still hold (still in Notepad). So a part that
+/// was so before the action already counts as a state check: it must
+/// hold, but it shows nothing of the action. When every part given was
+/// so before, the program must also be seen to change after the action,
+/// or the expectation does not hold ([`NO_EFFECT`]). A program that is not
+/// watched can not be told, and is taken at its word as before.
 pub fn check(e: &Expect, seen: &Seen) -> Verdict {
     let mut v = Verdict::default();
+    // Whether a part that held was made so by the action, and whether one
+    // that held was so before already.
+    let (mut fresh, mut stale) = (false, false);
     let mut said = |ok: bool, line: String| {
         if ok {
             v.held.push(line);
@@ -328,6 +487,7 @@ pub fn check(e: &Expect, seen: &Seen) -> Verdict {
             .as_ref()
             .map(|b| b.iter().filter(|t| has(t, part)).count())
     };
+    const TOO: &str = " (so before the action too)";
     if let Some(a) = &e.appears {
         let now = seen.titles.iter().filter(|t| has(t, a)).count();
         match (seen.titles.iter().find(|t| has(t, a)), before(a)) {
@@ -335,13 +495,19 @@ pub fn check(e: &Expect, seen: &Seen) -> Verdict {
                 false,
                 format!("a window titled like {a:?} was open before the action already, and no new one opened"),
             ),
-            (Some(t), _) => said(true, format!("a window titled like {a:?} is open: {t:?}")),
+            (Some(t), _) => {
+                fresh = true;
+                said(true, format!("a window titled like {a:?} is open: {t:?}"))
+            }
             (None, _) => said(false, format!("no window titled like {a:?} is open")),
         }
     }
     match &e.gone {
         Some(Gone::Window) => match &seen.acted {
-            None => said(true, "the window acted on is gone".into()),
+            None => {
+                fresh = true;
+                said(true, "the window acted on is gone".into())
+            }
             Some(t) => said(false, format!("the window acted on is still open: {t:?}")),
         },
         Some(Gone::Titled(g)) => match (seen.titles.iter().find(|t| has(t, g)), before(g)) {
@@ -350,39 +516,94 @@ pub fn check(e: &Expect, seen: &Seen) -> Verdict {
                 false,
                 format!("no window titled like {g:?} was open before the action either, so its going tells nothing"),
             ),
-            (None, _) => said(true, format!("no window titled like {g:?} is open")),
+            (None, _) => {
+                fresh = true;
+                said(true, format!("no window titled like {g:?} is open"))
+            }
         },
         None => {}
     }
     if let Some(x) = &e.title {
         match &seen.acted {
-            Some(t) if has(t, x) => said(true, format!("the title is {t:?}")),
+            Some(t) if has(t, x) => {
+                let was = seen.title_before.as_deref().is_some_and(|b| has(b, x));
+                (fresh, stale) = (fresh || !was, stale || was);
+                said(true, format!("the title is {t:?}{}", if was { TOO } else { "" }))
+            }
             Some(t) => said(false, format!("the title is {t:?}, without {x:?}")),
             None => said(false, format!("the window is gone, so its title can not hold {x:?}")),
         }
     }
     if let Some(el) = &e.element {
         let want = &el.name;
-        match &seen.element {
-            None => said(false, format!("{want:?} was not looked for")),
-            Some(Found::NoWindow(w)) => said(false, format!("no window {w:?} to look for {want:?} in")),
-            Some(Found::Missing { window }) => {
-                said(false, format!("nothing named like {want:?} is in {window:?}"))
+        // Whether the element was found before as it is wanted now.
+        let was = match &seen.element_before {
+            Some(Found::Present { value, .. }) => match (&el.value, value) {
+                (None, _) => true,
+                (Some(x), Some(v)) => has(v, x),
+                (Some(_), None) => false,
+            },
+            _ => false,
+        };
+        let outcome: Result<String, String> = match &seen.element {
+            None => Err(format!("{want:?} was not looked for")),
+            Some(Found::NoWindow(w)) => Err(format!("no window {w:?} to look for {want:?} in")),
+            Some(Found::Missing { window, near }) => {
+                let mut line = format!("nothing named like {want:?} is in {window:?}");
+                if !near.is_empty() {
+                    let near: Vec<String> = near.iter().map(|n| format!("{n:?}")).collect();
+                    line.push_str(&format!(" (closest: {})", near.join(", ")));
+                }
+                Err(line)
             }
             Some(Found::Present { window, name, value }) => match (&el.value, value) {
-                (None, _) => said(true, format!("{name:?} is in {window:?}")),
-                (Some(x), Some(v)) if has(v, x) => said(true, format!("{name:?} holds {:?}", cut(v, 80))),
-                (Some(x), Some(v)) => {
-                    said(false, format!("{name:?} holds {:?}, without {x:?}", cut(v, 80)))
-                }
-                (Some(x), None) => said(
-                    false,
-                    format!("{name:?} is in {window:?}, but its value can not be read to find {x:?}"),
-                ),
+                (None, _) => Ok(format!("{name:?} is in {window:?}")),
+                (Some(x), Some(v)) if has(v, x) => Ok(format!("{name:?} holds {:?}", cut(v, 80))),
+                (Some(x), Some(v)) => Err(format!("{name:?} holds {:?}, without {x:?}", cut(v, 80))),
+                (Some(x), None) => Err(format!(
+                    "{name:?} is in {window:?}, but its value can not be read to find {x:?}"
+                )),
             },
+        };
+        match outcome {
+            Ok(line) => {
+                (fresh, stale) = (fresh || !was, stale || was);
+                said(true, format!("{line}{}", if was { TOO } else { "" }))
+            }
+            Err(line) => said(false, line),
         }
     }
+    if v.missed.is_empty() && stale && !fresh && seen.changed == Some(false) && !seen.focus_only {
+        v.missed.push(NO_EFFECT.to_string());
+    }
     v
+}
+
+/// Keys that only move the keyboard or a selection: Tab to the next
+/// field, Control+L to a browser's address bar, an arrow in a list.
+const FOCUS_KEYS: &[&str] = &[
+    "tab", "shift+tab", "f6", "shift+f6", "control+l", "ctrl+l", "alt+d", "control+e", "ctrl+e",
+    "up", "down", "left", "right", "arrowup", "arrowdown", "arrowleft", "arrowright", "home",
+    "end", "pageup", "pagedown",
+];
+
+/// Whether `action` may do nothing but move the keyboard: such a key, or a
+/// click on the element it then expects, like a click into a field. The
+/// watcher does not see the keyboard move, so its seeing no change says
+/// nothing of whether such an action did its work.
+pub fn moves_focus(action: &Action) -> bool {
+    let s = |k: &str| action.args.get(k).and_then(Value::as_str);
+    match action.verb {
+        Verb::Press => {
+            let key: String = s("key").unwrap_or_default().split_whitespace().collect();
+            FOCUS_KEYS.contains(&key.to_lowercase().as_str())
+        }
+        Verb::Click => match (s("name"), &action.expect.element) {
+            (Some(name), Some(el)) => has(&el.name, name) || has(name, &el.name),
+            _ => false,
+        },
+        Verb::Type => false,
+    }
 }
 
 /// How an action of a run ended.
@@ -508,7 +729,7 @@ mod tests {
     #[test]
     fn an_action_without_an_expectation_is_refused() {
         let s = json!({ "window": "x", "actions": [{ "do": "click", "name": "OK" }] });
-        assert!(parse(&s).unwrap_err().starts_with("action 1: say what to expect"));
+        assert!(parse(&s).unwrap_err().starts_with("action 1: say what is seen after it"));
         let s = json!({ "window": "x", "actions": [{ "do": "click", "name": "OK", "expect": {} }] });
         assert!(parse(&s).unwrap_err().contains("expect is empty"));
         let s = json!({ "window": "x", "actions": [{ "do": "click", "name": "OK", "expect": { "gone": false } }] });
@@ -532,11 +753,11 @@ mod tests {
             { "do": "press", "key": "Tab", "expect": { "title": "x" } },
             { "do": "text", "name": "Log", "expect": { "title": "x" } },
         ] });
-        assert!(parse(&s).unwrap_err().starts_with("action 2: say what it does"));
+        assert!(parse(&s).unwrap_err().starts_with("action 2: do is click, type or press, not \"text\""));
         let s = json!({ "actions": [{ "do": "press", "key": "Tab", "expect": { "title": "x" } }] });
         assert!(parse(&s).unwrap_err().contains("which window"));
         let s = json!({ "window": "x", "actions": [{ "do": "click", "expect": { "title": "x" } }] });
-        assert!(parse(&s).unwrap_err().contains("which element"));
+        assert!(parse(&s).unwrap_err().contains("which element to click"));
         let s = json!({ "window": "x", "actions": [{ "do": "type", "name": "a", "expect": { "title": "x" } }] });
         assert!(parse(&s).unwrap_err().contains("what to type"));
         let s = json!({ "window": "x", "actions": [{ "do": "press", "key": "a", "expects": { "title": "x" } }] });
@@ -564,7 +785,7 @@ mod tests {
             titles: vec!["Inbox - Mail".into(), "RE: Hello".into()],
             acted: Some("Inbox - Mail".into()),
             element: None,
-            before: None,
+            ..Seen::default()
         };
         let v = check(&e, &seen);
         assert!(v.holds(), "{v:?}");
@@ -588,14 +809,14 @@ mod tests {
             titles: vec!["RE: Hello".into()],
             acted: Some("RE: Hello".into()),
             element: None,
-            before: None,
+            ..Seen::default()
         };
         assert!(!check(&closed, &open).holds());
         let shut = Seen {
             titles: vec![],
             acted: None,
             element: None,
-            before: None,
+            ..Seen::default()
         };
         assert!(check(&closed, &shut).holds());
         let titled = Expect {
@@ -669,10 +890,13 @@ mod tests {
         let missing = Seen {
             element: Some(Found::Missing {
                 window: "RE: Hello".into(),
+                near: vec!["Message body".into()],
             }),
             ..Seen::default()
         };
-        assert!(check(&e, &missing).missed[0].contains("nothing named like \"Body\""));
+        let why = &check(&e, &missing).missed[0];
+        assert!(why.contains("nothing named like \"Body\""), "{why}");
+        assert!(why.ends_with("(closest: \"Message body\")"), "{why}");
         assert!(!check(&e, &Seen::default()).holds());
     }
 
@@ -748,5 +972,142 @@ mod tests {
         assert!(said.starts_with("Stopped before action 2 of 3: the user took the mouse."));
         assert!(said.contains("1. click \"Reply\": as expected (ok)."));
         assert!(said.contains("3. press Control+Enter: not run."));
+    }
+
+    #[test]
+    fn typing_or_pressing_needs_no_element() {
+        let s = json!({ "window": "Edge", "actions": [
+            { "do": "press", "key": "Control+L", "expect": { "element": "Address and search bar" } },
+            { "do": "type", "text": "acme.com", "submit": true, "expect": { "title": "Acme" } },
+        ] });
+        let s = parse(&s).unwrap();
+        assert!(s.actions[1].args.get("name").is_none());
+        assert_eq!(s.actions[1].what(), "type \"acme.com\" into what has the keyboard");
+    }
+
+    #[test]
+    fn every_refusal_says_what_to_send_instead() {
+        let refused = |a: Value| parse(&json!({ "window": "x", "actions": [a] })).unwrap_err();
+        // The verb sent as the key `type`, with the text as its value.
+        let why = refused(json!({ "type": "Hello", "name": "Body", "expect": { "title": "x" } }));
+        assert!(why.contains("send \"do\" and \"text\" instead"), "{why}");
+        assert!(why.contains(r#""do":"type""#) && why.contains(r#""text":"Hello""#), "{why}");
+        let why = refused(json!({ "type": "click", "name": "OK", "expect": { "gone": true } }));
+        assert!(why.contains(r#""do":"click""#), "{why}");
+        let why = refused(json!({ "do": "click", "element": "OK", "expect": { "gone": true } }));
+        assert!(why.contains(r#""name":"OK""#) && !why.contains("element\":\"OK"), "{why}");
+        // No expectation: one is suggested, from the field and the text.
+        let why = refused(json!({ "do": "type", "name": "Subject", "text": "Hi" }));
+        assert!(why.contains(r#""expect":{"element":"Subject","value":"Hi"}"#), "{why}");
+        let why = refused(json!({ "do": "press", "key": "Enter" }));
+        assert!(why.contains(r#""expect":{"title":"#), "{why}");
+        // No verb: guessed from what the action carries.
+        let why = refused(json!({ "key": "Enter", "expect": { "title": "x" } }));
+        assert!(why.contains(r#""do":"press""#), "{why}");
+        let why = refused(json!({ "do": "press", "expect": { "title": "x" } }));
+        assert!(why.contains(r#""key":"Enter""#), "{why}");
+        let why = refused(json!({ "do": "click", "name": "OK", "expect": { "opens": "Save" } }));
+        assert!(why.contains(r#"{"appears":"Save"}"#), "{why}");
+        let why = parse(&json!({ "actions": [{ "do": "press", "key": "a", "expect": { "title": "x" } }] }))
+            .unwrap_err();
+        assert!(why.contains(r#""window":"part of its title""#), "{why}");
+        let why = parse(&json!({ "window": "x" })).unwrap_err();
+        assert!(why.contains("\"actions\": ["), "{why}");
+    }
+
+    fn present(value: Option<&str>) -> Found {
+        Found::Present {
+            window: "Notepad".into(),
+            name: "Text editor".into(),
+            value: value.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_title_or_element_already_so_is_only_a_state_check() {
+        let title = Expect {
+            title: Some("Notepad".into()),
+            ..Expect::default()
+        };
+        let seen = Seen {
+            acted: Some("Untitled - Notepad".into()),
+            title_before: Some("Untitled - Notepad".into()),
+            ..Seen::default()
+        };
+        // Still Notepad, and the program changed: the state check holds.
+        let v = check(&title, &Seen { changed: Some(true), ..seen.clone() });
+        assert!(v.holds(), "{v:?}");
+        assert!(v.held[0].ends_with("(so before the action too)"), "{v:?}");
+        // Nothing changed at all: nothing shows the action did anything.
+        let v = check(&title, &Seen { changed: Some(false), ..seen.clone() });
+        assert_eq!(v.missed, vec![NO_EFFECT.to_string()]);
+        // A program not watched is taken at its word.
+        assert!(check(&title, &seen).holds());
+        // A title the action made: holds without any change seen.
+        let made = Seen {
+            acted: Some("RE: Hello".into()),
+            title_before: Some("Hello".into()),
+            changed: Some(false),
+            ..Seen::default()
+        };
+        assert!(check(&Expect { title: Some("RE:".into()), ..Expect::default() }, &made).holds());
+        // A value typed: the element was there, but not with the text.
+        let typed = Expect {
+            element: Some(Element {
+                name: "Text editor".into(),
+                value: Some("hello".into()),
+                window: None,
+            }),
+            ..Expect::default()
+        };
+        let after = Seen {
+            element: Some(present(Some("hello"))),
+            element_before: Some(present(Some(""))),
+            changed: Some(false),
+            ..Seen::default()
+        };
+        assert!(check(&typed, &after).holds());
+        let already = Seen {
+            element_before: Some(present(Some("hello"))),
+            ..after.clone()
+        };
+        assert_eq!(check(&typed, &already).missed, vec![NO_EFFECT.to_string()]);
+        // A state part beside a part the action made is fine.
+        let both = Expect {
+            title: Some("Notepad".into()),
+            ..typed.clone()
+        };
+        let v = check(&both, &Seen { acted: Some("Notepad".into()), title_before: Some("Notepad".into()), ..after });
+        assert!(v.holds(), "{v:?}");
+    }
+
+    #[test]
+    fn a_step_that_only_moves_the_keyboard_is_not_taken_for_doing_nothing() {
+        let actions = parse(&json!({ "window": "Edge", "actions": [
+            { "do": "press", "key": "Control+L", "expect": { "element": "Address" } },
+            { "do": "click", "name": "To", "expect": { "element": "To" } },
+            { "do": "press", "key": "Control+S", "expect": { "title": "Edge" } },
+            { "do": "click", "name": "Bold", "expect": { "element": "Italic" } },
+        ] }))
+        .unwrap()
+        .actions;
+        let only: Vec<bool> = actions.iter().map(moves_focus).collect();
+        assert_eq!(only, [true, true, false, false]);
+        let seen = Seen {
+            element: Some(present(None)),
+            element_before: Some(present(None)),
+            changed: Some(false),
+            ..Seen::default()
+        };
+        let e = Expect {
+            element: Some(Element {
+                name: "Text editor".into(),
+                value: None,
+                window: None,
+            }),
+            ..Expect::default()
+        };
+        assert!(!check(&e, &seen).holds());
+        assert!(check(&e, &Seen { focus_only: true, ..seen }).holds());
     }
 }

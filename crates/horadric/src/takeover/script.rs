@@ -17,8 +17,9 @@ use horadric_core::hireling_trace::mark_here;
 use horadric_core::takeover_script::{self as plan, Action, Expect, Found, Outcome, Seen, Step};
 use serde_json::Value;
 
-use super::{find, list_windows, pick_name, pick_window, Takeover, Window};
+use super::{find, list_windows, pick_name, pick_window, ride, Takeover, Window};
 use crate::mcp::text;
+use crate::takeover_watch as watch;
 
 /// How often an expectation is looked at again while it is waited for.
 /// Each look may walk the window's elements, which costs tens of
@@ -55,6 +56,9 @@ impl Takeover {
         mark_here("script.start", Some(n as u64), "");
         let mut steps: Vec<Step> = Vec::with_capacity(n);
         let mut stop = None;
+        // What rides along after the run is measured from before its first
+        // action, so a dialog the second action opened is told as new.
+        let first = ride::shown_hwnds();
         for (i, action) in script.actions.iter().enumerate() {
             // Only after this script's own first yes: a touch from the turn
             // before, which "go on" answered, is older than that yes but not
@@ -71,7 +75,12 @@ impl Takeover {
             let acted = find(action.args.get("window")).ok().map(|(w, _)| w);
             // What is open before, so an expectation that already held is
             // not taken for the action's doing.
-            let before = acted.as_ref().map(|w| self.titles_seen(w));
+            let before = acted.as_ref().map(|w| Before {
+                titles: self.titles_seen(w),
+                title: w.title.clone(),
+                element: self.element_before(w, &action.expect),
+                mark: watch::newest(),
+            });
             // The expectation is the wait between actions; only the last
             // waits the settle a single action does, to hand the keyboard
             // back again after a dialog that took the front late.
@@ -101,7 +110,10 @@ impl Takeover {
                 break;
             }
         }
-        let (ok, said) = plan::report(&steps, &whats, stop.as_deref());
+        if let Some(a) = self.snap.acted.as_mut() {
+            a.before = first;
+        }
+        let (ok, mut said) = plan::report(&steps, &whats, stop.as_deref());
         mark_here(
             "script.end",
             Some(steps.len() as u64),
@@ -110,8 +122,41 @@ impl Takeover {
         if ok {
             Ok(vec![text(said)])
         } else {
+            // A run that stopped answers with an error, which nothing rides
+            // along with; what the screen shows now is what the model needs
+            // most then, so it goes in the error.
+            if ride::is_hireling() {
+                if let Some(screen) = self.after_action_told(app) {
+                    said.push_str("
+
+");
+                    said.push_str(&screen);
+                }
+            }
             Err(said)
         }
+    }
+
+    /// The element `e` expects as the newest read of its window had it,
+    /// so one that was there already is not taken for the action's doing.
+    /// None when that window was not read, which counts as not there.
+    fn element_before(&self, acted: &Window, e: &Expect) -> Option<Found> {
+        let el = e.element.as_ref()?;
+        let w = match &el.window {
+            Some(q) => pick_window(&self.windows_seen(acted), q).cloned()?,
+            None => acted.clone(),
+        };
+        Some(match self.snap.named_like(w.hwnd, &el.name)? {
+            Some((name, value)) => Found::Present {
+                window: w.title,
+                name,
+                value,
+            },
+            None => Found::Missing {
+                window: w.title,
+                near: Vec::new(),
+            },
+        })
     }
 
     /// Asks the app, from its grants alone and with no question, whether
@@ -139,13 +184,22 @@ impl Takeover {
         acted: &Window,
         action: &Action,
         said: String,
-        before: Option<Vec<String>>,
+        before: Option<Before>,
     ) -> Outcome {
         let begun = Instant::now();
         let most = Duration::from_millis(action.wait_ms);
         loop {
             let mut seen = self.seen_now(acted, &action.expect);
-            seen.before = before.clone();
+            if let Some(b) = &before {
+                seen.before = Some(b.titles.clone());
+                seen.title_before = Some(b.title.clone());
+                seen.element_before = b.element.clone();
+                seen.focus_only = plan::moves_focus(action);
+                // Only a watched program that is not stuck can be said not
+                // to have changed.
+                seen.changed = (watch::following(acted.pid) && watch::stalled().is_none())
+                    .then(|| !watch::peek(b.mark, Some(acted.pid)).0.is_empty());
+            }
             let v = plan::check(&action.expect, &seen);
             if v.holds() {
                 return Outcome::Held { said, held: v.held };
@@ -191,7 +245,7 @@ impl Takeover {
             titles: mine.into_iter().map(|w| w.title).collect(),
             acted: now.map(|w| w.title),
             element,
-            before: None,
+            ..Seen::default()
         }
     }
 
@@ -214,16 +268,20 @@ impl Takeover {
     /// The element of `w` named like `wanted`, found as an action finds
     /// it, with its value when `value` asks for it.
     fn element_in(&mut self, w: &Window, wanted: &str, value: bool) -> Found {
-        let missing = || Found::Missing {
-            window: w.title.clone(),
-        };
         let Ok(all) = self.all(w) else {
-            return missing();
+            return Found::Missing {
+                window: w.title.clone(),
+                near: Vec::new(),
+            };
         };
         let names: Vec<String> = all.iter().map(|a| a.name.clone()).collect();
         let ids: Vec<String> = all.iter().map(|a| a.automation_id.clone()).collect();
         let Some(i) = pick_name(&names, &ids, &vec![true; all.len()], wanted) else {
-            return missing();
+            let near = horadric_core::tree_diff::closest(&names, wanted, 5);
+            return Found::Missing {
+                window: w.title.clone(),
+                near: near.into_iter().map(|i| names[i].clone()).collect(),
+            };
         };
         let aim = &all[i];
         let name = if aim.name.is_empty() {
@@ -242,6 +300,17 @@ impl Takeover {
             value,
         }
     }
+}
+
+/// What was so before an action, to tell what the action did from what
+/// held already.
+struct Before {
+    titles: Vec<String>,
+    /// The title of the window acted on.
+    title: String,
+    element: Option<Found>,
+    /// The watcher's newest change before the action.
+    mark: u64,
 }
 
 /// The text of a single tool's answer.
