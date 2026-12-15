@@ -76,6 +76,13 @@ helper with no glide:
   with its stone, pills, cross, field and Yes and No is gone: a click
   mutes, a drag moves, a right click has the rest, the chord again
   types, and a question is answered by voice or by keys. See The orb.
+- **The orb opens at the bottom middle of the primary screen**
+  (2026-12-15). Not on the monitor of the window in front, not in a
+  corner: one fixed place until the human drags it. After a drag it
+  opens where it was last left, one place for all monitors; if that
+  monitor is gone, back to the bottom middle of the primary. A place
+  per monitor saved before this came from a drag and is kept, the
+  primary's first.
 
 Also on 2026-12-15, after the human tried it on their real desktop,
 reversing three decisions above: "If I'm using the Hireling to command,
@@ -333,7 +340,7 @@ little fluff as possible"). The stone treatment. Motion is pure in
   question, an error. The fitting is pure, `cube::said_line` and
   `cube::heard_line`.
 - **The mouse.** A click on the cube mutes or unmutes the microphone. A
-  drag moves it; its place is kept per monitor (`orb.json`). A right
+  drag moves it; the last place it was left is kept (`orb.json`). A right
   click opens a small menu: Mute microphone, Voice, Show what it is
   doing (the doer at work, else the talker, on the stage: the
   Hireling's sessions have no tile), Type to it, Fog, Settings, Hide. On
@@ -352,10 +359,12 @@ little fluff as possible"). The stone treatment. Motion is pure in
   cube's window drops every click and key a program sent
   (`GetCurrentInputMessageSource`), so the Hireling's own engine can
   never give the yes.
-- **Where it sits.** On the monitor of the window in front when it is
-  summoned, since that is where the work is, in a corner clear of that
-  window, or where the human last dragged it on that monitor. With no
-  window in front, on the pointer's monitor.
+- **Where it sits.** At the bottom middle of the primary monitor's work
+  area, just above the taskbar (`BOTTOM_GAP`, `place::bottom_middle`),
+  whatever window is in front, so the human always knows where to look.
+  Once dragged, where the human last left it, on any monitor; if that
+  monitor is gone, back to the bottom middle of the primary (decided
+  2026-12-15).
 - **It moves out of the way of a click.** The engine refuses a click
   whose point is covered by another program's window (`covered` in
   `takeover.rs`). The cube's hand takes clicks, so the app, told the

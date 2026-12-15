@@ -8,9 +8,9 @@
 //!
 //! What the Hireling's side calls, all on the UI thread:
 //!
-//! - [`show`], [`hide`], [`chord`]: up or away. Shown on the monitor of
-//!   the window in front, at the place the human last dragged it to on
-//!   that monitor, else in a corner clear of that window.
+//! - [`show`], [`hide`], [`chord`]: up or away. Shown where the human
+//!   last dragged it, else (never dragged, or that monitor gone) at the
+//!   bottom middle of the primary monitor.
 //! - [`set_state`] with an [`OrbState`]: what the cube does.
 //! - [`act`]: an action landed, and the cube snaps a quarter turn.
 //! - [`set_heard`]: the words as they are heard, dictation's drafts. An
@@ -54,18 +54,17 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use horadric_core::cube::{heard_line, said_line, tail, Mood, CROP_H, CROP_W, HALF, LINE_CHARS};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    KillTimer, SetForegroundWindow, SetTimer, ShowWindow, SW_HIDE,
+    GetForegroundWindow, IsWindow, KillTimer, SetForegroundWindow, SetTimer, ShowWindow, SW_HIDE,
 };
 
 use self::float::Float;
@@ -137,10 +136,13 @@ const ERROR_FOR: Duration = Duration::from_millis(8000);
 /// cube's motion, and the line for its time.
 const PULSE_MS: u32 = 40;
 
-/// From a screen edge, and how near a click may come to the cube before
-/// it moves away, in DIPs.
-const MARGIN: f32 = 8.0;
+/// How near a click may come to the cube before it moves away, in DIPs.
 const CLEAR: f32 = 24.0;
+/// Air between the picture's bottom and the work area's, in DIPs, where
+/// it opens by default. The picture already holds the fog and the line
+/// under the cube, and the work area ends at the taskbar, so a little air
+/// is all that keeps the line from touching the bar.
+const BOTTOM_GAP: f32 = 12.0;
 
 /// The longest command typed to it, in characters.
 const TYPED_MAX: usize = 2000;
@@ -799,25 +801,48 @@ fn open_menu() {
     }
 }
 
-/// Where a new cube goes: where the human left it on the monitor of the
-/// window in front, else the corner that window leaves most free.
+/// Where a new cube goes: where the human last left it, while that
+/// monitor is plugged in, else the bottom middle of the primary.
 fn place_new() -> (i32, i32) {
-    let (front, monitor) = front();
+    let primary = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let (_, primary_name) = monitor_info(primary);
+    let left = spots::last(&primary_name)
+        .and_then(|spot| Some((monitor_named(&spot.monitor)?, spot.offset)));
+    let monitor = left.map_or(primary, |(m, _)| m);
     let s = scale_of(monitor);
     let size = ((CROP_W * s).ceil() as i32, (CROP_H * s).ceil() as i32);
-    let (work, device) = monitor_info(monitor);
-    match spots::get(&device) {
-        Some(offset) => place::kept(work, size, offset),
-        None => place::corner(
-            work,
-            size,
-            front.and_then(window_rect),
-            (MARGIN * s).round() as i32,
-        ),
+    let (work, _) = monitor_info(monitor);
+    match left {
+        Some((_, offset)) => place::kept(work, size, offset),
+        None => place::bottom_middle(work, size, (BOTTOM_GAP * s).round() as i32),
     }
 }
 
-/// Keeps where the human dragged it, for its monitor.
+/// The monitor plugged in under the device name `name`, if any.
+fn monitor_named(name: &str) -> Option<HMONITOR> {
+    unsafe extern "system" fn each(
+        m: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        out: LPARAM,
+    ) -> windows::core::BOOL {
+        let out = unsafe { &mut *(out.0 as *mut Vec<HMONITOR>) };
+        out.push(m);
+        true.into()
+    }
+    let mut all: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut all as *mut Vec<HMONITOR> as isize),
+        );
+    }
+    all.into_iter().find(|m| monitor_info(*m).1 == name)
+}
+
+/// Keeps where the human dragged it, the one place it opens at next.
 fn keep_place(pos: (i32, i32)) {
     let Some(mid) = with_float(|f| {
         let m = f.middle();
@@ -864,27 +889,6 @@ fn scale_of(monitor: HMONITOR) -> f32 {
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
     }
     dx.max(96) as f32 / 96.0
-}
-
-/// The window in front, if one is shown and not minimized, and the
-/// monitor the cube goes on: that window's, else the pointer's.
-fn front() -> (Option<HWND>, HMONITOR) {
-    unsafe {
-        let fg = GetForegroundWindow();
-        let shown = !fg.is_invalid() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool();
-        if shown {
-            return (Some(fg), MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST));
-        }
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        (None, MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))
-    }
-}
-
-fn window_rect(hwnd: HWND) -> Option<Box4> {
-    let mut r = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
-    Some([r.left, r.top, r.right, r.bottom])
 }
 
 thread_local! {

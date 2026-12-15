@@ -4,12 +4,6 @@
 
 pub type Box4 = [i32; 4];
 
-fn overlap(a: Box4, b: Box4) -> i64 {
-    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0) as i64;
-    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0) as i64;
-    w * h
-}
-
 fn at(pos: (i32, i32), size: (i32, i32)) -> Box4 {
     [pos.0, pos.1, pos.0 + size.0, pos.1 + size.1]
 }
@@ -25,16 +19,15 @@ fn corners(work: Box4, size: (i32, i32), margin: i32) -> [(i32, i32); 4] {
     [(right, bottom), (right, top), (left, bottom), (left, top)]
 }
 
-/// The corner of `work` that covers least of `avoid`, the window in
-/// front, the first in [`corners`]' order of those that tie.
-pub fn corner(work: Box4, size: (i32, i32), avoid: Option<Box4>, margin: i32) -> (i32, i32) {
-    let all = corners(work, size, margin);
-    let Some(avoid) = avoid else {
-        return all[0];
-    };
-    all.into_iter()
-        .min_by_key(|c| overlap(at(*c, size), avoid))
-        .unwrap_or(all[0])
+/// Where the orb opens until the human drags it, and again when the
+/// monitor it was dragged to is gone: the bottom middle of `work`, the
+/// primary monitor's work area, `gap` above its bottom. The work area
+/// already ends at the taskbar, so the gap is only air. One fixed place,
+/// whatever window is in front, so the human always knows where to look.
+pub fn bottom_middle(work: Box4, size: (i32, i32), gap: i32) -> (i32, i32) {
+    let x = (work[0] + (work[2] - work[0] - size.0) / 2).max(work[0]);
+    let y = (work[3] - gap - size.1).max(work[1]);
+    (x, y)
 }
 
 /// A place kept as an offset from the work area's top left, put back
@@ -82,20 +75,17 @@ mod tests {
     const SIZE: (i32, i32) = (340, 160);
 
     #[test]
-    fn the_orb_starts_bottom_right_with_nothing_in_front() {
-        assert_eq!(corner(WORK, SIZE, None, 16), (1564, 864));
+    fn the_orb_starts_at_the_bottom_middle_of_the_primary() {
+        assert_eq!(bottom_middle(WORK, SIZE, 16), (790, 864));
+        // A taskbar on the left moves the work area, and the orb with it.
+        let left_bar = [62, 0, 1920, 1080];
+        assert_eq!(bottom_middle(left_bar, SIZE, 16), (821, 904));
     }
 
     #[test]
-    fn the_orb_sits_in_a_corner_the_front_window_leaves_free() {
-        // A window over the right half: the left corners are clear.
-        let right_half = [960, 0, 1920, 1040];
-        assert_eq!(corner(WORK, SIZE, Some(right_half), 16), (16, 864));
-        // A window over the bottom: the top right is clear.
-        let bottom = [0, 600, 1920, 1040];
-        assert_eq!(corner(WORK, SIZE, Some(bottom), 16), (1564, 16));
-        // Maximized, every corner is as covered: the first one.
-        assert_eq!(corner(WORK, SIZE, Some(WORK), 16), (1564, 864));
+    fn the_orb_stays_on_a_screen_too_small_for_it() {
+        let tiny = [0, 0, 200, 100];
+        assert_eq!(bottom_middle(tiny, SIZE, 16), (0, 0));
     }
 
     #[test]
