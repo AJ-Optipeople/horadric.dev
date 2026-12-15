@@ -46,6 +46,9 @@ const POLL: usize = 1;
 const ESC: i32 = 1;
 /// The timer that waits for the chord's key to come up after a press.
 const UP: usize = 2;
+/// Let go sooner than this, the Hireling's chord was a tap: the human
+/// types to it instead of talking. Dictation's own hold is as long.
+const TAP: Duration = Duration::from_millis(400);
 
 thread_local! {
     /// The window the dictation's notes come to: message only, unseen.
@@ -56,6 +59,8 @@ thread_local! {
     static PURPOSE: Cell<Purpose> = const { Cell::new(Purpose::Type) };
     /// The chord's key has not come up since the last press.
     static HELD: Cell<bool> = const { Cell::new(false) };
+    /// When the listening began, to tell the Hireling's tap from a hold.
+    static PRESSED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// What becomes of the sentence once it is written down.
@@ -90,6 +95,7 @@ pub fn press(shared: &Rc<Shared>, key: u16, purpose: Purpose) {
         mark_here("chord.again", None, "");
     } else {
         PURPOSE.with(|p| p.set(purpose));
+        PRESSED.with(|p| p.set(Some(Instant::now())));
         if purpose == Purpose::HandOver {
             // Before the plate shows, so the window in front is still
             // the human's.
@@ -174,9 +180,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_TIMER if wparam.0 == POLL => {
             if !is_down(KEY.with(Cell::get)) {
                 mark_here("chord.up", None, "");
-                // A hold ends here; a tap waits for the next press.
-                super::release(hwnd);
                 let _ = KillTimer(Some(hwnd), POLL);
+                let pressed = PRESSED.with(Cell::take);
+                let tap = pressed.is_some_and(|t| t.elapsed() < TAP);
+                if tap && PURPOSE.with(Cell::get) == Purpose::Hireling {
+                    // The Hireling's tap opens its field: what the
+                    // microphone caught in that moment is dropped.
+                    super::cancel(hwnd);
+                    settle(hwnd);
+                    crate::app::hireling::tapped();
+                } else {
+                    // A hold ends here; a tap waits for the next press.
+                    super::release(hwnd);
+                }
             }
             LRESULT(0)
         }

@@ -17,6 +17,8 @@
 //!   back with. [`unask`] takes a question down unanswered.
 //! - [`focus`]: up with the keyboard in its field, for a tap of the chord.
 //! - [`set_voice`]: the mute switch as the app has it.
+//! - [`set_limit`]: a small rune by the state's word while a limit of the
+//!   account is past 80 percent, so a long task is started knowingly.
 //! - [`window`]: the orb's window while it is up, for takeover's covered
 //!   check to leave out.
 //! - [`clear_of`]: moves it to another corner when a click's point is
@@ -38,9 +40,6 @@
 //! The window never takes the focus but for its text field: a click there
 //! makes it the foreground window so the keys reach it, and Enter or Esc
 //! gives the focus back to the window that had it.
-
-// The Hireling's session and its voice call these as they land.
-#![allow(dead_code)]
 
 mod place;
 mod spots;
@@ -106,6 +105,8 @@ struct Model {
     line: String,
     question: Option<Question>,
     voice: bool,
+    /// A limit of the account is past 80 percent.
+    limit: bool,
     field: Field,
 }
 
@@ -120,6 +121,7 @@ impl Default for Model {
             line: String::new(),
             question: None,
             voice: true,
+            limit: false,
             field: Field::new("", false, FIELD_MAX),
         }
     }
@@ -230,6 +232,13 @@ pub fn unask(id: u64) {
 /// The voice switch as the app has it: on hears, off is muted.
 pub fn set_voice(on: bool) {
     if with_model(|m| std::mem::replace(&mut m.voice, on)) != on {
+        redraw();
+    }
+}
+
+/// The limits' mark: on while a limit of the account is past 80 percent.
+pub fn set_limit(on: bool) {
+    if with_model(|m| std::mem::replace(&mut m.limit, on)) != on {
         redraw();
     }
 }

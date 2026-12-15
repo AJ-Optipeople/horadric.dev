@@ -260,7 +260,7 @@ impl Field {
             }
             Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
             Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
-            Field::Key(Action::Hireling) => "Brings up the helper you talk to, or puts it away",
+            Field::Key(Action::Hireling) => "Hold to talk to the helper on your screen, tap to type to it",
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }

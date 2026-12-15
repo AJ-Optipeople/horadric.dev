@@ -805,7 +805,7 @@ impl Orb {
                 m.question.as_ref().map(|q| q.text.clone()),
         )
         });
-        let (heard, line) = with_model(|m| (m.heard.clone(), m.line.clone()));
+        let (heard, line, limit) = with_model(|m| (m.heard.clone(), m.line.clone(), m.limit));
         let spots = self.spots.get();
         let gpu = &self.shared.gpu;
         let t = if crate::backdrop::animations_on() {
@@ -865,6 +865,12 @@ impl Orb {
             let c = theme::text_dim().mix(lit, light).fade(0.35 + 0.65 * light);
             let at = (ROW_X + 6.0 + i as f32 * RUNE_STEP, 44.0);
             self.rune(g, i * 5 % RUNES.len(), at, RUNE_H, c, 1.6, cut);
+        }
+
+        // A limit of the account past 80 percent: one rune, cut whole, in
+        // the colour of what waits, beside the state's word.
+        if limit {
+            self.rune(g, 3, (ROW_X + 128.0, 20.0), 12.0, theme::waiting(), 1.4, 1.0);
         }
 
         // The voice switch and the cross.

@@ -9602,6 +9602,8 @@ impl App {
     /// ages, save what changed.
     fn tick(&mut self) {
         self.hireling_doer_tend();
+        self.takeover_orb_tend();
+        self.hireling_tick();
         if self
             .recovering
             .is_some_and(|since| since.elapsed() > RECOVERED_AFTER)

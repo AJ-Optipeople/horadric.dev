@@ -28,6 +28,7 @@
 //! on the orb once the app is woken ([`tend`]).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -84,6 +85,10 @@ static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+
+/// Sentences the reflexes' thread has and has not finished or given back:
+/// the stops stay in while one may still act.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -148,7 +153,11 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
         title: title_of(hwnd),
     };
     let jobs = JOBS.get_or_init(|| Mutex::new(start()));
-    lock(jobs).send(job).ok()?;
+    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    if lock(jobs).send(job).is_err() {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
     orb::set_state(OrbState::Acting);
     orb::set_line(&format!("By reflex: {what}"));
     Some(Done { what })
@@ -157,6 +166,16 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
 /// The lines the talker is told at the head of its next turn, taken.
 pub(super) fn take_told() -> Vec<String> {
     std::mem::take(&mut *lock(&TOLD))
+}
+
+/// A line taken for a prompt that did not go: told with the next one.
+pub(super) fn tell_again(line: String) {
+    lock(&TOLD).push(line);
+}
+
+/// Whether a reflex may still act: taken on and not yet finished.
+pub(super) fn busy() -> bool {
+    IN_FLIGHT.load(Ordering::Acquire) > 0
 }
 
 /// Shows on the orb what the reflexes finished. On the thread that draws,
@@ -206,12 +225,22 @@ fn start() -> Sender<Job> {
 /// Gives a sentence back to the talker: the reflex did nothing with it.
 fn give_back(text: &str) {
     *lock(&MISSED) = Some(text.to_string());
+    one_done();
     super::heard(text.to_string());
 }
 
 fn finish(line: String) {
     lock(&OUT).push(line);
+    one_done();
     crate::app::wake();
+}
+
+/// A sentence the reflexes' thread had is over. Never below none, so a
+/// panic after its end can not leave the count stuck high.
+fn one_done() {
+    let _ = IN_FLIGHT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
 }
 
 fn element_of(i: &Item) -> Element {

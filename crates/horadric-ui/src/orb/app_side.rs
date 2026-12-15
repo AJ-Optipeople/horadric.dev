@@ -11,15 +11,25 @@ impl App {
     }
 
     /// What the human did on the orb. The Hireling's session takes the
-    /// text and the answers; until it is behind the orb, the orb says so.
+    /// text, takeover the answers to its questions.
     pub(super) fn orb_event(&mut self, e: Event) {
         match e {
             Event::Text(text) => super::hireling::say(self, text),
-            Event::Summoned => self.hireling_summon(),
-            Event::Answer { .. } => {
-                orb::set_line("The Hireling is not here yet.");
+            Event::Summoned => {
+                // Loading the voice now spares the first sentence it.
+                crate::voice::warm();
+                self.hireling_summon();
             }
-            Event::Voice(_) | Event::Hidden => {}
+            Event::Answer { id, yes } => self.takeover_orb_answer(id, yes),
+            Event::Voice(on) => {
+                crate::voice::set_on(on);
+                self.save();
+            }
+            Event::Hidden => {
+                // Put away, nobody is left to answer what it asked.
+                self.takeover_orb_put_away();
+                crate::voice::stop();
+            }
         }
     }
 }

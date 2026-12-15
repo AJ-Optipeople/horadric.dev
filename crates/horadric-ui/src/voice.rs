@@ -152,7 +152,11 @@ pub fn feed_end() {
 pub fn stop() {
     ROUND.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut f) = FEED.lock() {
-        f.0.hush();
+        // Only a reply being streamed is hushed: a hush with none would
+        // last into the next reply, whose end is what lifts it.
+        if f.1.is_some() {
+            f.0.hush();
+        }
     }
 }
 

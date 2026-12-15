@@ -1023,7 +1023,10 @@ fn drain() {
                     Event::Dropped(n) => {
                         eprintln!("horadric: folio {id} lost its {n} oldest lines");
                     }
-                    Event::Live => chat.live = true,
+                    Event::Live => {
+                        chat.live = true;
+                        crate::app::hireling::live(id);
+                    }
                     Event::End(_) => {
                         chat.folio.end();
                         // Before any init, nothing ran: stderr says why.

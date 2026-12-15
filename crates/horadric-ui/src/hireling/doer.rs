@@ -258,7 +258,9 @@ impl App {
         orb::set_state(OrbState::Thinking);
         orb::set_line(&shown);
         let told = loans::back_line(end, &h.task, said);
-        if !self.send_prompt(&h.talker, &told) {
+        if self.send_prompt(&h.talker, &told) {
+            super::prompted();
+        } else {
             // No talker to say it: the orb's line is all there is.
             orb::set_state(OrbState::Idle);
         }

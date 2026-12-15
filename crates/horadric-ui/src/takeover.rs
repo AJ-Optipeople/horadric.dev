@@ -105,6 +105,7 @@ mod takeover_admin;
 use super::ghost::{self, Allowed};
 use super::{ask_aside, ask_aside_releasable, post, with_app, App, WM_HORADRIC_TAKEOVER};
 use crate::dialog::{Answer, Aside, Dialog, Tone};
+use crate::orb::OrbState;
 use crate::toast::Kind;
 
 /// How far the human lets a session into a program.
@@ -492,7 +493,9 @@ pub(super) struct Request {
     /// The Hireling trace's turn the call is part of, empty when none.
     pub trace: String,
     /// The call is the Hireling's, which has no glide, so bypass never
-    /// spares it the risky question. The session's word, and only stricter.
+    /// spares it the risky question. The app's own check by the session's
+    /// folder (`App::hireling_owns`), or the session's word, which only
+    /// adds to it.
     pub hireling: bool,
 }
 
@@ -794,17 +797,37 @@ pub(super) struct Takeover {
     /// The Hireling's talker lending its grants to the doer, while a task
     /// is handed over (see [`loans`]).
     loan: Option<HandOver>,
+    /// The Hireling's risky question waiting on the orb's Yes or No.
+    orb: Option<OrbAsk>,
+    /// The id the next question on the orb gets.
+    orb_next: u64,
 }
+
+/// A risky question of the Hireling's, asked on the orb, where the human
+/// already looks, not in a dialog of its own.
+struct OrbAsk {
+    id: u64,
+    question: Question,
+    /// When it is taken for unanswered.
+    until: Instant,
+}
+
+/// Why the Hireling's action is refused after the human stopped it.
+const HIRELING_STOPPED: &str = "the human stopped the Hireling before this was done, so \
+    nothing was done; wait for what they say next";
 
 /// The least time between two notices that Windows will ask, per session.
 const ELEVATING_APART: Duration = Duration::from_secs(20);
 
 impl Takeover {
-    /// The programs `session` may look at or operate, by name.
-    pub(super) fn granted_to(&self, session: &str) -> Vec<String> {
+    /// The programs `session` may look at by the human's own yes, not
+    /// elevated and not shown by a host: what the Hireling's sentence may
+    /// carry of the window in front.
+    pub(super) fn looks_at(&self, session: &str) -> Vec<Program> {
         (self.grants.iter())
             .filter(|(k, g)| k.session == session && **g != Grant::None)
-            .map(|(k, _)| program_name(&k.program).to_string())
+            .filter(|(k, _)| !k.elevated && k.hosted.is_empty())
+            .map(|(k, _)| Program::of(k))
             .collect()
     }
 
@@ -1231,10 +1254,14 @@ impl App {
             }
             return call.reply.send(json!({}));
         }
-        let request = match parse(&call.body) {
+        let mut request = match parse(&call.body) {
             Ok(r) => r,
             Err(e) => return call.reply.send(json!({ "error": e })),
         };
+        // The app knows its own Hireling by the folder the session started
+        // in, which the session can not change; the session's own word may
+        // only add to that.
+        request.hireling |= self.hireling_owns(&call.session);
         let reflex = call.body.get("reflex") == Some(&json!(true));
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides.
@@ -1557,12 +1584,23 @@ impl App {
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
+        let hireling = p.request.hireling;
+        // A question answered after the human stopped the Hireling does
+        // not bring it back: only their next sentence does.
+        if hireling && p.request.action == Action::Operate && super::hireling::paused() {
+            return p.reply.send(json!({ "error": HIRELING_STOPPED }));
+        }
         // The Hireling's stops watch before its yes leaves, or it is no.
         if p.request.action == Action::Operate
-            && self.hireling_owns(&p.session)
+            && hireling
             && crate::hireling_touch::act().is_none()
         {
             return p.reply.send(json!({ "error": crate::hireling_touch::UNWATCHED }));
+        }
+        // The orb takes clicks, so one landing under it would be refused
+        // as covered: it moves to another corner before the yes leaves.
+        if let Some(at) = p.request.point.filter(|_| p.request.action == Action::Operate) {
+            crate::orb::clear_of(at);
         }
         if unasked {
             let name = self.name_of(&p.session);
@@ -1604,7 +1642,7 @@ impl App {
             hwnd: r.hwnd,
             unasked,
             trace: r.trace,
-            hireling: self.hireling_owns(&p.session),
+            hireling,
         };
         let started = ghost::allowed(&self.shared, call, p.reply);
         if r.action == Action::Operate {
@@ -1779,6 +1817,82 @@ impl App {
     }
 }
 
+impl App {
+    /// Puts the Hireling's risky question `q` on the orb, to wait `left`
+    /// for its Yes or No. Gives it back when the orb has one up already.
+    fn ask_on_orb(&mut self, q: Question, left: Duration) -> Option<Question> {
+        if self.takeover.orb.is_some() {
+            return Some(q);
+        }
+        let r = &q.pending.request;
+        let program = shown_program(program_name(&r.exe), q.pending.elevated);
+        let text = format!(
+            "May I {} in {program}?",
+            what_or(&q.pending.what(), "do this")
+        );
+        self.takeover.orb_next += 1;
+        let id = self.takeover.orb_next;
+        crate::orb::show();
+        crate::orb::ask(&text, id);
+        crate::orb::set_state(OrbState::Asking);
+        crate::voice::speak(&text);
+        self.takeover.orb = Some(OrbAsk {
+            id,
+            question: q,
+            until: Instant::now() + left,
+        });
+        None
+    }
+
+    /// The orb's Yes or No to its question `id`.
+    pub(super) fn takeover_orb_answer(&mut self, id: u64, yes: bool) {
+        let Some(ask) = self.takeover.orb.take_if(|a| a.id == id) else {
+            return;
+        };
+        crate::orb::set_state(if yes { OrbState::Acting } else { OrbState::Idle });
+        let pressed = if yes { 0 } else { RISKY_DEFAULT };
+        self.orb_answered(ask.question, Answer::Pressed(pressed));
+    }
+
+    /// The orb was put away with its question up: nobody is left to say
+    /// yes, so it is a no.
+    pub(super) fn takeover_orb_put_away(&mut self) {
+        if let Some(ask) = self.takeover.orb.take() {
+            self.orb_answered(ask.question, Answer::Dismissed);
+        }
+    }
+
+    /// Once a tick: a question on the orb past its time is refused as
+    /// unanswered, and one its session stopped waiting for is taken down.
+    pub(super) fn takeover_orb_tend(&mut self) {
+        let due = (self.takeover.orb.as_ref())
+            .is_some_and(|a| Instant::now() >= a.until || !a.question.pending.reply.wanted());
+        if !due {
+            return;
+        }
+        let Some(ask) = self.takeover.orb.take() else {
+            return;
+        };
+        crate::orb::unask(ask.id);
+        crate::orb::set_state(OrbState::Idle);
+        crate::orb::set_line("Nobody answered, so it was not done.");
+        self.orb_answered(ask.question, Answer::Unanswered);
+    }
+
+    /// Acts on an answer from the orb as on a dialog's, then asks what
+    /// waited behind it.
+    fn orb_answered(&mut self, q: Question, answer: Answer) {
+        if let Some(again) = self.answered(q, answer) {
+            // Asked again from the front, as a call just come.
+            self.takeover.asking = None;
+            self.takeover.waiting.push_front(again.pending);
+        }
+        if !self.takeover.waiting.is_empty() {
+            post(self.notify.0 as isize, WM_HORADRIC_TAKEOVER, 0);
+        }
+    }
+}
+
 /// Asks about the waiting calls one after another, outside the app's
 /// borrow. Runs from `WM_HORADRIC_TAKEOVER`.
 pub(super) fn ask_waiting(hwnd: HWND) {
@@ -1802,6 +1916,25 @@ pub(super) fn ask_waiting(hwnd: HWND) {
                 None => None,
             };
             continue;
+        };
+        if q.pending.request.hireling {
+            // The human's hand on its way to the answer is no touch: the
+            // Hireling's stops rest while the question is up, and the yes
+            // puts them in again.
+            crate::hireling_touch::rest();
+        }
+        // Its risky question goes on the orb, where the human looks. One
+        // already up there leaves this one to a dialog of its own.
+        let q = match q.risky && q.pending.request.hireling {
+            true => match with_app(|app| app.ask_on_orb(q, left)) {
+                Some(None) => {
+                    next = with_app(App::next_question).flatten();
+                    continue;
+                }
+                Some(Some(back)) => back,
+                None => break,
+            },
+            false => q,
         };
         let aside = Aside {
             avoid: windows_of(q.pending.request.hwnd),

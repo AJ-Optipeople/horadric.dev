@@ -9,6 +9,8 @@
 //! input while an elevated window is in front, so the touch and the
 //! double Esc could both be blind there.
 
+use std::time::Instant;
+
 use horadric_core::hireling_talk as talk;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -22,6 +24,11 @@ const ELEVATED: &str = "The Hireling does not work in programs that run as admin
 /// Why nothing is done while such a program is in front.
 const ELEVATED_FRONT: &str = "A program that runs as administrator is in front, and the \
     Hireling does not act while one is. An ordinary session can, with the glide.";
+
+/// Why a call is refused while the human has the Hireling stopped.
+const PAUSED: &str = "The human stopped the Hireling, with the mouse, the keys or the talk \
+    chord. Nothing was done. Do nothing more until they speak again; say in one sentence where \
+    you stopped.";
 
 /// Said on the orb when the grants end on their own.
 const GRANTS_ENDED: &str = "I need your yes again before I use a program: it has been quiet a while.";
@@ -51,15 +58,25 @@ impl App {
         if elevated {
             return Some(ELEVATED);
         }
+        if super::paused() {
+            return Some(PAUSED);
+        }
         front_refused()
     }
 
     /// Ends the talker's grants after [`talk::GRANTS_IDLE_SECS`] with no
-    /// command.
+    /// command. A command still being worked on, by the talker or by the
+    /// doer it was handed to, counts as one: the doer borrows the talker's
+    /// grants live, and a long task must not lose them half way.
     pub(crate) fn hireling_grants_tend(&mut self) {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
         };
+        let working = with(|s| s.turn_out) || self.hireling_doer_acting().is_some();
+        if working {
+            with(|s| s.last_command = Some(Instant::now()));
+            return;
+        }
         let idle = with(|s| s.last_command.map_or(u64::MAX, |t| t.elapsed().as_secs()));
         if talk::grants_end(idle, false) && self.takeover.drop_grants(&id) > 0 {
             crate::orb::set_line(GRANTS_ENDED);
@@ -74,22 +91,6 @@ impl App {
             .collect();
         for id in ids {
             self.takeover.drop_grants(&id);
-        }
-    }
-
-    /// The programs the talker may look at or operate, by name, for the
-    /// orb to list.
-    pub(crate) fn hireling_grants(&self) -> Vec<String> {
-        with(|s| s.talker.clone())
-            .map(|id| self.takeover.granted_to(&id))
-            .unwrap_or_default()
-    }
-
-    /// Drops the talker's grants, as the orb offers. How many went.
-    pub(crate) fn hireling_drop_grants(&mut self) -> usize {
-        match with(|s| s.talker.clone()) {
-            Some(id) => self.takeover.drop_grants(&id),
-            None => 0,
         }
     }
 }
