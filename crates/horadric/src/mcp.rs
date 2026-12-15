@@ -453,6 +453,9 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
         if let Some(answer) = crate::trail::call(name, args, &mut self.app) {
             return answer;
         }
+        if let Some(answer) = crate::hand_over::call(name, args, &mut self.app) {
+            return answer;
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         match name {
             "browser_open" => self.page(json!({ "op": "open", "url": s("url") })),
@@ -1007,6 +1010,7 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .chain(crate::remote::tools())
         .chain(crate::desk::tools())
         .chain(crate::trail::tools())
+        .chain(crate::hand_over::tools())
         .chain(lore_tools())
         .collect::<Vec<_>>())
 }
