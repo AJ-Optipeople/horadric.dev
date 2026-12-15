@@ -490,6 +490,9 @@ pub(super) struct Request {
     pub app_id: String,
     /// The Hireling trace's turn the call is part of, empty when none.
     pub trace: String,
+    /// The call is the Hireling's, which has no glide, so bypass never
+    /// spares it the risky question. The session's word, and only stricter.
+    pub hireling: bool,
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -625,6 +628,7 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         open: body.get("open").and_then(Value::as_bool) == Some(true),
         app_id: text(body.get("app_id")).trim().to_string(),
         trace: text(body.get("trace")),
+        hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -1218,7 +1222,8 @@ impl App {
             };
         }
         let asked = self.decision_for(&pending);
-        match bypassed(asked, &ghost::bypass_covers(), &pending.session) {
+        let covers = ghost::bypass_covers_for(pending.request.hireling);
+        match bypassed(asked, &covers, &pending.session) {
             (Decision::Allow, held) => return self.allow(pending, held),
             (Decision::Refuse(why), _) => return self.refuse(pending, why),
             (ask, _) => {
@@ -1547,7 +1552,8 @@ impl App {
                 continue;
             }
             let asked = self.decision_for(&p);
-            match bypassed(asked, &ghost::bypass_covers(), &p.session) {
+            let covers = ghost::bypass_covers_for(p.request.hireling);
+            match bypassed(asked, &covers, &p.session) {
                 (Decision::Allow, held) => self.allow(p, held),
                 (Decision::Refuse(why), _) => self.refuse(p, why),
                 (ask, _) => {
@@ -2307,6 +2313,7 @@ mod tests {
                 open: false,
                 app_id: String::new(),
                 trace: String::new(),
+                hireling: false,
             })
         );
     }

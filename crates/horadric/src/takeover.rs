@@ -433,6 +433,42 @@ pub fn risk(doing: Doing, scene: &Scene) -> Option<String> {
     }
 }
 
+/// [`risk`], and for the Hireling the wider judgement of
+/// `hireling_risk` on top (docs/plan/skydive.md step 2). It acts with no
+/// glide, so nobody sees the aim: what commits must ask. Only ever adds.
+fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
+    let wider = || serves_hireling().then(|| wider_risk(doing, scene)).flatten();
+    risk(doing, scene).or_else(wider)
+}
+
+/// Whether this server serves the Hireling: the app sets
+/// `HORADRIC_HIRELING=1` when it starts the session, which has no shell
+/// to unset it.
+fn serves_hireling() -> bool {
+    std::env::var("HORADRIC_HIRELING").is_ok_and(|v| v == "1")
+}
+
+/// The Hireling's judgement of `doing`, read off the same scene.
+pub fn wider_risk(doing: Doing, scene: &Scene) -> Option<String> {
+    use horadric_core::hireling_risk::{risk, Around, Deed};
+    let t = scene.target;
+    let at = Around {
+        control: t.control,
+        name: t.name,
+        automation_id: t.automation_id,
+        title: scene.title,
+        dialog: scene.dialog,
+        texts: &scene.said.texts,
+        buttons: &scene.said.buttons,
+    };
+    let deed = match doing {
+        Doing::Click => Deed::Click,
+        Doing::Type { text, submit } => Deed::Type { text, submit },
+        Doing::Press { chord, .. } => Deed::Press(chord),
+    };
+    risk(deed, &at)
+}
+
 /// The titles of the Run box Windows opens on Win+R, in the languages the
 /// machines here run.
 const RUN_TITLES: &[&str] = &["run", "kør", "ausführen"];
@@ -630,7 +666,7 @@ pub fn allow_body(
     point: Option<(i32, i32)>,
     reason: &str,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "op": "desktop.allow",
         "window": window_json(window),
         "action": action,
@@ -638,7 +674,13 @@ pub fn allow_body(
         "risky": risky,
         "point": point.map(|(x, y)| json!({ "x": x, "y": y })),
         "reason": reason,
-    })
+    });
+    // The app's bypass skips the risky question, which the Hireling has no
+    // glide to stop: the session's word only ever makes the app stricter.
+    if serves_hireling() {
+        body["hireling"] = json!(true);
+    }
+    body
 }
 
 /// What the app is told of an operate action beside its sentence, so a
@@ -2946,8 +2988,8 @@ impl Takeover {
                     (b, true) => format!("{b} double click"),
                 };
                 let what = format!("{how} {}", aim.what());
-                let risky =
-                    flag("risky") || risk(Doing::Click, &aim.scene(&w, &said, self.part)).is_some();
+                let risky = flag("risky")
+                    || session_risk(Doing::Click, &aim.scene(&w, &said, self.part)).is_some();
                 let act = act_of(Kind::Click, &w, &said, aim.control, &aim.name, "");
                 let point = aim_point(&w, &aim);
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason);
@@ -2987,8 +3029,8 @@ impl Takeover {
                     submit,
                     text: typed,
                 };
-                let risky =
-                    flag("risky") || risk(doing, &aim.scene(&w, &said, self.part)).is_some();
+                let risky = flag("risky")
+                    || session_risk(doing, &aim.scene(&w, &said, self.part)).is_some();
                 // The whole text goes with the question, which shows all of
                 // it: `what` is the short line for the plate and the log.
                 let mut act = act_of(Kind::Type, &w, &said, aim.control, &aim.name, "");
@@ -3032,7 +3074,7 @@ impl Takeover {
                     },
                 };
                 let doing = Doing::Press { chord: &chord, key };
-                let risky = flag("risky") || risk(doing, &scene).is_some();
+                let risky = flag("risky") || session_risk(doing, &scene).is_some();
                 let act = act_of(Kind::Press, &w, &said, "", &focus.name, key);
                 let point = focus.at.or_else(|| window_point(&w));
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason);
@@ -3106,7 +3148,7 @@ impl Takeover {
                 let by_click = aim
                     .as_ref()
                     .filter(|_| clicks)
-                    .and_then(|a| risk(Doing::Click, &a.scene(&w, &said, elevated)));
+                    .and_then(|a| session_risk(Doing::Click, &a.scene(&w, &said, elevated)));
                 let risky = flag("risky") || by_click.is_some();
                 let point = aim
                     .as_ref()

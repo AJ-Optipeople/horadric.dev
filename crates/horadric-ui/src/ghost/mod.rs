@@ -249,6 +249,17 @@ pub(super) fn bypass_covers() -> HashSet<String> {
     BYPASS.with_borrow(Clone::clone)
 }
 
+/// [`bypass_covers`] for one call: none for the Hireling's. Bypass holds
+/// what it lets through as long as a glide, and the Hireling has no glide,
+/// so its risky action would land at once (docs/plan/skydive.md).
+pub(super) fn bypass_covers_for(hireling: bool) -> HashSet<String> {
+    if hireling {
+        HashSet::new()
+    } else {
+        bypass_covers()
+    }
+}
+
 /// When bypass ends at the latest, in seconds since 1970, while it is on.
 pub(super) fn bypass_end() -> Option<u64> {
     BYPASS_END.get()
