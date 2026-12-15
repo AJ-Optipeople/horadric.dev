@@ -238,6 +238,14 @@ pub struct SavedState {
         skip_serializing_if = "crate::takeover_programs::Mode::is_ask"
     )]
     pub takeover: crate::takeover_programs::Mode,
+    /// The Hireling's talker's model, once set from the default
+    /// ([`crate::hireling_models::TALKER_MODEL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_talker_model: Option<String>,
+    /// The Hireling's doer's model, once set from the default
+    /// ([`crate::hireling_models::DOER_MODEL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_doer_model: Option<String>,
     /// The built in stones the human put away, by label, which the tome
     /// leaves out until they are shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
