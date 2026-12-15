@@ -7,8 +7,8 @@
 //! called for every move of the mouse on the machine. What counts is the
 //! human's input, never one a program sent (the engine's own included): any
 //! key down, any button down, the wheel, and movement past a few pixels
-//! (`hireling_stops`). A touch pauses the run; Esc twice or the talk chord
-//! stops it.
+//! (`hireling_stops`), but not movement in the second after a Yes on the
+//! orb. A touch pauses the run; Esc twice or the talk chord stops it.
 //!
 //! The engine that sends the input is another process, `horadric mcp`, and
 //! it must look right before every `SendInput`, after the app's yes. So the
@@ -33,7 +33,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use horadric_core::hireling_stops::{self as stops, EscTaps, Movement, Tap};
+use horadric_core::hireling_stops::{self as stops, EscTaps, Input, Movement, Tap};
 use horadric_core::hireling_trace as trace;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM};
@@ -72,6 +72,14 @@ const RUN_IDLE_US: u64 = 90_000_000;
 static PAUSED_AT: AtomicU64 = AtomicU64::new(0);
 /// How long after a touch's pause the talk chord still stops the run.
 const CHORD_GRACE_US: u64 = 1_500_000;
+/// When the human last said Yes on the orb to a Hireling action, 0 for
+/// never: the hook spares their movement for a moment after it
+/// ([`stops::is_touch`]). Applied here, by not writing the touch at all,
+/// so the app's pause and the engine's look before `SendInput` agree.
+static ORB_YES: AtomicU64 = AtomicU64::new(0);
+/// Set while the app acts on a Yes from the orb, so the [`act`] it leads
+/// to opens the grace and an ordinary yes never does.
+static ON_ORB_YES: AtomicBool = AtomicBool::new(false);
 
 /// The shared memory's first word, 0 until it was made.
 static MEMORY: AtomicUsize = AtomicUsize::new(0);
@@ -122,11 +130,27 @@ pub(crate) fn act() -> Option<u64> {
         rest();
         return None;
     }
+    // Before the run is in flight, so the first move after the Yes is
+    // already spared.
+    if ON_ORB_YES.swap(false, Ordering::AcqRel) {
+        ORB_YES.store(clock(), Ordering::Release);
+    }
     ACTING.store(true, Ordering::Release);
     let now = clock();
     LAST_ACT.store(now, Ordering::Release);
     write(stops::W_YES, now);
     Some(now)
+}
+
+/// Runs `answer`, the app acting on the human's Yes on the orb: the yes it
+/// gives a Hireling action spares the hand moving away from the orb. Taken
+/// back after, so a Yes that ends in a refusal leaves nothing behind for a
+/// later ordinary yes.
+pub(crate) fn on_orb_yes<T>(answer: impl FnOnce() -> T) -> T {
+    ON_ORB_YES.store(true, Ordering::Release);
+    let done = answer();
+    ON_ORB_YES.store(false, Ordering::Release);
+    done
 }
 
 /// The run is over: the turn ended, or it paused. The hooks come out,
@@ -461,8 +485,11 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         match wparam.0 as u32 {
             WM_MOUSEMOVE => {
                 let now = clock();
+                // Seen even while spared, so the first move after the
+                // grace is measured from where the pointer is then.
                 let moved = MOVES.with(|v| v.borrow_mut().see(now, m.pt.x, m.pt.y, injected));
-                if moved && acting {
+                let orb_yes = ORB_YES.load(Ordering::Acquire);
+                if moved && acting && stops::is_touch(Input::Move, now, orb_yes) {
                     touch(now);
                 }
             }
@@ -470,7 +497,10 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
             | WM_MOUSEHWHEEL
                 if !injected && acting =>
             {
-                touch(clock());
+                let now = clock();
+                if stops::is_touch(Input::Button, now, ORB_YES.load(Ordering::Acquire)) {
+                    touch(now);
+                }
             }
             _ => {}
         }

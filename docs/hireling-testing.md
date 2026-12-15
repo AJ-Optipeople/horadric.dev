@@ -50,7 +50,10 @@ field takes the keyboard.
    reflex: the orb says "By reflex: click edit" and no model is asked.
 6. Hold the chord and say "save the file". Saving is risky: the orb
    asks "May I ...?" with Yes and No. Click No. Moving the mouse to No
-   must not pause it.
+   must not pause it. Ask again, click Yes and move the mouse away from
+   the orb at once: the save goes ahead, since movement is no touch for
+   one second after a Yes on the orb. A click in that second still
+   pauses it.
 7. Ask for something long ("type the numbers one to forty, one per
    line"). Move the mouse while it types: the orb says Paused and the
    typing stops. Say "go on": it carries on. Then press Esc twice

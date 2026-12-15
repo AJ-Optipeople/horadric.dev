@@ -57,6 +57,12 @@ helper with no glide:
   until the elevated helper has a stop of its own (its own hooks) and
   that has been tried on a real program. Control and safety has the
   experiment that would lift this.
+- **Moving away from the orb after Yes is no touch** (2026-12-15).
+  For one second after the human answers Yes to a risky question on the
+  orb, movement of the mouse does not pause the Hireling, so the hand
+  leaving the orb does not refuse what it just approved. Buttons, the
+  wheel and keys still count, and Esc twice still stops everything. Only
+  a Yes on the orb opens that second, never the app's ordinary yes.
 
 ## What done feels like
 
@@ -499,7 +505,9 @@ touch in that gap is seen by nobody today.
   any key down, any button down, the wheel, and movement of more than 8
   pixels within 100 ms, each move measured by its own distance from
   where the pointer was just before it. So the engine's jump to the
-  target and back adds nothing to it.
+  target and back adds nothing to it. In the second after a Yes on the
+  orb movement is not written as a touch at all (`ORB_YES_GRACE_US`), so
+  the app and the engine both let it pass.
 - **The put-back must not count.** After a click the engine puts the
   pointer back with `SetCursorPos`. Whether a hook sees that as
   injected is not leaned on: the put-back becomes a `SendInput` move,
@@ -975,7 +983,8 @@ Until steps 2, 3 and 4 have passed it keeps the glide.
   low level mouse and keyboard hooks watch for the human's own input,
   told apart from sent input by the flag Windows sets
   (`LLMHF_INJECTED`, `LLKHF_INJECTED`). A move of more than a few
-  pixels, a click or a key pauses the Hireling before its next input: a
+  pixels (not in the second after a Yes on the orb, see Decided), a
+  click or a key pauses the Hireling before its next input: a
   click on its way is refused, typing stops between pieces, a
   `takeover_do` run stops at the next action. The engine looks at a
   shared flag right before every `SendInput`, so a touch after the

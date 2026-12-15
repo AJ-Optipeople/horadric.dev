@@ -1914,8 +1914,10 @@ impl App {
             return;
         };
         crate::orb::set_state(if yes { OrbState::Acting } else { OrbState::Idle });
-        let pressed = if yes { 0 } else { RISKY_DEFAULT };
-        self.orb_answered(ask.question, Answer::Pressed(pressed));
+        if !yes {
+            return self.orb_answered(ask.question, Answer::Pressed(RISKY_DEFAULT));
+        }
+        crate::hireling_touch::on_orb_yes(|| self.orb_answered(ask.question, Answer::Pressed(0)));
     }
 
     /// The orb was put away with its question up: nobody is left to say

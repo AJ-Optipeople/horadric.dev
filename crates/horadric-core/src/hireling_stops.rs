@@ -17,6 +17,10 @@ pub const DOUBLE_ESC_US: u64 = 400_000;
 /// Movement past this many pixels within [`MOVE_WINDOW_US`] is a touch.
 pub const MOVE_PX: f32 = 8.0;
 pub const MOVE_WINDOW_US: u64 = 100_000;
+/// After the human's Yes on the orb, their movement is no touch for this
+/// long: the hand that pressed Yes moves away from the orb, and that must
+/// not refuse the action it just approved.
+pub const ORB_YES_GRACE_US: u64 = 1_000_000;
 /// How often the hook thread writes its beat while the hooks are in.
 pub const BEAT_EVERY_MS: u32 = 100;
 /// A beat older than this means the hooks may be gone: Windows drops a low
@@ -275,6 +279,27 @@ impl Movement {
     pub fn reset(&mut self) {
         *self = Movement::default();
     }
+}
+
+/// What kind of human input a hook saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// Movement past [`MOVE_PX`], as [`Movement::see`] tells it.
+    Move,
+    /// A button down or the wheel.
+    Button,
+    Key,
+}
+
+/// Whether the human's `input` at `at` is a touch, `orb_yes` being when
+/// they last said Yes on the orb (0 for never). Only movement is spared,
+/// and only within [`ORB_YES_GRACE_US`] of that Yes, counted from the Yes
+/// and never from the movement, so a hand that keeps moving is a touch
+/// again once the second is up. A click or a key is a choice, not a hand
+/// on its way somewhere, so it still hands control back.
+pub fn is_touch(input: Input, at: u64, orb_yes: u64) -> bool {
+    let spared = orb_yes != 0 && at >= orb_yes && at - orb_yes < ORB_YES_GRACE_US;
+    !(input == Input::Move && spared)
 }
 
 /// What an Esc down was.
@@ -538,6 +563,48 @@ mod tests {
         let mut m = Movement::default();
         m.see(0, 0, 0, false);
         assert!(m.see(8000, 6, 7, false));
+    }
+
+    #[test]
+    fn movement_just_after_a_yes_on_the_orb_is_no_touch() {
+        let yes = 10_000_000;
+        assert!(!is_touch(Input::Move, yes, yes));
+        assert!(!is_touch(Input::Move, yes + 500_000, yes));
+        assert!(!is_touch(Input::Move, yes + ORB_YES_GRACE_US - 1, yes));
+        // With no Yes on the orb, movement is a touch as ever.
+        assert!(is_touch(Input::Move, yes, 0));
+    }
+
+    #[test]
+    fn a_click_or_key_just_after_a_yes_on_the_orb_is_still_a_touch() {
+        let yes = 10_000_000;
+        assert!(is_touch(Input::Button, yes + 1000, yes));
+        assert!(is_touch(Input::Key, yes + 1000, yes));
+    }
+
+    #[test]
+    fn movement_after_the_grace_is_a_touch_again() {
+        let yes = 10_000_000;
+        assert!(is_touch(Input::Move, yes + ORB_YES_GRACE_US, yes));
+        assert!(is_touch(Input::Move, yes + 5 * ORB_YES_GRACE_US, yes));
+    }
+
+    #[test]
+    fn moving_on_does_not_stretch_the_grace() {
+        let yes = 10_000_000;
+        let mut m = Movement::default();
+        m.see(yes, 0, 0, false);
+        // A hand moving 20 pixels every 50 ms from the Yes on: each move
+        // passes the threshold, and none of them pushes the end out.
+        let mut first_touch = None;
+        for i in 1..=30u64 {
+            let at = yes + i * 50_000;
+            let moved = m.see(at, (i * 20) as i32, 0, false);
+            if moved && is_touch(Input::Move, at, yes) && first_touch.is_none() {
+                first_touch = Some(at);
+            }
+        }
+        assert_eq!(first_touch, Some(yes + ORB_YES_GRACE_US));
     }
 
     #[test]
