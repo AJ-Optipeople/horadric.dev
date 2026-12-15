@@ -6670,6 +6670,7 @@ impl App {
             speed: crate::voice::SPEEDS[crate::voice::speed_at(crate::voice::setting().rate)]
                 .0
                 .to_string(),
+            elevated: crate::hireling_touch::elevated_saved(),
             instant: ghost::instant_saved(),
         }
     }
@@ -7413,6 +7414,11 @@ impl App {
                 let on = !crate::voice::is_on();
                 crate::voice::set_on(on);
                 crate::orb::set_voice(on);
+                self.save();
+            }
+            Field::HirelingElevated => {
+                let on = !crate::hireling_touch::elevated_saved();
+                crate::hireling_touch::set_elevated_saved(on);
                 self.save();
             }
             Field::HirelingInstant => {

@@ -160,6 +160,8 @@ pub enum Field {
     VoiceName,
     /// How fast it speaks.
     VoiceSpeed,
+    /// Whether the Hireling works in programs that run as administrator.
+    HirelingElevated,
     /// Whether the Hireling's actions land at once, with no glide.
     HirelingInstant,
     /// A default for the sessions Horadric starts, the same value the
@@ -246,6 +248,9 @@ impl Field {
             Field::Voice => "Says its answers aloud; the orb has the same switch",
             Field::VoiceName => "Windows' own voices; add one in Windows' speech settings",
             Field::VoiceSpeed => "How fast it speaks",
+            Field::HirelingElevated => {
+                "Through Horadric's helper, whose own watch stops it; Windows' own question stays yours"
+            }
             Field::HirelingInstant => {
                 "Clicks land at once, with no glide; your touch, Esc twice and the chord stop it"
             }
@@ -511,6 +516,7 @@ pub struct Hireling {
     /// The voice it speaks with, and how fast, by their labels.
     pub voice_name: String,
     pub speed: String,
+    pub elevated: bool,
     pub instant: bool,
 }
 
@@ -757,6 +763,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
         Section::Hireling => {
             let h = &v.hireling;
             let (voice, vc) = switch(h.voice);
+            let (elevated, ec) = switch(h.elevated);
             let (instant, ic) = switch(h.instant);
             vec![
                 line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
@@ -764,6 +771,12 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::Voice, "Voice", voice, vc),
                 line(Field::VoiceName, "Speaks with", &h.voice_name, Control::List),
                 line(Field::VoiceSpeed, "Speed", &h.speed, Control::List),
+                line(
+                    Field::HirelingElevated,
+                    "Work in programs running as administrator",
+                    elevated,
+                    ec,
+                ),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
             ]
         }
@@ -2441,6 +2454,7 @@ mod tests {
                 Field::Voice,
                 Field::VoiceName,
                 Field::VoiceSpeed,
+                Field::HirelingElevated,
                 Field::HirelingInstant
             ]
         );
