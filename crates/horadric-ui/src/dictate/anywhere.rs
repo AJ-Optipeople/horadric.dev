@@ -103,7 +103,9 @@ pub fn press(shared: &Rc<Shared>, key: u16, purpose: Purpose) {
         }
     }
     KEY.with(|k| k.set(key));
+    super::deaf_to_voice(purpose == Purpose::Hireling);
     super::press(hwnd, None, "");
+    super::deaf_to_voice(false);
     if super::shown(hwnd).is_some() {
         super::plate::open(shared, hwnd);
         unsafe {

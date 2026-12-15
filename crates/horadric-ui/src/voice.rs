@@ -58,6 +58,11 @@ static ROUND: AtomicU64 = AtomicU64::new(0);
 /// Sentences queued, being made or being heard.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
+/// Of [`PENDING`], the warm ups, which make no sound: the microphone must
+/// not go deaf while the voice loads at the orb's summons, which is when
+/// the human starts to speak.
+static WARMING: AtomicUsize = AtomicUsize::new(0);
+
 /// When the last sentence stopped sounding.
 static QUIET_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -100,6 +105,7 @@ struct Clip {
     round: u64,
     asked: Instant,
     made: Duration,
+    warm: bool,
 }
 
 /// Speaks `text` as one sentence, after any queued before it.
@@ -175,7 +181,7 @@ pub fn is_on() -> bool {
 /// Whether the voice is speaking or about to, or was a moment ago: the
 /// microphone takes nothing it hears then as a command.
 pub fn speaking() -> bool {
-    PENDING.load(Ordering::Acquire) > 0
+    PENDING.load(Ordering::Acquire) > WARMING.load(Ordering::Acquire)
         || QUIET_SINCE
             .lock()
             .ok()
@@ -289,9 +295,20 @@ pub fn voices() -> (Vec<Voice>, Option<String>) {
 /// Starts the voice's threads and loads what the first sentence needs,
 /// so it is heard as soon as it can be. Worth calling when the orb shows.
 pub fn warm() {
+    WARMING.fetch_add(1, Ordering::AcqRel);
     PENDING.fetch_add(1, Ordering::AcqRel);
     if work().send(Job::Warm).is_err() {
-        PENDING.fetch_sub(1, Ordering::AcqRel);
+        done(true);
+    }
+}
+
+/// A job is over, made or dropped: heard, or a warm up.
+fn done(warm: bool) {
+    // PENDING first: between the two, more warming than pending reads as
+    // quiet, which it is, where the other order would read as speaking.
+    PENDING.fetch_sub(1, Ordering::AcqRel);
+    if warm {
+        WARMING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -426,7 +443,7 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
             _ => None,
         };
         let Some((pcm, mut data)) = made else {
-            PENDING.fetch_sub(1, Ordering::AcqRel);
+            done(warm);
             continue;
         };
         if warm {
@@ -438,9 +455,10 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
             round,
             asked,
             made: asked.elapsed(),
+            warm,
         };
         if clips.send(clip).is_err() {
-            PENDING.fetch_sub(1, Ordering::AcqRel);
+            done(warm);
         }
     }
 }
@@ -568,7 +586,7 @@ fn play_loop(clips: Receiver<Clip>) {
                 }
             }
         }
-        PENDING.fetch_sub(1, Ordering::AcqRel);
+        done(clip.warm);
     }
 }
 

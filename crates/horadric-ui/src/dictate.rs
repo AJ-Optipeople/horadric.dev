@@ -114,6 +114,17 @@ const DRAFT_EVERY_PARAKEET: Duration = Duration::from_millis(200);
 /// The writer has Parakeet loaded, so drafts go at its pace.
 static PARAKEET_ON: AtomicBool = AtomicBool::new(false);
 
+/// The dictation [`press`] starts next is the Hireling's: what the
+/// microphone hears while the Hireling's voice speaks is taken as silence,
+/// so its own words never come back as a command.
+static DEAF_TO_VOICE: AtomicBool = AtomicBool::new(false);
+
+/// Says whether the next [`press`] listens for the Hireling. Set round the
+/// press on the thread that draws, and back to false after it.
+pub fn deaf_to_voice(on: bool) {
+    DEAF_TO_VOICE.store(on, Ordering::Release);
+}
+
 fn draft_every() -> Duration {
     if PARAKEET_ON.load(Ordering::Relaxed) {
         DRAFT_EVERY_PARAKEET
@@ -822,7 +833,8 @@ fn start(pane: isize, hints: String, project: Option<String>) -> Now {
         hints,
         project,
     });
-    thread::spawn(move || listen(id, pane, &s, &k));
+    let deaf = DEAF_TO_VOICE.load(Ordering::Acquire);
+    thread::spawn(move || listen(id, pane, &s, &k, deaf));
     Now {
         pane,
         id,
@@ -836,17 +848,27 @@ fn start(pane: isize, hints: String, project: Option<String>) -> Now {
 
 /// The recording thread: the microphone until `stop`, each phrase sent
 /// to the writer as it ends and the one being spoken now and then for
-/// the draft.
-fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
+/// the draft. With `deaf`, the Hireling's voice is heard as silence.
+fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool, deaf: bool) {
     let mut pcm: Vec<f32> = Vec::with_capacity(RATE as usize * 30);
     let mut ear = Ear::default();
     let mut drafted = (Instant::now(), 0usize);
     let mut shown = 0usize;
+    let mut hush: Vec<f32> = Vec::new();
     let send = |job: Job| {
         let _ = writer().send(job);
     };
     tick(true);
     let heard = record(stop, &mut |chunk: &[f32]| {
+        // Silence of the same length, so every place in `pcm` still
+        // stands for the same moment.
+        let chunk: &[f32] = if deaf && crate::voice::speaking() {
+            hush.clear();
+            hush.resize(chunk.len(), 0.0);
+            &hush
+        } else {
+            chunk
+        };
         let at = pcm.len();
         if at == 0 {
             mark_here("mic.open", None, "");
