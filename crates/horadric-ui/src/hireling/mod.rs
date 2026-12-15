@@ -213,18 +213,21 @@ pub(super) fn say(app: &mut App, text: String) {
         !s.turn_out && s.waiting.is_empty()
     });
     // A reflex never acts beside a talker or a doer still at work.
-    if idle && app.hireling_doer_acting().is_none() {
-        if let Some(done) = reflex::try_reflex(app, &text, &turn) {
-            trace::mark(&turn, "reflex.taken", None, &done.what);
-            return;
-        }
+    let may_reflex = idle && app.hireling_doer_acting().is_none();
+    if let Some(done) = may_reflex
+        .then(|| reflex::try_reflex(app, &text, &turn))
+        .flatten()
+    {
+        trace::mark(&turn, "reflex.taken", None, &done.what);
+        return;
     }
-    app.hireling_mark_limits();
     app.hireling_rotate();
     with(|s| s.waiting.push(text));
     orb::set_state(OrbState::Thinking);
     orb::set_line(ON_IT);
     speak(ON_IT);
+    // After "On it", so the line saying a limit is near is seen once.
+    app.hireling_mark_limits();
     app.hireling_summon();
     app.hireling_send();
 }
