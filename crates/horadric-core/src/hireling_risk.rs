@@ -65,6 +65,17 @@ pub const COMMIT_WORDS: &[&str] = &[
     "log off",
     "logout",
     "logoff",
+    // A call or a meeting begun or ended is heard by others at once.
+    "start call",
+    "end call",
+    "hang up",
+    "start meeting",
+    "join meeting",
+    "leave meeting",
+    "leave call",
+    "place bid",
+    "place bet",
+    "install",
     // Danish.
     "afsend",
     "videresend",
@@ -106,12 +117,38 @@ pub const COMMIT_WORDS: &[&str] = &[
     "anvend",
     "log ud",
     "log af",
+    "afslut opkald",
+    "læg på",
+    "forlad møde",
+    "kassér",
 ];
 
 /// Words that commit only as the first word of a name, where a button's
-/// verb stands: "Post", "Share link", "Book now". Elsewhere they are
-/// nouns ("Blog post", "Address book", "Screen share").
-pub const COMMIT_LEADS: &[&str] = &["book", "post", "share", "sign", "merge", "del", "flet"];
+/// verb stands: "Post", "Share link", "Book now", "Call Acme", "Empty
+/// trash". Elsewhere they are nouns ("Blog post", "Address book", "Screen
+/// share", "Missed call").
+pub const COMMIT_LEADS: &[&str] = &[
+    "book",
+    "post",
+    "share",
+    "sign",
+    "merge",
+    "del",
+    "flet",
+    "call",
+    "join",
+    "comment",
+    "renew",
+    "upgrade",
+    "rent",
+    "empty",
+    "ring",
+    "deltag",
+    "kommenter",
+    "forny",
+    "opgrader",
+    "tøm",
+];
 
 /// What may follow a lead word and make it harmless: "Sign in", "Sign on",
 /// and a number after the Danish "Del" ("Del 2" is part two).
@@ -569,6 +606,32 @@ mod tests {
             "Overfør",
             "&Send",
             "Bekr&æft",
+            // Calls, meetings and what pays later or empties.
+            "Call",
+            "Call Acme",
+            "Join",
+            "Join now",
+            "Join meeting",
+            "Start call",
+            "End call",
+            "Hang up",
+            "Leave meeting",
+            "Comment",
+            "Renew subscription",
+            "Upgrade to Pro",
+            "Rent",
+            "Place bid",
+            "Install",
+            "Empty Recycle Bin",
+            "Ring op",
+            "Deltag",
+            "Afslut opkald",
+            "Læg på",
+            "Forlad møde",
+            "Tøm papirkurv",
+            "Kassér",
+            "Kommenter",
+            "Forny abonnement",
         ];
         for name in committing {
             assert!(click("Button", name).is_some(), "{name:?} should ask");
@@ -642,6 +705,12 @@ mod tests {
             "Luk",
             "Indstillinger",
             "Gemt",
+            "Missed call",
+            "Calls",
+            "Comments",
+            "Installed apps",
+            "Ringtone",
+            "Upgrades",
         ];
         for name in harmless {
             assert_eq!(click("Button", name), None, "{name:?} should not ask");
