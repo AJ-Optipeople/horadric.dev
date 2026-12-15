@@ -77,6 +77,7 @@ pub mod portal;
 pub mod presence;
 pub mod program_status;
 pub mod rarity;
+pub mod reflex;
 pub mod registry;
 pub mod relaying;
 pub mod release;
