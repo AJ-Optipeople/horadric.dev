@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace as trace;
 use horadric_core::reflex::{self as rx, Act, Command, Dir, Element, Front, Win};
@@ -89,6 +90,13 @@ static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
 /// Sentences the reflexes' thread has and has not finished or given back:
 /// the stops stay in while one may still act.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// When the last sentence went to the reflexes' thread.
+static SENT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A reflex still at it this long after its sentence hangs on a program
+/// that does not answer: the talker no longer waits on it.
+const HUNG: Duration = Duration::from_secs(30);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -154,6 +162,7 @@ pub(super) fn try_reflex(app: &App, text: &str, turn: &str) -> Option<Done> {
     };
     let jobs = JOBS.get_or_init(|| Mutex::new(start()));
     IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    *lock(&SENT_AT) = Some(Instant::now());
     if lock(jobs).send(job).is_err() {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         return None;
@@ -173,9 +182,11 @@ pub(super) fn tell_again(line: String) {
     lock(&TOLD).push(line);
 }
 
-/// Whether a reflex may still act: taken on and not yet finished.
+/// Whether a reflex may still act: taken on and not yet finished, unless
+/// it hangs (see [`HUNG`]), which must not hold every later sentence.
 pub(super) fn busy() -> bool {
     IN_FLIGHT.load(Ordering::Acquire) > 0
+        && lock(&SENT_AT).is_some_and(|at| at.elapsed() < HUNG)
 }
 
 /// Shows on the orb what the reflexes finished. On the thread that draws,
@@ -289,6 +300,10 @@ fn run(job: Job) {
             return give_back(&job.text);
         }
     };
+    if matches!(act, Act::Click { double: true, .. }) && runs_what_it_opens(&job.program) {
+        trace::mark(turn, "reflex.miss", None, "opens in a shell");
+        return give_back(&job.text);
+    }
     let window = job.hwnd.to_string();
     let reason = format!("By reflex: you said {:?}", job.text);
     let call = match &act {
@@ -360,6 +375,14 @@ fn act_word(a: &Act) -> &'static str {
         Act::Switch(_) => "switch",
         Act::Stop => "stop",
     }
+}
+
+/// Whether a double click in program `file` may run a program: Explorer
+/// (the desktop too) hides the extension `decide` would refuse by, so
+/// "open setup" there may start setup.exe. The talker opens it instead.
+fn runs_what_it_opens(file: &str) -> bool {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    name.eq_ignore_ascii_case("explorer.exe")
 }
 
 /// A program's name as the human says it: "Outlook" for OUTLOOK.EXE.
@@ -476,6 +499,14 @@ mod tests {
         assert_eq!(shown_name("C:\\Program Files\\x\\notepad.exe"), "Notepad");
         assert_eq!(shown_name("olk"), "Olk");
         assert_eq!(shown_name(""), "");
+    }
+
+    #[test]
+    fn an_item_opened_in_explorer_is_the_talkers() {
+        assert!(runs_what_it_opens("explorer.exe"));
+        assert!(runs_what_it_opens(r"C:\Windows\EXPLORER.EXE"));
+        assert!(!runs_what_it_opens("olk.exe"));
+        assert!(!runs_what_it_opens(""));
     }
 
     #[test]

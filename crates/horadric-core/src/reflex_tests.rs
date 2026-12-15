@@ -133,6 +133,16 @@ const SAID: &[(&str, &str)] = &[
     ("type", "-"),
     ("type.", "-"),
     ("dictate meeting at noon", "type:meeting at noon"),
+    // A second act after the text is the talker's, never typed as words.
+    ("type my password and press enter", "-"),
+    ("type hello then press enter", "-"),
+    ("type hello, and then hit return", "-"),
+    ("type hello and send", "-"),
+    ("type hello and click send", "-"),
+    ("skriv hej og tryk enter", "-"),
+    ("skriv hej og send", "-"),
+    ("type bread and butter", "type:bread and butter"),
+    ("skriv brød og smør", "type:brød og smør"),
     // Back.
     ("back", "back"),
     ("go back", "back"),
@@ -594,6 +604,20 @@ fn nothing_risky_is_a_reflex() {
         "open delete",
         "click stop",
     ] {
+        let got = act(said, &els);
+        assert!(matches!(got, Err(Refused::Risky(_))), "{said:?} gave {got:?}");
+    }
+}
+
+#[test]
+fn a_permission_is_never_given_by_reflex() {
+    let els = vec![
+        el("Allow", "Button"),
+        el("Tillad", "Button"),
+        el("Continue", "Button"),
+        el("Turn off", "Button"),
+    ];
+    for said in ["click allow", "klik på tillad", "click continue", "click turn off"] {
         let got = act(said, &els);
         assert!(matches!(got, Err(Refused::Risky(_))), "{said:?} gave {got:?}");
     }

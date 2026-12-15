@@ -426,6 +426,10 @@ pub fn parse(text: &str) -> Option<Command> {
     // Typing first: its text is the human's own and is not trimmed of
     // what would be a tail elsewhere ("type thanks").
     if let Some(p) = TYPE.iter().find(|p| starts(head, p) && head.len() > p.len()) {
+        // "type hello and press Enter" is two acts, not a text to type.
+        if then_more(&head[p.len()..]) {
+            return None;
+        }
         let from = head[p.len()].at;
         return typed(&text[from..]).map(Command::Type);
     }
@@ -521,6 +525,32 @@ fn articles(mut ws: &[Word]) -> &[Word] {
 
 fn joined(ws: &[Word]) -> bool {
     ws.iter().any(|w| JOINS.contains(&w.w.as_str()))
+}
+
+/// Words that start a second act after a join, beside the grammar's own
+/// verbs: what a dictated text would not hold as "... and send".
+const MORE_ACTS: &[&str] = &[
+    "send", "save", "submit", "post", "delete", "close", "scroll", "enter", "stop", "gem", "slet",
+    "luk", "rul",
+];
+
+/// Whether `ws` holds a join with an act after it ("and press Enter",
+/// "og tryk enter"), the joins in a row counting as one.
+fn then_more(ws: &[Word]) -> bool {
+    let verb = |w: &str| {
+        [CLICK, OPEN, TYPE, SWITCH]
+            .iter()
+            .flat_map(|list| list.iter())
+            .any(|p| p[0] == w)
+            || MORE_ACTS.contains(&w)
+    };
+    ws.iter().enumerate().any(|(i, w)| {
+        JOINS.contains(&w.w.as_str())
+            && ws[i + 1..]
+                .iter()
+                .find(|n| !JOINS.contains(&n.w.as_str()))
+                .is_some_and(|n| verb(&n.w))
+    })
 }
 
 fn join(ws: &[Word]) -> String {
@@ -650,10 +680,23 @@ const RISKY_WORDS: &[&str] = &[
     "godkend", "underskriv", "overfør", "fjern", "kassér", "tøm", "nulstil", "gendan", "installer",
     "afinstaller", "kør", "udskriv", "del", "inviter", "ring", "ja", "afslut", "udfør", "overskriv",
     "erstat", "upload", "book",
+    // What gives a permission or goes on through a flow: a site's camera,
+    // the firewall, the step before paying.
+    "allow", "grant", "trust", "unlock", "authorize", "authorise", "enable", "disable", "continue",
+    "proceed", "tillad", "giv", "lås", "aktiver", "aktivér", "deaktiver", "fortsæt",
 ];
 
 /// Phrases that commit, as whole words in a row.
-const RISKY_PHRASES: &[&[&str]] = &[&["slå", "op"], &["sign", "in"], &["log", "in"], &["sign", "out"]];
+const RISKY_PHRASES: &[&[&str]] = &[
+    &["slå", "op"],
+    &["sign", "in"],
+    &["log", "in"],
+    &["sign", "out"],
+    &["turn", "on"],
+    &["turn", "off"],
+    &["slå", "til"],
+    &["slå", "fra"],
+];
 
 /// Program files that run when opened.
 const RUNS: &[&str] = &[
