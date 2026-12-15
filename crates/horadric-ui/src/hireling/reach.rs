@@ -29,6 +29,14 @@ const NOT_OURS: &str = "Only the Hireling's own sessions have these tools.";
 const STOPPED: &str = "The human stopped the Hireling, so nothing was done. Do nothing more \
     until they speak again.";
 
+/// Why the doer may only read with these tools.
+const TALKER_ONLY: &str = "Only the Hireling's talker, which hears the human, shows, starts, \
+    sends or adds; nothing was done. Say in your report what the human may want done.";
+
+/// Why a turn the human did not begin changes nothing.
+const NOT_ASKED: &str = "The human said nothing that asked for this in this turn, so nothing was \
+    done. Tell them in a sentence and let them say whether they want it.";
+
 /// How much of a session's last reply the listing tells.
 const SAID_CHARS: usize = 240;
 
@@ -60,6 +68,15 @@ impl App {
             // A stop holds every command until the human speaks again, as
             // it holds the takeover tools.
             _ if super::paused() => Err(STOPPED.to_string()),
+            // What changes something is the talker's, in a turn the human's
+            // words began: the doer reads screens all through its task and
+            // never hears the human, and the doer's report is no command.
+            // Screen text that asks for a session still needs the human to
+            // have just said something.
+            _ if !super::talker::is_talker(&call.session) || super::doer::is_doer(&call.session) => {
+                Err(TALKER_ONLY.to_string())
+            }
+            _ if !super::human_turn() => Err(NOT_ASKED.to_string()),
             "hireling.show" => self.hireling_show(word(b, "project"), word(b, "session")),
             "hireling.start" => {
                 self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))

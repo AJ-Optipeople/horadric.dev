@@ -402,6 +402,16 @@ pub(crate) fn chord_down() -> bool {
     true
 }
 
+/// The human said or typed "stop": written into the memory as Esc twice
+/// is, so the engine refuses any input of an action already allowed, and
+/// a `takeover_do` script drops the rest. Written even when no run is in
+/// flight: it only refuses what was allowed before now.
+pub(crate) fn stop_now() {
+    if memory().is_some() {
+        write(stops::W_STOP, clock());
+    }
+}
+
 /// The shared memory, made on first use and kept for the app's life.
 fn memory() -> Option<usize> {
     let at = MEMORY.load(Ordering::Acquire);

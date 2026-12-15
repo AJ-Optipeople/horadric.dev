@@ -135,12 +135,17 @@ that it isolates itself, sessions inside its own tile and project."
   "this session" mean something.
 - **It may work inside Horadric** (2026-12-15, narrows the reviewer's
   rule that it never operates Horadric's windows). It looks at and
-  operates the tiles, the stage, the Folios and Settings as any
-  program's, but never its own orb and never a window where Horadric
-  asks the human for a permission or a confirmation: a dialog, a
-  question, a notification a click answers, the Thinking plate, and the
-  stage or a cluster while a session there waits on a permission. It
-  prefers its Horadric tools to clicking where both would do.
+  operates the tiles, the stage and the Folios as any program's, but
+  never its own orb and never a window where Horadric asks the human for
+  a permission or a confirmation: a dialog, a question, a notification a
+  click answers, the Thinking plate, and the stage or a cluster while a
+  session there waits on a permission. It prefers its Horadric tools to
+  clicking where both would do.
+- **It never changes its own safety settings** (2026-12-15). Settings,
+  and any list or menu Settings opens, are looked at but never operated
+  by the Hireling (`Own::Settings` in `hireling_home`): a section can not
+  be told apart from a key press that moves to it, so the whole window
+  is the human's. It may open Settings for the human to look at.
 
 ## What done feels like
 
@@ -274,10 +279,16 @@ and `hireling_sessions`. Four change something, each by the human's own
 path: `hireling_show` (the stage, as a tile click), `hireling_start` (a
 new Folio in the project, as the cluster's plus), `hireling_send` (a
 prompt, as typed) and `hireling_quest_add` (`horadric quest add
---project`). While the human has it stopped, the four are refused. Its
-prompt says to hand work in a project's code to a session of that
-project, starting one if none fits, and to start, send and add only
-what the human said in their own words.
+--project`). While the human has it stopped, the four are refused, and
+at any time they are the talker's alone, in a turn the human's own
+words began: the doer, which reads screens through a whole task and
+never hears the human, and a turn the app began with the doer's report
+get only the two that read. Its prompt says to hand work in a project's
+code to a session of that project, starting one if none fits, and to
+start, send and add only what the human said in their own words. What
+is left: in a turn the human began, text on the screen that the talker
+reads could still talk it into a send or a start the human did not mean;
+the fence and the prompt are what hold that.
 
 The folder is not the companion's, on purpose. `companion_call` in
 `drive.rs` refuses `trail_recall` to the companion's own session and to
@@ -1205,6 +1216,15 @@ refusals.
   prevented. Speed was chosen over that warning, and on 2026-12-15 the
   human chose to drop the question before what commits too: their
   command is the approval.
+- **The reflexes that need no engine stop too** (2026-12-15). Opening a
+  page, starting a program, bringing a window forward and the volume,
+  desktop and screenshot keys go to the shell or to Windows, not through
+  the engine and its look before every input. They look themselves,
+  right before (`may_go_alone` in `hireling/reflex.rs`): not with the
+  tray's Takeover off, and not once a stop came after their sentence. A
+  "stop" typed or said is written into the stops' memory as Esc twice
+  is (`hireling_touch::stop_now`), so typing under way stops between its
+  pieces.
 - **What is read is not an order.** Text from the screen reaches the
   talker after the human's words and fenced as seen, as the trail is,
   and the session that reads it has no shell, no file tools and no web

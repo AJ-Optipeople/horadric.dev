@@ -296,11 +296,11 @@ pub(super) fn explain<T>(result: Result<T, String>) -> Result<T, String> {
 /// the setting on. The app refuses the same by its own copy of it.
 pub(super) fn refuse_walled(walled: Option<&str>) -> Option<String> {
     let why = walled.filter(|_| hireling() && !elevated_allowed())?;
+    // Short and plain: the talker says it aloud as it is.
     Some(format!(
-        "The Hireling does not work in programs that run as administrator, nor in ones Windows \
-         will not say how they run: there it could not tell the human's touch or Esc from its \
-         own input, so nothing was read or sent ({why}). An ordinary Horadric session can work \
-         there, with the glide."
+        "That program runs as administrator (or Windows will not say how it runs), which the \
+         Hireling does not work in unless the human turns on \"Work in programs running as \
+         administrator\" in Settings, Hireling. Nothing was read or sent ({why})."
     ))
 }
 

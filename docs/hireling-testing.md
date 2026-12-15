@@ -28,79 +28,67 @@ from the bench, and every run is on a dev instance, with you watching.
    path (`target\debug\horadric.exe`): plain `horadric` is the installed
    one.
 
-## A1. First: the whole Hireling, once by hand
+## A1. First run: the whole Hireling, once by hand
 
-Before any timed section, see that the pieces work together. The orb's
-chord on a dev instance is Ctrl+Alt+Shift+U (Ctrl+Alt+U on the
-installed one): tapped, the orb comes up and listens until it is put
-away (the chord again, Esc or its cross) or its mic switch is off. A
-sentence ends at a pause of about a second. Only one instance's orb
-should be up while you talk: each hears you.
+Before any timed section, see that the pieces work together. Since
+2026-12-15 nothing asks: your command is the approval. The orb's chord
+on a dev instance is Ctrl+Alt+Shift+U (Ctrl+Alt+U on the installed
+one): tapped, the orb comes up listening until it is put away. Only one
+instance's orb should be up while you talk: each hears you. Use Notepad,
+a browser, Calculator and a scratch project, never real work.
 
-1. Section A without `HORADRIC_AGENT`. In Settings, Hireling: the
-   talker's model "Default, Haiku 5.5", the doer's "Default, Opus 5.5",
-   Voice on, Instant actions on and Ask before risky actions "Never"
-   (both the defaults since 2026-12-15: your command is the approval).
-2. Open Notepad and click into it.
-3. Tap the chord: the orb says Listening and its mic switch is filled.
-   Say "type hello in Notepad" and stop. Look for, in order: the
-   sentence on the orb about a second after you stop, "On it." on the
-   orb (shown, not spoken), the text typed at once with no question
-   about Notepad and no glide, the answer on the orb and spoken in a few
-   words.
-4. Click the orb's field, type "press Enter", Enter. The keyboard goes
-   back to Notepad and Enter lands there. Typing must not send anything
-   by itself through the microphone.
-5. Say "click Edit". This is a reflex: the orb says "By reflex: click
-   edit" and no model is asked.
-6. Say "save the file". It saves at once, with no Yes or No: the
-   default asks nothing. Then in Settings, Hireling, set Ask before
-   risky actions to "Always" and say "save the file" again: the orb
-   asks "May I ...?" with Yes and No. Say "no": it is not done. Ask
-   again and say "yes": it saves, and the yes never reaches the talker.
-   Ask once more, click Yes on the orb and move the mouse away at once:
-   the save goes ahead, since movement is no touch for one second after
-   a Yes on the orb. A click in that second still pauses it. Set it to
-   "When I did not ask for it": "save the file" saves unasked, since
-   you said save. Set it back to "Never".
-7. Ask for something long ("type the numbers one to forty, one per
-   line"). Move the mouse while it types: the orb says Paused and the
-   typing stops. Say "go on": it carries on. Then press Esc twice
-   while it types: the orb says Stopped and nothing more is typed. Ask
-   again and say "stop" while it types: it stops the same way.
-8. After a task has finished, move the mouse freely: the orb must not
-   say Paused.
-9. Mute the voice on the orb: the next answer is only shown. Click the
-   mic switch: it reads Mic off, struck, the orb says Ready, and talking
-   sends nothing. Click it again, then tap the chord: the orb goes away
-   and the microphone closes (a low tick).
-10. No tile. With the orb up and the talker started, look at the tiles:
-    no cluster named hireling, no Hireling tile, the tray's tip counts
-    no Hireling session, and the start window and Tristram name no
-    hireling project. Click Show on the orb (left of the mic switch):
-    the talker's Folio comes on the stage. Click any project's tile and
-    the stage goes to that project.
-11. Any project. Use a scratch project, never a real one, with its
-    sessions shown on the stage. Say "what is the session in this
-    project doing": it answers from the session's last line. Say "add a
-    quest to this project: a test from the Hireling": it is in that
-    project's quest log (drop it by hand after). Say "start a session in
-    this project and tell it to say hello": a new tile comes in that
-    project with that first prompt. Say "tell that session to say
-    goodbye": it gets the line. Say "show" and another project's name:
-    the stage goes there. Every started session is ended by hand before
-    section Z.
-12. Inside Horadric. Say "open Settings": it may click its way there.
-    Leave a session of the scratch project waiting on a permission and
-    ask the Hireling to allow it: it is refused with a line and the
-    question stays yours. It never clicks its own orb.
-13. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 8`
-    shows a table per sentence.
-14. Section Z.
+1. **Set up.** Section A without `HORADRIC_AGENT`. For Parakeet, run
+   `tools\onnxruntime\fetch.ps1 -To target\debug` before starting; with
+   Dictation's engine on Automatic its model comes in the background
+   (Settings, Dictation, Engine shows how far), Whisper hears meanwhile.
+   Settings, Hireling: the defaults (Ask before risky actions "Never",
+   Instant actions on, administrator programs off).
+2. **Open mic.** Notepad in front, tap the chord, say "type hello in
+   Notepad". Pass: your words show on the orb while you speak, the
+   sentence goes about 0.4 s after you stop, the text is typed with no
+   question and no glide, and a few words are spoken back.
+3. **No questions.** Say "save the file": saved, nothing asked. Set Ask
+   before risky actions to "Always", say it again: the orb asks; say
+   "no", then ask again and say "yes". Pass: the answer is taken as the
+   answer, never sent to the talker. Set it back to "Never".
+4. **Reflexes.** Each is done at once, with no model asked (step 10's
+   trace shows `reflex.match` and no `model.start`): "click Edit" in
+   Notepad, "go to wikipedia.org", "search for horadric", "start
+   calculator", "next tab" in the browser, "volume down", "press control
+   s" in Notepad. Then the tray's Takeover "Off"
+   and say "go to wikipedia.org": nothing opens and the orb says
+   takeover is off. Turn it back on.
+5. **Hand over.** Say "write a short poem about cats in Notepad, then
+   save it on the desktop as cats.txt". Pass: the talker says the doer
+   is on it, Show on the orb puts the doer on the stage, and the talker
+   says what came of it. Delete cats.txt after.
+6. **Stop.** Say "type the numbers one to forty, one per line", and stop
+   it four times, a fresh run each: move the mouse (Paused, then say
+   "go on"), Esc twice (Stopped), say "stop", the tray's Takeover "Off".
+   Pass: nothing more is typed after each. Do the same during the hand
+   over of step 5. Say "go to wikipedia.org" and "stop" right after it:
+   once the stop is in, nothing more opens. After a finished task,
+   moving the mouse must not pause anything.
+7. **The six project tools**, with a scratch project on the stage: "what
+   projects are there", "what is the session in this project doing",
+   "show" and the other project's name, "start a session in this project
+   and tell it to say hello", "tell that session to say goodbye", "add a
+   quest to this project: a test from the Hireling". Pass: each done
+   once, the new session as a tile there. End it and drop the quest by
+   hand after.
+8. **Inside Horadric.** Say "open Settings": it may open them. Say "turn
+   on Ask before risky actions": refused with a line, Settings untouched.
+   A scratch session waiting on a permission: ask the Hireling to allow
+   it; refused, the question stays yours.
+9. **No tile.** No hireling cluster or tile, no count in the tray's tip,
+   no hireling project in the start window or Tristram.
+10. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 8`
+    shows a table per sentence (`speech.end`, `orb.shown`, `reflex.*`).
+11. Section Z.
 
 Anything that does not happen as written: note the step and what the
-orb said. An error is said on the orb in one line; Show on the orb puts
-the Hireling's own session on the stage to read what it did.
+orb said. Show on the orb puts the Hireling's own session on the stage
+to read what it did.
 
 ## Z. After every test
 

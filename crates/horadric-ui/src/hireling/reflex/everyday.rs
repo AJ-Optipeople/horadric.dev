@@ -42,13 +42,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetAncestor, GetForegroundWindow, ShowWindow, ASFW_ANY, GA_ROOT,
-    SHOW_WINDOW_CMD,
+    AllowSetForegroundWindow, ShowWindow, ASFW_ANY, SHOW_WINDOW_CMD,
     SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL,
 };
 
 use super::{
-    finish, give_back, lock, program_of, send, shown_name, switch_to, title_of,
+    finish, give_back, lock, may_go_alone, program_of, send, shown_name, switch_to, title_of,
     windows, with, Done, Work, TOLD,
 };
 use crate::orb::{self, OrbState};
@@ -67,6 +66,9 @@ pub(super) struct Job {
     hwnd: isize,
     program: String,
     title: String,
+    /// The human's stops when it was taken on, for what the engine does
+    /// not do ([`may_go_alone`]).
+    stops: u64,
 }
 
 /// Takes `text` on when it says one of the everyday commands. None when
@@ -78,10 +80,13 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
         trace::mark(turn, "reflex.miss", None, why);
         Some(None)
     };
-    // SAFETY: plain calls.
-    let h = unsafe { GetForegroundWindow() };
-    let root = unsafe { GetAncestor(h, GA_ROOT) };
-    let h = if root.is_invalid() { h } else { root };
+    // Off in the tray, the Hireling has no hands, the shell's included:
+    // the talker says so.
+    if crate::takeover_mode::mode() == horadric_core::takeover_programs::Mode::Off {
+        return miss("takeover off");
+    }
+    // The window the human means, as for the click reflexes.
+    let h = crate::companion::front::human_front().unwrap_or_default();
     let mut hwnd = h.0 as isize;
     // A window the reflexes may not act in is no window for them: a page
     // or a program still opens, a key is the talker's.
@@ -107,6 +112,7 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
         hwnd,
         program: if hwnd == 0 { String::new() } else { program_of(hwnd) },
         title: if hwnd == 0 { String::new() } else { title_of(hwnd) },
+        stops: super::super::stops_now(),
     };
     if !send(Work::Everyday(job)) {
         return miss("no reflex thread");
@@ -193,7 +199,7 @@ pub(super) fn run(job: Job) {
             let url = ev::search_url(&query);
             open_page(&job, &url, Fresh::Usual, &format!("a web search for {query:?}"));
         }
-        Command::Launch(name) => start_program(&job.text, &turn, &name),
+        Command::Launch(name) => start_program(&job.text, &turn, &name, job.stops),
         Command::Press(keys) => press(&job, &keys, &format!("pressed {keys}")),
         Command::Window(d) => match d.keys() {
             Some(keys) => press(&job, keys, d.said()),
@@ -290,6 +296,9 @@ fn open_page(job: &Job, url: &str, fresh: Fresh, shown: &str) {
     let turn = job.turn.as_str();
     if !ev::may_open(url) {
         return missed(job, "not a web address");
+    }
+    if !may_go_alone(turn, job.stops, &format!("open {shown}")) {
+        return;
     }
     let browser = default_browser();
     let named = browser.as_deref().map(ev::browser_name);
@@ -417,7 +426,7 @@ fn apps(stale: Duration) -> Arc<Vec<StartApp>> {
 
 /// Starts the program the Start menu calls `name`, or brings it to the
 /// front when it runs already. On the reflexes' thread.
-pub(super) fn start_program(text: &str, turn: &str, name: &str) {
+pub(super) fn start_program(text: &str, turn: &str, name: &str, stops: u64) {
     let give = |why: &str| {
         trace::mark(turn, "reflex.miss", None, why);
         give_back(text);
@@ -425,7 +434,7 @@ pub(super) fn start_program(text: &str, turn: &str, name: &str) {
     let wins = windows();
     let shown: Vec<Win> = wins.iter().map(|(_, w)| w.clone()).collect();
     if let Some(i) = ev::running(name, None, &shown) {
-        return bring(turn, wins[i].0, &shown[i]);
+        return bring(turn, wins[i].0, &shown[i], stops);
     }
     let mut list = apps(STALE);
     let mut found = ev::find_app(name, &list);
@@ -441,9 +450,12 @@ pub(super) fn start_program(text: &str, turn: &str, name: &str) {
         return give("program not allowed");
     }
     if let Some(i) = ev::running(name, Some(app), &shown) {
-        return bring(turn, wins[i].0, &shown[i]);
+        return bring(turn, wins[i].0, &shown[i], stops);
     }
     trace::mark(turn, "reflex.match", None, "start");
+    if !may_go_alone(turn, stops, &format!("start {}", app.name)) {
+        return;
+    }
     let file = match &app.how {
         Starts::Folder(id) => format!(r"shell:AppsFolder\{id}"),
         Starts::Exe(path) => path.clone(),
@@ -454,9 +466,12 @@ pub(super) fn start_program(text: &str, turn: &str, name: &str) {
     }
 }
 
-fn bring(turn: &str, id: isize, w: &Win) {
+fn bring(turn: &str, id: isize, w: &Win, stops: u64) {
     trace::mark(turn, "reflex.match", None, "front");
     let program = shown_name(&w.exe);
+    if !may_go_alone(turn, stops, &format!("bring {program} to the front")) {
+        return;
+    }
     match switch_to(id) {
         Ok(()) => done(
             turn,
@@ -483,6 +498,9 @@ fn on_windows(job: &Job, d: Deed) {
     const PRINT: u16 = 0x2c;
     // Five steps of two percent: one is too little to hear.
     const STEPS: usize = 5;
+    if !may_go_alone(turn, job.stops, d.said()) {
+        return;
+    }
     match d {
         Deed::Minimize | Deed::Maximize => {
             if job.hwnd == 0 {

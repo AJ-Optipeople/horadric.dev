@@ -132,6 +132,10 @@ struct State {
     /// per sentence: the doer's report is a turn of the talker's, which
     /// could otherwise hand over again and again with nobody asking.
     handed: bool,
+    /// The talker's turn now was brought by the human's own words, not by
+    /// the app's report of the doer: only such a turn may start a session,
+    /// send one a prompt or add a quest ([`human_turn`]).
+    human_turn: bool,
 }
 
 thread_local! {
@@ -153,6 +157,37 @@ pub(crate) fn set_ask(ask: Ask) {
 /// What the human said for the command at hand, for [`Ask::Unasked`].
 pub(crate) fn sentence() -> String {
     with(|s| s.sentence.clone())
+}
+
+/// Whether the talker's turn now carries the human's words. A turn the
+/// app began with the doer's report has none: whatever it would start or
+/// send there, nobody asked for.
+fn human_turn() -> bool {
+    with(|s| s.human_turn)
+}
+
+/// Moved on at every stop of the human's, from the thread that draws, and
+/// read by the reflexes' thread: a page or a program it opens without the
+/// engine, which looks at the stops itself, is not opened once a stop
+/// came after its sentence.
+static STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stops so far, for a reflex taken on now.
+fn stops_now() -> u64 {
+    STOPS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Why a reflex taken on at `stops` may not act now without the engine,
+/// from any thread: takeover is off, or the human stopped the Hireling
+/// since, or a stop is on its way to the app.
+fn halted_since(stops: u64) -> Option<&'static str> {
+    if crate::takeover_mode::mode() == horadric_core::takeover_programs::Mode::Off {
+        return Some("takeover is off in the tray, so the Hireling has no hands");
+    }
+    let stopped = stops_now() != stops
+        || inbox(|i| i.pause || i.interrupt)
+        || crate::hireling_touch::heard_pending();
+    stopped.then_some("the human stopped the Hireling, so nothing was done")
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -246,7 +281,14 @@ pub(super) fn say(app: &mut App, text: String) {
     if let Some((id, yes)) = answers_orb(app, &text) {
         with(|s| s.chord_turn = None);
         orb::set_heard(&text);
-        return app.takeover_orb_answer(id, yes);
+        app.takeover_orb_answer(id, yes);
+        // "No, stop" is the answer and a stop as well: the run the
+        // question held must not carry on past it.
+        if !yes && horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop) {
+            crate::hireling_touch::stop_now();
+            interrupt();
+        }
+        return;
     }
     let turn = with(|s| s.chord_turn.take())
         .unwrap_or_else(|| trace::new_turn("app", trace::now()));
@@ -435,7 +477,10 @@ pub(crate) fn live(id: &str) {
 /// A prompt of the app's own went to the talker (the doer's report): its
 /// turn is out as a sentence's would be.
 fn prompted() {
-    with(|s| s.turn_out = true);
+    with(|s| {
+        s.turn_out = true;
+        s.human_turn = false;
+    });
 }
 
 impl App {
@@ -588,6 +633,7 @@ impl App {
                 });
                 s.first_said = false;
                 s.turn_out = true;
+                s.human_turn = true;
                 s.waiting_since = None;
             });
         } else {
@@ -674,12 +720,17 @@ impl App {
             )
         });
         if interrupt || pause {
+            STOPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             stop_speaking();
             if let Some(id) = with(|s| s.talker.clone()) {
                 crate::folio::stop(&id);
             }
             // The stops reach the doer too, whichever of the two acts.
             self.hireling_stop_doer();
+            // And a session of the Hireling's this app has not taken up,
+            // one a reload left at work: the stops' memory refuses its
+            // input, but its turn would go on unseen.
+            self.hireling_stop_strays();
             // A question the stopped turn put stays no question: left up,
             // a yes after the human's next sentence would do it.
             self.takeover_orb_withdraw();
@@ -842,6 +893,23 @@ impl App {
     pub(crate) fn hireling_limit_mark(&self) -> bool {
         let usage = self.shared.usage.lock().ok().and_then(|u| u.clone());
         usage.is_some_and(|u| talk::limit_mark(&u.limits, super::unix_now()))
+    }
+
+    /// Cuts the turn of every Hireling session at work that is neither the
+    /// talker taken up nor the doer on a task: after a reload neither is
+    /// known until the orb comes up again, and a task the old app handed
+    /// over may still be running.
+    fn hireling_stop_strays(&mut self) {
+        let talker = with(|s| s.talker.clone());
+        let doer = self.hireling_doer_acting();
+        let strays: Vec<String> = (self.folios.keys())
+            .filter(|id| Some(*id) != talker.as_ref() && Some(*id) != doer.as_ref())
+            .filter(|id| self.hireling_owns(id) && crate::folio::busy(id))
+            .cloned()
+            .collect();
+        for id in strays {
+            crate::folio::stop(&id);
+        }
     }
 
     /// The talker this app started before a reload: its host outlives the

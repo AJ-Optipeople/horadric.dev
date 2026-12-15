@@ -1,14 +1,15 @@
 //! The Hireling in Horadric's own windows, the app's side (decided
 //! 2026-12-15, docs/plan/skydive.md): it operates them as any program's,
-//! but never the orb and never a window where Horadric asks the human for
-//! a permission or a confirmation. The rule is
+//! but never the orb, never Settings (where its own safety is set) and
+//! never a window where Horadric asks the human for a permission or a
+//! confirmation. The rule is
 //! [`horadric_core::hireling_home`]; here the window is found and the
 //! sessions it shows are asked whether one waits on the human.
 
 use horadric_core::hireling_home::{self as home, Own};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, IsWindow, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetClassNameW, GetWindow, IsWindow, WindowFromPoint, GA_ROOT, GW_OWNER,
 };
 
 use super::super::App;
@@ -31,6 +32,15 @@ fn class_of(h: HWND) -> String {
     // SAFETY: the buffer outlives the call.
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Whether `h` is a list or menu Settings opened, a window of its own
+/// owned by Settings: a pick there changes a setting as a click in
+/// Settings does.
+fn owned_by_settings(h: HWND) -> bool {
+    // SAFETY: plain calls on a handle that may be stale, which they allow.
+    let owner = unsafe { GetWindow(h, GW_OWNER) }.ok().filter(|o| !o.is_invalid());
+    owner.is_some_and(|o| class_of(o) == home::SETTINGS_CLASS)
 }
 
 impl App {
@@ -56,6 +66,7 @@ impl App {
             }
             let kind = match crate::orb::window() == Some(w) {
                 true => Own::Orb,
+                false if owned_by_settings(w) => Own::Settings,
                 false => home::kind_of(&class),
             };
             // Another process's sessions can not be asked: taken as asking.

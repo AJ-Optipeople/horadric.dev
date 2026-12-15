@@ -522,6 +522,8 @@ pub fn closest(names: &[String], wanted: &str, most: usize) -> Vec<usize> {
 /// the human means by "this".
 pub const HORADRIC_POPUPS: &[&str] = &[
     "HoradricOrb",
+    // The orb's cube (orb/float.rs): its picture and its hand alike.
+    "HoradricCube",
     "HoradricGhost",
     "HoradricAsk",
     "HoradricDialog",

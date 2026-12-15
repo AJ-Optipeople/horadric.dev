@@ -64,7 +64,12 @@ pub fn hush(text: &str) -> Hush {
     if trails_off(text) {
         return Hush::Late;
     }
-    if command.is_some() || ANSWERS.contains(&reflex::norm(text).as_str()) {
+    // The everyday commands are reflexes too ("go to YouTube", "volume
+    // up"), and as clearly done as a click.
+    if command.is_some()
+        || reflex::everyday::parse(text).is_some()
+        || ANSWERS.contains(&reflex::norm(text).as_str())
+    {
         return Hush::Soon;
     }
     let ended = text.ends_with(['.', '!', '?']);
@@ -138,6 +143,26 @@ mod tests {
         ] {
             assert_eq!(hush(said), Hush::Soon, "{said}");
         }
+    }
+
+    #[test]
+    fn everyday_commands_end_soon_and_never_take_a_stop() {
+        for said in [
+            "go to youtube",
+            "Search for cheap flights to Rome",
+            "volume up",
+            "start spotify",
+            "next tab",
+            "Press control enter",
+        ] {
+            assert_eq!(hush(said), Hush::Soon, "{said}");
+        }
+        // A stop is the click grammar's, which acts on it at once; the
+        // everyday grammar, asked first by the reflexes, must not take it.
+        for said in ["stop", "Stop.", "Stands!", "hold op"] {
+            assert!(reflex::everyday::parse(said).is_none(), "{said}");
+        }
+        assert_eq!(hush("go to youtube and"), Hush::Late);
     }
 
     #[test]

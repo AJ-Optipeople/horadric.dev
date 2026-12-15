@@ -24,22 +24,35 @@ pub enum Own {
     Asks,
     /// A window that shows sessions, which may be asking the human.
     Shows,
-    /// Anything else: Settings, the quest log, the browser, a menu.
+    /// Settings, where the Hireling's own safety is set: whether it asks,
+    /// whether it works in programs that run as administrator, its keys
+    /// (decided 2026-12-15). It may look, never change them.
+    Settings,
+    /// Anything else: the quest log, the browser, a menu.
     Plain,
 }
+
+/// The Settings window's class, also for a list or menu it owns.
+pub const SETTINGS_CLASS: &str = "HoradricSettings";
 
 /// What the window of class `class` is.
 pub fn kind_of(class: &str) -> Own {
     match class {
-        "HoradricOrb" => Own::Orb,
+        // The cube is the orb drawn as one (orb/float.rs).
+        "HoradricOrb" | "HoradricCube" => Own::Orb,
         "HoradricDialog" | "HoradricAsk" | "HoradricToast" | "HoradricGhost" => Own::Asks,
         "HoradricTerminal" | "HoradricCluster" => Own::Shows,
+        SETTINGS_CLASS => Own::Settings,
         _ => Own::Plain,
     }
 }
 
 const ORB: &str = "the Hireling never operates its own orb, where the human answers it; \
     nothing was done";
+
+const SETTINGS: &str = "Horadric's Settings are the human's to change, the Hireling's own among \
+    them, so the Hireling never operates them; nothing was done. It may open them for the human \
+    to look at, and say which setting to change";
 
 const ASKS: &str = "this is Horadric asking the human for a permission or a confirmation, \
     which only the human answers; nothing was done";
@@ -54,6 +67,7 @@ pub fn may_operate(kind: Own, asking: bool) -> Result<(), &'static str> {
     match kind {
         Own::Orb => Err(ORB),
         Own::Asks => Err(ASKS),
+        Own::Settings => Err(SETTINGS),
         Own::Shows if asking => Err(ASKING),
         Own::Shows | Own::Plain => Ok(()),
     }
@@ -103,6 +117,8 @@ mod tests {
     #[test]
     fn the_orb_and_the_questions_stay_the_humans() {
         assert_eq!(may_operate(kind_of("HoradricOrb"), false), Err(ORB));
+        assert_eq!(may_operate(kind_of("HoradricCube"), false), Err(ORB));
+        assert!(!listed("HoradricCube"));
         for class in ["HoradricDialog", "HoradricAsk", "HoradricToast", "HoradricGhost"] {
             assert_eq!(may_operate(kind_of(class), false), Err(ASKS), "{class}");
             assert!(!listed(class), "{class}");
@@ -111,15 +127,21 @@ mod tests {
     }
 
     #[test]
-    fn tiles_stage_and_settings_are_operated_unless_a_session_there_asks() {
+    fn tiles_and_stage_are_operated_unless_a_session_there_asks() {
         for class in ["HoradricTerminal", "HoradricCluster"] {
             assert!(may_operate(kind_of(class), false).is_ok());
             assert_eq!(may_operate(kind_of(class), true), Err(ASKING));
             assert!(listed(class));
         }
         // A plain window holds no session's question.
-        assert!(may_operate(kind_of("HoradricSettings"), true).is_ok());
+        assert!(may_operate(kind_of("HoradricQuestLog"), true).is_ok());
         assert!(may_operate(kind_of("Notepad"), false).is_ok());
+    }
+
+    #[test]
+    fn settings_are_looked_at_and_never_changed() {
+        assert_eq!(may_operate(kind_of(SETTINGS_CLASS), false), Err(SETTINGS));
+        assert!(listed(SETTINGS_CLASS));
     }
 
     #[test]

@@ -50,9 +50,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOT,
-    GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_RESTORE,
+    WS_EX_TOOLWINDOW,
 };
 
 use super::with;
@@ -82,6 +82,8 @@ struct Job {
     /// The `hireling_ask` setting may not ask before a risky target: the
     /// app judges the call by it as it judges the talker's.
     risky_goes: bool,
+    /// The human's stops when it was taken on ([`super::stops_now`]).
+    stops: u64,
 }
 
 /// The sentence a reflex last gave back, so [`super::say`] sends it to
@@ -157,6 +159,9 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
     if command == Command::Stop {
         trace::mark(turn, "reflex.match", None, "stop");
         // The stops' own way: every queued action refused, the turn ended.
+        // Into the stops' memory first, so typing under way stops between
+        // its pieces as for Esc twice: a typed "stop" passes no hook.
+        crate::hireling_touch::stop_now();
         super::interrupt();
         trace::mark(turn, "reflex.done", None, "stop");
         trace::end_current(turn);
@@ -173,13 +178,11 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
     if reflex_engine::engine().is_none() {
         return miss("no engine");
     }
-    // SAFETY: plain calls.
-    let h = unsafe { GetForegroundWindow() };
-    if h.is_invalid() {
+    // The window the human means: under the orb when typing to it took the
+    // front, the same one the talker's sentence tells of.
+    let Some(h) = crate::companion::front::human_front() else {
         return miss("no window in front");
-    }
-    let root = unsafe { GetAncestor(h, GA_ROOT) };
-    let h = if root.is_invalid() { h } else { root };
+    };
     let hwnd = h.0 as isize;
     if crate::companion::front::never_read(hwnd) {
         return miss("never read");
@@ -202,6 +205,7 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
         program,
         title: title_of(hwnd),
         risky_goes: super::ask_setting() != Ask::Always,
+        stops: super::stops_now(),
     };
     if !send(Work::Reflex(job)) {
         return miss("no reflex thread");
@@ -294,6 +298,22 @@ fn finish(turn: &str, line: String) {
     crate::app::wake();
 }
 
+/// Whether an act the engine does not make may go now, for a sentence
+/// taken on at `stops`: a page or a program handed to the shell, a window
+/// brought forward, a key to Windows itself. The engine's own acts look at
+/// the stops and the tray's switch before every input; these would not, so
+/// they look here, right before. When not, the sentence ends as not done
+/// (`what`, as "open YouTube"), said on the orb and told the talker.
+pub(super) fn may_go_alone(turn: &str, stops: u64, what: &str) -> bool {
+    let Some(why) = super::halted_since(stops) else {
+        return true;
+    };
+    trace::mark(turn, "reflex.done", None, "halted");
+    lock(&TOLD).push(format!("a reflex did not {what}: {why}"));
+    finish(turn, format!("Not done: {why}."));
+    false
+}
+
 /// A sentence the reflexes' thread had is over. Never below none, so a
 /// panic after its end can not leave the count stuck high.
 fn one_done() {
@@ -346,7 +366,7 @@ fn run(job: Job) {
         Err(why) => {
             // "open Notepad" with nothing called Notepad in front.
             if let Some(name) = everyday::program_said(&job.command, Some(&why)) {
-                return everyday::start_program(&job.text, turn, &name);
+                return everyday::start_program(&job.text, turn, &name, job.stops);
             }
             trace::mark(turn, "reflex.miss", Some(front.elements.len() as u64), &why.why());
             return give_back(&job.text);
@@ -356,7 +376,7 @@ fn run(job: Job) {
         // A desktop icon called Spotify is the Start menu's Spotify, which
         // is started by the allow rule rather than by what the icon runs.
         if let Some(name) = everyday::program_said(&job.command, None) {
-            return everyday::start_program(&job.text, turn, &name);
+            return everyday::start_program(&job.text, turn, &name, job.stops);
         }
         trace::mark(turn, "reflex.miss", None, "opens in a shell");
         return give_back(&job.text);
@@ -387,6 +407,11 @@ fn run(job: Job) {
     };
     trace::mark(turn, "reflex.match", Some(front.elements.len() as u64), act_word(&act));
     let program = shown_name(&job.program);
+    if let Act::Switch(i) = &act {
+        if !may_go_alone(turn, job.stops, &format!("bring {:?} to the front", wins[*i].1.title)) {
+            return;
+        }
+    }
     let done = match (&act, call) {
         (Act::Switch(i), _) => switch_to(wins[*i].0),
         (_, Some((tool, args))) => (engine.act)(&job.talker, &job.key, tool, &args).map(|_| ()),

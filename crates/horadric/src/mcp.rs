@@ -1741,6 +1741,38 @@ mod tests {
         assert!(risky.as_str().unwrap().contains("only if they set the Hireling to ask"));
     }
 
+    /// The Hireling's sessions run in `dontAsk`, which denies without a
+    /// word any tool not on their allowed list: a tool listed to them and
+    /// left off it would fail unseen.
+    #[cfg(windows)]
+    #[test]
+    fn every_tool_the_hireling_is_given_is_on_its_allowed_list() {
+        use horadric_core::hireling_models::{self as models, HAND_OVER_TOOL};
+        use horadric_core::hireling_talk::mcp_tool;
+        let allowed = |args: &[String]| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("--allowedTools="))
+                .unwrap_or_default()
+                .split(',')
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let talker = allowed(&models::talker_args(models::TALKER_MODEL, &[]));
+        let doer = allowed(&models::doer_args(models::DOER_MODEL, &[]));
+        let given: Vec<String> = (for_hireling(takeover_tools(), true).iter())
+            .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+            .chain(["trail_recall".to_string()])
+            .chain(horadric_core::hireling_reach::TOOLS.iter().map(|t| t.to_string()))
+            .collect();
+        for name in &given {
+            assert!(talker.contains(&mcp_tool(name)), "talker lacks {name}");
+            assert!(doer.contains(&mcp_tool(name)), "doer lacks {name}");
+        }
+        assert_eq!(crate::hand_over::is_tool(HAND_OVER_TOOL), true);
+        assert!(talker.contains(&mcp_tool(HAND_OVER_TOOL)));
+        assert!(!doer.contains(&mcp_tool(HAND_OVER_TOOL)));
+    }
+
     #[test]
     fn the_hireling_is_told_only_of_takeover_and_the_trail() {
         let ordinary = served_instructions(true, false);

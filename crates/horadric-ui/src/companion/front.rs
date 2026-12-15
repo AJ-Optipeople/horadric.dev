@@ -77,8 +77,9 @@ const UNDER_MOST: usize = 64;
 /// The window the human was using: the one in front, or, when Horadric's
 /// orb, a question or a plate took the front, the first window under it
 /// that is not one of those nor floating (`tree_diff::human_window`). The
-/// sentence is about what the human was looking at, never the orb.
-fn human_front() -> Option<HWND> {
+/// sentence is about what the human was looking at, never the orb, and a
+/// reflex acts in the same window, so the two never differ.
+pub(crate) fn human_front() -> Option<HWND> {
     // SAFETY: plain calls on window handles, which may die meanwhile and
     // then only answer nothing.
     unsafe {
@@ -88,6 +89,15 @@ fn human_front() -> Option<HWND> {
         }
         let root = GetAncestor(h, GA_ROOT);
         let front = if root.is_invalid() { h } else { root };
+        // The usual case, decided on the window in front alone: the walk
+        // below reads every window's program, which a reflex on the
+        // drawing thread should not wait for.
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(front, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if !tree_diff::HORADRIC_POPUPS.contains(&class.as_str()) {
+            return Some(front);
+        }
         let mut hs = vec![front];
         let mut at = front;
         while hs.len() < UNDER_MOST {
