@@ -121,7 +121,7 @@ pub fn runtime_from(dir: &Path) -> Result<Environment, String> {
         .clone()
 }
 
-fn runtime() -> Result<Environment, String> {
+pub(crate) fn runtime() -> Result<Environment, String> {
     let dir = runtime_dir().ok_or("cannot tell where Horadric is")?;
     runtime_from(&dir)
 }
@@ -372,7 +372,7 @@ impl Joint for OrtJoint<'_> {
 
 /// Whether `session` has the inputs and outputs this code feeds and reads,
 /// so a changed export says so instead of failing mid sentence.
-fn check(session: &Session, inputs: &[&str], outputs: &[&str]) -> Result<(), String> {
+pub(crate) fn check(session: &Session, inputs: &[&str], outputs: &[&str]) -> Result<(), String> {
     let has = |list: &[ort::value::Outlet], name: &str| list.iter().any(|o| o.name() == name);
     for name in inputs {
         if !has(session.inputs(), name) {

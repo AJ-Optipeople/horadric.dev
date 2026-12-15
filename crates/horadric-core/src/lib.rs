@@ -103,6 +103,7 @@ pub mod session;
 pub mod ship;
 pub mod sky;
 pub mod speak_split;
+pub mod speak_text;
 pub mod spend;
 pub mod ssh;
 pub mod standing;

@@ -16,6 +16,7 @@ pub mod mind;
 pub mod models;
 pub mod parakeet;
 pub mod parts;
+pub mod phonon;
 pub mod recall;
 pub mod service;
 pub mod share;

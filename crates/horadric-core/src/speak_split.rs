@@ -441,18 +441,19 @@ const ENGLISH: &[&str] = &[
 ];
 
 /// Danish if it has æ, ø or å, or more Danish small words than English
-/// ones. English otherwise, which is also what a tie gets.
+/// ones. English otherwise, which is also what a tie gets. A Danish name
+/// in an English sentence ("Søren asked for it") stays English: its
+/// letters lose to two more English small words than Danish ones.
 pub fn language(text: &str) -> Lang {
-    if text.contains(['æ', 'ø', 'å', 'Æ', 'Ø', 'Å']) {
-        return Lang::Danish;
-    }
+    let letters = text.contains(['æ', 'ø', 'å', 'Æ', 'Ø', 'Å']);
     let (mut da, mut en) = (0, 0);
     for w in text.split(|c: char| !c.is_alphabetic()) {
         let w = w.to_lowercase();
         da += DANISH.contains(&w.as_str()) as usize;
         en += ENGLISH.contains(&w.as_str()) as usize;
     }
-    if da > en {
+    let danish = if letters { en < da + 2 } else { da > en };
+    if danish {
         Lang::Danish
     } else {
         Lang::English
@@ -494,6 +495,67 @@ pub fn choose<'a>(
         .or(voices.first())
 }
 
+/// What makes the voice: Phonon, the neural model run here, or Windows'
+/// own speech synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Phonon once its model is here and it keeps up on this machine,
+    /// Windows until then and for what Phonon cannot say.
+    #[default]
+    Auto,
+    /// Phonon whenever its model is here, however slow.
+    Phonon,
+    Windows,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 3] = [Engine::Auto, Engine::Phonon, Engine::Windows];
+
+    pub fn is_auto(&self) -> bool {
+        *self == Engine::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Auto => "Automatic",
+            Engine::Phonon => "Phonon",
+            Engine::Windows => "Windows",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Auto => "auto",
+            Engine::Phonon => "phonon",
+            Engine::Windows => "windows",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Engine> {
+        Engine::ALL.into_iter().find(|e| e.name() == name)
+    }
+}
+
+/// Phonon renders slower than this many times real time on this machine,
+/// "Automatic" speaks with Windows: a voice that has to wait on itself
+/// stutters, and one that barely keeps up takes the CPU from the rest.
+pub const KEEPS_UP: f64 = 1.5;
+
+/// Whether Phonon says a sentence in `lang`: it speaks English only, so
+/// Danish goes to Windows, and nothing goes to it before it is `ready`
+/// (fetched and loaded). `speed` is how many times real time it renders
+/// here, once measured.
+pub fn natural(engine: Engine, lang: Lang, ready: bool, speed: Option<f64>) -> bool {
+    lang == Lang::English
+        && ready
+        && match engine {
+            Engine::Auto => speed.is_none_or(|s| s >= KEEPS_UP),
+            Engine::Phonon => true,
+            Engine::Windows => false,
+        }
+}
+
 /// The voice settings, kept with the rest in the saved state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -504,8 +566,14 @@ pub struct VoiceSetting {
     /// default, and the language of each sentence either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
-    /// Windows' speaking rate: 1 is normal, from 0.5 to 6.
+    /// Windows' speaking rate: 1 is normal, from 0.5 to 6. Phonon's
+    /// speech is stretched to the same rate.
     pub rate: f64,
+    #[serde(skip_serializing_if = "Engine::is_auto")]
+    pub engine: Engine,
+    /// Phonon's voice, by its id. None is its default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub natural: Option<String>,
 }
 
 impl Default for VoiceSetting {
@@ -514,6 +582,8 @@ impl Default for VoiceSetting {
             on: true,
             voice: None,
             rate: 1.0,
+            engine: Engine::Auto,
+            natural: None,
         }
     }
 }
@@ -713,6 +783,50 @@ mod tests {
         assert_eq!(language("The mail is open."), Lang::English);
         assert_eq!(language("On it"), Lang::English);
         assert_eq!(language("Teams"), Lang::English);
+    }
+
+    #[test]
+    fn danish_text_is_told_cheaply() {
+        assert_eq!(language("Jeg har åbnet Outlook."), Lang::Danish);
+        assert_eq!(language("Det er færdigt nu."), Lang::Danish);
+        assert_eq!(language("Skal jeg sende den?"), Lang::Danish);
+        assert_eq!(language("Jeg kan ikke se den"), Lang::Danish);
+        assert_eq!(language("I opened Outlook and sent it."), Lang::English);
+        assert_eq!(language("Søren asked for the file."), Lang::English);
+        assert_eq!(language("Søren"), Lang::Danish);
+        assert_eq!(language("Done."), Lang::English);
+    }
+
+    #[test]
+    fn phonon_speaks_english_once_it_is_ready() {
+        use Engine::*;
+        assert!(natural(Auto, Lang::English, true, None));
+        assert!(natural(Auto, Lang::English, true, Some(6.0)));
+        assert!(!natural(Auto, Lang::English, true, Some(1.2)), "too slow here");
+        assert!(natural(Phonon, Lang::English, true, Some(1.2)), "asked for anyway");
+        assert!(!natural(Auto, Lang::English, false, None), "not fetched yet");
+        assert!(!natural(Phonon, Lang::English, false, None));
+        assert!(!natural(Auto, Lang::Danish, true, None), "Danish goes to Windows");
+        assert!(!natural(Phonon, Lang::Danish, true, None));
+        assert!(!natural(Windows, Lang::English, true, None));
+    }
+
+    #[test]
+    fn the_engine_is_saved_by_name_and_left_out_when_automatic() {
+        let s = VoiceSetting::default();
+        assert!(!serde_json::to_string(&s).unwrap().contains("engine"));
+        let s = VoiceSetting {
+            engine: Engine::Windows,
+            natural: Some("bXwrkHhURL1VFJdG".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"engine\":\"windows\""), "{json}");
+        let back: VoiceSetting = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+        let old: VoiceSetting = serde_json::from_str(r#"{"on":true,"rate":1.25}"#).unwrap();
+        assert_eq!(old.engine, Engine::Auto);
+        assert_eq!(Engine::from_name("phonon"), Some(Engine::Phonon));
     }
 
     #[test]
