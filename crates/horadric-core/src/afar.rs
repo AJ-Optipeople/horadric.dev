@@ -1795,7 +1795,11 @@ pub fn task_phase(t: &Task) -> Option<Phase> {
 
 /// A bot's sessions with its tasks worked in, as its tiles show them. A
 /// task whose session is listed is that session's tile, under the task's
-/// title with how the task stands: never a second tile. Any other gets a
+/// title with how the task stands, in the task's cluster
+/// ([`task_project`]) rather than the one the session's folder is named
+/// for: a home task's session runs in the bot's home folder (`me` there),
+/// and going by that would split it from the bot's own tile and from the
+/// tile it has once its session is gone. Never a second tile. Any other gets a
 /// tile of its own ([`task_tile`]) in its project's cluster, [`HOME`] for
 /// a home task, unless it was stopped or has been over for [`SHOWN_FOR`].
 /// `name_of` gives the name of the bot's project at a path.
@@ -1810,6 +1814,7 @@ pub fn with_tasks(
         .map(|e| match tile_task(tasks, &e.id) {
             Some(t) => Entry {
                 name: t.title.clone(),
+                project: task_project(&t.project, name_of),
                 line: task_line(t, &e.line),
                 ..e.clone()
             },
@@ -2973,6 +2978,28 @@ mod tests {
         assert_eq!(tile_task(&t.list, &home.id).map(|t| t.intent.as_str()), Some("7f3a9d"));
         assert_eq!(tile_task(&t.list, "other"), None);
         assert_eq!(tile_task(&t.list, ""), None);
+    }
+
+    #[test]
+    fn a_home_tasks_session_shares_the_bots_own_cluster() {
+        let mut t = tasks();
+        t.list[1].id = "9c1d".into();
+        t.list[1].state = bot::State::Working;
+        // Its session runs in the bot's home folder and is listed by it.
+        let session = Entry {
+            id: "9c1d".into(),
+            project: "me".into(),
+            ..listed("9c1d", Phase::Working, "Bash")
+        };
+        let shown = bot_tiles("vps", &[session], &t, &names, t.list[1].at);
+        let own = shown.iter().find(|e| is_bot_tile(&e.id)).map(|e| e.project.clone());
+        let home = shown.iter().find(|e| e.id == "9c1d").map(|e| e.project.clone());
+        assert_eq!(own.as_deref(), Some(HOME));
+        assert_eq!(home, own);
+        // Once its session is gone, its tile stays in that cluster.
+        let gone = bot_tiles("vps", &[], &t, &names, t.list[1].at);
+        let tile = gone.iter().find(|e| e.id == task_tile(&t.list[1].intent));
+        assert_eq!(tile.map(|e| e.project.as_str()), Some(HOME));
     }
 
     #[test]
