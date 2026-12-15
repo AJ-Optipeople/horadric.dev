@@ -22,7 +22,7 @@ pub(crate) fn is_tool(name: &str) -> bool {
 }
 
 fn is_hireling() -> bool {
-    std::env::var(HIRELING_ENV).is_ok_and(|v| v == "1")
+    horadric_core::hireling_stops::is_hireling(std::env::var(HIRELING_ENV).ok().as_deref())
 }
 
 pub(crate) fn tools() -> Vec<Value> {

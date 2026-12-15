@@ -547,8 +547,12 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 let app = &mut self.app;
                 let mut app = |body| traced_ask(app, body);
                 let mut answer = self.takeover.tool(n, args, &mut app, self.settle);
-                if let Ok(out) = answer.as_mut() {
-                    self.takeover.ride_along(n, out);
+                match answer.as_mut() {
+                    Ok(out) => {
+                        self.takeover.ride_along(n, out, &mut app);
+                        crate::takeover::ride::fence(n, out);
+                    }
+                    Err(e) => *e = crate::takeover::ride::fence_error(n, std::mem::take(e)),
                 }
                 answer
             }

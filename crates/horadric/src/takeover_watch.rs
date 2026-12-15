@@ -1222,8 +1222,11 @@ pub fn flush() {
 
 /// Waits until the programs watched have said nothing for a moment, at
 /// most a while (the rules are [`quiet_next`]), and says how that went and
-/// how long it took.
-pub fn wait_quiet() -> (Quiet, Duration) {
+/// how long it took. `since` is the [`mark`] taken before the action: what
+/// changed between it and the wait (a dialog the click opened while the
+/// keyboard was being handed back) counts as a change, or the wait would
+/// call the program still and the keyboard would stay with that dialog.
+pub fn wait_quiet(since: u64) -> (Quiet, Duration) {
     let begun = Instant::now();
     let Some(w) = WATCH.get() else {
         return (Quiet::Still, Duration::ZERO);
@@ -1232,7 +1235,8 @@ pub fn wait_quiet() -> (Quiet, Duration) {
     let Ok(mut s) = lock.lock() else {
         return (Quiet::Still, Duration::ZERO);
     };
-    let (mut seen, mut last, mut any) = (s.ring.newest(), begun, false);
+    let (mut seen, mut last) = (s.ring.newest(), begun);
+    let mut any = seen > since;
     loop {
         let now = Instant::now();
         let (waited, still) = (now - begun, now - last);

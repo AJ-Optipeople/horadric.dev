@@ -45,14 +45,46 @@ thread_local! {
     /// Why the last send of this action was refused, for its result. On
     /// the thread that sends, which is the one that reports.
     static REFUSED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// This thread runs the Hireling's reflexes in the app's process,
+    /// which has no `HORADRIC_HIRELING` of its own.
+    static REFLEX: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this is the Hireling's session: `HORADRIC_HIRELING=1` in this
-/// process, or the app's word.
-pub(super) fn hireling() -> bool {
+/// process, a reflex's thread, or the app's word. Every Hireling rule of
+/// the engine asks this one, so none can be on while another is off.
+pub(crate) fn hireling() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     *ENV.get_or_init(|| stops::is_hireling(std::env::var(stops::HIRELING_ENV).ok().as_deref()))
+        || REFLEX.get()
         || TOLD.load(Ordering::Acquire)
+}
+
+/// Runs `f` as the Hireling, on this thread: for its reflexes, whose
+/// engine runs in the app's process.
+pub(crate) fn as_reflex<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REFLEX.set(self.0);
+        }
+    }
+    let _reset = Reset(REFLEX.replace(true));
+    f()
+}
+
+/// For an action that sends no input but works the program all the same
+/// (a value set or a list expanded through UI Automation): the same look
+/// at the human's touch, the stops and the window in front as a send.
+pub(super) fn may_act() -> Result<(), String> {
+    if may_send() {
+        return Ok(());
+    }
+    // Taken, so `explain` does not say it a second time.
+    Err(format!(
+        "nothing was done: {}",
+        REFUSED.take().unwrap_or("the Hireling may not act now")
+    ))
 }
 
 /// Takes the app's answer to an operate action: the yes is when this
@@ -103,11 +135,7 @@ pub(super) fn stopped() -> Option<&'static str> {
         return None;
     }
     let f = read()?;
-    let go_ahead = GO_AHEAD.load(Ordering::Acquire);
-    match stops::may_send(Some(f), go_ahead, f.beat) {
-        Err(r @ (Refusal::Touched | Refusal::Stopped)) => Some(r.says()),
-        _ => None,
-    }
+    stops::stopped_since(&f, GO_AHEAD.load(Ordering::Acquire)).map(Refusal::says)
 }
 
 fn check() -> Result<(), Refusal> {

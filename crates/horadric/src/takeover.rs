@@ -94,12 +94,12 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
+/// The Hireling's stops: the human's touch, looked at before every send.
+mod touch;
 pub(crate) mod reflex;
 pub(crate) mod ride;
 /// `takeover_do`, a few checked actions in one call.
 mod script;
-/// The Hireling's stops: the human's touch, looked at before every send.
-mod touch;
 
 /// The most elements one snapshot holds, so a vast window can not take
 /// minutes or fill the context.
@@ -452,9 +452,10 @@ fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
 
 /// Whether this server serves the Hireling: the app sets
 /// `HORADRIC_HIRELING=1` when it starts the session, which has no shell
-/// to unset it.
+/// to unset it, and a reflex's thread is the Hireling's too. Read as the
+/// stops read it, so the wider risk is never off while they are on.
 fn serves_hireling() -> bool {
-    std::env::var("HORADRIC_HIRELING").is_ok_and(|v| v == "1")
+    touch::hireling()
 }
 
 /// The Hireling's judgement of `doing`, read off the same scene.
@@ -1220,6 +1221,28 @@ pub fn tree_text(head: &str, nodes: &[Node], refs: &[String], more: bool, limit:
     out
 }
 
+/// Why ref `r` in window `title` is not acted on: the element it named was
+/// read as `was` (control type, name) and is `now` something else. None
+/// when it is still what it was.
+pub fn turned_into(r: &str, title: &str, was: (&str, &str), now: (&str, &str)) -> Option<String> {
+    if was == now {
+        return None;
+    }
+    let say = |(control, name): (&str, &str)| {
+        if name.is_empty() {
+            control.to_string()
+        } else {
+            format!("{control} {:?}", short(name, 60))
+        }
+    };
+    Some(format!(
+        "{r} in {title:?} was {} when the window was read and is {} now, so nothing was done. \
+         If that is the one you mean, act by the ref again",
+        say(was),
+        say(now)
+    ))
+}
+
 /// Said under every read, so a session keeps using a ref it has rather
 /// than reading the window again for it.
 const REFS_HOLD: &str = " A ref stays the same in every read while its element lives.";
@@ -1653,11 +1676,15 @@ struct WindowRead {
     hwnd: isize,
     refs: Vec<String>,
     elements: Vec<IUIAutomationElement>,
+    /// Each element's control type and name as read, so a ref whose
+    /// element turned into another is caught (see [`Takeover::by_ref`]).
+    looks: Vec<(&'static str, String)>,
 }
 
 /// What a ref finds in the kept reads.
 enum Found {
-    One(IUIAutomationElement),
+    /// The element, and its control type and name when it was read.
+    One(IUIAutomationElement, (&'static str, String)),
     /// Two elements of the read share it, so neither is acted on.
     Two,
     /// Not in the newest read of the window, or the window was not read.
@@ -1665,12 +1692,13 @@ enum Found {
 }
 
 impl Snap {
-    fn keep(&mut self, hwnd: isize, refs: Vec<String>, elements: Vec<IUIAutomationElement>) {
+    fn keep(&mut self, hwnd: isize, refs: Vec<String>, elements: Vec<IUIAutomationElement>, nodes: &[Node]) {
         self.reads.retain(|k| k.hwnd != hwnd);
         self.reads.push(WindowRead {
             hwnd,
             refs,
             elements,
+            looks: nodes.iter().map(|n| (n.control, n.name.clone())).collect(),
         });
         if self.reads.len() > tree_diff::SEEN_WINDOWS {
             self.reads.remove(0);
@@ -1682,11 +1710,10 @@ impl Snap {
             return Found::Missing;
         };
         match tree_diff::named(&k.refs, r) {
-            tree_diff::Named::One(i) => k
-                .elements
-                .get(i)
-                .cloned()
-                .map_or(Found::Missing, Found::One),
+            tree_diff::Named::One(i) => match (k.elements.get(i), k.looks.get(i)) {
+                (Some(el), Some(look)) => Found::One(el.clone(), look.clone()),
+                _ => Found::Missing,
+            },
             tree_diff::Named::Two => Found::Two,
             tree_diff::Named::None => Found::Missing,
         }
@@ -2310,8 +2337,16 @@ fn hand_back(before: Option<&Window>, w: &Window) -> String {
 /// Hireling waits for its watched program to go quiet, and hands back
 /// again only when something changed: a quiet wait can end before a slow
 /// dialog comes, which the plan takes for the Hireling's speed and the
-/// watcher tells on the next call.
-fn after_action(before: Option<&Window>, w: &Window, settle: Duration, ok: bool) -> String {
+/// watcher tells on the next call. `mark` is the watcher's newest change
+/// before the action: one since then, even before the wait, means the
+/// program moved and the keyboard is handed back again.
+fn after_action(
+    before: Option<&Window>,
+    w: &Window,
+    settle: Duration,
+    ok: bool,
+    mark: u64,
+) -> String {
     let mut said = hand_back(before, w);
     mark_here("handed_back", None, "");
     if !ok {
@@ -2319,7 +2354,7 @@ fn after_action(before: Option<&Window>, w: &Window, settle: Duration, ok: bool)
     }
     let by_quiet = serves_hireling() && watch::following(w.pid) && watch::stalled().is_none();
     let again = if by_quiet {
-        let (quiet, took) = watch::wait_quiet();
+        let (quiet, took) = watch::wait_quiet(mark);
         mark_here("settled", Some(took.as_millis() as u64), quiet.note());
         if quiet == Quiet::Busy {
             said.push_str(&format!(
@@ -3020,7 +3055,8 @@ impl Takeover {
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         if verb == "windows" {
             let known = |w: &Window| self.granted.contains_key(&w.pid);
-            return Ok(vec![text(windows_text(&list_windows(), reach_of, known))]);
+            let list = ride::unread_kept_out(list_windows());
+            return Ok(vec![text(windows_text(&list, reach_of, known))]);
         }
         if verb == "do" {
             let family = name.split_once('_').map_or("takeover", |(f, _)| f);
@@ -3160,7 +3196,7 @@ impl Takeover {
                 mark_here("input.start", None, "click");
                 let acted = same_window(&w).and_then(|()| self.click(&w, &aim, button, double));
                 mark_here("input.sent", None, "click");
-                let back = after_action(front.as_ref(), &w, settle, acted.is_ok());
+                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
                 let result = acted.map(|mut said| {
                     said.push_str(&came_of(&before, &w, mark));
                     said.push_str(&back);
@@ -3204,7 +3240,7 @@ impl Takeover {
                 mark_here("input.start", Some(typed.len() as u64), "type");
                 let acted = same_window(&w).and_then(|()| self.type_in(&w, &aim, typed, submit));
                 mark_here("input.sent", None, "type");
-                let back = after_action(front.as_ref(), &w, settle, acted.is_ok());
+                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
                 let result = acted.map(|mut said| {
                     said.push_str(&came_of(&before, &w, mark));
                     said.push_str(&back);
@@ -3248,7 +3284,7 @@ impl Takeover {
                     .and_then(|()| bring_forward(&w))
                     .and_then(|()| send_strokes(w.pid, &chord_input(&chord)));
                 mark_here("input.sent", None, "press");
-                let back = after_action(front.as_ref(), &w, settle, pressed.is_ok());
+                let back = after_action(front.as_ref(), &w, settle, pressed.is_ok(), mark);
                 let result = pressed.map(|()| {
                     let mut said = format!("Pressed {key} in {:?}.", w.title);
                     said.push_str(&came_of(&before, &w, mark));
@@ -3319,7 +3355,7 @@ impl Takeover {
                 let front = front_before();
                 let copied =
                     same_window(&w).and_then(|()| self.copy_text(&w, aim.as_ref(), clicks, &kept));
-                let back = after_action(front.as_ref(), &w, Duration::ZERO, false);
+                let back = after_action(front.as_ref(), &w, Duration::ZERO, false, 0);
                 let result = copied.map(|(t, put_back)| {
                     let mut said = text_answer(&t, "by selecting all and copying it");
                     if !put_back {
@@ -3820,7 +3856,7 @@ impl Takeover {
     /// as the diff knows it.
     fn read_kept(&mut self, w: &Window) -> Result<(Vec<Node>, Vec<String>, bool, RECT), String> {
         let t = self.read_tree(w)?;
-        self.snap.keep(w.hwnd, t.refs.clone(), t.elements);
+        self.snap.keep(w.hwnd, t.refs.clone(), t.elements, &t.nodes);
         Ok((t.nodes, t.refs, t.more, t.origin))
     }
 
@@ -3883,8 +3919,8 @@ impl Takeover {
                 w.title
             )
         };
-        let el = match found {
-            Found::One(el) => el,
+        let (el, was) = match found {
+            Found::One(el, was) => (el, was),
             Found::Two => {
                 return Err(format!(
                     "{r} names two elements of {:?}, so neither is acted on; use the element's \
@@ -3899,7 +3935,17 @@ impl Takeover {
             unsafe { el.BuildUpdatedCache(one.get()) }.map(Sent)
         })
         .ok_or_else(|| format!("{}, or the program does not answer", gone()))?;
-        Ok(aim_of(fresh.0))
+        let aim = aim_of(fresh.0);
+        // A runtime id is unique only while its element lives, and the
+        // older controls' list items take theirs from their place: after a
+        // sort or a delete the ref names whatever moved into that place.
+        if let Some(why) = turned_into(&r, &w.title, (was.0, &was.1), (aim.control, &aim.name)) {
+            // Read again, so the ref names what it names now, which the
+            // session has just been told.
+            self.read_kept(w)?;
+            return Err(why);
+        }
+        Ok(aim)
     }
 
     /// The element `args` names by `ref`, or by `name` from a fresh search,
@@ -4063,6 +4109,9 @@ impl Takeover {
         let moved = !expands && has_place(aim.rect) && rect != aim.rect;
         let point = match click_way(plain, only_expands, has_place(rect)) {
             ClickWay::Expand => {
+                // No input is sent, so `send` never looks: the Hireling's
+                // stops must hold here too.
+                touch::may_act()?;
                 let expanded = aim.expanded;
                 let verb = if expanded { "collapsed" } else { "expanded" };
                 let done = on_the_side(&aim.el, move |el| unsafe {
@@ -4183,6 +4232,9 @@ impl Takeover {
         let thing = aim.what();
         let mut said =
             if aim.writable {
+                // No input is sent, so `send` never looks: the Hireling's
+                // stops must hold here too.
+                touch::may_act()?;
                 // A Windows field breaks lines on CR LF.
                 let value = typed.replace("\r\n", "\n").replace('\n', "\r\n");
                 let set = on_the_side(&aim.el, move |el| unsafe {
@@ -5832,6 +5884,16 @@ mod tests {
         assert!(cut.len() < 400);
         assert!(tree_text("Head", &nodes, &refs, true, 100_000).contains("more than 2000"));
         assert!(tree_text("Head", &[], &[], false, 100).contains("shows nothing"));
+    }
+
+    #[test]
+    fn a_ref_whose_element_turned_into_another_is_refused() {
+        let item = ("ListItem", "a.txt");
+        assert_eq!(turned_into("e1234567", "Files", item, item), None);
+        let why = turned_into("e1234567", "Files", item, ("ListItem", "z.txt")).unwrap();
+        assert!(why.contains("was ListItem \"a.txt\""), "{why}");
+        assert!(why.contains("is ListItem \"z.txt\" now"), "{why}");
+        assert!(turned_into("e1234567", "Files", ("Button", ""), ("Edit", "")).is_some());
     }
 
     #[test]

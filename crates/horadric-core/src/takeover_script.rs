@@ -284,6 +284,11 @@ pub enum Found {
 pub struct Seen {
     /// The open windows' titles.
     pub titles: Vec<String>,
+    /// The same, read before the action was sent, when it was: `appears`
+    /// and `gone` are about what the action changed, so a window open
+    /// before it is no window that appeared, and one never open is no
+    /// window gone. Only counted, never told.
+    pub before: Option<Vec<String>>,
     /// The title of the window acted on, none once it is gone.
     pub acted: Option<String>,
     /// The element expected, when one is.
@@ -318,10 +323,20 @@ pub fn check(e: &Expect, seen: &Seen) -> Verdict {
             v.missed.push(line);
         }
     };
+    let before = |part: &str| {
+        seen.before
+            .as_ref()
+            .map(|b| b.iter().filter(|t| has(t, part)).count())
+    };
     if let Some(a) = &e.appears {
-        match seen.titles.iter().find(|t| has(t, a)) {
-            Some(t) => said(true, format!("a window titled like {a:?} is open: {t:?}")),
-            None => said(false, format!("no window titled like {a:?} is open")),
+        let now = seen.titles.iter().filter(|t| has(t, a)).count();
+        match (seen.titles.iter().find(|t| has(t, a)), before(a)) {
+            (Some(_), Some(was)) if now <= was => said(
+                false,
+                format!("a window titled like {a:?} was open before the action already, and no new one opened"),
+            ),
+            (Some(t), _) => said(true, format!("a window titled like {a:?} is open: {t:?}")),
+            (None, _) => said(false, format!("no window titled like {a:?} is open")),
         }
     }
     match &e.gone {
@@ -329,9 +344,13 @@ pub fn check(e: &Expect, seen: &Seen) -> Verdict {
             None => said(true, "the window acted on is gone".into()),
             Some(t) => said(false, format!("the window acted on is still open: {t:?}")),
         },
-        Some(Gone::Titled(g)) => match seen.titles.iter().find(|t| has(t, g)) {
-            None => said(true, format!("no window titled like {g:?} is open")),
-            Some(t) => said(false, format!("{t:?} is still open")),
+        Some(Gone::Titled(g)) => match (seen.titles.iter().find(|t| has(t, g)), before(g)) {
+            (Some(t), _) => said(false, format!("{t:?} is still open")),
+            (None, Some(0)) => said(
+                false,
+                format!("no window titled like {g:?} was open before the action either, so its going tells nothing"),
+            ),
+            (None, _) => said(true, format!("no window titled like {g:?} is open")),
         },
         None => {}
     }
@@ -545,6 +564,7 @@ mod tests {
             titles: vec!["Inbox - Mail".into(), "RE: Hello".into()],
             acted: Some("Inbox - Mail".into()),
             element: None,
+            before: None,
         };
         let v = check(&e, &seen);
         assert!(v.holds(), "{v:?}");
@@ -568,12 +588,14 @@ mod tests {
             titles: vec!["RE: Hello".into()],
             acted: Some("RE: Hello".into()),
             element: None,
+            before: None,
         };
         assert!(!check(&closed, &open).holds());
         let shut = Seen {
             titles: vec![],
             acted: None,
             element: None,
+            before: None,
         };
         assert!(check(&closed, &shut).holds());
         let titled = Expect {
@@ -582,6 +604,45 @@ mod tests {
         };
         assert!(!check(&titled, &open).holds());
         assert!(check(&titled, &shut).holds());
+    }
+
+    #[test]
+    fn what_held_before_the_action_does_not_count() {
+        let appears = Expect {
+            appears: Some("re:".into()),
+            ..Expect::default()
+        };
+        let titles = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // An older reply was open already: the click opened none.
+        let same = Seen {
+            titles: titles(&["Inbox", "RE: Old"]),
+            before: Some(titles(&["Inbox", "RE: Old"])),
+            ..Seen::default()
+        };
+        let v = check(&appears, &same);
+        assert!(!v.holds());
+        assert!(v.missed[0].contains("was open before"), "{v:?}");
+        let opened = Seen {
+            titles: titles(&["Inbox", "RE: Old", "RE: Hello"]),
+            ..same.clone()
+        };
+        assert!(check(&appears, &opened).holds());
+        // A title never open is no window gone.
+        let gone = Expect {
+            gone: Some(Gone::Titled("Save As".into())),
+            ..Expect::default()
+        };
+        let never = Seen {
+            titles: titles(&["Inbox"]),
+            before: Some(titles(&["Inbox"])),
+            ..Seen::default()
+        };
+        assert!(!check(&gone, &never).holds());
+        let closed = Seen {
+            before: Some(titles(&["Inbox", "Save As"])),
+            ..never
+        };
+        assert!(check(&gone, &closed).holds());
     }
 
     #[test]

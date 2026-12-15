@@ -106,6 +106,9 @@ pub enum Refusal {
     NoGoAhead,
     Touched,
     Stopped,
+    /// The clock is behind a yes it already wrote: Windows set it back.
+    /// A touch stamped then would read as older than the yes and be missed.
+    Clock,
 }
 
 impl Refusal {
@@ -129,6 +132,10 @@ impl Refusal {
                 "the human stopped the Hireling (Esc twice or the talk chord), so nothing more \
                  was sent and the rest of this is dropped; do not go on until they ask"
             }
+            Refusal::Clock => {
+                "the PC's clock was set back while the Hireling acted, so a touch of the human's \
+                 could not be told from before; nothing was sent, ask again"
+            }
         }
     }
 
@@ -140,6 +147,7 @@ impl Refusal {
             Refusal::NoGoAhead => "no_go_ahead",
             Refusal::Touched => "touched",
             Refusal::Stopped => "stopped",
+            Refusal::Clock => "clock",
         }
     }
 }
@@ -161,18 +169,35 @@ pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refus
     if go_ahead == 0 {
         return Err(Refusal::NoGoAhead);
     }
+    // The times are the wall clock, the one both processes share. Both
+    // yeses were written before `now` was read, so one after it means the
+    // clock went back since, and a touch stamped meanwhile reads as older
+    // than the yes.
+    if now < go_ahead || now < f.yes {
+        return Err(Refusal::Clock);
+    }
+    stopped_since(&f, go_ahead).map_or(Ok(()), Err)
+}
+
+/// Whether the human touched or stopped since the yes heard at
+/// `go_ahead`, whatever the beat says: for dropping the rest of a script
+/// between actions, where a dead hook is the next send's to refuse.
+pub fn stopped_since(f: &Flag, go_ahead: u64) -> Option<Refusal> {
+    if f.magic != MAGIC || go_ahead == 0 {
+        return None;
+    }
     let go_ahead = if f.yes != 0 && f.yes <= go_ahead {
         f.yes
     } else {
         go_ahead
     };
     if f.stop != 0 && f.stop >= go_ahead {
-        return Err(Refusal::Stopped);
+        return Some(Refusal::Stopped);
     }
     if f.touch != 0 && f.touch >= go_ahead {
-        return Err(Refusal::Touched);
+        return Some(Refusal::Touched);
     }
-    Ok(())
+    None
 }
 
 /// The human's movement of the pointer, for telling a touch from a hand
@@ -393,6 +418,35 @@ mod tests {
             Ok(())
         );
         assert_eq!(may_send(flag(0, 0, now), 0, now), Err(Refusal::NoGoAhead));
+    }
+
+    #[test]
+    fn a_clock_set_back_since_the_yes_refuses() {
+        let now = 10_000_000;
+        let yes = now + 2_000_000;
+        // A touch after the yes, stamped before it by the clock set back.
+        assert_eq!(
+            may_send(flag(now - 1000, 0, now), yes, now),
+            Err(Refusal::Clock)
+        );
+        let app_yes = Some(Flag {
+            yes: now + 500,
+            ..flag(0, 0, now).unwrap()
+        });
+        assert_eq!(may_send(app_yes, now - 10, now), Err(Refusal::Clock));
+        assert_eq!(may_send(flag(0, 0, now), now, now), Ok(()));
+    }
+
+    #[test]
+    fn a_stop_between_actions_is_seen_with_the_hooks_resting() {
+        let yes = 10_000_000;
+        // The touch paused the run, the hooks came out, the beat is old.
+        let f = flag(yes + 10, 0, yes - 50_000).unwrap();
+        assert_eq!(stopped_since(&f, yes), Some(Refusal::Touched));
+        let f = flag(yes + 10, yes + 10, yes - 50_000).unwrap();
+        assert_eq!(stopped_since(&f, yes), Some(Refusal::Stopped));
+        assert_eq!(stopped_since(&flag(yes - 1, 0, yes).unwrap(), yes), None);
+        assert_eq!(stopped_since(&flag(yes + 1, 0, yes).unwrap(), 0), None);
     }
 
     #[test]

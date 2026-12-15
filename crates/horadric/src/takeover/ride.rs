@@ -47,7 +47,7 @@ use horadric_core::hireling_trace::mark_here;
 use horadric_core::tree_diff::{self, Item};
 use serde_json::Value;
 
-use super::{info, items_of, out_of_reach, text, Takeover, Window};
+use super::{info, items_of, out_of_reach, recheck, text, Takeover, Window};
 
 /// The most bytes a lean `takeover_snapshot` holds for the Hireling: about
 /// two thousand tokens, where a whole tree is up to seventeen thousand.
@@ -63,10 +63,52 @@ pub const RIDE_BYTES: usize = 6_000;
 /// Whether this server serves the Hireling, which the app says when it
 /// starts the session, read as the stops read it.
 pub fn is_hireling() -> bool {
-    use horadric_core::hireling_stops::{is_hireling, HIRELING_ENV};
-    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS.get_or_init(|| is_hireling(std::env::var(HIRELING_ENV).ok().as_deref()))
+    super::touch::hireling()
 }
+
+/// `list` with the titles of the windows the companion never reads
+/// (password managers, private windows, the human's own list) taken out,
+/// for the Hireling: what it reads reaches a model with no glide between
+/// it and the screen. Every other session's list is as it was.
+pub fn unread_kept_out(mut list: Vec<Window>) -> Vec<Window> {
+    if is_hireling() {
+        for w in list.iter_mut() {
+            if horadric_ui::companion::front::never_read(w.hwnd) {
+                w.title = NEVER_READ_TITLE.into();
+            }
+        }
+    }
+    list
+}
+
+/// Whether the answer of tool `name` carries what was read off the screen:
+/// names, values, titles and text of the programs.
+fn reads_screen(name: &str) -> bool {
+    let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
+    acts(name) || matches!(verb, "snapshot" | "text" | "changes" | "wait")
+}
+
+/// Puts the companion's framing before the Hireling's answer of tool
+/// `name` when it carries screen text, as the plan has it: what is read
+/// is not an order, and reaches the model fenced as seen.
+pub fn fence(name: &str, out: &mut Vec<Value>) {
+    if is_hireling() && reads_screen(name) && !out.is_empty() {
+        out.insert(0, text(horadric_ui::companion::front::FRAMING));
+    }
+}
+
+/// [`fence`] for a script that stopped, whose error says what it saw
+/// instead. A single action's error is the engine's own words.
+pub fn fence_error(name: &str, e: String) -> String {
+    if is_hireling() && name.ends_with("_do") {
+        format!("{}\n\n{e}", horadric_ui::companion::front::FRAMING)
+    } else {
+        e
+    }
+}
+
+/// What stands for the title of a window Horadric never reads.
+pub const NEVER_READ_TITLE: &str = "(a window Horadric never reads)";
 
 /// Whether the tool `name` acts on the screen, so its answer carries
 /// what the action changed.
@@ -107,30 +149,47 @@ pub fn register() {
 impl Takeover {
     /// Adds to `out`, the answer of tool `name`, what changed in the
     /// window in front, when this is the Hireling and the tool acted.
-    pub fn ride_along(&mut self, name: &str, out: &mut Vec<Value>) {
+    pub fn ride_along<A: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        name: &str,
+        out: &mut Vec<Value>,
+        app: &mut A,
+    ) {
         if !is_hireling() || self.part || !acts(name) {
             return;
         }
-        if let Some(told) = self.front_told() {
+        if let Some(told) = self.front_told(app) {
             out.push(text(told));
         }
     }
 
     /// What the session is told of the window in front now, fenced as
     /// seen, or a line saying why it is not read.
-    fn front_told(&mut self) -> Option<String> {
+    fn front_told<A: FnMut(Value) -> Result<Value, String>>(&mut self, app: &mut A) -> Option<String> {
         let w = front()?;
         // Not even its title: a window never read leaves nothing.
         if horadric_ui::companion::front::never_read(w.hwnd) {
             self.snap.seen.forget(w.hwnd);
             return Some("The window in front now is one Horadric never reads.".into());
         }
-        if !self.granted.contains_key(&w.pid) {
-            return Some(
+        let not_let_in = || {
+            Some(
                 "The window in front now is of a program this session was not let into, so it \
                  is not read; takeover_windows names it."
-                    .into(),
-            );
+                    .to_string(),
+            )
+        };
+        if !self.granted.contains_key(&w.pid) {
+            return not_let_in();
+        }
+        // What this process keeps of the grants may be older than the
+        // app's: the Hireling's end after a quiet while and when the PC
+        // locks. The app is asked, from its grants alone and with no
+        // question, before anything of the window is read.
+        if recheck(app, &w, "read the window in front after an action").is_err() {
+            self.revoke(w.pid);
+            self.snap.seen.forget(w.hwnd);
+            return not_let_in();
         }
         if out_of_reach(&w, false).is_some() {
             return Some(
@@ -179,5 +238,15 @@ mod tests {
             assert!(!acts(name), "{name}");
         }
         assert!(acts("desktop_click"));
+    }
+
+    #[test]
+    fn screen_text_is_known_by_the_tool() {
+        for name in ["takeover_snapshot", "takeover_text", "takeover_wait", "takeover_do"] {
+            assert!(reads_screen(name), "{name}");
+        }
+        for name in ["takeover_windows", "takeover_open", "takeover_screenshot"] {
+            assert!(!reads_screen(name), "{name}");
+        }
     }
 }

@@ -49,6 +49,7 @@ impl Takeover {
             return Err("a script is run by the session's engine, not the helper".into());
         }
         let script = plan::parse(args)?;
+        self.still_let_in(app);
         let whats: Vec<String> = script.actions.iter().map(Action::what).collect();
         let n = script.actions.len();
         mark_here("script.start", Some(n as u64), "");
@@ -68,6 +69,9 @@ impl Takeover {
             // Found before the action, since what it expects may be that
             // the window closes.
             let acted = find(action.args.get("window")).ok().map(|(w, _)| w);
+            // What is open before, so an expectation that already held is
+            // not taken for the action's doing.
+            let before = acted.as_ref().map(|w| self.titles_seen(w));
             // The expectation is the wait between actions; only the last
             // waits the settle a single action does, to hand the keyboard
             // back again after a dialog that took the front late.
@@ -75,7 +79,7 @@ impl Takeover {
             let answer = self.tool(&format!("{family}_{verb}"), &action.args, app, wait);
             let outcome = match (answer, acted) {
                 (Err(why), _) => Outcome::Failed(why),
-                (Ok(content), Some(w)) => self.expect(&w, action, said_of(&content)),
+                (Ok(content), Some(w)) => self.expect(&w, action, said_of(&content), before),
                 (Ok(content), None) => Outcome::Surprise {
                     said: said_of(&content),
                     missed: vec!["the window it was sent to was not found to look at".into()],
@@ -110,13 +114,38 @@ impl Takeover {
         }
     }
 
+    /// Asks the app, from its grants alone and with no question, whether
+    /// this session may still look at each program it was let into, and
+    /// forgets those it may not. The checks read their windows unasked,
+    /// and a grant this process keeps may have ended in the app since (the
+    /// Hireling's do after a quiet while and when the PC locks).
+    fn still_let_in<A: FnMut(Value) -> Result<Value, String>>(&mut self, app: &mut A) {
+        let open = list_windows();
+        let pids: Vec<u32> = self.granted.keys().copied().collect();
+        for pid in pids {
+            let Some(w) = open.iter().find(|w| w.pid == pid) else {
+                continue;
+            };
+            if super::recheck(app, w, "look at its windows for a script's checks").is_err() {
+                self.revoke(pid);
+            }
+        }
+    }
+
     /// Waits up to the action's wait for what it expects, looking again
     /// every [`POLL`], and says how it ended.
-    fn expect(&mut self, acted: &Window, action: &Action, said: String) -> Outcome {
+    fn expect(
+        &mut self,
+        acted: &Window,
+        action: &Action,
+        said: String,
+        before: Option<Vec<String>>,
+    ) -> Outcome {
         let begun = Instant::now();
         let most = Duration::from_millis(action.wait_ms);
         loop {
-            let seen = self.seen_now(acted, &action.expect);
+            let mut seen = self.seen_now(acted, &action.expect);
+            seen.before = before.clone();
             let v = plan::check(&action.expect, &seen);
             if v.holds() {
                 return Outcome::Held { said, held: v.held };
@@ -140,10 +169,7 @@ impl Takeover {
     /// the one acted on, and those the app let it into. Nothing of any
     /// other program is read or told, not even a title.
     fn seen_now(&mut self, acted: &Window, e: &Expect) -> Seen {
-        let mine: Vec<Window> = list_windows()
-            .into_iter()
-            .filter(|w| w.pid == acted.pid || self.granted.contains_key(&w.pid))
-            .collect();
+        let mine = self.windows_seen(acted);
         let now = mine
             .iter()
             .find(|w| w.hwnd == acted.hwnd && w.pid == acted.pid)
@@ -165,7 +191,24 @@ impl Takeover {
             titles: mine.into_iter().map(|w| w.title).collect(),
             acted: now.map(|w| w.title),
             element,
+            before: None,
         }
+    }
+
+    /// The windows a script may look at after acting on `acted`: those of
+    /// its program and of the programs the app let this session into,
+    /// without the ones the companion never reads for the Hireling.
+    fn windows_seen(&self, acted: &Window) -> Vec<Window> {
+        let hireling = super::ride::is_hireling();
+        list_windows()
+            .into_iter()
+            .filter(|w| w.pid == acted.pid || self.granted.contains_key(&w.pid))
+            .filter(|w| !hireling || !horadric_ui::companion::front::never_read(w.hwnd))
+            .collect()
+    }
+
+    fn titles_seen(&self, acted: &Window) -> Vec<String> {
+        self.windows_seen(acted).into_iter().map(|w| w.title).collect()
     }
 
     /// The element of `w` named like `wanted`, found as an action finds
