@@ -414,6 +414,7 @@ fn hireling(args: &[String]) -> Result<(), String> {
     let most = match args {
         [t] if t == "trace" => 5,
         [t, n] if t == "trace" => n.parse().map_err(|_| usage.to_string())?,
+        [s, text] if s == "say" => return hireling_say(text),
         _ => return Err(usage.into()),
     };
     let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
@@ -424,6 +425,24 @@ fn hireling(args: &[String]) -> Result<(), String> {
     };
     print!("{}", trace::table(&trace::turns(&text, most)));
     Ok(())
+}
+
+/// `horadric hireling say "<text>"`: speaks `text` and says how long it
+/// took to be heard, for the voice's latency in docs/plan/skydive.md step 9.
+#[cfg(windows)]
+fn hireling_say(text: &str) -> Result<(), String> {
+    let t = horadric_ui::voice::measure(text)?;
+    println!(
+        "made in {} ms, first audio {} ms after the text",
+        t.made.as_millis(),
+        t.heard.as_millis()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn hireling_say(_: &str) -> Result<(), String> {
+    Err("the voice is Windows only".into())
 }
 
 /// `horadric name`: says the name this machine chose, or chooses one. A
