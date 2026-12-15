@@ -92,8 +92,10 @@ impl App {
         }
     }
 
-    /// The PC locked: every grant of the Hireling's ends.
+    /// The PC locked: every grant of the Hireling's ends, and the orb's
+    /// microphone hears nothing until it is unlocked.
     pub(crate) fn hireling_locked(&mut self) {
+        crate::dictate::open::set_locked(true);
         for id in self.hireling_sessions() {
             self.takeover.drop_grants(&id);
         }

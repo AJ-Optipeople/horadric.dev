@@ -3,8 +3,9 @@
 //! is summoned and kept warm, so a sentence is a `send_prompt` into a
 //! claude that is already up, not a new session.
 //!
-//! [`say`] is the one way in: the orb's typed text, dictation's final
-//! words and a reflex that missed all come through it. A plain command a
+//! [`say`] is the one way in: the orb's typed text, the sentences its
+//! open microphone hears ([`crate::dictate::open`]) and a reflex that
+//! missed all come through it. A plain command a
 //! reflex can do is done there without the talker ([`reflex`]). Each
 //! sentence is a trace turn of its own (a rolling turn, see
 //! [`horadric_core::hireling_trace::rolling`]), begun at the chord when
@@ -27,8 +28,8 @@
 //! left in would take the human's next move of the mouse for a touch.
 //!
 //! The rest of the state is per thread, the thread that draws, as the
-//! Folios' is. What other threads hand in ([`heard`], [`pause`],
-//! [`interrupt`]) waits in [`INBOX`] for the app to be woken.
+//! Folios' is. What other threads hand in ([`heard_open`], [`ear_failed`],
+//! [`pause`], [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
 pub(crate) mod doer;
 mod guard;
@@ -138,13 +139,20 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// What other threads hand the app.
 #[derive(Default)]
 struct Inbox {
+    /// Sentences given back by a reflex that did nothing with them.
     said: Vec<String>,
+    /// Sentences the open microphone heard, each with its trace turn.
+    heard: Vec<(String, Option<String>)>,
+    /// Why the microphone or the speech model failed, last told.
+    failed: Option<String>,
     interrupt: bool,
     pause: bool,
 }
 
 static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
     said: Vec::new(),
+    heard: Vec::new(),
+    failed: None,
     interrupt: false,
     pause: false,
 });
@@ -153,10 +161,25 @@ fn inbox<R>(f: impl FnOnce(&mut Inbox) -> R) -> R {
     f(&mut INBOX.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Dictation's final words for the Hireling, from any thread: they go to
-/// [`say`] once the app is woken.
+/// A sentence for [`say`] from any thread, said once the app is woken:
+/// one a reflex gave back.
 pub(crate) fn heard(text: String) {
     inbox(|i| i.said.push(text));
+    crate::app::wake();
+}
+
+/// A sentence the orb's open microphone heard, from any thread, traced
+/// in `turn`: it goes to [`say`] once the app is woken, as a barge in
+/// while the Hireling acts, the way the talk chord was.
+pub(crate) fn heard_open(text: String, turn: Option<String>) {
+    inbox(|i| i.heard.push((text, turn)));
+    crate::app::wake();
+}
+
+/// The orb's microphone or the speech model failed, from any thread: the
+/// orb says why.
+pub(crate) fn ear_failed(why: String) {
+    inbox(|i| i.failed = Some(why));
     crate::app::wake();
 }
 
@@ -186,29 +209,12 @@ pub(crate) fn paused() -> bool {
         || crate::hireling_touch::heard_pending()
 }
 
-/// The talk chord was tapped, not held: the human types instead. The
-/// orb's field takes the keyboard, and the turn the chord began is over.
-/// On the thread that draws, from dictation's window.
-pub(crate) fn tapped() {
-    if let Some(turn) = with(|s| s.chord_turn.take()) {
-        trace::mark(&turn, "dropped", None, "tapped");
-    }
-    orb::set_heard("");
-    orb::set_state(OrbState::Idle);
-    orb::focus();
-}
-
 /// The one way a command reaches the talker. Starts it when it is not
 /// up; the sentence waits until it can take it.
 pub(super) fn say(app: &mut App, text: String) {
     let text = text.trim().to_string();
     if text.is_empty() {
-        // The chord held through silence: the orb must not stay listening.
-        if with(|s| s.chord_turn.take()).is_some() {
-            orb::set_heard("");
-            orb::set_state(OrbState::Idle);
-            orb::set_line("I heard nothing.");
-        }
+        with(|s| s.chord_turn = None);
         return;
     }
     let turn = with(|s| s.chord_turn.take())
@@ -261,13 +267,14 @@ pub(super) fn say(app: &mut App, text: String) {
     app.hireling_send();
 }
 
-/// Dictation for the Hireling ended with an error: the orb says so.
-/// On the thread that draws, from dictation's window.
-pub(crate) fn missed(why: &str) {
-    with(|s| s.chord_turn = None);
-    orb::set_heard("");
-    orb::set_state(OrbState::Idle);
-    orb::set_line(&format!("I heard nothing: {why}"));
+/// What the orb says when its microphone cannot open because the speech
+/// model is not here, `key` dictation's chord: fetching hundreds of
+/// megabytes unasked is not the orb's to do.
+fn no_model(key: &str) -> String {
+    format!(
+        "I cannot hear yet: the speech model is not here. Dictate once with {key} to fetch \
+         it, then open me again. You can type to me meanwhile."
+    )
 }
 
 /// Says `line` on the orb and aloud, for what the app says itself.
@@ -387,32 +394,49 @@ fn prompted() {
 }
 
 impl App {
-    /// The Hireling's chord went down: the orb comes up, the talker
-    /// warms, and the microphone listens while the chord is held, through
-    /// dictation's ear. A tap instead opens the orb's field ([`tapped`]).
-    /// What it hears goes to [`say`].
-    pub(crate) fn hireling_chord(&mut self) {
-        // The chord is a stop while it acts (`chord_down` wrote it): taken
-        // now, so the orb shows the listening that follows, not the stop.
-        stop_speaking();
-        self.hireling_tend();
-        if orb::window().is_none() {
-            self.orb_chord();
+    /// The Hireling's chord went down. While the Hireling acts it was a
+    /// stop (`stopped`, from `chord_down`), and the orb stays up with it.
+    /// Otherwise it puts the orb up, listening ([`Self::hireling_listen`]
+    /// on its summons), or away, which closes the microphone. Held, it is
+    /// one press: holding to talk is over, since the orb listens while up.
+    pub(crate) fn hireling_chord(&mut self, stopped: bool) {
+        let key = self.keys[crate::hotkey::Action::Hireling.index()].key;
+        if !crate::dictate::anywhere::hireling_press(key) {
+            return;
         }
-        self.hireling_summon();
+        let up = orb::window().is_some();
         let turn = trace::new_turn("app", trace::now());
-        trace::mark(&turn, "chord.down", None, "hireling");
-        // Dictation's stages go to it until the sentence is said.
-        trace::set_current(Some(turn.clone()));
-        with(|s| s.chord_turn = Some(turn));
-        orb::set_heard("");
-        orb::set_line("");
-        orb::set_state(OrbState::Listening);
-        crate::dictate::anywhere::press(
-            &self.shared,
-            self.keys[crate::hotkey::Action::Hireling.index()].key,
-            crate::dictate::anywhere::Purpose::Hireling,
-        );
+        trace::mark(&turn, "chord.down", None, if up { "away" } else { "up" });
+        if stopped {
+            // Taken now, so the orb shows the stop.
+            self.hireling_tend();
+            if up {
+                return;
+            }
+        }
+        self.orb_chord();
+    }
+
+    /// The orb came up, or its mic switch went on: the microphone opens,
+    /// unless the switch is off.
+    pub(crate) fn hireling_listen(&mut self) {
+        if !orb::mic_on() || orb::window().is_none() {
+            return;
+        }
+        if crate::dictate::open::start() {
+            orb::set_listening(true);
+        } else {
+            orb::set_listening(false);
+            let key = self.keys[crate::hotkey::Action::DictateAnywhere.index()].name();
+            orb::set_line(&no_model(&key));
+        }
+    }
+
+    /// The orb went away, or its mic switch went off: the microphone
+    /// closes, and what it was still writing is not said.
+    pub(crate) fn hireling_deaf(&mut self) {
+        crate::dictate::open::stop();
+        orb::set_listening(false);
     }
 
     /// The orb came up: the talker starts now, so it is warm by the time
@@ -575,9 +599,18 @@ impl App {
     /// that waited for the talker, the reflexes' results, the grants'
     /// clock and the stops' rest.
     pub(crate) fn hireling_tend(&mut self) {
-        let (said, interrupt, pause) = inbox(|i| {
+        if inbox(|i| !i.heard.is_empty()) {
+            // A sentence heard while the Hireling acts is a barge in, as
+            // the talk chord was: the run stops first (its interrupt is in
+            // the inbox now), then the sentence is said. "Stop" is a
+            // sentence too, and a reflex.
+            crate::hireling_touch::chord_down();
+        }
+        let (said, heard, failed, interrupt, pause) = inbox(|i| {
             (
                 std::mem::take(&mut i.said),
+                std::mem::take(&mut i.heard),
+                i.failed.take(),
                 std::mem::take(&mut i.interrupt),
                 std::mem::take(&mut i.pause),
             )
@@ -604,7 +637,17 @@ impl App {
                 "Paused, since you took the mouse or keys. Say go on to carry on."
             });
         }
+        if let Some(why) = failed {
+            orb::set_line(&format!("I cannot hear: {why}"));
+        }
         for text in said {
+            say(self, text);
+        }
+        for (text, turn) in heard {
+            if let Some(t) = &turn {
+                trace::mark(t, "heard", Some(text.len() as u64), "open");
+            }
+            with(|s| s.chord_turn = turn);
             say(self, text);
         }
         reflex::tend();

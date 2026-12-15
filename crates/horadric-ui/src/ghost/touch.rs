@@ -179,18 +179,20 @@ pub(crate) fn heard_pending() -> bool {
 /// prompt sent while a turn runs is only taken at a tool boundary, so "no,
 /// stop" would wait behind the rest of a script. Its first key down was a
 /// touch that paused the run already, so a chord right after that pause
-/// counts as during the run.
-pub(crate) fn chord_down() {
+/// counts as during the run. True when it was a stop. A sentence the
+/// orb's open microphone hears is a stop the same way.
+pub(crate) fn chord_down() -> bool {
     let now = clock();
     let paused = PAUSED_AT.load(Ordering::Acquire);
     let lately = paused != 0 && now.saturating_sub(paused) <= CHORD_GRACE_US;
     if !acting() && !lately {
-        return;
+        return false;
     }
     write(stops::W_STOP, now);
     PAUSED_AT.store(0, Ordering::Release);
     rest();
     told(CHORD);
+    true
 }
 
 /// The shared memory, made on first use and kept for the app's life.

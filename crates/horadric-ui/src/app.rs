@@ -1502,6 +1502,7 @@ unsafe extern "system" fn app_proc(
                     with_app(App::hireling_locked);
                 }
                 WTS_SESSION_UNLOCK => {
+                    crate::dictate::open::set_locked(false);
                     if let Some(since) = with_app(|app| app.away.unlock()).flatten() {
                         with_app(|app| app.welcome_back(since));
                     }
@@ -4607,9 +4608,9 @@ impl App {
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
                 Some(Action::Hireling) => {
-                    // While it acts, the chord is a stop before it is a talk.
-                    crate::hireling_touch::chord_down();
-                    self.hireling_chord();
+                    // While it acts, the chord is a stop before anything else.
+                    let stopped = crate::hireling_touch::chord_down();
+                    self.hireling_chord(stopped);
                 }
                 Some(Action::Toggle) => {
                     self.toggle();

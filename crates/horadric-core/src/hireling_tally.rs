@@ -17,8 +17,10 @@
 //!   their `n` is bytes of the screen told to the model, as is the `n` of
 //!   any stage holding `diff` and of `changes.told`. A read that failed
 //!   has no `n` and adds nothing.
-//! - `chord.up`, `text.final`, `model.first_token`, `voice.first_audio`:
-//!   the times, each the first after the first `chord.up`.
+//! - `chord.up` or `speech.end`, `text.final`, `model.first_token`,
+//!   `voice.first_audio`: the times, each the first after the end of
+//!   speech, which is the chord let go, or the pause that ended a
+//!   sentence the orb's open microphone heard.
 
 use crate::hireling_bench::median;
 use crate::hireling_trace::Turn;
@@ -45,7 +47,9 @@ fn told_screen(s: &str) -> bool {
 
 pub fn tally(turn: &Turn) -> Tally {
     let mut t = Tally::default();
-    let up = turn.marks.iter().find(|m| m.stage == "chord.up").map(|m| m.at);
+    let up = (turn.marks.iter())
+        .find(|m| m.stage == "chord.up" || m.stage == "speech.end")
+        .map(|m| m.at);
     let after = |stage: &str| {
         let up = up?;
         turn.marks
@@ -185,6 +189,15 @@ mod tests {
             marks: vec![mark(5, "input.sent", None, "")],
         };
         assert_eq!(tally(&bare).to_action, None);
+        // The open microphone's sentence is timed from its pause.
+        let open = Turn {
+            id: "o".into(),
+            marks: vec![
+                mark(1_000_000, "speech.end", Some(16_000), "open"),
+                mark(1_400_000, "text.final", None, ""),
+            ],
+        };
+        assert_eq!(tally(&open).to_text, Some(400_000));
         let shown = table(&[turn, bare]);
         assert!(shown.contains("median"));
         assert!(shown.lines().nth(2).unwrap().contains("1.500"));

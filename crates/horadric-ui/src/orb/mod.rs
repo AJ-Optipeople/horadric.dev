@@ -15,8 +15,11 @@
 //! - [`set_line`]: what it is doing or says, one or two lines.
 //! - [`ask`]: a risky question with Yes and No, by an id the answer comes
 //!   back with. [`unask`] takes a question down unanswered.
-//! - [`focus`]: up with the keyboard in its field, for a tap of the chord.
-//! - [`set_voice`]: the mute switch as the app has it.
+//! - [`set_voice`]: the voice switch as the app has it.
+//! - [`set_listening`]: whether its microphone is open; idle, it then
+//!   says Listening, its runes lit and moving while speech is heard.
+//! - [`mic_on`]: whether its mic switch is on, which the app opens the
+//!   microphone by.
 //! - [`set_limit`]: a small rune by the state's word while a limit of the
 //!   account is past 80 percent, so a long task is started knowingly.
 //! - [`window`]: the orb's window while it is up, for takeover's covered
@@ -32,6 +35,7 @@
 //! - [`Event::Text`]: a command typed into its field, sent with Enter.
 //! - [`Event::Answer`]: Yes or No to the question with that id.
 //! - [`Event::Voice`]: the human flipped the voice switch, to on or off.
+//! - [`Event::Mic`]: the human flipped the mic switch, to on or off.
 //! - [`Event::Hidden`]: it went away, by the chord, Esc or its cross.
 //!
 //! The app hands each one to `App::orb_event` (`orb/app_side.rs`), which
@@ -88,6 +92,7 @@ pub enum Event {
     Text(String),
     Answer { id: u64, yes: bool },
     Voice(bool),
+    Mic(bool),
     Hidden,
 }
 
@@ -105,6 +110,11 @@ struct Model {
     line: String,
     question: Option<Question>,
     voice: bool,
+    /// The mic switch: on, the microphone is open while the orb is up.
+    /// Kept while the app runs, so a mute holds when it comes up again.
+    mic: bool,
+    /// The microphone is open now.
+    listening: bool,
     /// A limit of the account is past 80 percent.
     limit: bool,
     field: Field,
@@ -121,6 +131,8 @@ impl Default for Model {
             line: String::new(),
             question: None,
             voice: true,
+            mic: true,
+            listening: false,
             limit: false,
             field: Field::new("", false, FIELD_MAX),
         }
@@ -171,13 +183,6 @@ pub fn toggle() {
     } else {
         show();
     }
-}
-
-/// Up, with the keyboard in its text field, for a tap of the chord. The
-/// window in front gets the keyboard back after Enter or Esc.
-pub fn focus() {
-    show();
-    window::focus();
 }
 
 /// Its window while it is up.
@@ -234,6 +239,19 @@ pub fn set_voice(on: bool) {
     if with_model(|m| std::mem::replace(&mut m.voice, on)) != on {
         redraw();
     }
+}
+
+/// Whether the microphone is open, for the word under the stone and the
+/// mic switch's light.
+pub fn set_listening(on: bool) {
+    if with_model(|m| std::mem::replace(&mut m.listening, on)) != on {
+        redraw();
+    }
+}
+
+/// Whether the mic switch is on.
+pub fn mic_on() -> bool {
+    with_model(|m| m.mic)
 }
 
 /// The limits' mark: on while a limit of the account is past 80 percent.

@@ -28,9 +28,11 @@
 //! heard. The last two reach the pane with [`WM_DICTATE`].
 //!
 //! The chord is set in Settings, under Keys. A second, global one
-//! dictates into any program ([`anywhere`]).
+//! dictates into any program ([`anywhere`]). The Hireling's orb listens
+//! with the same ear and writer while it is up ([`open`]).
 
 pub mod anywhere;
+pub mod open;
 mod plate;
 
 use std::cell::{Cell, RefCell};
@@ -114,15 +116,14 @@ const DRAFT_EVERY_PARAKEET: Duration = Duration::from_millis(200);
 /// The writer has Parakeet loaded, so drafts go at its pace.
 static PARAKEET_ON: AtomicBool = AtomicBool::new(false);
 
-/// The dictation [`press`] starts next is the Hireling's: what the
-/// microphone hears while the Hireling's voice speaks is taken as silence,
-/// so its own words never come back as a command.
-static DEAF_TO_VOICE: AtomicBool = AtomicBool::new(false);
+/// Dictations recording now, in a pane or anywhere. The orb's open
+/// microphone hears nothing while one does, so words dictated into a
+/// program never also become a command to the Hireling.
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
 
-/// Says whether the next [`press`] listens for the Hireling. Set round the
-/// press on the thread that draws, and back to false after it.
-pub fn deaf_to_voice(on: bool) {
-    DEAF_TO_VOICE.store(on, Ordering::Release);
+/// Whether a dictation is recording now ([`RECORDING`]).
+fn recording() -> bool {
+    RECORDING.load(Ordering::Acquire) > 0
 }
 
 fn draft_every() -> Duration {
@@ -406,18 +407,35 @@ enum Job {
     },
     /// Esc: what was written of `id` is thrown away.
     Drop(u64),
+    /// A sentence the orb's open microphone heard ([`open`]), from its
+    /// listening `gen`, written and handed back on its own.
+    Sentence {
+        gen: u64,
+        pcm: Vec<f32>,
+        turn: Option<String>,
+    },
 }
 
 static NOTES: Mutex<Vec<(isize, Note)>> = Mutex::new(Vec::new());
 
 fn note(pane: isize, n: Note) {
+    if pane == NO_PANE {
+        return;
+    }
     if let Ok(mut q) = NOTES.lock() {
         q.push((pane, n));
     }
     poke(pane);
 }
 
+/// The pane of a job no pane waits on: the open microphone's, which is
+/// told through [`open::heard`].
+const NO_PANE: isize = 0;
+
 fn poke(pane: isize) {
+    if pane == NO_PANE {
+        return;
+    }
     unsafe {
         let _ = PostMessageW(
             Some(HWND(pane as *mut c_void)),
@@ -833,8 +851,7 @@ fn start(pane: isize, hints: String, project: Option<String>) -> Now {
         hints,
         project,
     });
-    let deaf = DEAF_TO_VOICE.load(Ordering::Acquire);
-    thread::spawn(move || listen(id, pane, &s, &k, deaf));
+    thread::spawn(move || listen(id, pane, &s, &k));
     Now {
         pane,
         id,
@@ -848,27 +865,18 @@ fn start(pane: isize, hints: String, project: Option<String>) -> Now {
 
 /// The recording thread: the microphone until `stop`, each phrase sent
 /// to the writer as it ends and the one being spoken now and then for
-/// the draft. With `deaf`, the Hireling's voice is heard as silence.
-fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool, deaf: bool) {
+/// the draft.
+fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
     let mut pcm: Vec<f32> = Vec::with_capacity(RATE as usize * 30);
     let mut ear = Ear::default();
     let mut drafted = (Instant::now(), 0usize);
     let mut shown = 0usize;
-    let mut hush: Vec<f32> = Vec::new();
     let send = |job: Job| {
         let _ = writer().send(job);
     };
+    RECORDING.fetch_add(1, Ordering::AcqRel);
     tick(true);
     let heard = record(stop, &mut |chunk: &[f32]| {
-        // Silence of the same length, so every place in `pcm` still
-        // stands for the same moment.
-        let chunk: &[f32] = if deaf && crate::voice::speaking() {
-            hush.clear();
-            hush.resize(chunk.len(), 0.0);
-            &hush
-        } else {
-            chunk
-        };
         let at = pcm.len();
         if at == 0 {
             mark_here("mic.open", None, "");
@@ -906,6 +914,7 @@ fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool, deaf: bool
         }
         ear.hushed(end)
     });
+    RECORDING.fetch_sub(1, Ordering::AcqRel);
     LEVEL.store(0, Ordering::Relaxed);
     mark_here("mic.closed", Some(pcm.len() as u64), "samples");
     tick(false);
@@ -974,8 +983,9 @@ fn tick_samples(pitch: f32) -> Vec<i16> {
 
 /// Cuts a recording into phrases at its pauses, and tells speech from the
 /// room's noise. Pure, so it is tested without a microphone.
-#[derive(Default)]
 struct Ear {
+    /// The quiet that ends a phrase, in samples.
+    pause: usize,
     /// The room's noise, the RMS of its quietest stretches lately.
     floor: Option<f32>,
     /// Where the phrase being heard starts, in samples.
@@ -987,9 +997,38 @@ struct Ear {
     /// Speech was heard at all, and the loudest any stretch was.
     spoke: bool,
     peak: f32,
+    /// Where speech began in the phrase being heard, and how many of its
+    /// samples were speech.
+    first_voice: usize,
+    voiced_len: usize,
+    /// Of the phrase cut last: its samples of speech, and how far apart
+    /// its first and last speech were.
+    cut_speech: (usize, usize),
+}
+
+impl Default for Ear {
+    fn default() -> Self {
+        Ear::with_pause(PAUSE)
+    }
 }
 
 impl Ear {
+    /// An ear that ends a phrase after `pause` samples of quiet.
+    fn with_pause(pause: usize) -> Self {
+        Ear {
+            pause,
+            floor: None,
+            start: 0,
+            voiced: false,
+            last_voice: 0,
+            spoke: false,
+            peak: 0.0,
+            first_voice: 0,
+            voiced_len: 0,
+            cut_speech: (0, 0),
+        }
+    }
+
     /// `chunk` came in, starting at sample `at`: the phrase it ended, if
     /// it ended one.
     fn hear(&mut self, at: usize, chunk: &[f32]) -> Option<Range<usize>> {
@@ -1007,6 +1046,10 @@ impl Ear {
         self.floor = Some(floor);
         let end = at + chunk.len();
         if rms > VOICE.max(floor * OVER_FLOOR) {
+            if !self.voiced {
+                self.first_voice = at;
+            }
+            self.voiced_len += chunk.len();
             self.voiced = true;
             self.spoke = true;
             self.last_voice = end;
@@ -1020,14 +1063,26 @@ impl Ear {
             self.start = self.start.max(end.saturating_sub(LEAD));
             return None;
         }
-        (end - self.last_voice >= PAUSE).then(|| self.cut((self.last_voice + TAIL).min(end)))
+        (end - self.last_voice >= self.pause).then(|| self.cut((self.last_voice + TAIL).min(end)))
     }
 
     fn cut(&mut self, end: usize) -> Range<usize> {
         let phrase = self.start..end;
+        self.cut_speech = (
+            std::mem::take(&mut self.voiced_len),
+            self.last_voice.saturating_sub(self.first_voice),
+        );
         self.start = end;
         self.voiced = false;
         phrase
+    }
+
+    /// What was heard of the phrase so far is dropped, at sample `end`:
+    /// the microphone went deaf in the middle of it.
+    fn forget(&mut self, end: usize) {
+        self.start = end;
+        self.voiced = false;
+        self.voiced_len = 0;
     }
 
     /// The phrase still being heard when the recording stopped at `end`.
@@ -1159,6 +1214,7 @@ fn writer() -> &'static Sender<Job> {
                         takes.remove(id);
                         continue;
                     }
+                    Job::Sentence { .. } => NO_PANE,
                 };
                 if let Job::Begin {
                     id, hints, project, ..
@@ -1181,9 +1237,11 @@ fn writer() -> &'static Sender<Job> {
                 // gigabytes.
                 let wanted = voice();
                 let with = listening_with();
-                if matches!(job, Job::Prepare(_) | Job::Begin { .. })
-                    && listener.as_ref().is_some_and(|(m, _)| *m != with)
-                {
+                let starts = matches!(
+                    job,
+                    Job::Prepare(_) | Job::Begin { .. } | Job::Sentence { .. }
+                );
+                if starts && listener.as_ref().is_some_and(|(m, _)| *m != with) {
                     listener = None;
                 }
                 if listener.is_none() {
@@ -1193,8 +1251,15 @@ fn writer() -> &'static Sender<Job> {
                             listener = Some((with, l));
                         }
                         Err(e) => {
-                            if let Job::Begin { id, .. } | Job::Phrase { id, .. } = &job {
-                                takes.remove(id);
+                            match job {
+                                Job::Begin { id, .. } | Job::Phrase { id, .. } => {
+                                    takes.remove(&id);
+                                }
+                                Job::Sentence { gen, turn, .. } => {
+                                    open::heard(gen, Err(e), turn);
+                                    continue;
+                                }
+                                _ => {}
                             }
                             DRAFTING.store(false, Ordering::Release);
                             note(pane, Note::Done(Err(e)));
@@ -1203,7 +1268,7 @@ fn writer() -> &'static Sender<Job> {
                     }
                 }
                 let Some((_, l)) = listener.as_mut() else { continue };
-                if matches!(job, Job::Prepare(_) | Job::Begin { .. }) {
+                if starts {
                     // Only the codes Settings offers are given, and every
                     // multilingual model knows them.
                     let _ = l.set_language(wanted.language.code());
@@ -1280,6 +1345,27 @@ fn writer() -> &'static Sender<Job> {
                                 }
                             }
                         }
+                    }
+                    Job::Sentence { gen, pcm, turn } => {
+                        let mark = |stage: &str| {
+                            if let Some(t) = &turn {
+                                horadric_core::hireling_trace::mark(
+                                    t,
+                                    stage,
+                                    Some(pcm.len() as u64),
+                                    "open",
+                                );
+                            }
+                        };
+                        mark("whisper.phrase.start");
+                        let words = words_file()
+                            .map(|f| Words::load(&f, None))
+                            .unwrap_or_default();
+                        let text = l
+                            .transcribe_from(&pcm, &hints(None, ""), "")
+                            .map(|t| words.apply(&t));
+                        mark("whisper.phrase");
+                        open::heard(gen, text, turn);
                     }
                     Job::Drop(_) => {}
                 }

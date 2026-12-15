@@ -46,9 +46,8 @@ const POLL: usize = 1;
 const ESC: i32 = 1;
 /// The timer that waits for the chord's key to come up after a press.
 const UP: usize = 2;
-/// Let go sooner than this, the Hireling's chord was a tap: the human
-/// types to it instead of talking. Dictation's own hold is as long.
-const TAP: Duration = Duration::from_millis(400);
+/// The same, for the Hireling's chord.
+const HIRELING_UP: usize = 3;
 
 thread_local! {
     /// The window the dictation's notes come to: message only, unseen.
@@ -59,8 +58,10 @@ thread_local! {
     static PURPOSE: Cell<Purpose> = const { Cell::new(Purpose::Type) };
     /// The chord's key has not come up since the last press.
     static HELD: Cell<bool> = const { Cell::new(false) };
-    /// When the listening began, to tell the Hireling's tap from a hold.
-    static PRESSED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The Hireling's chord's key, and whether it is still down since its
+    /// last press.
+    static HIRELING_KEY: Cell<u16> = const { Cell::new(0) };
+    static HIRELING_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What becomes of the sentence once it is written down.
@@ -70,8 +71,22 @@ pub enum Purpose {
     Type,
     /// Told to the companion, as what to do with the work in front.
     HandOver,
-    /// Said to the Hireling, through its one way in.
-    Hireling,
+}
+
+/// The Hireling's chord went down, its key `key`: whether this is a press
+/// of its own, not the key held since the last one. The chord toggles the
+/// orb, and a held key that came again would put it up and away by turns.
+pub fn hireling_press(key: u16) -> bool {
+    let Some(hwnd) = window() else { return true };
+    if HIRELING_HELD.with(Cell::get) {
+        return false;
+    }
+    HIRELING_HELD.with(|h| h.set(true));
+    HIRELING_KEY.with(|k| k.set(key));
+    unsafe {
+        SetTimer(Some(hwnd), HIRELING_UP, 30, None);
+    }
+    true
 }
 
 /// A global chord went down, its key `key`: starts listening for
@@ -95,7 +110,6 @@ pub fn press(shared: &Rc<Shared>, key: u16, purpose: Purpose) {
         mark_here("chord.again", None, "");
     } else {
         PURPOSE.with(|p| p.set(purpose));
-        PRESSED.with(|p| p.set(Some(Instant::now())));
         if purpose == Purpose::HandOver {
             // Before the plate shows, so the window in front is still
             // the human's.
@@ -103,9 +117,7 @@ pub fn press(shared: &Rc<Shared>, key: u16, purpose: Purpose) {
         }
     }
     KEY.with(|k| k.set(key));
-    super::deaf_to_voice(purpose == Purpose::Hireling);
     super::press(hwnd, None, "");
-    super::deaf_to_voice(false);
     if super::shown(hwnd).is_some() {
         super::plate::open(shared, hwnd);
         unsafe {
@@ -179,22 +191,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == HIRELING_UP => {
+            if !is_down(HIRELING_KEY.with(Cell::get)) {
+                HIRELING_HELD.with(|h| h.set(false));
+                let _ = KillTimer(Some(hwnd), HIRELING_UP);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == POLL => {
             if !is_down(KEY.with(Cell::get)) {
                 mark_here("chord.up", None, "");
                 let _ = KillTimer(Some(hwnd), POLL);
-                let pressed = PRESSED.with(Cell::take);
-                let tap = pressed.is_some_and(|t| t.elapsed() < TAP);
-                if tap && PURPOSE.with(Cell::get) == Purpose::Hireling {
-                    // The Hireling's tap opens its field: what the
-                    // microphone caught in that moment is dropped.
-                    super::cancel(hwnd);
-                    settle(hwnd);
-                    crate::app::hireling::tapped();
-                } else {
-                    // A hold ends here; a tap waits for the next press.
-                    super::release(hwnd);
-                }
+                // A hold ends here; a tap waits for the next press.
+                super::release(hwnd);
             }
             LRESULT(0)
         }
@@ -217,12 +226,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 (Some(Err(e)), Purpose::HandOver) => {
                     eprintln!("horadric: take over heard nothing: {e}");
                     crate::companion::takeover::said(None);
-                }
-                (Some(Ok(text)), Purpose::Hireling) => crate::app::hireling::heard(text),
-                (Some(Err(e)), Purpose::Hireling) => crate::app::hireling::missed(&e),
-                // A draft: the orb shows the words as they are heard.
-                (None, Purpose::Hireling) => {
-                    crate::orb::set_heard(&super::draft(hwnd).unwrap_or_default());
                 }
                 _ => {}
             }

@@ -31,7 +31,7 @@ pub enum Action {
     CompanionType,
     /// Stops the companion watching, or lets it watch again.
     CompanionPause,
-    /// The Hireling: held, it listens; tapped, its orb takes typing.
+    /// The Hireling: its orb up and listening, or away.
     Hireling,
 }
 

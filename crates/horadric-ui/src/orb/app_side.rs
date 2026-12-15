@@ -4,7 +4,7 @@ use super::App;
 use crate::orb::{self, Event};
 
 impl App {
-    /// The Hireling's chord: the orb up, or away.
+    /// The Hireling's chord: the orb up and listening, or away and deaf.
     pub(super) fn orb_chord(&mut self) {
         orb::init(&self.shared);
         orb::toggle();
@@ -19,16 +19,20 @@ impl App {
                 // Loading the voice now spares the first sentence it.
                 crate::voice::warm();
                 self.hireling_summon();
+                self.hireling_listen();
             }
             Event::Answer { id, yes } => self.takeover_orb_answer(id, yes),
             Event::Voice(on) => {
                 crate::voice::set_on(on);
                 self.save();
             }
+            Event::Mic(true) => self.hireling_listen(),
+            Event::Mic(false) => self.hireling_deaf(),
             Event::Hidden => {
                 // Put away, nobody is left to answer what it asked.
                 self.takeover_orb_put_away();
                 crate::voice::stop();
+                self.hireling_deaf();
             }
         }
     }

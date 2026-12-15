@@ -6,7 +6,8 @@
 //! What it shows, top to bottom: the rune stone (the icon's own baked
 //! stone, its runes lit in the state's colour, turning while it thinks or
 //! acts), the state's word with a row of runes cut and lit as it works,
-//! the voice switch and the cross; the words heard; its line; a question
+//! the voice switch and the cross, the mic switch under them; the words
+//! heard; its line; a question
 //! with Yes and No; the field.
 
 use std::cell::{Cell, RefCell};
@@ -104,6 +105,7 @@ const TURN_SPEED: f32 = 120.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Voice,
+    Mic,
     Close,
     Yes,
     No,
@@ -114,6 +116,7 @@ enum Part {
 #[derive(Debug, Clone, Copy)]
 struct Spots {
     voice: Rect,
+    mic: Rect,
     close: Rect,
     heard: Option<Rect>,
     line: Option<Rect>,
@@ -130,6 +133,8 @@ fn lay_out(heard: bool, line_h: f32, question_h: Option<f32>) -> Spots {
     let inner = WIDTH - 2.0 * PAD;
     let close = Rect::new(WIDTH - PAD - 22.0, 8.0, 22.0, 22.0);
     let voice = Rect::new(close.x - 6.0 - 70.0, 8.0, 70.0, 22.0);
+    // Under the voice switch, clear of the row of runes.
+    let mic = Rect::new(voice.x, voice.bottom() + 4.0, voice.w, voice.h);
     let mut y = HEAD;
     let heard = heard.then(|| {
         let r = Rect::new(PAD, y, inner, 18.0);
@@ -156,6 +161,7 @@ fn lay_out(heard: bool, line_h: f32, question_h: Option<f32>) -> Spots {
     y += FIELD_H + PAD;
     Spots {
         voice,
+        mic,
         close,
         heard,
         line,
@@ -172,6 +178,7 @@ impl Spots {
         let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(p.0, p.1));
         [
             (Some(self.voice), Part::Voice),
+            (Some(self.mic), Part::Mic),
             (Some(self.close), Part::Close),
             (self.yes, Part::Yes),
             (self.no, Part::No),
@@ -234,6 +241,8 @@ struct Orb {
     high: Cell<Option<u16>>,
     /// The cross was clicked: hidden once the message is handled.
     gone: Cell<bool>,
+    /// Speech was heard at the last frame, so a change is drawn.
+    hearing: Cell<bool>,
 }
 
 thread_local! {
@@ -286,10 +295,6 @@ pub(super) fn redraw() {
         o.fit();
         o.invalidate();
     });
-}
-
-pub(super) fn focus() {
-    with_orb(|o| o.take_keys(None));
 }
 
 /// The monitor's work area and device name.
@@ -432,6 +437,19 @@ fn moves(state: OrbState) -> bool {
     )
 }
 
+/// The state shown for `state` with the microphone open (`listening`)
+/// and speech heard this moment (`hearing`), and whether its runes move.
+/// Idle with the microphone open is Listening, its runes still until a
+/// voice is heard: moving all the while it is up, the orb would draw
+/// thirty frames a second for nothing and catch the eye for nothing.
+fn look(state: OrbState, listening: bool, hearing: bool) -> (OrbState, bool) {
+    if state == OrbState::Idle && listening {
+        (OrbState::Listening, hearing)
+    } else {
+        (state, moves(state))
+    }
+}
+
 /// How rune `i` of the row shows at `t` seconds for `state`: how much of
 /// it is cut, 0 to 1, and how lit, 0 to 1.
 fn rune_look(state: OrbState, i: usize, t: f32) -> (f32, f32) {
@@ -510,6 +528,7 @@ impl Orb {
             scroll: Cell::new(0.0),
             high: Cell::new(None),
             gone: Cell::new(false),
+            hearing: Cell::new(false),
         });
         let spots = orb.measure();
         orb.spots.set(spots);
@@ -726,9 +745,11 @@ impl Orb {
     fn tick(&self) {
         let now = Instant::now();
         let dt = now.duration_since(self.ticked.replace(now)).as_secs_f32().min(0.1);
-        let state = with_model(|m| m.state);
+        let (state, listening) = with_model(|m| (m.state, m.listening));
+        let hearing = listening && crate::dictate::open::hearing();
+        let (_, moving) = look(state, listening, hearing);
         let alive = crate::backdrop::animations_on();
-        let mut paint = false;
+        let mut paint = self.hearing.replace(hearing) != hearing;
         let turn = self.turn.get();
         if alive && (spins(state) || turn != 0.0) {
             let next = turn + dt * TURN_SPEED;
@@ -744,7 +765,7 @@ impl Orb {
             self.turn.set(0.0);
             paint = true;
         }
-        if alive && moves(state) {
+        if alive && moving {
             paint = true;
         }
         if self.typing.get() {
@@ -798,14 +819,17 @@ impl Orb {
     }
 
     unsafe fn draw(&self, g: &mut Gfx) -> bool {
-        let (state, voice, field, question) = with_model(|m| {
+        let (state, voice, mic, listening, field, question) = with_model(|m| {
             (
                 m.state,
                 m.voice,
+                m.mic,
+                m.listening,
                 m.field.clone(),
                 m.question.as_ref().map(|q| q.text.clone()),
-        )
+            )
         });
+        let (state, moving) = look(state, listening, self.hearing.get());
         let (heard, line, limit) = with_model(|m| (m.heard.clone(), m.line.clone(), m.limit));
         let spots = self.spots.get();
         let gpu = &self.shared.gpu;
@@ -862,7 +886,12 @@ impl Orb {
         // The state's word, and the row of runes under it.
         self.text(g, &gpu.small_bold, state.word(), theme::text(), Rect::new(ROW_X, 10.0, 120.0, 20.0));
         for i in 0..RUNE_COUNT {
-            let (cut, light) = rune_look(state, i, t);
+            // Listening and still, the row stands whole and lit: the
+            // microphone is open, and that must be plain to see.
+            let (cut, light) = match state {
+                OrbState::Listening if !moving || t == 0.0 => (1.0, 0.7),
+                _ => rune_look(state, i, t),
+            };
             let c = theme::text_dim().mix(lit, light).fade(0.35 + 0.65 * light);
             let at = (ROW_X + 6.0 + i as f32 * RUNE_STEP, 44.0);
             self.rune(g, i * 5 % RUNES.len(), at, RUNE_H, c, 1.6, cut);
@@ -899,6 +928,37 @@ impl Orb {
             rt.DrawLine(
                 Vector2 { X: voice_r.x + 10.0, Y: voice_r.y + voice_r.h - 6.0 },
                 Vector2 { X: voice_r.x + voice_r.w - 10.0, Y: voice_r.y + 6.0 },
+                &g.brush,
+                1.2,
+                self.round.as_ref(),
+            );
+        }
+        // The mic switch: filled while the microphone is open, so being
+        // heard is never missed; struck through when muted.
+        let mic_r = spots.mic;
+        if listening {
+            self.rounded(g, &mic_r, 11.0, theme::working().fade(0.3), None);
+        } else if hot == Some(Part::Mic) {
+            self.rounded(g, &mic_r, 11.0, theme::hover_fill(), None);
+        }
+        self.rounded(
+            g,
+            &mic_r,
+            11.0,
+            if mic { theme::working() } else { theme::text_dim() },
+            Some(1.0),
+        );
+        let (word, ink_m) = match (mic, listening) {
+            (true, true) => ("Mic on", theme::text()),
+            (true, false) => ("Mic", theme::text_dim()),
+            (false, _) => ("Mic off", theme::text_dim()),
+        };
+        self.text(g, &gpu.small_centre, word, ink_m, mic_r);
+        if !mic {
+            g.brush.SetColor(&color(theme::text_dim()));
+            rt.DrawLine(
+                Vector2 { X: mic_r.x + 10.0, Y: mic_r.y + mic_r.h - 6.0 },
+                Vector2 { X: mic_r.x + mic_r.w - 10.0, Y: mic_r.y + 6.0 },
                 &g.brush,
                 1.2,
                 self.round.as_ref(),
@@ -1240,6 +1300,14 @@ impl Orb {
                 super::send(Event::Voice(on));
                 self.invalidate();
             }
+            Part::Mic => {
+                let on = with_model(|m| {
+                    m.mic = !m.mic;
+                    m.mic
+                });
+                super::send(Event::Mic(on));
+                self.invalidate();
+            }
             Part::Close => self.gone.set(true),
             // Only the human says yes. A click some program sent, the
             // Hireling's own engine first of all, leaves the question up.
@@ -1503,11 +1571,25 @@ mod tests {
         let s = lay_out(false, 18.0, Some(18.0));
         let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert_eq!(s.hit(mid(s.voice)), Some(Part::Voice));
+        assert_eq!(s.hit(mid(s.mic)), Some(Part::Mic));
+        // Clear of the row of runes and of the head's bottom.
+        assert!(s.mic.x > ROW_X + 6.0 + RUNE_COUNT as f32 * RUNE_STEP);
+        assert!(s.mic.bottom() <= HEAD);
         assert_eq!(s.hit(mid(s.close)), Some(Part::Close));
         assert_eq!(s.hit(mid(s.yes.unwrap())), Some(Part::Yes));
         assert_eq!(s.hit(mid(s.field)), Some(Part::Field));
         // The stone is for dragging.
         assert_eq!(s.hit((30.0, 30.0)), None);
+    }
+
+    #[test]
+    fn idle_with_the_microphone_open_is_listening_and_moves_only_at_a_voice() {
+        assert_eq!(look(OrbState::Idle, true, false), (OrbState::Listening, false));
+        assert_eq!(look(OrbState::Idle, true, true), (OrbState::Listening, true));
+        assert_eq!(look(OrbState::Idle, false, false), (OrbState::Idle, false));
+        // At work, the work shows, the microphone open or not.
+        assert_eq!(look(OrbState::Thinking, true, false), (OrbState::Thinking, true));
+        assert_eq!(look(OrbState::Paused, true, true), (OrbState::Paused, false));
     }
 
     #[test]
