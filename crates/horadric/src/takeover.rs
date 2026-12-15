@@ -18,6 +18,7 @@ use horadric_core::hireling_waits::{Quiet, KEYS_LAND, QUIET_MOST};
 use horadric_core::remote::{parse_key, Chord, Key, FRAME_WIDTH};
 use horadric_core::screen_share::{self as share, Typed};
 use horadric_core::takeover_programs::{is_horadric, Act, Kind};
+use horadric_core::tree_diff::{self, Item};
 use serde_json::{json, Value};
 use windows::core::BOOL;
 use windows::core::{Interface, BSTR, HRESULT, PCWSTR};
@@ -57,7 +58,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+};
+use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -90,6 +94,7 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
+pub(crate) mod ride;
 /// `takeover_do`, a few checked actions in one call.
 mod script;
 /// The Hireling's stops: the human's touch, looked at before every send.
@@ -1119,7 +1124,7 @@ pub fn short(s: &str, most: usize) -> String {
 }
 
 /// One element's line, with `r` its ref.
-pub fn node_line(n: &Node, r: usize) -> String {
+pub fn node_line(n: &Node, r: &str) -> String {
     let mut l = format!("{}- {}", "  ".repeat(n.depth), n.control);
     if !n.name.is_empty() {
         l.push_str(&format!(" {:?}", short(&n.name, 100)));
@@ -1144,21 +1149,56 @@ pub fn node_line(n: &Node, r: usize) -> String {
     if !n.actions.is_empty() {
         l.push_str(&format!(" ({})", n.actions.join(", ")));
     }
-    l.push_str(&format!(" [ref=e{r}]"));
+    l.push_str(&format!(" [ref={r}]"));
     l
 }
 
-/// A window's tree as text: `head`, then a line per node, refs counting
-/// from e0, cut to `limit` bytes. `more` says the window had more elements
-/// than were read.
-pub fn tree_text(head: &str, nodes: &[Node], more: bool, limit: usize) -> String {
+/// Whether a session acts on `n`, for the lean read that leaves the rest
+/// out ([`tree_diff::actionable`]).
+pub fn actionable(n: &Node) -> bool {
+    tree_diff::actionable(n.control, &n.actions, &n.state)
+}
+
+/// `n` under ref `r` as the diff knows it: no place, no depth, focus apart.
+pub fn item_of(n: &Node, r: &str) -> Item {
+    Item {
+        key: r.to_string(),
+        control: n.control.to_string(),
+        name: n.name.clone(),
+        value: n.value.clone(),
+        automation_id: n.automation_id.clone(),
+        enabled: n.enabled,
+        state: n
+            .state
+            .iter()
+            .filter(|s| **s != "focused")
+            .map(|s| s.to_string())
+            .collect(),
+        focused: n.state.contains(&"focused"),
+    }
+}
+
+/// The elements of a read a session acts on, as the diff knows them.
+pub fn items_of(nodes: &[Node], refs: &[String]) -> Vec<Item> {
+    nodes
+        .iter()
+        .zip(refs)
+        .filter(|(n, _)| actionable(n))
+        .map(|(n, r)| item_of(n, r))
+        .collect()
+}
+
+/// A window's tree as text: `head`, then a line per node with its ref
+/// from `refs`, cut to `limit` bytes. `more` says the window had more
+/// elements than were read.
+pub fn tree_text(head: &str, nodes: &[Node], refs: &[String], more: bool, limit: usize) -> String {
     let mut out = String::from(head);
-    for (i, n) in nodes.iter().enumerate() {
-        let line = node_line(n, i);
+    for (i, (n, r)) in nodes.iter().zip(refs).enumerate() {
+        let line = node_line(n, r);
         if out.len() + line.len() + 1 > limit {
             out.push_str(&format!(
-                "\n(cut short here at e{i} of {}: take a takeover_screenshot, or act on what is \
-                 above and snapshot again)",
+                "\n(cut short here at element {i} of {}: take a takeover_screenshot, or act on \
+                 what is above and snapshot again)",
                 nodes.len()
             ));
             return out;
@@ -1171,6 +1211,33 @@ pub fn tree_text(head: &str, nodes: &[Node], more: bool, limit: usize) -> String
             "\n(UI Automation shows nothing inside this window: take a takeover_screenshot)",
         );
     }
+    if more {
+        out.push_str(&format!(
+            "\n(the window has more than {MOST_ELEMENTS} elements; these are the first)"
+        ));
+    }
+    out
+}
+
+/// Said under every read, so a session keeps using a ref it has rather
+/// than reading the window again for it.
+const REFS_HOLD: &str = " A ref stays the same in every read while its element lives.";
+
+/// The lean read of a window, for the Hireling: `head`, then only what a
+/// session acts on, flat, without places, cut to `limit` bytes. Its tokens
+/// are a fraction of the whole tree's, and a click is by ref anyway.
+pub fn lean_text(head: &str, nodes: &[Node], refs: &[String], more: bool, limit: usize) -> String {
+    let items = items_of(nodes, refs);
+    let mut out = format!("{head} Only what can be acted on is listed.");
+    if items.is_empty() {
+        out.push_str(
+            "\n(nothing here can be acted on through UI Automation: take a takeover_screenshot)",
+        );
+        return out;
+    }
+    let (text, _) = tree_diff::whole(&items, limit.saturating_sub(out.len() + 1));
+    out.push('\n');
+    out.push_str(&text);
     if more {
         out.push_str(&format!(
             "\n(the window has more than {MOST_ELEMENTS} elements; these are the first)"
@@ -1255,11 +1322,6 @@ pub fn absolute(x: i32, y: i32, desk: [i32; 4]) -> (i32, i32) {
         share::absolute(x.saturating_sub(left), width),
         share::absolute(y.saturating_sub(top), height),
     )
-}
-
-/// The ref number in `e12`.
-pub fn ref_number(r: &str) -> Option<usize> {
-    r.trim().strip_prefix('e')?.parse().ok()
 }
 
 /// Why a chord is not pressed at all: the Windows key acts on the shell,
@@ -1571,17 +1633,80 @@ struct Com {
     one: IUIAutomationCacheRequest,
 }
 
-/// The elements of the last snapshot, by ref.
+/// What the session's reads of windows left: each window's elements by
+/// ref, to act on, and what the session was told of each, to diff the
+/// next read against. A ref is made from the element's runtime id
+/// ([`tree_diff::ref_of`]), so it means the same element in every read of
+/// the window while that element lives; once it is gone the ref names
+/// nothing, and an action by it is refused rather than aimed at whatever
+/// looks like it now.
+#[derive(Default)]
 struct Snap {
+    /// The newest read of each window, newest last, a few windows only.
+    reads: Vec<WindowRead>,
+    seen: tree_diff::Seen,
+}
+
+/// One read of a window: its elements, each beside its ref.
+struct WindowRead {
     hwnd: isize,
+    refs: Vec<String>,
     elements: Vec<IUIAutomationElement>,
+}
+
+/// What a ref finds in the kept reads.
+enum Found {
+    One(IUIAutomationElement),
+    /// Two elements of the read share it, so neither is acted on.
+    Two,
+    /// Not in the newest read of the window, or the window was not read.
+    Missing,
+}
+
+impl Snap {
+    fn keep(&mut self, hwnd: isize, refs: Vec<String>, elements: Vec<IUIAutomationElement>) {
+        self.reads.retain(|k| k.hwnd != hwnd);
+        self.reads.push(WindowRead {
+            hwnd,
+            refs,
+            elements,
+        });
+        if self.reads.len() > tree_diff::SEEN_WINDOWS {
+            self.reads.remove(0);
+        }
+    }
+
+    fn find(&self, hwnd: isize, r: &str) -> Found {
+        let Some(k) = self.reads.iter().find(|k| k.hwnd == hwnd) else {
+            return Found::Missing;
+        };
+        match tree_diff::named(&k.refs, r) {
+            tree_diff::Named::One(i) => k
+                .elements
+                .get(i)
+                .cloned()
+                .map_or(Found::Missing, Found::One),
+            tree_diff::Named::Two => Found::Two,
+            tree_diff::Named::None => Found::Missing,
+        }
+    }
+}
+
+/// Every element of a window, read at once from one cached tree: the
+/// nodes as a snapshot tells them, each one's ref and its element.
+struct Tree {
+    nodes: Vec<Node>,
+    refs: Vec<String>,
+    elements: Vec<IUIAutomationElement>,
+    more: bool,
+    origin: RECT,
 }
 
 /// The desktop side of the MCP server, set up on first use.
 #[derive(Default)]
 pub struct Takeover {
     com: Option<Com>,
-    snap: Option<Snap>,
+    snap: Snap,
     /// The helper that reaches programs running as administrator, once
     /// one has been needed.
     helper: Option<Helper>,
@@ -1691,8 +1816,11 @@ fn looked<T, A: FnMut(Value) -> Result<Value, String>>(
     read
 }
 
-const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
+const PROPERTIES: [UIA_PROPERTY_ID; 18] = [
     UIA_NamePropertyId,
+    // What a ref is made of, cached so a read of two thousand elements
+    // does not ask the program two thousand times more.
+    UIA_RuntimeIdPropertyId,
     UIA_ControlTypePropertyId,
     UIA_AutomationIdPropertyId,
     UIA_IsEnabledPropertyId,
@@ -3665,8 +3793,9 @@ impl Takeover {
         Ok(Some(what))
     }
 
-    fn snapshot(&mut self, w: &Window) -> Result<String, String> {
-        mark_here("snapshot.start", None, "");
+    /// Every element of `w`, read in one go from a cached tree, each with
+    /// its ref.
+    fn read_tree(&mut self, w: &Window) -> Result<Tree, String> {
         let com = self.com()?;
         let (uia, tree, id) = (Sent(com.uia.clone()), Sent(com.tree.clone()), w.hwnd);
         let root = timed(TREE_WAIT, &w.title, move || {
@@ -3675,13 +3804,31 @@ impl Takeover {
         let root = root.get();
         mark_here("snapshot.cached", None, "");
         let origin = window_rect(w.hwnd);
-        let mut nodes = Vec::new();
-        let mut elements = Vec::new();
-        let mut more = false;
-        walk(&root, 0, origin, &mut nodes, &mut elements, &mut more);
-        let head = format!(
-            "Window {:?} id={}, {} pid {}, {} x {} pixels. Places are x,y from the window's \
-             top left corner, then width x height.",
+        let mut read = Tree {
+            nodes: Vec::new(),
+            refs: Vec::new(),
+            elements: Vec::new(),
+            more: false,
+            origin,
+        };
+        walk(&root, 0, "", &mut read);
+        Ok(read)
+    }
+
+    /// Reads `w` whole and keeps its elements by ref, giving back the read
+    /// as the diff knows it.
+    fn read_kept(&mut self, w: &Window) -> Result<(Vec<Node>, Vec<String>, bool, RECT), String> {
+        let t = self.read_tree(w)?;
+        self.snap.keep(w.hwnd, t.refs.clone(), t.elements);
+        Ok((t.nodes, t.refs, t.more, t.origin))
+    }
+
+    fn snapshot(&mut self, w: &Window) -> Result<String, String> {
+        mark_here("snapshot.start", None, "");
+        let (nodes, refs, more, origin) = self.read_kept(w)?;
+        let lean = ride::is_hireling();
+        let mut head = format!(
+            "Window {:?} id={}, {} pid {}, {} x {} pixels.",
             w.title,
             w.hwnd,
             w.exe,
@@ -3689,42 +3836,68 @@ impl Takeover {
             origin.right - origin.left,
             origin.bottom - origin.top
         );
-        let count = elements.len();
-        self.snap = Some(Snap {
-            hwnd: w.hwnd,
-            elements,
-        });
-        let tree = tree_text(&head, &nodes, more, crate::mcp::MOST_TEXT);
+        if !lean {
+            head.push_str(" Places are x,y from the window's top left corner, then width x height.");
+        }
+        head.push_str(REFS_HOLD);
+        let count = nodes.len();
+        let tree = if lean {
+            lean_text(&head, &nodes, &refs, more, ride::LEAN_TEXT)
+        } else {
+            tree_text(&head, &nodes, &refs, more, crate::mcp::MOST_TEXT)
+        };
+        // What the session now knows of the window, so what the next
+        // action changes is told as a diff of it.
+        self.snap.seen.put(w.hwnd, items_of(&nodes, &refs));
         mark_here(
             "snapshot.end",
             Some(tree.len() as u64),
-            &format!("bytes, {count} elements, {} nodes", nodes.len()),
+            &format!(
+                "bytes, {count} elements{}",
+                if lean { ", lean" } else { "" }
+            ),
         );
         Ok(tree)
     }
 
+    /// The element `r` names in `w`. A ref not in the newest read of `w`
+    /// may be of an element that came since, so `w` is read again once;
+    /// one still not there is refused, never matched to a look-alike.
     fn by_ref(&mut self, w: &Window, r: &str) -> Result<Aim, String> {
-        let n = ref_number(r).ok_or(format!("{r:?} is not a ref; refs look like e12"))?;
-        let el = match &self.snap {
-            Some(s) if s.hwnd != w.hwnd => {
+        let r = tree_diff::parse_ref(r).ok_or(format!(
+            "{r:?} is not a ref; refs look like e4k2m9q, from takeover_snapshot or an action's \
+             answer"
+        ))?;
+        let mut found = self.snap.find(w.hwnd, &r);
+        if matches!(found, Found::Missing) {
+            self.read_kept(w)?;
+            found = self.snap.find(w.hwnd, &r);
+        }
+        let gone = || {
+            format!(
+                "{r} names nothing in {:?} now: the element it named is gone (the window drew \
+                 itself again, or that part closed), or the ref is from another window. Nothing \
+                 was done. Use a ref from the newest takeover_snapshot or action answer, or the \
+                 element's name",
+                w.title
+            )
+        };
+        let el = match found {
+            Found::One(el) => el,
+            Found::Two => {
                 return Err(format!(
-                    "{r} is from a snapshot of another window; take a takeover_snapshot of this one"
+                    "{r} names two elements of {:?}, so neither is acted on; use the element's \
+                     name",
+                    w.title
                 ))
             }
-            Some(s) => s.elements.get(n).cloned(),
-            None => None,
-        }
-        .ok_or(format!(
-            "there is no {r} in the last takeover_snapshot of this window; take a new one"
-        ))?;
+            Found::Missing => return Err(gone()),
+        };
         let one = Sent(self.com()?.one.clone());
         let fresh = read_on_the_side(&el, move |el| {
             unsafe { el.BuildUpdatedCache(one.get()) }.map(Sent)
         })
-        .ok_or(format!(
-            "{r} is gone from the window, or the program does not answer; take a new \
-             takeover_snapshot"
-        ))?;
+        .ok_or_else(|| format!("{}, or the program does not answer", gone()))?;
         Ok(aim_of(fresh.0))
     }
 
@@ -4442,31 +4615,62 @@ fn node_of(el: &IUIAutomationElement, depth: usize, origin: RECT) -> Node {
     }
 }
 
-/// The cached children of `el` into `nodes`, each kept in `elements` at
-/// its ref.
-fn walk(
-    el: &IUIAutomationElement,
-    depth: usize,
-    origin: RECT,
-    nodes: &mut Vec<Node>,
-    elements: &mut Vec<IUIAutomationElement>,
-    more: &mut bool,
-) {
+/// The runtime id UI Automation gives `el`, from the cache: unique on the
+/// desktop while the element lives.
+fn runtime_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let v = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }.ok()?;
+    // SAFETY: the variant is read as the type it says it holds, and the
+    // array is copied out before `v` is dropped, which frees it.
+    unsafe {
+        let raw = &v.Anonymous.Anonymous;
+        if raw.vt.0 != VT_ARRAY.0 | VT_I4.0 {
+            return None;
+        }
+        let sa = raw.Anonymous.parray;
+        if sa.is_null() {
+            return None;
+        }
+        let lo = SafeArrayGetLBound(sa, 1).ok()?;
+        let hi = SafeArrayGetUBound(sa, 1).ok()?;
+        let mut data = std::ptr::null_mut();
+        SafeArrayAccessData(sa, &mut data).ok()?;
+        let n = usize::try_from(hi - lo + 1).unwrap_or(0);
+        let id = if data.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data as *const i32, n).to_vec()
+        };
+        let _ = SafeArrayUnaccessData(sa);
+        Some(id)
+    }
+}
+
+/// The cached children of `el` into `read`, each with its element and its
+/// ref. `place` is where `el` is in the tree, for an element that gives no
+/// runtime id.
+fn walk(el: &IUIAutomationElement, depth: usize, place: &str, read: &mut Tree) {
     let Ok(kids) = (unsafe { el.GetCachedChildren() }) else {
         return;
     };
     let n = unsafe { kids.Length() }.unwrap_or(0);
     for i in 0..n {
-        if nodes.len() >= MOST_ELEMENTS {
-            *more = true;
+        if read.nodes.len() >= MOST_ELEMENTS {
+            read.more = true;
             return;
         }
         let Ok(kid) = (unsafe { kids.GetElement(i) }) else {
             continue;
         };
-        nodes.push(node_of(&kid, depth, origin));
-        elements.push(kid.clone());
-        walk(&kid, depth + 1, origin, nodes, elements, more);
+        let node = node_of(&kid, depth, read.origin);
+        let here = format!("{place}/{i}{}", node.control);
+        let r = match runtime_id(&kid) {
+            Some(id) if !id.is_empty() => tree_diff::ref_of(&id),
+            _ => tree_diff::ref_of_place(&format!("{here} {:?}", node.name)),
+        };
+        read.nodes.push(node);
+        read.refs.push(r);
+        read.elements.push(kid.clone());
+        walk(&kid, depth + 1, &here, read);
     }
 }
 
@@ -5593,8 +5797,8 @@ mod tests {
             state: vec!["focused"],
         };
         assert_eq!(
-            node_line(&n, 12),
-            "    - Button \"Transfer to Controller\" id=btnTransfer disabled focused at 10,20 80x24 (invoke) [ref=e12]"
+            node_line(&n, "e1234567"),
+            "    - Button \"Transfer to Controller\" id=btnTransfer disabled focused at 10,20 80x24 (invoke) [ref=e1234567]"
         );
         let e = Node {
             control: "Edit",
@@ -5603,7 +5807,10 @@ mod tests {
             actions: vec!["value"],
             ..Default::default()
         };
-        assert_eq!(node_line(&e, 0), "- Edit value=\"42\" (value) [ref=e0]");
+        assert_eq!(
+            node_line(&e, "e0000000"),
+            "- Edit value=\"42\" (value) [ref=e0000000]"
+        );
     }
 
     #[test]
@@ -5615,14 +5822,50 @@ mod tests {
             ..Default::default()
         };
         let nodes = vec![n; 10];
-        let full = tree_text("Head", &nodes, false, 100_000);
+        let refs: Vec<String> = (0..10).map(|i| format!("e000000{i}")).collect();
+        let full = tree_text("Head", &nodes, &refs, false, 100_000);
         assert_eq!(full.lines().count(), 11);
-        assert!(full.contains("[ref=e9]"));
-        let cut = tree_text("Head", &nodes, true, 200);
-        assert!(cut.contains("cut short here at e"), "{cut}");
+        assert!(full.contains("[ref=e0000009]"));
+        let cut = tree_text("Head", &nodes, &refs, true, 200);
+        assert!(cut.contains("cut short here at element"), "{cut}");
         assert!(cut.len() < 400);
-        assert!(tree_text("Head", &nodes, true, 100_000).contains("more than 2000"));
-        assert!(tree_text("Head", &[], false, 100).contains("shows nothing"));
+        assert!(tree_text("Head", &nodes, &refs, true, 100_000).contains("more than 2000"));
+        assert!(tree_text("Head", &[], &[], false, 100).contains("shows nothing"));
+    }
+
+    #[test]
+    fn a_lean_read_keeps_only_what_is_acted_on() {
+        let text = Node {
+            control: "Text",
+            name: "Hello".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let button = Node {
+            depth: 3,
+            control: "Button",
+            name: "Reply".into(),
+            enabled: true,
+            rect: [1, 2, 3, 4],
+            actions: vec!["invoke"],
+            state: vec!["focused"],
+            ..Default::default()
+        };
+        let hidden = Node {
+            state: vec!["offscreen"],
+            ..button.clone()
+        };
+        let refs: Vec<String> = ["e0000000", "e1111111", "e2222222"].map(String::from).to_vec();
+        let lean = lean_text("Head.", &[text, button.clone(), hidden], &refs, false, 10_000);
+        assert_eq!(
+            lean,
+            "Head. Only what can be acted on is listed.\nButton \"Reply\" [e1111111]\nfocus: \
+             Button \"Reply\" [e1111111]"
+        );
+        let item = item_of(&button, "e1111111");
+        assert!(item.focused);
+        assert!(item.state.is_empty());
+        assert!(lean_text("Head.", &[], &[], false, 100).contains("nothing here"));
     }
 
     #[test]
@@ -5826,13 +6069,6 @@ mod tests {
         assert_eq!(absolute(3, 3, [0, 0, 0, 0]), (0, 0));
     }
 
-    #[test]
-    fn refs_are_numbers_after_an_e() {
-        assert_eq!(ref_number("e12"), Some(12));
-        assert_eq!(ref_number(" e0 "), Some(0));
-        assert_eq!(ref_number("12"), None);
-        assert_eq!(ref_number("ex"), None);
-    }
 
     /// Not a check but a run to watch: opens a file in Notepad, reads it,
     /// types, selects all, takes pictures, closes the tab without saving.

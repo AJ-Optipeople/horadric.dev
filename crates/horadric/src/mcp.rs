@@ -546,7 +546,11 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             n if is_takeover(n) => {
                 let app = &mut self.app;
                 let mut app = |body| traced_ask(app, body);
-                self.takeover.tool(n, args, &mut app, self.settle)
+                let mut answer = self.takeover.tool(n, args, &mut app, self.settle);
+                if let Ok(out) = answer.as_mut() {
+                    self.takeover.ride_along(n, out);
+                }
+                answer
             }
             _ => Err(format!("there is no tool {name}")),
         }
@@ -1275,7 +1279,7 @@ fn takeover_tools() -> Vec<Value> {
         json!({
             "window": window(),
             "reason": reason(),
-            "ref": { "type": "string", "description": "A ref from takeover_snapshot of this window, like e12" },
+            "ref": { "type": "string", "description": "A ref from takeover_snapshot or an earlier answer about this window, like e4k2m9q" },
             "name": { "type": "string", "description": format!("Or the element to {verb}: its name or automation id, else part of the name, then of the id") },
             "risky": risky(),
         })
@@ -1324,9 +1328,9 @@ fn takeover_tools() -> Vec<Value> {
             "A window's controls as text, through UI Automation: each button, field, list, tree \
              item and label with its type, name, value, automation id, whether it is enabled, \
              where it is in the window and what it can do (invoke, toggle, select, expand, \
-             value), and a ref like e12 for takeover_click, takeover_type and \
-             takeover_screenshot. Take a new one after the window changes; refs from an old \
-             one go stale.",
+             value), and a ref like e4k2m9q for takeover_click, takeover_type and \
+             takeover_screenshot. A ref stays the same in every read while its element lives; \
+             one whose element is gone is refused, never aimed elsewhere.",
             json!({ "window": window(), "reason": reason() }),
             &["window"],
         ),
