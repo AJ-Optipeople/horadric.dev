@@ -257,6 +257,7 @@ impl Field {
             }
             Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
             Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
+            Field::Key(Action::Hireling) => "Brings up the helper you talk to, or puts it away",
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
@@ -2402,6 +2403,7 @@ mod tests {
                 Field::Key(Action::CompanionTakeOver),
                 Field::Key(Action::CompanionType),
                 Field::Key(Action::CompanionPause),
+                Field::Key(Action::Hireling),
                 Field::KeysNote
             ]
         );

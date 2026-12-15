@@ -202,6 +202,8 @@ mod net;
 #[cfg(windows)]
 mod new_tab;
 #[cfg(windows)]
+pub(crate) mod orb;
+#[cfg(windows)]
 mod pane;
 #[cfg(windows)]
 mod picker;

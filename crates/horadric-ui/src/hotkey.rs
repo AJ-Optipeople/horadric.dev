@@ -31,10 +31,12 @@ pub enum Action {
     CompanionType,
     /// Stops the companion watching, or lets it watch again.
     CompanionPause,
+    /// Brings up the Hireling's orb, or puts it away.
+    Hireling,
 }
 
 /// How many shortcuts there are.
-pub const COUNT: usize = 10;
+pub const COUNT: usize = 11;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -48,6 +50,7 @@ impl Action {
         Action::CompanionTakeOver,
         Action::CompanionType,
         Action::CompanionPause,
+        Action::Hireling,
     ];
 
     /// Registered with Windows for every program, rather than read by the
@@ -99,6 +102,7 @@ impl Action {
             Action::CompanionTakeOver => "companion_take_over",
             Action::CompanionType => "companion_type",
             Action::CompanionPause => "companion_pause",
+            Action::Hireling => "hireling",
         }
     }
 
@@ -114,6 +118,7 @@ impl Action {
             Action::CompanionTakeOver => "Hand this to the companion",
             Action::CompanionType => "Type the companion's answer",
             Action::CompanionPause => "Pause the companion",
+            Action::Hireling => "Call the Hireling",
         }
     }
 
@@ -125,7 +130,8 @@ impl Action {
     /// terminal; it is no global, so dev and installed share it.
     /// The companion's letters, G, J and B, type nothing with AltGr on
     /// the Danish, German and Polish layouts, and Word has no shortcut
-    /// of its own on Ctrl+Alt with any of them.
+    /// of its own on Ctrl+Alt with any of them. The Hireling's U is the
+    /// same.
     pub fn default_chord(self, dev: bool) -> Chord {
         if self == Action::Dictate {
             return Chord {
@@ -146,6 +152,7 @@ impl Action {
             Action::CompanionTakeOver => u16::from(b'G'),
             Action::CompanionType => u16::from(b'J'),
             Action::CompanionPause => u16::from(b'B'),
+            Action::Hireling => u16::from(b'U'),
             Action::Dictate => VK_SPACE,
         };
         Chord {
@@ -374,7 +381,8 @@ mod tests {
                 "Ctrl+Alt+H",
                 "Ctrl+Alt+G",
                 "Ctrl+Alt+J",
-                "Ctrl+Alt+B"
+                "Ctrl+Alt+B",
+                "Ctrl+Alt+U"
             ]
         );
         assert_eq!(

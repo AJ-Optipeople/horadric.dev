@@ -160,6 +160,9 @@ mod takeover;
 #[path = "ghost/mod.rs"]
 mod ghost;
 
+#[path = "orb/app_side.rs"]
+mod orb_app;
+
 #[path = "guard.rs"]
 mod guard;
 
@@ -435,6 +438,8 @@ pub(crate) enum Input {
     /// the others in the column under it make room. None when the drag
     /// was lost without a drop.
     Carry(String, Option<(i32, i32)>),
+    /// The human did something on the Hireling's orb.
+    Orb(crate::orb::Event),
     /// The wheel turned this many notches over the window with this key,
     /// outside anything that scrolls by itself: its column scrolls.
     Scroll(String, i32),
@@ -1059,6 +1064,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         warriv_line: RefCell::new(HashMap::new()),
     });
     menu::init(Rc::clone(&shared));
+    crate::orb::init(&shared);
     // The menus' Identity lines ask their questions before Settings was
     // ever opened.
     crate::vault::settings::set_shared(Rc::clone(&shared));
@@ -4583,6 +4589,7 @@ impl App {
                 ),
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
+                Some(Action::Hireling) => self.orb_chord(),
                 Some(Action::Toggle) => {
                     self.toggle();
                 }
@@ -10315,6 +10322,7 @@ impl App {
                     self.drop_window(&key, x, y);
                 }
                 Input::Carry(key, Some((x, y))) => self.carry_window(&key, x, y),
+                Input::Orb(e) => self.orb_event(e),
                 Input::Carry(_, None) => {
                     self.carried = None;
                     self.carry_at = None;
