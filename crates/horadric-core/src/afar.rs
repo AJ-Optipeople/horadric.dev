@@ -1666,6 +1666,75 @@ pub fn tile_task<'a>(tasks: &'a [Task], remote: &str) -> Option<&'a Task> {
     }
 }
 
+/// What the bot's own tile goes by among its sessions. No session id
+/// there is so, and no task's tile ([`TASK_TILE`]) either.
+const BOT_TILE: &str = "bot-home";
+
+/// Whether a session id on a bot is the bot's own tile.
+pub fn is_bot_tile(remote: &str) -> bool {
+    remote == BOT_TILE
+}
+
+/// The bot's own tile, named `name`, under [`HOME`]. It stands for the
+/// bot rather than for a task, so it is there with no task at all: once
+/// every task is closed, it is still where the bot is opened and given
+/// work.
+pub fn bot_tile(name: &str, tasks: &Tasks) -> Entry {
+    Entry {
+        id: BOT_TILE.to_string(),
+        name: name.to_string(),
+        project: HOME.to_string(),
+        // Its tasks light their own tiles; this one lighting too would
+        // call the human twice for one thing.
+        phase: Phase::Idle,
+        line: bot_line(tasks),
+        paused: false,
+        since: None,
+        agent: None,
+        talked: false,
+        worktree: false,
+    }
+}
+
+/// What the bot's own tile says: whether it is held, and how many of its
+/// tasks wait for the human or are at work.
+pub fn bot_line(tasks: &Tasks) -> String {
+    let waits = tasks.list.iter().filter(|t| t.state == bot::State::Waiting).count();
+    let works = (tasks.list.iter())
+        .filter(|t| matches!(t.state, bot::State::Queued | bot::State::Starting | bot::State::Working))
+        .count();
+    let mut parts = Vec::new();
+    if tasks.usage {
+        parts.push("On hold (usage limit)".to_string());
+    } else if tasks.hold {
+        parts.push("On hold".to_string());
+    }
+    if waits > 0 {
+        parts.push(format!("{waits} waiting for you"));
+    }
+    if works > 0 {
+        parts.push(format!("{works} at work"));
+    }
+    if parts.is_empty() {
+        return "Ready for a task".into();
+    }
+    parts.join(", ")
+}
+
+/// A bot's tiles: its own ([`bot_tile`]) first, then its sessions with
+/// its tasks worked in ([`with_tasks`]).
+pub fn bot_tiles(
+    name: &str,
+    list: &[Entry],
+    tasks: &Tasks,
+    name_of: &dyn Fn(&str) -> Option<String>,
+    now: u64,
+) -> Vec<Entry> {
+    let mut out = vec![bot_tile(name, tasks)];
+    out.extend(with_tasks(list, &tasks.list, name_of, now));
+    out
+}
+
 /// How long the tile of a task that is over, and has no session left to
 /// show it, stays: a bot keeps forty of them, and yesterday's are not
 /// what the human looks for among today's work.
@@ -2957,6 +3026,33 @@ mod tests {
         assert_eq!(task_project("/srv/shop/", &names), "shop");
         assert_eq!(task_project("C:\\work\\app", &names), "app");
         assert_eq!(task_project("", &names), HOME);
+    }
+
+    #[test]
+    fn a_bot_keeps_its_own_tile_with_every_task_closed() {
+        let mut t = tasks();
+        t.list.clear();
+        let shown = bot_tiles("vps", &[], &t, &names, 1_800_000_000);
+        assert_eq!(shown.len(), 1);
+        let own = &shown[0];
+        assert!(is_bot_tile(&own.id) && !is_task_tile(&own.id));
+        assert_eq!((own.name.as_str(), own.project.as_str()), ("vps", HOME));
+        assert_eq!(own.line, "Ready for a task");
+        assert_eq!(own.phase, Phase::Idle);
+        // It stands for no task, so no task's menu is offered on it.
+        assert_eq!(tile_task(&tasks().list, &own.id), None);
+        // With tasks it comes first and says how they stand.
+        let mut t = tasks();
+        t.list[0].state = bot::State::Waiting;
+        t.list[1].state = bot::State::Working;
+        t.hold = true;
+        let shown = bot_tiles("vps", &[], &t, &names, t.list[0].at);
+        assert_eq!(shown.len(), 3);
+        assert!(is_bot_tile(&shown[0].id));
+        assert_eq!(shown[0].line, "On hold, 1 waiting for you, 1 at work");
+        t.usage = true;
+        t.list.clear();
+        assert_eq!(bot_line(&t), "On hold (usage limit)");
     }
 
     #[test]

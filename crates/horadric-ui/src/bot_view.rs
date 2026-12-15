@@ -610,6 +610,53 @@ pub(super) fn own_tile(name: &str, o: &Offer, open: usize, hide: Item) -> Vec<It
     items
 }
 
+/// The menu of the bot's own tile: its tasks first, a word when the bot
+/// is out of reach or only watched, then `more`, the bot lines its
+/// cluster menu holds (a task, the hold, closing, schedules, sensors).
+pub(super) fn bot_tile_menu(name: &str, o: &Offer, open: usize, more: Vec<Item>, hide: Item) -> Vec<Item> {
+    let mut items = vec![Item::action(open, "Show tasks").default()];
+    if !o.up {
+        items.push(Item::Disabled(format!("{name} out of reach")));
+    } else if !o.control {
+        items.push(Item::Disabled(format!("View only: {name} lets this PC watch")));
+    }
+    if !more.is_empty() {
+        items.push(Item::Separator);
+        items.extend(more);
+    }
+    items.extend([Item::Separator, hide]);
+    items
+}
+
+/// The file the bot's own tile shows its tasks in, beside its tasks'
+/// pages, which are named `<title>-<mark>.md` and so never this.
+const TASKS_PAGE: &str = "tasks.md";
+
+/// What the stage shows of a bot's tasks, newest first, from its own
+/// tile: each one's title, how it stands, where and since when.
+pub(super) fn tasks_page(
+    bot: &str,
+    tasks: &afar::Tasks,
+    name_of: &dyn Fn(&str) -> Option<String>,
+    now: u64,
+) -> String {
+    let mut page = format!("# {bot}\n\n{}.\n\n", afar::bot_line(tasks));
+    if tasks.list.is_empty() {
+        page.push_str("No tasks. ");
+    }
+    page.push_str("Right-click the tile and pick \"Give the bot a task\u{2026}\" for a new one.\n");
+    for t in tasks.list.iter().rev() {
+        let ago = crate::contextpanel::ago(now.saturating_sub(t.at));
+        let project = afar::task_project(&t.project, name_of);
+        page.push_str(&format!(
+            "\n## {}\n\n{} in {project}, {ago}.\n",
+            t.title,
+            afar::task_line(t, "")
+        ));
+    }
+    page
+}
+
 /// A session's tile's menu with the bot's lines under it.
 pub(super) fn with_lines(mut items: Vec<Item>, o: &Offer) -> Vec<Item> {
     let mut more = branch_lines(o.task);
@@ -1414,8 +1461,9 @@ impl App {
         }
     }
 
-    /// A bot's sessions with its tasks worked in, as its tiles show
-    /// them: see [`afar::with_tasks`]. Any other brother's list as it is.
+    /// A bot's own tile, then its sessions with its tasks worked in, as
+    /// its tiles show them: see [`afar::bot_tiles`]. Any other brother's
+    /// list as it is.
     pub(super) fn bot_tiles(&self, key: &str, list: &[afar::Entry]) -> Vec<afar::Entry> {
         let Some(p) = self.far.peers.get(key).filter(|p| p.bot) else {
             return list.to_vec();
@@ -1426,7 +1474,14 @@ impl App {
                 .find(|(at, _)| at == path)
                 .map(|(_, name)| name.clone())
         };
-        afar::with_tasks(list, &p.tasks.list, &name_of, unix_now())
+        afar::bot_tiles(&p.name, list, &p.tasks, &name_of, unix_now())
+    }
+
+    /// Whether tile `id` is a bot's own tile, and the bot's key if so.
+    fn bot_own_tile(&self, id: &str) -> Option<String> {
+        let key = self.far_brother_key(id)?;
+        let own = afar::remote_id(id, &key).is_some_and(afar::is_bot_tile);
+        (own && self.far.peers.get(&key).is_some_and(|p| p.bot)).then_some(key)
     }
 
     /// The bot and the task a brother's tile `id` stands for.
@@ -1459,6 +1514,11 @@ impl App {
             cowork: p.cowork,
             task: task.as_ref(),
         };
+        if afar::remote_id(id, &key).is_some_and(afar::is_bot_tile) {
+            let cluster = self.project_of(id).unwrap_or_default();
+            let more = self.bot_cluster_lines(&cluster);
+            return Some(bot_tile_menu(&p.name, &offer, open, more, hide));
+        }
         let own = afar::remote_id(id, &key).is_some_and(afar::is_task_tile);
         Some(if own {
             own_tile(&p.name, &offer, open, hide)
@@ -1470,6 +1530,11 @@ impl App {
     /// Acts on a pick of the bot's lines on tile `id`; false for any
     /// other pick.
     pub(super) fn bot_picked(&mut self, id: &str, picked: usize) -> bool {
+        // The bot's own tile holds the cluster menu's bot lines.
+        if self.bot_own_tile(id).is_some() {
+            let cluster = self.project_of(id).unwrap_or_default();
+            return self.bot_cluster_picked(&cluster, picked);
+        }
         if !matches!(picked, BOT_TASK | BOT_HOLD | TASK_SAY | TASK_STOP | PULL_BOT | TASK_CLOSE) {
             return false;
         }
@@ -1982,6 +2047,10 @@ impl App {
     /// A click on a task's own tile: its reply on the stage, as a file of
     /// a brother is shown. False for any other tile.
     pub(super) fn bot_reveal(&mut self, id: &str) -> bool {
+        if let Some(key) = self.bot_own_tile(id) {
+            self.bot_show_tasks(id, &key);
+            return true;
+        }
         let Some(key) = self.far_brother_key(id) else {
             return false;
         };
@@ -2015,6 +2084,24 @@ impl App {
             self.far_send(&key, json!({"t": "reply", "id": task.id}));
         }
         true
+    }
+
+    /// A click on the bot's own tile `id`: its tasks as they stand, on the
+    /// stage as a task's reply is shown.
+    fn bot_show_tasks(&mut self, id: &str, key: &str) {
+        let Some(p) = self.far.peers.get(key) else {
+            return;
+        };
+        let name_of = |path: &str| {
+            (p.projects.iter().find(|(at, _)| at == path)).map(|(_, name)| name.clone())
+        };
+        let text = tasks_page(&p.name, &p.tasks, &name_of, unix_now());
+        let (Some(cluster), Some(dir)) = (self.project_of(id), pages(key)) else {
+            return;
+        };
+        if keep_page(&dir, TASKS_PAGE, &text) {
+            self.open_view(&cluster, &dir, TASKS_PAGE);
+        }
     }
 
     /// At every check: tasks not answered go again or are given up, the
