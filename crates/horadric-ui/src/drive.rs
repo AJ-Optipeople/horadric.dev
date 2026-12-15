@@ -102,6 +102,19 @@ impl App {
             let op = op.to_string();
             return self.companion_call(&op, call);
         }
+        // The Hireling's hand over is no project's either, and starts a
+        // session: only a session the app runs, with its key.
+        if let Some(op) =
+            (call.body.get("op").and_then(Value::as_str)).filter(|op| op.starts_with("hireling."))
+        {
+            if !self.keyed(&call.session, &call.body) {
+                return call.reply.send(error(
+                    "Horadric hands a task over only for a session it runs, with that key.",
+                ));
+            }
+            let op = op.to_string();
+            return self.hireling_call(&op, call);
+        }
         // The agent's desk is no project's either. The key keeps any
         // other local program from opening it under a session's name.
         if let Some(op) =

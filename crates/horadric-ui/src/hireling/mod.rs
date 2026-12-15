@@ -21,6 +21,7 @@
 //! Folios' is. What other threads hand in ([`heard`], [`pause`],
 //! [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
+pub(crate) mod doer;
 mod guard;
 pub(crate) mod reflex;
 mod talker;
@@ -327,6 +328,8 @@ impl App {
             if let Some(id) = with(|s| s.talker.clone()) {
                 crate::folio::stop(&id);
             }
+            // The stops reach the doer too, whichever of the two acts.
+            self.hireling_stop_doer();
             with(|s| s.waiting.clear());
             orb::set_state(if pause { OrbState::Paused } else { OrbState::Idle });
             orb::set_line(if pause {

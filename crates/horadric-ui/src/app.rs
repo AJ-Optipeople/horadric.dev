@@ -837,6 +837,10 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::dictate::use_chord(keys[Action::Dictate.index()]);
     web::set_sizes(&saved.page_sizes);
     ghost::set_speed_saved(saved.desktop_glide_ms);
+    hireling::doer::set_models_saved(
+        saved.hireling_talker_model.clone(),
+        saved.hireling_doer_model.clone(),
+    );
     crate::takeover_mode::set_mode(saved.takeover);
     theme::set_accents(&saved.accents);
     web::set_docks(&saved.page_docks);
@@ -9569,6 +9573,7 @@ impl App {
     /// Once a second: drop long ended sessions and their consoles, redraw
     /// ages, save what changed.
     fn tick(&mut self) {
+        self.hireling_doer_tend();
         if self
             .recovering
             .is_some_and(|since| since.elapsed() > RECOVERED_AFTER)
@@ -9791,6 +9796,8 @@ impl App {
             stones_cast: self.tome.cast.clone(),
             cast_without_asking: !self.tome.ask,
             desktop_glide_ms: ghost::speed_saved(),
+            hireling_talker_model: hireling::doer::models_saved().0,
+            hireling_doer_model: hireling::doer::models_saved().1,
             takeover: crate::takeover_mode::mode(),
             stones_hidden: self.tome.hidden.clone(),
             stones_order: self.tome.order.clone(),

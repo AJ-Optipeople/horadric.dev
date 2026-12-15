@@ -70,7 +70,9 @@ impl App {
         self.start_session(SessionSpec {
             id: Some(id),
             name: Some(NAME.into()),
-            args: talk::args(),
+            // The talker's fence on its setting's model, with the hand
+            // over to the doer allowed.
+            args: horadric_core::hireling_models::talker_args(&super::doer::talker_model()),
             place: Workplace::Here,
             chat: true,
             show: false,

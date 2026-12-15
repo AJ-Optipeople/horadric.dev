@@ -74,6 +74,7 @@ use std::time::Duration;
 use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
 };
+use horadric_core::hireling_grants::{self as loans, HandOver, Program};
 use horadric_core::hireling_trace as trace;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use serde_json::{json, Value};
@@ -790,6 +791,9 @@ pub(super) struct Takeover {
     /// and packaged app id, and when: the window the start brings is
     /// granted as it once, see [`App::takeover_opened`].
     opened: HashMap<String, (String, String, Instant)>,
+    /// The Hireling's talker lending its grants to the doer, while a task
+    /// is handed over (see [`loans`]).
+    loan: Option<HandOver>,
 }
 
 /// The least time between two notices that Windows will ask, per session.
@@ -824,6 +828,56 @@ impl Takeover {
             })
             .collect();
         self.grants.extend(passed);
+        // A task handed over goes on, lent from the talker that follows.
+        if let Some(h) = self.loan.as_mut().filter(|h| h.talker == from) {
+            h.talker = to.to_string();
+        }
+    }
+
+    /// Begins the Hireling's hand over of `task`: the talker's grants for
+    /// the programs `named`, or for those it drives when none are, are
+    /// lent to the doer once it is named on the loan. What was lent.
+    pub(super) fn lend(&mut self, talker: &str, task: &str, named: &[String]) -> Vec<Program> {
+        let grants: Vec<(Program, Level)> = (self.grants.iter())
+            .filter(|(k, _)| k.session == talker)
+            .filter_map(|(k, g)| match g {
+                Grant::None => None,
+                Grant::See => Some((Program::of(k), Level::Look)),
+                Grant::Operate => Some((Program::of(k), Level::Operate)),
+            })
+            .collect();
+        let holding: Vec<Program> = (grants.iter())
+            .map(|(p, _)| p)
+            .filter(|p| {
+                let key = program_key("", &p.program);
+                self.drivers.get(&key).is_some_and(|s| s == talker)
+            })
+            .cloned()
+            .collect();
+        let lent = loans::lent(named, &grants, &holding);
+        self.loan = Some(HandOver::new(talker, task, lent.clone(), Instant::now()));
+        lent
+    }
+
+    pub(super) fn loan(&self) -> Option<&HandOver> {
+        self.loan.as_ref()
+    }
+
+    pub(super) fn loan_mut(&mut self) -> Option<&mut HandOver> {
+        self.loan.as_mut()
+    }
+
+    /// Ends the hand over: the programs the doer drove are the talker's
+    /// to drive again at once, not once the doer's turn is seen to end.
+    pub(super) fn loan_end(&mut self) -> Option<HandOver> {
+        let h = self.loan.take()?;
+        for p in &h.lent {
+            let key = program_key("", &p.program);
+            if self.drivers.get(&key).is_some_and(|s| *s == h.doer) {
+                self.drivers.insert(key, h.talker.clone());
+            }
+        }
+        Some(h)
     }
 
     /// Reads each list again if its file changed, and says what the human
@@ -1292,6 +1346,11 @@ impl App {
         }
         let key = program_key(&r.exe, &r.path);
         let program = program_name(listed_name(&r.exe, &r.path));
+        let loan = self.takeover.loan.as_ref();
+        let lent = Program::of(&p.key());
+        if let Some(h) = loan.filter(|h| loans::lent_away(Some(h), &p.session, &lent, true)) {
+            return Some(loans::lent_away_text(program, &h.task));
+        }
         let asking = self
             .takeover
             .asking
@@ -1322,7 +1381,7 @@ impl App {
             .takeover
             .drivers
             .get(&key)
-            .filter(|s| **s != p.session)?;
+            .filter(|s| **s != p.session && !loans::passes_hold(loan, &p.session, s, &lent))?;
         let working = self
             .shared
             .registry
@@ -1377,11 +1436,24 @@ impl App {
 
     /// What the human answered for this session and program.
     fn grant_of(&self, p: &Pending) -> Grant {
-        self.takeover
-            .grants
-            .get(&p.key())
-            .copied()
-            .unwrap_or_default()
+        let own = self.takeover.grants.get(&p.key()).copied();
+        own.unwrap_or_default().max(self.borrowed(p))
+    }
+
+    /// What the Hireling's doer borrows of the talker's grant for this
+    /// program, read through the talker's grant as it is now so the doer
+    /// never has more than the talker.
+    fn borrowed(&self, p: &Pending) -> Grant {
+        let Some(h) = self.takeover.loan.as_ref() else {
+            return Grant::None;
+        };
+        let program = Program::of(&p.key());
+        let talker_has = match self.takeover.grants.get(&program.key_for(&h.talker)) {
+            Some(Grant::Operate) => Some(Level::Operate),
+            Some(Grant::See) => Some(Level::Look),
+            _ => None,
+        };
+        grant_of_level(loans::borrowed(Some(h), &p.session, &program, talker_has))
     }
 
     /// The pattern on the administrators' list that lets this risky call
