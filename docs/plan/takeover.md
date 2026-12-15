@@ -197,6 +197,10 @@ What Esc stops, exactly:
 - A key press, a click already landed and anything the program does
   after are not stopped.
 
+The Hireling is the one exception to the glide, the held Esc and Bypass:
+its actions land at once, it is stopped by the human's touch, a double
+Esc or the talk chord, and it has no Bypass. See [its plan](skydive.md).
+
 The plate has one switch, Bypass, turned on by holding the mouse on it,
 for a human who trusts the work and watches it. It is on for one
 session, the one the plate showed when it was turned on: another

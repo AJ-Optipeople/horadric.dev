@@ -208,7 +208,9 @@ How the work gets back, surest first:
   session (lore #800). So the desk is not the general answer the first
   version of this plan took it for.
 
-The companion never moves the human's own mouse.
+The companion never moves the human's own mouse. The
+[Hireling](skydive.md) does, when asked, but it is not the companion: it
+has its own sessions, its own folder and its own rules.
 
 ### 4. Quiet suggestions
 

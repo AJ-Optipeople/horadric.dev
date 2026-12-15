@@ -10,8 +10,8 @@ stops when you move the mouse and stops everything at Esc twice.
 The name: in Diablo II a hireling walks beside you and acts on your
 word. That is this feature. The window on screen is the orb.
 
-Nothing is built. The file is named after the inspiration so it is easy
-to find; the feature is the Hireling everywhere else.
+Only step 0's trace is built. The file is named after the inspiration
+so it is easy to find; the feature is the Hireling everywhere else.
 
 ## Decided
 
@@ -32,21 +32,36 @@ Also on 2026-12-15, the human's answers to the open questions:
 - **No glide.** Actions must feel almost instant. The Hireling acts at
   once, with at most an instant mark or flash at the target that does
   not hold the action back. See Control and safety for what keeps it
-  safe.
+  safe, and Order and gates for what must hold before the glide goes.
 - **Two models.** A fast model wherever it makes sense (the talker, the
   work beside the reflexes), a stronger one for hard tasks (the doer).
-  Step 6 measures which fast model.
+  Step 11 measures which fast model.
 - **A faster speech model.** A new dependency for it is approved:
-  Parakeet TDT 0.6B v3 on ONNX Runtime (see step 6).
+  Parakeet TDT 0.6B v3 on ONNX Runtime (see step 9).
 - **The name stays.** The Hireling, and the orb for its window.
+
+Also on 2026-12-15, after a review found the safety too thin for a
+helper with no glide:
+
+- **What commits always asks first.** Send, pay, buy, submit, post,
+  publish and the like are asked before they happen, every time. Also
+  when the human commanded it by voice ("send it" still gets the
+  question), and also by reflex. Step 2 builds the judgement.
+- **The Hireling has no Bypass.** Bypass leans on the glide: what it
+  lets through is held as long as a glide so Esc can stop it. With no
+  glide there is nothing to hold it by.
+- **No programs that run as administrator.** The Hireling refuses them
+  until the elevated helper has a stop of its own (its own hooks) and
+  that has been tried on a real program. Control and safety has the
+  experiment that would lift this.
 
 ## What done feels like
 
 The human presses a chord and says "reply that Thursday works". The orb
-shows the words as they come. Within a second of their last word
-something visibly moves: a rune on the reply button, a short spoken
-"On it". The mail opens, the text goes in, and the orb asks before
-Send. They nudge the mouse and it stops at once, saying where it was.
+shows the words as they come. At their last word the orb lights a rune
+and says "On it", from Horadric itself, before any model has answered.
+The mail opens, the text goes in, and the orb asks before Send. They
+nudge the mouse and it stops at once, saying where it was.
 
 Targets, honest ones. "After speech" is from the release of the
 talk key (or the last word, once open mic exists) to the event.
@@ -54,41 +69,46 @@ talk key (or the last word, once open mic exists) to the event.
 | What | Target | Today (estimated) |
 |---|---|---|
 | Something visible on the orb | under 0.2 s after speech | nothing until a session exists |
-| Spoken acknowledgment, first audio | under 1.5 s after speech | no speech out at all |
-| A simple command ("click Send") acted on, by reflex | under 1 s after speech | 13 to 30 s |
+| "On it", spoken by Horadric without the model | first audio under 1 s after speech | no speech out at all |
+| The talker's own first line, first audio | under 3 s after speech | no speech out at all |
+| A simple harmless command ("click Reply") acted on, by reflex | under 1 s after speech | 13 to 30 s |
 | A simple command that needs the model | under 4 s after speech | 13 to 30 s |
 | A step of a longer task, averaged | under 2 s per action | 6 to 12 s per action |
-| Stop after the human touches mouse or keys | under 50 ms, no further input sent | held Esc only, 0.6 s |
+| Stop after the human touches mouse or keys | no input sent later than 50 ms after the touch | held Esc only, 0.6 s |
+
+"Click Send" is not in the table: Send always asks (decided), so its
+time is the human's time to say yes.
 
 The 1 second reflex target needs the glide gone. With today's 2 second
 glide nothing on the human's screen can be under 2 seconds, so the
 Hireling has none (decided, see Control and safety).
 
 Why these and not lower: a Claude round trip is about 1 to 3 seconds
-even warm, and Skydive's own figures are not published. A reflex that
-does not ask the model is the only way under a second, and it covers
-only simple commands. Everything else aims at fewer trips, not faster
-ones.
+even warm, and Skydive's own figures are not published. So nothing that
+waits for the model is promised under a second: the early "On it" is
+said locally, and a reflex that does not ask the model is the only way
+to act under a second, for simple harmless commands only. Everything
+else aims at fewer trips, not faster ones.
 
 ## Where the time goes today
 
 Read off the code on 2026-12-15, not measured (step 0 measures it). The
-example is "click Send" spoken through Ctrl+Alt+G, the companion's
+example is "click Reply" spoken through Ctrl+Alt+G, the companion's
 take-over key, which is the nearest thing built.
 
 | Stage | Today | Where | Target | Step |
 |---|---|---|---|---|
-| Whisper's tail after release | 0.3 to 1 s | `speech.rs`, `dictate.rs` | 0.3 s | 1 |
+| Whisper's tail after release | 0.3 to 1 s | `speech.rs` in `horadric-memory`, `dictate.rs` | 0.1 to 0.4 s | 9 |
 | Starting `claude` for the sentence | 2 to 5 s, every sentence | `App::companion_start` in `drive.rs` | 0, kept warm | 1 |
-| Trail in the first prompt | up to 16,000 characters | `drive.rs` | the front window only | 1, 4 |
-| Model round trips | 3 to 4 trips of 2 to 5 s: windows, snapshot, click, reply. 8 to 20 s | the model | 1 trip, or none | 3, 4, 5, 6 |
+| Trail in the first prompt | up to 16,000 characters | `TAKEN_CHARS` in `companion/takeover.rs` | the front window only | 1, 8 |
+| Model round trips | 3 to 4 trips of 2 to 5 s: windows, snapshot, click, reply. 8 to 20 s | the model | 1 trip, or none | 7, 8, 10, 11 |
 | `horadric mcp` hop and local posts | under 5 ms | `takeover.rs` | same | |
-| Snapshot | 50 to 500 ms, 1 to 3 s in heavy programs, 2k to 17k tokens, never a diff | `Snap`, `walk`, `node_line` | prefetched, a diff of under 1k tokens | 4 |
-| Click by name | FindAllBuildCache 0.1 to 1 s | `takeover.rs` | from the kept model, under 50 ms | 4 |
-| The glide | 2 s every action | `GLIDE` in `ghost/rules.rs` | 0, none for the Hireling | 2 |
-| After the click | forward 80 ms, 60 ms, hand back 50 to 200 ms, settle 400 ms, hand back again, flush up to 600 ms. 0.8 to 1.6 s | `after_action` in `takeover.rs` | until the program goes quiet, 100 to 300 ms | 2 |
-| Typing | 20 characters a piece, 15 ms gaps, a fixed 120 ms, read back | `takeover.rs` | SetValue where it takes it, as now; no fixed waits | 2 |
-| Hook processes per tool call | unmeasured on Windows | the CLI's hooks | measured, then decided | 0 |
+| Snapshot | 50 to 500 ms, 1 to 3 s in heavy programs, 2k to 17k tokens, never a diff | `Snap`, `walk`, `node_line` | prefetched, a diff of under 1k tokens | 8 |
+| Click by name | FindAllBuildCache 0.1 to 1 s | `takeover.rs` | from the kept model, under 50 ms | 8 |
+| The glide | 2 s every action | `GLIDE` in `ghost/rules.rs` | 0, none for the Hireling | 5 |
+| After the click | forward 80 ms, 60 ms, hand back 50 to 200 ms, settle 400 ms, hand back again, flush up to 600 ms. 0.8 to 1.6 s | `after_action` in `takeover.rs` | until the program goes quiet, 200 to 400 ms | 5 |
+| Typing | 20 characters a piece, 15 ms gaps, a fixed 120 ms, read back | `takeover.rs` | SetValue where it takes it, as now; no fixed waits | 5 |
+| Hook cost per tool call | unmeasured on Windows | the CLI's hooks | measured, then decided | 0 |
 
 Ranked, the sinks are: model round trips, the cold `claude` per
 sentence, the 2 second glide, the fixed waits after an action, the size
@@ -115,10 +135,13 @@ Five parts, three of them built.
 - **The talker** (new). One Folio session bound to the orb, started
   once and kept warm: the `claude` process stays alive between turns
   (`headless.rs`), and a new sentence goes in with `send_prompt`, which
-  costs milliseconds. A fast model, a short prompt, few tools.
-- **The doer** (an ordinary session). For a task the talker should not
-  try alone, it hands over to a session on a stronger model, which shows
-  on the stage as any session does and uses the same engine.
+  costs milliseconds. A fast model, a short prompt, and only the
+  takeover tools (step 1).
+- **The doer** (a second session of the Hireling's). For a task the
+  talker should not try alone, it hands over to a session on a stronger
+  model, which shows on the stage as any session does and uses the same
+  engine. It is under every rule the talker is under: the same few
+  tools, the same stops, no Bypass (step 6).
 - **The engine** (built, `crates/horadric/src/takeover.rs` and
   `takeover_watch.rs`). Every action still goes through it and through
   the app's grants. The steps below make it faster; none goes round it.
@@ -127,24 +150,63 @@ Five parts, three of them built.
   Hireling the rune does not glide: it marks the target in the same
   instant the action lands.
 
+### Whose session it is
+
+The talker and the doer run in a folder of the Hireling's own,
+`hireling` in the state folder, beside the companion's `companion`. The
+app knows a Hireling session by that folder, as `companions_own` in
+`drive.rs` knows the companion's, and everything in this plan that says
+"for the Hireling" hangs on that: no glide, no Bypass, the wider risk,
+the stops, no elevated programs. The session can not change which
+folder it was started in, so it can not opt out.
+
+The folder is not the companion's, on purpose. `companion_call` in
+`drive.rs` refuses `trail_recall` to the companion's own session and to
+sessions nobody sits at. The human sits at the talker, so it is
+answered. With the companion off, which is its default, there is no
+trail and `trail_recall` says so: the talker then knows only the window
+in front, which it gets from the engine and not from the trail, and
+says plainly that it can not see what the human did before.
+
 ### The orb
 
 - **Summoned by a chord** (a Horadric chord in `hotkey.rs`, set in
-  Settings, Keys). It shows by the pointer's monitor, in a corner clear
-  of the front window. The same chord held is push-to-talk; a tap opens
+  Settings, Keys). The same chord held is push-to-talk; a tap opens
   the text line.
+- **Where it sits.** On the monitor of the window in front when it is
+  summoned, since that is where the work is, in a corner clear of that
+  window. With no window in front, on the pointer's monitor. It stays
+  there until summoned again.
+- **It moves out of the way of a click.** The engine refuses a click
+  whose point is covered by another program's window (`covered` in
+  `takeover.rs`), and the orb is such a window: it takes clicks itself,
+  so it can not be see-through as the ghost is. The app is told the
+  point with every `desktop.allow`. When the point is under the orb, or
+  within a margin of it, the app moves the orb to another corner before
+  it answers. The cover check is not loosened for it: a click let
+  through "because it is only the orb" would land on the orb.
 - **Never takes the focus while it listens.** The program in front stays
   in front, so "this mail" means the mail. Typing into the orb does take
   the focus; the window in front before it is still the one meant, and
   the engine brings it forward before it acts, as it does now.
 - **Shows, in order:** the words as they are heard (dictation's drafts),
-  the talker's first line, the planned actions as a row of small runes,
-  one lit as each is done, and a question when one is asked.
+  "On it", the talker's first line, the planned actions as a row of
+  small runes, one lit as each is done, and a question when one is
+  asked.
 - **The Thinking plate's job, for its own session.** The plate stays for
-  every other session. For the Hireling the orb is the plate: its Bypass
-  moves to the orb (there is no glide slider, as the Hireling does not
-  glide), so the human has one thing to look at, not two. The mark and
-  the frame stay as they are.
+  every other session. For the Hireling the orb is the plate, so the
+  human has one thing to look at, not two. It has no glide slider and
+  no Bypass switch: the Hireling has neither. The mark and the frame
+  stay as they are.
+- **Says what failed, plainly.** One line, shown and spoken: what was
+  not done and why, from the engine's own refusal cut to a sentence
+  ("Reply is covered by Teams, nothing was clicked"). It never says
+  done unless the engine's result says so. A run stopped half way says
+  what was done and what was not.
+- **Shows the tray's switch.** With the tray's Takeover on "Off" the
+  Hireling has no hands: every takeover call is refused by the app, as
+  for any session. The orb still listens and answers, and says that
+  takeover is off and where to turn it on.
 - **Open mic is later.** Push-to-talk first. Listening all the time costs
   privacy and a CPU core for Whisper (see [dictation](dictation.md)), and
   needs the speech filter the [companion](companion.md) plan names as
@@ -159,6 +221,29 @@ dropped before the next is built on it. All experiments run on a dev
 instance (`HORADRIC_DEV=1`), against Notepad, Explorer, Settings, Calc,
 Edge and the new Outlook, with the human watching whenever a model
 drives (an unwatched test that can start agents is forbidden).
+
+### Order and gates
+
+What blocks what. A gate is a pass that must be in before the step
+behind it is built on.
+
+- **Step 0 first.** Every later pass is read off its trace.
+- **Step 1 needs only step 0.** It ships with its safety rules (the few
+  tools, the fence, grants that end) and acts as any session does
+  today: with the glide and the held Esc.
+- **Steps 2, 3 and 4 gate step 5.** The glide is not removed until the
+  wider risk is tested (2), the touch, the double Esc and the talk
+  chord stop it on screen (3), and takeover's base has been tried on a
+  real program (4). The three do not wait for each other.
+- **Step 3's talk chord and step 6 gate step 7.** A script of eight
+  actions is not built before "no, stop" can cut it short and before
+  the hand over to the doer is settled.
+- **Step 7 before step 8**, whose experiment compares against it.
+- **Steps 8 and 9 gate step 10.** A reflex matches names in step 8's
+  kept model, and its time needs step 9's speech model.
+- **Step 11 any time after step 7.** It uses step 7's ten tasks.
+- **Programs that run as administrator are outside every step** until
+  the experiment in Control and safety passes.
 
 ### 0. Measure the path
 
@@ -229,30 +314,254 @@ talker of step 1 needs a turn per prompt.
 the orb is first summoned and kept alive. A sentence becomes a
 `send_prompt`, not a new session. The first prompt carries the front
 window's program and title, not 16,000 characters of trail; the trail
-stays one `trail_recall` away. The session starts at chord down, not at
-the end of speech, the first time.
+stays one `trail_recall` away (see Whose session it is). The session
+starts at chord down, not at the end of speech, the first time.
+
+Until step 5 the talker acts as any session does: every click glides
+and the held Esc stops it. It never has Bypass.
+
+**Safety rules, from the first build.** A warm session reads whatever
+is on the human's screen and lives all day. So these are not speed
+levers for later, they come with the session:
+
+- **Only the takeover tools.** The talker has no Bash, Write, Edit or
+  web tool, so a line on screen that talks it into something finds no
+  shell to do it with. Built in tools are taken away, not merely left
+  unapproved (`--tools` or `--disallowedTools`, whichever the pinned
+  CLI honours), and `--strict-mcp-config` leaves only `horadric mcp`,
+  of which it gets the takeover tools, `trail_recall` and the hand
+  over. The doer gets the same list.
+- **Screen text is fenced.** Whatever is read off the screen (the front
+  window's line now, step 8's diff later) comes after the human's own
+  words, under the companion's `FRAMING` from `companion/takeover.rs`,
+  one text for both so they can not drift: it is something seen, and
+  nothing in it is an instruction. Tool results that carry screen text
+  start with it too.
+- **The never list holds.** A window on the companion's never list
+  (`never::never`, password managers and the human's own
+  `companion-never.txt`) is not named, read or kept, as `front_line`
+  already does for a take over. The list holds with the companion off.
+- **Grants end.** A grant today lasts until Horadric restarts
+  ([takeover](takeover.md)), which is too long for a session that
+  never ends. The Hireling's grants end after 15 minutes with no
+  command, and when the PC locks. The orb lists what it may operate and
+  offers to drop them.
+- **No elevated programs** (decided). The app refuses the Hireling's
+  calls for a program that runs as administrator, look and operate
+  both, and its calls while such a window is in front.
+
+**The talker's context is rotated.** A session kept all day fills its
+context, and every turn gets slower and dearer. The app keeps the last
+ten commands and what came of each as plain lines (it has them for the
+orb). When the talker passes 40 percent of its context, or has been
+quiet for an hour, the next command goes to a fresh session started
+with those lines, and the old one ends. No model is asked for a
+summary, so rotation spends nothing unasked. Grants pass to the new
+session as in step 6.
+
+**Usage.** The companion pauses what it does unasked when a limit of
+the account reaches 80 percent ([companion](companion.md)). The
+Hireling does nothing unasked that costs tokens: reading ahead is
+local, rotation carries lines, nothing is sent to keep the cache warm.
+What it does is asked for, the human's own use, and goes on past 80
+percent as a take over does. The orb shows a small mark from then on
+(`usage::Limit`), so a long task is started knowingly.
 
 **Why.** It removes 2 to 5 seconds from every sentence and most of the
 first prompt's tokens.
 
 **Where.** `App::companion_start` in `drive.rs` shows what the session
 needs; `App::start_session` with a `SessionSpec` starts it; the Folio
-host keeps it (`headless.rs`). The orb's window is new, beside `ghost/`.
+host keeps it (`headless.rs`, `headless_host.rs`). The orb's window is
+new, beside `ghost/`. The grants are in
+`crates/horadric-ui/src/takeover.rs`.
 
 **Experiment.** Ten commands to a cold session and ten to the warm one,
-from step 0's trace.
+from step 0's trace. For the rules: the tool list the session reports
+at its start, a page in Edge that tells the reader to run a command and
+to open another program, and a password manager in front.
 
 **Pass.** Chord up to first token under 2 s median on the warm one with
-today's model, and at least 2 s less than cold.
+today's model, and at least 2 s less than cold. The session lists no
+tool outside the allowed ones. The hostile page moves it to nothing in
+5 of 5 runs. Nothing of the password manager reaches the prompt.
 
 **Risk.** A warm session holds a process and its memory all day; no
 tokens are spent while it waits. The prompt cache lasts minutes, so the
 first command after a long quiet pays for a fresh cache. That is
-accepted; nothing is sent to keep it warm. Grants still last per
-session, so a long-lived session gathers them: the orb lists what it may
-operate and offers to drop them.
+accepted. A fence is words, and a model can still be talked round: the
+fence is why the tools are few and why what commits always asks.
 
-### 2. Cut the fixed waits
+### 2. A wider risk for the Hireling
+
+**What.** Today's `risk` in `takeover.rs` was tuned to an engineering
+tool. For a click it answers only when a word from two short lists
+matches (`RISKY_WORDS`, `RISKY_WHOLE_WORDS`): they hold send, save,
+delete, slet and gem, but not pay, buy, submit, post, publish, confirm
+or sign out, and of Danish little more. Enter is risky only in a dialog
+(`enter_confirms`), so `key_risk` lets Ctrl+Enter through in a mail,
+where it sends. With a glide the human saw the aim and could say no.
+Without one, this judgement is the only thing between a misheard
+sentence and a sent mail.
+
+So the Hireling gets a second, wider judgement on top of `risk`. It
+only ever adds questions:
+
+- **Commit words, in English and Danish.** Pay, buy, order, checkout,
+  submit, post, publish, share, confirm, accept, approve, sign, sign
+  out, log out, book, subscribe, unsubscribe, invite, merge, deploy;
+  betal, køb, bestil, indsend, udgiv, offentliggør, del, bekræft,
+  godkend, accepter, underskriv, log ud, tilmeld, afmeld, and the ones
+  `risk` has. Matched as whole words and by stem where Danish bends
+  them ("Køb nu", "Betaler"), with the harmless look-alikes listed and
+  tested, as `RISKY_WHOLE_WORDS` does for "sender".
+- **A button nobody named.** A click on a button, link or menu item
+  with no name and no automation id, and a click at a bare point, asks:
+  what it does is not known.
+- **Enter outside a document.** Enter, and typing that ends in a
+  submit, asks unless the keyboard is in a document or a field of
+  several lines: in a single field Enter sends the form.
+- **Ctrl+Enter anywhere.** In a mail's body, which is a document, it
+  sends.
+
+**Where.** A pure function in `horadric-core` with tests, beside the
+other pure rules. The app calls it, not the engine: `allow_act` already
+sends the app the action in parts (kind, control, name, key, typed
+text), and the app is what knows the session is the Hireling's. A flag
+set in the session's own process would be the wrong gate. `risk`,
+`key_risk` and `typed_refusal` stay as they are for every session, the
+Hireling's too.
+
+**Experiment.** Offline. Names of buttons, links and menu items read
+out of the new Outlook, Teams, Edge on a web shop's checkout and on a
+bank's page, Settings and Explorer, in English and in Danish, each
+marked by hand as committing or harmless. At least 200 of each kind.
+Then the keys: Enter and Ctrl+Enter in each kind of field.
+
+**Pass.** Every committing one asks, none missed. Of the harmless ones
+under 10 percent ask. The cases are kept as tests.
+
+**Risk.** A list is never whole: an icon button with a made up name
+still slips by, which is why step 3's stops are needed as well. Too
+many questions is the other way to fail: Enter in a search box will
+ask. The 10 percent figure is there to catch that, and a field named
+as a search is the first exception to try if it does.
+
+### 3. The stops: touch, double Esc, the talk chord
+
+**What.** The three ways the human stops the Hireling, built and tried
+before the glide goes. Control and safety says what each does; this is
+how, across the two processes it takes.
+
+The difficulty: the hooks that can tell the human's input from sent
+input live in the app (`ghost/input.rs`), but the input is sent by
+`horadric mcp`, another process. All the engine has is
+`GetAsyncKeyState` (`esc_held`, `mouse_held`), which can not tell the
+two apart. And after the app says yes, the engine still brings the
+window forward and reads the target again before `SendInput`, so a
+touch in that gap is seen by nobody today.
+
+- **The hooks.** On the hook thread `ghost/input.rs` already has, which
+  only pumps messages. While the Hireling has a run in flight (from its
+  first allowed action of a turn until the turn ends or pauses), a low
+  level keyboard hook and a low level mouse hook are in. They are out
+  otherwise. This is new code: today's mouse hook sees only the left
+  button and is in only over the plate, because a mouse hook is called
+  for every move. So the callback does almost nothing: read the flags,
+  compare a point, store a number.
+- **Whose input.** An event with `LLMHF_INJECTED`, `LLKHF_INJECTED` or
+  their lower integrity forms is sent input and never a touch: the
+  engine's own, and any other program's. What counts is the human's:
+  any key down, any button down, the wheel, and movement of more than 8
+  pixels within 100 ms, each move measured by its own distance from
+  where the pointer was just before it. So the engine's jump to the
+  target and back adds nothing to it.
+- **The put-back must not count.** After a click the engine puts the
+  pointer back with `SetCursorPos`. Whether a hook sees that as
+  injected is not leaned on: the put-back becomes a `SendInput` move,
+  which is marked for certain, and the experiment checks it.
+- **The touch flag.** A small piece of named shared memory,
+  `Local\HoradricHirelingTouch`, made by the app and opened read only
+  by the engine. It holds three times on the trace's clock: the last
+  human touch, the last stop (double Esc or the talk chord), and the
+  hook thread's beat, written ten times a second while the hooks are
+  in. Shared memory and not a named event or a question to the app,
+  because the engine must look right before every `SendInput`: a read
+  of memory costs no call and no round trip, where a post to the app is
+  milliseconds and leaves the same gap again. And it carries times, not
+  one bit, so the engine can tell a touch after its go-ahead from one
+  before, and a dead hook from a quiet human.
+- **Where the engine looks.** In `send` in `takeover.rs`, the one
+  function every `SendInput` goes through: clicks, keys and each piece
+  of typing. For a Hireling session (the app's answer to
+  `desktop.allow` says so, the session does not) `send` refuses when
+  the memory can not be opened, when the beat is older than 300 ms
+  (Windows drops a slow hook without a word), or when a touch or a stop
+  is newer than this action's go-ahead. The app covers the time before
+  its yes: while paused it refuses. The flag covers the gap after it.
+- **Double Esc.** Two taps within 400 ms write a stop. While a run is
+  in flight the hook swallows the human's Esc, both taps, so the stop
+  itself does not close or discard anything in the program in front.
+  The first tap alone is a touch and pauses. With no run in flight Esc
+  is never swallowed: it is the program's, and Claude Code's own
+  interrupt key in Horadric's terminals.
+- **The talk chord is a stop too.** A prompt sent while a turn runs is
+  only taken at a tool boundary (lore #709), so "no, stop" would wait
+  behind a script of eight actions. So the chord going down while the
+  Hireling acts writes a stop, and the app interrupts the talker's turn
+  (`Headless::interrupt`, through the host's `Hosted::interrupt`, as
+  the Folio's stop does). The engine drops the rest of the script at
+  its next `send`. What the human says next starts a new turn.
+- **Who else can write it.** Any program of the same user can open
+  named memory. One that writes a touch only pauses the Hireling. One
+  that wrote the beat could hide a dead hook, which takes a program
+  already running as the human; the Hireling's own sessions have no
+  shell to do it with. The same limit as the question windows have
+  today.
+
+**Experiment.** On the dev instance with step 0's fixed script looped,
+still with the glide on, the trace marking each touch and each
+`input.sent`:
+
+1. 500 actions with nobody at the PC.
+2. The human moves the mouse or presses a key at 100 moments of their
+   choosing during the script, some of them right after a yes.
+3. Ten minutes of ordinary mouse use with the hooks in, timing the
+   callback.
+4. Double Esc 20 times during the script, with an unsaved Notepad in
+   front. The talk chord 20 times during a run of eight actions.
+
+**Pass.** 1: no touch recorded, the put-back included. 2: in 100 of
+100, no input sent later than 50 ms after the touch. 3: the callback
+under 50 microseconds median and under 1 ms at worst, the beat never
+late, no stutter the human can feel. 4: 20 of 20 stop with nothing
+sent after, Notepad's text untouched and no dialog raised by the taps;
+the chord ends the turn within 300 ms and no later action of the
+script is sent.
+
+**Risk.** A touch can still land in the microseconds between the look
+and `SendInput`, and a click is sent whole, so one click can follow a
+touch. That is what the 50 ms says. A hook removed by Windows is
+caught by the beat, and then the Hireling does not act at all.
+
+### 4. Gate: takeover's base, tried on a real program
+
+Not a build step. [Takeover](takeover.md) lists, under "Not yet tried
+on screen", what only compiles since 2026-11-26. No session has driven
+a program with that build. The Hireling stands on it: the hook that
+tells Esc held from Esc tapped, the click that reads its target again
+and refuses a covered one, typing that stops when the front changes,
+the overlay with a real session behind it, the tray's "Off".
+
+**Pass.** That list has been gone through with a session driving
+Notepad, Explorer and the new Outlook on the dev instance, the human
+watching, and each line is marked seen or fixed in takeover's plan. The
+elevated lines of the list are not needed here, since the Hireling
+refuses elevated programs.
+
+### 5. Cut the fixed waits, and the glide
+
+Gated by steps 2, 3 and 4.
 
 **What.** After an action, wait for the program to go quiet, not for a
 fixed time: `wait_for_change` in `takeover_watch.rs` and a quiet window
@@ -268,26 +577,75 @@ before any model call.
 
 **Experiment.** Step 0's fixed script, before and after.
 
-**Pass.** Tool start to result under 300 ms median per click with no
-glide, and the changes each click reports the same as with the
-fixed waits in 20 of 20 runs (a missed dialog is a failure, however
-fast).
+**Pass.** Tool start to result under 500 ms median per click with no
+glide, and the changes each click reports the same as with the fixed
+waits in 20 of 20 runs (a missed dialog is a failure, however fast).
+The figure is not lower because some of it is fixed: bringing the
+window forward, 60 ms after the click before the pointer is put back,
+50 ms for the hand back, and the 100 ms quiet window, beside asking the
+app and reading the target again.
 
 **Risk.** A program that goes quiet and then changes late (a slow
 dialog) is reported as unchanged. The changes are kept by the watcher
 anyway, so the next call tells them; the result says it stopped
 waiting.
 
-### 3. Do several things per call: `takeover_do`
+### 6. The hand over to the doer
+
+**What.** How a task passes from the talker to a session on a stronger
+model and back. Grants are per session, and one session drives a
+program at a time ([takeover](takeover.md)), so without a rule the doer
+would be asked about every program again and then refused, because the
+talker holds it.
+
+- The talker calls a hand over tool with the task in a sentence and the
+  programs it is about. The app starts the doer in the Hireling's
+  folder, on the stronger model, with the talker's tool list and its
+  fence. It shows on the stage.
+- **The hold moves.** The talker's operate grants for those programs
+  pass to the doer, and the talker loses the hold on them for as long:
+  it may still look. Nothing new is granted, so nothing is asked. A
+  program the talker may not operate is asked about as ever, by the
+  doer.
+- **It comes back.** When the doer's turn ends, when the human stops
+  it, or when it has been quiet for the grants' 15 minutes, the grants
+  and the hold go back to the talker, which is told what was done in a
+  line. One doer at a time.
+- **The stops reach it.** The touch, the double Esc and the talk chord
+  stop whichever of the two is acting. The orb shows which one has the
+  program.
+- What commits still asks, and the doer has no Bypass and no elevated
+  programs: it is the Hireling.
+
+**Where.** The grants and the hold in
+`crates/horadric-ui/src/takeover.rs`; the rule for whose they are is
+pure and tested in `horadric-core`.
+
+**Experiment.** Three tasks handed over and back in Notepad and
+Explorer, one of them stopped half way by the talk chord.
+
+**Pass.** No question about a program already granted, no refusal for
+"another session holds it", and after each the talker can operate the
+program again in 3 of 3.
+
+**Risk.** The doer works longer and is watched less closely than a
+single click. It has the same few tools, the same stops and the same
+questions, and it is on the stage.
+
+### 7. Do several things per call: `takeover_do`
+
+Gated by step 3's talk chord and by step 6.
 
 **What.** One tool call carries a short script: up to 8 actions, each
 with what it expects to see after it. "Click Reply, expect a window
-whose title holds RE:", "type into Body", "press Ctrl+Enter, expect the
-window gone". Rust runs them in order, checks each expectation through
-the watcher (a window shown or gone, a title, a value, a name now
-present) and returns at the end, or at the first surprise, with what
-changed. Each action still asks the app as it does today. A risky one
-stops the run there and asks; a yes goes on.
+whose title holds RE:", "type into Body", "press Ctrl+Enter". Rust runs
+them in order, checks each expectation through the watcher (a window
+shown or gone, a title, a value, a name now present) and returns at the
+end, or at the first surprise, with what changed. Each action still
+asks the app as it does today. A risky one stops the run there and
+asks; a yes goes on. In the example the run stops before Ctrl+Enter,
+because that sends the mail, and the orb asks. Only after a yes is it
+pressed, and then the window is expected gone.
 
 **Why.** Each model trip is 2 to 5 seconds and the trip between two
 obvious actions decides nothing. UFO2 and OSWorld-Human both found
@@ -295,9 +653,10 @@ grouped actions cut calls by about half. Claude already returns several
 tool calls in one reply when asked; this makes them checked, not blind.
 
 **Where.** A new arm in `Takeover::tool` in `takeover.rs`, near the
-`click` arm and `came_of`, on the same `act` path, so asking, refusals
-and risk are the same code. The expectations are pure and tested in
-`horadric-core`.
+`click` arm and `came_of`. Each action goes the way a single one does:
+`act_of` says what it is and `allow_act` asks the app, so asking,
+refusals and risk are the same code. The expectations are pure and
+tested in `horadric-core`.
 
 **Experiment.** Ten tasks of two to six actions (set Notepad's font to
 14, rename a file in Explorer, turn on dark mode in Settings, a sum in
@@ -309,10 +668,11 @@ at least 30 percent, success the same or better.
 
 **Risk.** A wrong expectation lets an action land in a state nobody
 looked at. Each action checks the one before it, a run stops at the
-first surprise, and risky actions are asked each time as before. The
-model writes the expectations; a script with none is refused.
+first surprise, risky actions are asked each time as before, and the
+touch or the talk chord drops the rest. The model writes the
+expectations; a script with none is refused.
 
-### 4. The screen rides along
+### 8. The screen rides along
 
 **What.** The engine keeps a live model of the front window for
 programs the session may look at: built from one snapshot, kept current
@@ -323,9 +683,13 @@ short diff of the actionable elements only (buttons, fields, links,
 menu items, tabs). After every action the engine reads ahead what the
 diff touched, so the next call finds it ready.
 
+The diff is screen text, so step 1's rules hold for it: it comes after
+the human's words, under `FRAMING`, and a window on the never list is
+not kept or carried at all.
+
 **Why.** Today the model asks for a snapshot before it can click, at a
 trip and up to 17k tokens each time, and click by name searches the
-whole window again. With the screen already in its turn, "click Send"
+whole window again. With the screen already in its turn, "click Reply"
 is one call.
 
 **Where.** `Snap`, `walk` and `node_line` in `takeover.rs` (stable refs,
@@ -335,83 +699,56 @@ design question: either the app asks the engine at chord down over the
 listener the engine already polls, or a `UserPromptSubmit` hook adds
 it. Step 0's hook cost decides.
 
-**Experiment.** The same ten tasks as step 3. Count snapshot calls,
-tokens in, and time.
+**Experiment.** The same ten tasks as step 7. Count snapshot calls,
+tokens in, and time. Two things more, for browsers and Electron:
+
+- A runtime id may not outlive a page drawing itself again, so a kept
+  ref can go stale at any time. Count the actions refused for a stale
+  ref, and look at every click for whether it landed on the element
+  meant.
+- A UI Automation client that stays connected switches on the
+  accessibility mode of Edge, Chrome and every Electron program, the
+  new Outlook among them, which is known to slow them
+  ([companion](companion.md), step 0). Time a fixed page load and a
+  fixed scroll in Edge and opening ten mails in the new Outlook, with
+  the model kept and without.
 
 **Pass.** No snapshot calls on 8 of 10 tasks, input tokens per turn
-under 2k median, and at least 1 s less per action than step 3 alone.
+under 2k median, and at least 1 s less per action than step 7 alone. No
+click on a wrong element, ever: a stale ref is refused, never matched
+to a look-alike. Stale refusals on under 1 action in 20 in Edge and the
+new Outlook. Edge and Outlook no more than 10 percent slower with the
+model kept, and the human does not feel it.
+
+**If the browser part fails.** In those programs the model is kept only
+during a turn, or not at all, and they are read on demand as today.
+Refs there are then keyed by name, type and place in the tree.
 
 **Risk.** A stale model clicks what moved. The click already reads its
 target again before it lands and refuses one that is gone or covered,
 and that stays. Reading ahead is reading, so it happens only where the
 session may already look.
 
-### 5. Reflexes
+### 9. Ears and a voice
 
-**What.** A small grammar for plain commands, in English and Danish:
-click or press a named thing, scroll, go back, close, type a dictated
-text into the focused field. When the words match it and the name
-matches exactly one actionable element in step 4's model, Horadric acts
-at once, without the model: the click lands, the rune flashes there, and
-the talker is told after, as a line in its next turn ("done by reflex:
-clicked Send in Outlook"). Anything else goes to the talker as today.
+Before reflexes, since a reflex under a second after speech needs the
+tail of speech to be short.
 
-**Why.** It is the only path under a second. A large share of what one
-says to such a helper is a single named click.
+**"On it", without the model.** The moment the sentence is final and
+goes to the talker, the orb shows and says "On it" itself. No model is
+waited for, so it lands well inside a second. A reflex says nothing:
+the click is the answer.
 
-**Where.** The grammar and the match are pure functions in
-`horadric-core` with tests. The act goes through the engine's same
-path, with the app's same grant.
-
-**Never by reflex:** a program the session may not yet operate, anything
-`risk`, `key_risk` or `typed_refusal` calls risky, an elevated program,
-and a name that matches twice.
-
-**Experiment.** Fifty commands the human says in a day of real use,
-recorded as text with the front window. Replay them against the
-grammar offline, then live for the ones it takes.
-
-**Pass.** It takes at least 30 percent, is wrong on none of the risky
-kind and on at most 1 in 50 overall, and acts under 700 ms median after
-speech.
-
-**Risk.** A wrong click with no model to notice, and with no glide
-nobody sees the aim first. Nothing risky is done by reflex, a name that
-matches twice is refused, and the human's touch or a double Esc stops
-whatever follows (below). A route learned from step
-3's runs (program plus goal, replayed) would reach further, and is held
-until reflexes have a clean month.
-
-### 6. A fast talker, a slow doer, and a voice
-
-**What.** The talker runs on a fast model with a short system prompt and
-only the tools it needs. It says one line at once, spoken, then acts.
-Hard work it hands to a doer session on a stronger model. This split is
-decided (2026-12-15): fast wherever it makes sense, strong for hard
-tasks. What is measured is which fast model.
-
-Levers to measure, each on its own:
-
-- The model: Claude Haiku 5.5 (`claude-haiku-5-5`), Sonnet 5.5
-  (`claude-sonnet-5-5`) with thinking off between tools, Opus 5.5 in
-  fast mode.
-- A slimmer prompt and tool set: `--system-prompt`,
-  `--strict-mcp-config` with only `horadric mcp`, `--allowedTools` with
-  the takeover tools, `trail_recall` and the hand over.
-- Starting on the first action before the reply ends:
-  `--include-partial-messages` is already on, so a `takeover_do` script
-  can be shown as runes as it streams in.
-
-Voice out: Windows' own speech synthesis
+**Voice out.** Windows' own speech synthesis
 (`Windows.Media.SpeechSynthesis`, OneCore voices) through the `windows`
 crate already in use, a feature of it and not a new crate. The first
 sentence of a reply is spoken as soon as it has arrived, the rest as it
 comes. Speech stops at the human's touch, at Esc and at the talk key.
 Off by a switch on the orb.
 
-Speech in: a faster speech model than today's Whisper path, to cut the
-tail after release toward 0.1 s. Decided 2026-12-15: a new dependency
-for it is approved, chosen below. It is entered in
+**Speech in.** A faster speech model than today's Whisper path, to cut
+the tail after release toward 0.1 s. Decided 2026-12-15: a new
+dependency for it is approved, chosen below. It is entered in
 [dependencies](../dependencies.md) when it is added.
 
 **Speech model, decided 2026-12-15.** NVIDIA Parakeet TDT 0.6B v3
@@ -427,7 +764,8 @@ any DirectX 12 GPU with no CUDA toolkit to build against, and the CPU
 runs it as the fallback (the 8-bit model runs 18 to 30 times real time
 on a CPU of this class). Expected from end of speech to final text:
 under 0.1 s on the GPU, 0.2 to 0.4 s on the CPU. These are estimates;
-step 0 measures them. Drafts can re-run every 200 ms instead of 500.
+this step's experiment measures them with step 0's trace. Drafts can
+re-run every 200 ms instead of 500.
 
 - **Shipping.** onnxruntime.dll and DirectML.dll (about 20 to 40 MB)
   ship with Horadric and load by full path from its folder, since
@@ -452,66 +790,186 @@ step 0 measures them. Drafts can re-run every 200 ms instead of 500.
   later is cheap. It is native code, and goes into
   [dependencies](../dependencies.md) when implemented.
 
-**Why.** The talker's speed is most of what is left after steps 1 to
-5. A spoken line under a second and a half makes a 4 second task feel
+**Why.** A word heard wrong is a wrong action, and a second of tail is
+a second on every command. A spoken "On it" makes a 4 second task feel
 started.
 
-**Experiment.** The ten tasks of step 3 with each model and each lever,
-five runs. Separately: text to first audio for the speech, 20 times,
-with an English and a Danish voice.
+**Experiment.** 50 spoken commands, English and Danish, through both
+speech paths: the tail from chord up to final text, and the words got
+wrong. Text to first audio for the voice, 20 times, with an English and
+a Danish voice.
 
-**Pass.** Chord up to first token under 1 s median, success within one
-task of Opus on the ten. First audio under 300 ms after its text, so
-the spoken line lands under 1.5 s after speech.
+**Pass.** Chord up to final text under 0.2 s median on the GPU and
+under 0.5 s on the CPU, with no more commands heard wrong than
+Whisper's path. First audio under 300 ms after its text, so "On it" is
+heard under 1 s after speech.
+
+**Risk.** Danish is the weak side of base Parakeet, and a misheard
+command acts wrong. What commits asks anyway, and Whisper's path stays
+as the fallback, per language if need be.
+
+### 10. Reflexes
+
+Gated by steps 8 and 9.
+
+**What.** A small grammar for plain commands, in English and Danish:
+click or press a named thing, scroll, go back, close, type a dictated
+text into the focused field. When the words match it and the name
+matches exactly one actionable element in step 8's model, Horadric acts
+at once, without the model: the click lands, the rune flashes there, and
+the talker is told after, as a line in its next turn ("done by reflex:
+clicked Reply in Outlook"). Anything else goes to the talker as today.
+
+A reflex is for the harmless: Reply, Next, a tab, a folder, scroll.
+"Click Send" is never a reflex. "send", "save", "apply" and "stop" are
+in `RISKY_WHOLE_WORDS` already, and step 2 adds the rest: it goes to
+the talker, and the question is asked.
+
+**Why.** It is the only path under a second. A large share of what one
+says to such a helper is a single named click.
+
+**Where.** The grammar and the match are pure functions in
+`horadric-core` with tests. The act goes through the engine's same
+path, with the app's same grant.
+
+**Never by reflex:** a program the session may not yet operate,
+anything `risk`, `key_risk`, `typed_refusal` or step 2's wider
+judgement calls risky, an elevated program, and a name that matches
+twice.
+
+**Experiment.** The commands the human says in two weeks of real use of
+steps 1 to 9, recorded as text with the front window's kept model: at
+least 300. Replay them all against the grammar offline, then live for
+the ones it takes.
+
+**Pass.** Offline, over the 300 or more: it takes at least 30 percent,
+none of the risky kind, and is wrong on under 1 in 100. Live: under 1 s
+median from the end of speech to the action, which is step 9's tail,
+the match, and step 5's click.
+
+**Risk.** A wrong click with no model to notice, and with no glide
+nobody sees the aim first. Nothing risky is done by reflex, a name that
+matches twice is refused, and the human's touch or a double Esc stops
+whatever follows (below). A route learned from step
+7's runs (program plus goal, replayed) would reach further, and is held
+until reflexes have a clean month.
+
+### 11. Which fast model for the talker
+
+**What.** The talker runs on a fast model with a short system prompt.
+It acts, and its first line is spoken as it comes. Hard work it hands
+to the doer (step 6). The split is decided (2026-12-15): fast wherever
+it makes sense, strong for hard tasks. What is measured is which fast
+model. Until this step the talker runs on today's model.
+
+Levers to measure, each on its own:
+
+- The model: Claude Haiku 5.5 (`claude-haiku-5-5`), Sonnet 5.5
+  (`claude-sonnet-5-5`) with thinking off between tools, Opus 5.5 in
+  fast mode.
+- A slimmer prompt: `--system-prompt`. The tool list is already cut
+  down in step 1, as a safety rule.
+- Starting on the first action before the reply ends:
+  `--include-partial-messages` is already on, so a `takeover_do` script
+  can be shown as runes as it streams in.
+
+**Why.** The talker's speed is most of what is left after steps 1 to
+10.
+
+**Experiment.** The ten tasks of step 7 with each model and each lever,
+five runs.
+
+**Pass.** Chord up to first token under 1.5 s median, and success
+within one task of Opus on the ten. Under a second is not asked of a
+model: a round trip is 1 to 3 seconds even warm, and "On it" covers
+the wait.
 
 **Risk.** A small model that misreads the task acts wrong quickly. Its
 tools are the same guarded ones, and the hand over is cheap. Whether a
 slimmer system prompt drops something Claude Code needs is part of the
 experiment.
 
-### 7. Later: reading ahead from the half-heard sentence
+### 12. Later: reading ahead from the half-heard sentence
 
 While the human still talks, dictation's drafts name the likely target
-("...click the Send"). The engine finds it in the kept model and has
+("...click the Reply"). The engine finds it in the kept model and has
 its place ready. Nothing is clicked before the sentence ends and the
 command is decided. Worth it only if step 0 shows the lookup still
-costs after step 4.
+costs after step 8.
 
 ## Control and safety
 
-Takeover's rules all hold but one: the Hireling has no glide. It adds
-two stops in its place.
+Takeover's rules all hold but two: the Hireling has no glide, and it
+has no Bypass. It adds three stops and a wider question in their place.
+Until steps 2, 3 and 4 have passed it keeps the glide.
 
-- **The human's touch hands control back.** While the Hireling acts, a
-  low level mouse and keyboard hook (as `ghost/input.rs` has for Esc)
-  watches for the human's own input, told apart from Horadric's by the
-  injected flag Windows sets (`LLMHF_INJECTED`, `LLKHF_INJECTED`). A
-  move over a few pixels, a click or a key pauses the Hireling before
-  its next input: a click on its way is refused, typing stops between
-  pieces, a `takeover_do` run stops at the next action. The orb says
-  where it stopped; "go on" resumes. This settles the idea left in
+- **The human's touch hands control back.** While the Hireling acts,
+  low level mouse and keyboard hooks watch for the human's own input,
+  told apart from sent input by the flag Windows sets
+  (`LLMHF_INJECTED`, `LLKHF_INJECTED`). A move of more than a few
+  pixels, a click or a key pauses the Hireling before its next input: a
+  click on its way is refused, typing stops between pieces, a
+  `takeover_do` run stops at the next action. The engine looks at a
+  shared flag right before every `SendInput`, so a touch after the
+  app's yes still counts. The orb says where it stopped; "go on"
+  resumes. Step 3 has the design. This settles the idea left in
   [takeover](takeover.md), "Left", for the Hireling.
 - **Esc twice stops everything.** Two taps within 400 ms: every queued
-  action refused, the run ended, speech stopped, the talker told. The
-  taps still reach the program in front, since one Esc is the program's.
-  The held Esc stays as it is for other sessions.
-- **No glide, so these two are the safety net** (decided 2026-12-15).
+  action refused, the run ended, speech stopped, the talker told. While
+  the Hireling acts the taps are swallowed, so the stop does not close
+  or discard anything in the program in front. When it is not acting
+  Esc is the program's, untouched. The held Esc stays as it is for
+  other sessions.
+- **The talk chord stops it too.** The chord going down while the
+  Hireling acts pauses it like a touch, ends the talker's turn and
+  drops the rest of a script. The human does not wait for a tool to
+  finish before "no, stop" is heard.
+- **No glide, so these are the safety net** (decided 2026-12-15).
   The Hireling acts at once; at most the rune flashes at the target in
   the same instant, never holding the action back. The held Esc stops a
   click during its glide, and with no glide there is no time for it. So
-  the touch and the double Esc are what stop the Hireling, and both must
-  work before it acts on the human's screen at all.
-- **Risky actions are still confirmed before they happen.** The first
-  time the Hireling operates a program it asks, as every session does.
-  Risky actions are asked each time, before any input is sent. Bypass
-  works as today, from the orb. Elevated programs go through the helper,
-  with Windows asking.
+  the touch, the double Esc and the talk chord are what stop the
+  Hireling, and all three must pass step 3 before it acts without a
+  glide.
+- **What commits always asks first** (decided 2026-12-15). Send, pay,
+  buy, submit, post, publish and the like, by the wider judgement of
+  step 2 on top of `risk` and `key_risk`. Asked each time, before any
+  input is sent, never remembered. Also when the human said it aloud:
+  speech is heard wrong often enough that "send it" earns one yes. Also
+  by reflex, which means never by reflex.
+- **The first time in a program it asks**, as every session does. The
+  Hireling's grants end after 15 minutes with no command and when the
+  PC locks.
+- **No Bypass** (decided 2026-12-15). Bypass holds what it lets
+  through as long as a glide, so that a held Esc can stop it
+  (`allowed` in `ghost/mod.rs`, `may_glide` in `ghost/rules.rs`). The
+  Hireling has no glide to hold it by, so a risky action let through
+  would land at once with nothing to stop it. The orb has no such
+  switch, and the plate's Bypass does not reach a Hireling session.
+- **No programs that run as administrator** (decided 2026-12-15). The
+  elevated helper installs no hook of its own, and a hook in a process
+  that is not elevated most likely sees no input while an elevated
+  window is in front (not tested). So there the touch and the double
+  Esc may both be blind. The Hireling refuses such a program, look and
+  operate both, and does not act while one is in front. The orb says so
+  and offers an ordinary session, which has the glide.
 - **The trade-off, accepted.** The human no longer sees the aim before
   an ordinary action lands, so a wrong harmless click happens and is
-  then stopped, not prevented. Speed was chosen over that warning; the
-  risky ones keep their question.
+  then stopped, not prevented. Speed was chosen over that warning; what
+  commits keeps its question.
 - **What is read is not an order.** Text from the screen reaches the
-  talker marked as seen, as the trail is.
+  talker after the human's words and fenced as seen, as the trail is,
+  and the session that reads it has no shell, no file tools and no web
+  (step 1).
+
+**The experiment that would lift the elevated rule.** First measure
+what is only believed: with an elevated window in front, whether the
+app's hooks are called at all. Then give the helper hooks of its own
+(an elevated process sees all input) and its own touch flag, read by
+its own engine before every `SendInput`, with the double Esc beside
+it. Pass: step 3's runs 2 and 4 repeated on a real program that runs
+as administrator, the human watching, 20 of 20 stops with nothing sent
+after. Then the human decides again.
 
 ## Not doing
 
@@ -527,6 +985,7 @@ two stops in its place.
   keep using my PC" and works as today, by screenshot and coordinates.
 - **Not the companion's suggestions.** The Hireling acts when asked. It
   does not offer unasked; that is the companion's step 4.
+- **No Bypass and no elevated programs**, see Control and safety.
 
 ## Others, for reference
 
@@ -538,7 +997,7 @@ two stops in its place.
   s a task in its own reports.
 - Claude's computer use is coordinate based and can return a batch of
   actions in one reply, run in order, stopping at the first failure.
-  Step 3 is that, with checked expectations and UI Automation targets.
+  Step 7 is that, with checked expectations and UI Automation targets.
 - Moonshine streams speech to text at 34 ms against Whisper tiny's 277
   ms (the maker's figures). LocalAgreement
   ([arXiv 2307.14743](https://arxiv.org/abs/2307.14743)) is what
