@@ -284,6 +284,10 @@ pub struct SavedState {
     /// turning it off in Settings writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_fog: Option<bool>,
+    /// The simple cube: the flat one in place of the real stone, from
+    /// Settings. Off, the default, is not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_simple_cube: bool,
     /// The built in stones the human put away, by label, which the tome
     /// leaves out until they are shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

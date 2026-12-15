@@ -30,15 +30,18 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::Instant;
 
-use horadric_core::cube::{self, Cube, Frame, Mood, Treatment, CROP_H, CROP_W, CUBE_Y, HALF, LINE_DY};
+use horadric_core::cube::{
+    self, Cube, Frame, Look, Mood, Shader, Treatment, CROP_H, CROP_W, CUBE_Y, HALF, LINE_DY,
+};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -78,6 +81,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Matrix3x2;
 
 use super::cube::{Pen, Scene};
+use super::stone::{self, Stone};
 use crate::render::Gpu;
 
 /// The orb's class since before the cube: the Hireling's guards, the read
@@ -99,6 +103,9 @@ const DRAG_PX: i32 = 4;
 /// The outline the hand is shaped to is brought up to date at most this
 /// often: a mouse aims slower than the cube turns.
 const SHAPE_S: f32 = 0.1;
+/// While the real stone's shader compiles, how often a still cube looks
+/// whether it is ready.
+const SHADER_POLL_S: f32 = 0.5;
 
 /// What the human did on the cube.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +137,14 @@ struct Gfx {
     _root: IDCompositionVisual,
     surface: IDCompositionSurface,
     pen: Pen,
+    /// The device Direct2D and the compositor draw with, which the real
+    /// stone draws on too, so its picture never leaves the card.
+    d3d: ID3D11Device,
+    hardware: bool,
+    /// The real stone, made when first wanted, and its picture as a
+    /// Direct2D bitmap, kept while its size holds.
+    stone: Option<Stone>,
+    stone_bitmap: Option<(ID2D1Bitmap1, u32)>,
 }
 
 unsafe fn d3d(hardware: bool) -> Result<ID3D11Device> {
@@ -159,20 +174,26 @@ fn premultiplied() -> D2D1_PIXEL_FORMAT {
     }
 }
 
+/// A Direct3D device on the graphics card, for the real stone's shots.
+pub unsafe fn hardware_device() -> Result<ID3D11Device> {
+    d3d(true)
+}
+
 /// A device context on the graphics card (else WARP, on a remote
-/// desktop) and the composition device beside it.
-unsafe fn devices(gpu: &Gpu) -> Result<(IDCompositionDevice, ID2D1DeviceContext)> {
+/// desktop) and the composition device beside it, and the Direct3D device
+/// under both.
+unsafe fn devices(gpu: &Gpu) -> Result<(ID3D11Device, IDCompositionDevice, ID2D1DeviceContext)> {
     let d3d = d3d(true).or_else(|_| d3d(false))?;
     let dxgi: IDXGIDevice = d3d.cast()?;
     let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
     let d2d = gpu.d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dxgi)?;
     let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-    Ok((comp, dc))
+    Ok((d3d, comp, dc))
 }
 
 impl Gfx {
     unsafe fn new(gpu: &Gpu, hwnd: HWND, px: (u32, u32)) -> Result<Gfx> {
-        let (comp, dc) = devices(gpu)?;
+        let (d3d, comp, dc) = devices(gpu)?;
         let target = comp.CreateTargetForHwnd(hwnd, true)?;
         let root = comp.CreateVisual()?;
         let surface = comp.CreateSurface(
@@ -185,6 +206,7 @@ impl Gfx {
         target.SetRoot(&root)?;
         let rt: ID2D1RenderTarget = dc.cast()?;
         let pen = Pen::new(&rt, &gpu.dw)?;
+        let hardware = stone::on_hardware(&d3d);
         Ok(Gfx {
             comp,
             dc,
@@ -192,14 +214,71 @@ impl Gfx {
             _root: root,
             surface,
             pen,
+            d3d,
+            hardware,
+            stone: None,
+            stone_bitmap: None,
         })
     }
 
-    /// Draws all of the surface afresh and hands it to the compositor.
-    unsafe fn paint(&self, scale: f32, frame: &Frame, scene: &Scene) -> Result<()> {
+    /// The real stone drawn for `frame`, as a bitmap Direct2D can lay in;
+    /// None when it can not be, and the flat cube is drawn instead.
+    unsafe fn stone(&mut self, frame: &Frame, p: &stone::Params) -> Result<Option<ID2D1Bitmap1>> {
+        if self.stone.is_none() {
+            let Some(code) = stone::code() else {
+                return Ok(None);
+            };
+            match Stone::new(&self.d3d, &code) {
+                Ok(s) => self.stone = Some(s),
+                Err(e) => {
+                    stone::refuse(e.to_string());
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(s) = self.stone.as_mut() else {
+            return Ok(None);
+        };
+        s.render(frame, p)?;
+        let side = stone::texels(p.density);
+        if self.stone_bitmap.as_ref().map(|b| b.1) != Some(side) {
+            let Some(tex) = s.texture() else {
+                return Ok(None);
+            };
+            let surface: IDXGISurface = tex.cast()?;
+            let bitmap = self.dc.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: premultiplied(),
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    ..Default::default()
+                }),
+            )?;
+            self.stone_bitmap = Some((bitmap, side));
+        }
+        Ok(self.stone_bitmap.as_ref().map(|b| b.0.clone()))
+    }
+
+    /// Draws all of the surface afresh and hands it to the compositor,
+    /// the real stone when `look` says and it can be.
+    unsafe fn paint(
+        &mut self,
+        scale: f32,
+        frame: &Frame,
+        scene: &Scene,
+        look: Look,
+        p: &stone::Params,
+    ) -> Result<()> {
+        let real = match look {
+            Look::Real => self.stone(frame, p)?,
+            Look::Flat => None,
+        };
+        let real: Option<ID2D1Bitmap> = real.map(|b| b.into());
         let mut at = POINT::default();
         let dxgi: IDXGISurface = self.surface.BeginDraw(None, &mut at)?;
-        let drawn = paint_on(&self.dc, &self.pen, &dxgi, at, scale, frame, scene);
+        let drawn = paint_on(&self.dc, &self.pen, &dxgi, at, scale, frame, scene, real.as_ref());
         self.surface.EndDraw()?;
         drawn?;
         self.comp.Commit()
@@ -207,7 +286,9 @@ impl Gfx {
 }
 
 /// One frame onto a surface of the compositor's, which may be a part of a
-/// larger one: drawn where `at` says.
+/// larger one: drawn where `at` says, with the real stone's picture when
+/// given.
+#[allow(clippy::too_many_arguments)]
 unsafe fn paint_on(
     dc: &ID2D1DeviceContext,
     pen: &Pen,
@@ -216,6 +297,7 @@ unsafe fn paint_on(
     scale: f32,
     frame: &Frame,
     scene: &Scene,
+    stone: Option<&ID2D1Bitmap>,
 ) -> Result<()> {
     let dpi = 96.0 * scale;
     let bitmap = dc.CreateBitmapFromDxgiSurface(
@@ -256,6 +338,7 @@ unsafe fn paint_on(
         scale,
         frame,
         scene,
+        stone,
     );
     rt.PopAxisAlignedClip();
     let ended = dc.EndDraw(None, None);
@@ -294,6 +377,8 @@ pub struct Float {
     treatment: Cell<Treatment>,
     voice: Cell<f32>,
     fog: Cell<bool>,
+    /// The human chose the simple cube: the flat one, never the real.
+    simple: Cell<bool>,
     says: RefCell<Says>,
     /// Mean brightness behind the cube and behind the line, 0 to 255.
     luma: Cell<(f32, f32)>,
@@ -371,6 +456,9 @@ struct PowerStatus {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+    /// Declared here, as the battery's, rather than turning on the
+    /// `windows` crate's feature for one call of the bench's.
+    fn QueryProcessCycleTime(process: *mut c_void, cycles: *mut u64) -> i32;
 }
 
 /// Whether Windows saves its battery now. Declared here rather than
@@ -435,6 +523,7 @@ impl Float {
                 treatment: Cell::new(Treatment::Stone),
                 voice: Cell::new(0.0),
                 fog: Cell::new(fog),
+                simple: Cell::new(false),
                 says: RefCell::new(Says::default()),
                 luma: Cell::new((40.0, 40.0)),
                 saver: Cell::new(false),
@@ -594,6 +683,18 @@ impl Float {
         }
     }
 
+    /// The simple cube, the flat one, in place of the real stone.
+    pub fn set_simple(&self, on: bool) {
+        if self.simple.replace(on) != on {
+            self.kick();
+        }
+    }
+
+    /// The look to draw now.
+    fn look_now(&self, hardware: bool) -> Look {
+        Look::choose(self.simple.get(), self.saver.get(), hardware, stone::shader())
+    }
+
     // The cage and the shards are kept as a choice the human is not
     // offered yet: the stone is the treatment decided.
     #[allow(dead_code)]
@@ -721,11 +822,26 @@ impl Float {
                 luma,
                 line_luma,
                 fog: self.fog.get(),
+                fog_then: false,
             }
         };
         let scale = self.scale.get();
-        let painted = match self.gpu_gfx.borrow().as_ref() {
-            Some(g) => unsafe { g.paint(scale, &frame, &scene) },
+        let params = stone::Params {
+            density: scale,
+            luma: scene.luma,
+            fog: if scene.fog { frame.fog_alpha } else { 0.0 },
+            time: t,
+        };
+        let mut waiting = false;
+        let painted = match self.gpu_gfx.borrow_mut().as_mut() {
+            Some(g) => {
+                let look = self.look_now(g.hardware);
+                waiting = look == Look::Flat
+                    && g.hardware
+                    && !self.simple.get()
+                    && stone::shader() == Shader::Pending;
+                unsafe { g.paint(scale, &frame, &scene, look, &params) }
+            }
             None => Err(windows::core::Error::empty()),
         };
         if painted.is_ok() {
@@ -743,6 +859,13 @@ impl Float {
             return;
         }
         let wait = self.cube.borrow().interval(HALF * scale, self.fog.get());
+        // The real stone's shader still compiling: looked for again soon,
+        // so it takes over from the flat cube even while all is still.
+        let wait = match (wait, waiting) {
+            (w, false) => w,
+            (None, true) => Some(SHADER_POLL_S),
+            (Some(w), true) => Some(w.min(SHADER_POLL_S)),
+        };
         // An outline not yet shaped to comes back when it may be, even
         // with the cube gone still.
         let wait = match (wait, self.shape(&frame, t as f32)) {
@@ -1067,74 +1190,182 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// `horadric hireling cube-shot --bench`: what a frame costs the process,
-/// drawn as the window draws it (on the graphics card, into a composition
-/// surface, committed) but with no window, and what a look at the screen
-/// behind costs. Prints the processor time a frame and what that comes to
-/// a second at each state's frame rate.
+/// `horadric hireling cube-shot --bench`: what a frame costs, drawn as
+/// the window draws it (on the graphics card, into a composition surface,
+/// committed) but with no window, for the real stone and the flat cube,
+/// and what a look at the screen behind costs. Prints the processor time
+/// a frame, the graphics card's for the real stone by its own clock, and
+/// what each comes to at the state's frame rate.
 pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows::Win32::System::Threading::GetCurrentProcess;
     let err = |e: windows::core::Error| e.to_string();
-    let cpu = || unsafe {
-        let (mut a, mut b, mut k, mut u) = Default::default();
-        let _ = GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
-        let t = |f: windows::Win32::Foundation::FILETIME| {
-            ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 * 1e-7
-        };
-        t(k) + t(u)
+    // The process's cycles, not its times: those tick in 15.6 ms steps,
+    // coarser than a paced frame's whole cost.
+    let cycles = || unsafe {
+        let mut c = 0u64;
+        QueryProcessCycleTime(GetCurrentProcess().0, &mut c);
+        c as f64
     };
+    // Cycles a second, by spinning this thread a fifth of a second.
+    let hz = {
+        let (c0, w0) = (cycles(), Instant::now());
+        while w0.elapsed().as_secs_f64() < 0.2 {
+            std::hint::spin_loop();
+        }
+        (cycles() - c0) / w0.elapsed().as_secs_f64()
+    };
+    let cpu = || cycles() / hz;
     unsafe {
-        let (comp, dc) = devices(gpu).map_err(err)?;
+        let (d3d, comp, dc) = devices(gpu).map_err(err)?;
         let rt: ID2D1RenderTarget = dc.cast().map_err(err)?;
         let pen = Pen::new(&rt, &gpu.dw).map_err(err)?;
-        println!("one frame of the cube, drawn on the graphics card and committed:");
-        for scale in [1.0f32, 2.0] {
-            let px = Float::px(scale);
-            let surface = comp
-                .CreateSurface(px.0, px.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
-                .map_err(err)?;
-            for (name, mood, fog) in [
-                ("listening, fog", Mood::Listening, true),
-                ("listening, no fog", Mood::Listening, false),
-                ("thinking, fog", Mood::Thinking, true),
-            ] {
-                let mut c = Cube::new(0.0);
-                c.set_mood(mood, 0.0);
-                c.set_line(true, 0.0);
-                const N: usize = 600;
-                let (c0, w0) = (cpu(), Instant::now());
-                for i in 0..N {
-                    let t = i as f64 / 15.0;
-                    c.advance(t, 0.0);
-                    let frame = c.frame(Treatment::Stone);
-                    let scene = Scene {
-                        line: "finding the acme mail".into(),
-                        own: true,
-                        hint: false,
-                        luma: 30.0,
-                        line_luma: 30.0,
-                        fog,
-                    };
-                    let mut at = POINT::default();
-                    let dxgi: IDXGISurface = surface.BeginDraw(None, &mut at).map_err(err)?;
-                    let drawn = paint_on(&dc, &pen, &dxgi, at, scale, &frame, &scene);
-                    surface.EndDraw().map_err(err)?;
-                    drawn.map_err(err)?;
-                    comp.Commit().map_err(err)?;
-                }
-                let _ = comp.WaitForCommitCompletion();
-                let per = (cpu() - c0) / N as f64;
-                let wall = w0.elapsed().as_secs_f64() / N as f64;
-                let wait = c.interval(HALF * scale, fog).unwrap_or(f32::INFINITY);
-                let fps = (1.0 / wait.max(1.0 / 64.0)) as f64;
+        if let Ok(adapter) = d3d.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()) {
+            let name = String::from_utf16_lossy(&adapter.Description);
+            println!("on {}", name.trim_end_matches(char::from(0)));
+        }
+        let code = stone::wait();
+        let mut real = match &code {
+            Ok(c) if stone::on_hardware(&d3d) => {
                 println!(
-                    "  {name:18} at {:>3}%: {:.3} ms processor, {:.3} ms wall a frame; {:>4.1} frames a second, {:.2}% of one core",
-                    (scale * 100.0) as u32,
-                    per * 1000.0,
-                    wall * 1000.0,
-                    fps,
-                    per * fps * 100.0
+                    "the real stone's shader: {} in {:.0} ms",
+                    if c.cached { "read from its cache" } else { "compiled" },
+                    c.took.as_secs_f64() * 1000.0
                 );
+                Some(Stone::new(&d3d, c).map_err(err)?)
+            }
+            Ok(_) => {
+                println!("no graphics card: the flat cube only");
+                None
+            }
+            Err(e) => {
+                println!("the real stone's shader failed: {e}");
+                None
+            }
+        };
+        println!("one frame of the cube, drawn on the graphics card and committed:");
+        for look in [Look::Real, Look::Flat] {
+            if look == Look::Real && real.is_none() {
+                continue;
+            }
+            for scale in [1.0f32, 1.5, 2.0] {
+                let px = Float::px(scale);
+                let surface = comp
+                    .CreateSurface(px.0, px.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
+                    .map_err(err)?;
+                let mut bitmap: Option<ID2D1Bitmap> = None;
+                for (name, mood, fog) in [
+                    ("listening, fog", Mood::Listening, true),
+                    ("listening, no fog", Mood::Listening, false),
+                    ("thinking, fog", Mood::Thinking, true),
+                    ("paused, fog", Mood::Paused, true),
+                ] {
+                    let mut c = Cube::new(0.0);
+                    c.set_mood(mood, 0.0);
+                    c.set_line(true, 0.0);
+                    c.advance(3.0, 0.0);
+                    let wait = c.interval(HALF * scale, fog).unwrap_or(f32::INFINITY);
+                    let fps = 1.0 / f64::from(wait.max(1.0 / 64.0));
+                    // Paced at the state's own rate, as the window draws:
+                    // back to back, the processor would only wait on the
+                    // card, which at fifteen frames a second it never does.
+                    // The first frames warm caches and the driver: left out.
+                    const WARM: usize = 10;
+                    const N: usize = 90;
+                    let mut drawn = 0usize;
+                    let (mut c0, w0) = (cpu(), Instant::now());
+                    for i in 0..WARM + N {
+                        if i == WARM {
+                            c0 = cpu();
+                            drawn = 0;
+                        }
+                        let due = w0 + std::time::Duration::from_secs_f64(i as f64 / fps);
+                        if let Some(rest) = due.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(rest);
+                        }
+                        // At the state's own rate, so a stone standing in
+                        // drifting fog shows what it saves.
+                        let t = 3.0 + i as f64 / fps;
+                        c.advance(t, 0.0);
+                        let frame = c.frame(Treatment::Stone);
+                        let scene = Scene {
+                            line: "finding the acme mail".into(),
+                            own: true,
+                            hint: false,
+                            luma: 30.0,
+                            line_luma: 30.0,
+                            fog,
+                            fog_then: false,
+                        };
+                        let p = stone::Params {
+                            density: scale,
+                            luma: 30.0,
+                            fog: if fog { frame.fog_alpha } else { 0.0 },
+                            time: t,
+                        };
+                        if let (Look::Real, Some(s)) = (look, real.as_mut()) {
+                            if s.render(&frame, &p).map_err(err)? {
+                                drawn += 1;
+                            }
+                            if bitmap.is_none() {
+                                let tex: IDXGISurface = s.texture().ok_or("no texture")?.cast().map_err(err)?;
+                                let b = dc
+                                    .CreateBitmapFromDxgiSurface(
+                                        &tex,
+                                        Some(&D2D1_BITMAP_PROPERTIES1 {
+                                            pixelFormat: premultiplied(),
+                                            dpiX: 96.0,
+                                            dpiY: 96.0,
+                                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                                            ..Default::default()
+                                        }),
+                                    )
+                                    .map_err(err)?;
+                                bitmap = Some(b.into());
+                            }
+                        }
+                        let mut at = POINT::default();
+                        let dxgi: IDXGISurface = surface.BeginDraw(None, &mut at).map_err(err)?;
+                        let stone = if look == Look::Real { bitmap.as_ref() } else { None };
+                        let drawn = paint_on(&dc, &pen, &dxgi, at, scale, &frame, &scene, stone);
+                        surface.EndDraw().map_err(err)?;
+                        drawn.map_err(err)?;
+                        comp.Commit().map_err(err)?;
+                    }
+                    let _ = comp.WaitForCommitCompletion();
+                    let per = (cpu() - c0) / N as f64;
+                    let mut gpu_note = String::new();
+                    if let (Look::Real, Some(s)) = (look, real.as_mut()) {
+                        let frame = c.frame(Treatment::Stone);
+                        let p = stone::Params {
+                            density: scale,
+                            luma: 30.0,
+                            fog: if fog { 1.0 } else { 0.0 },
+                            time: 1.0,
+                        };
+                        let mut best = f64::INFINITY;
+                        for _ in 0..8 {
+                            if let Ok(ms) = s.gpu_ms(&frame, &p) {
+                                best = best.min(ms);
+                            }
+                        }
+                        let gpu_ms = best;
+                        let share = drawn as f64 / N as f64;
+                        gpu_note = format!(
+                            "; stone drawn {:.0}% of frames, {:.3} ms of the graphics card each, {:.2} ms a second",
+                            share * 100.0,
+                            gpu_ms,
+                            gpu_ms * share * fps
+                        );
+                    }
+                    println!(
+                        "  {:4} {name:18} at {:>3}%: {:.3} ms processor a frame; {:>4.1} frames a second, {:.2}% of one core{gpu_note}",
+                        if look == Look::Real { "real" } else { "flat" },
+                        (scale * 100.0) as u32,
+                        per * 1000.0,
+                        fps,
+                        per * fps * 100.0
+                    );
+                }
             }
         }
         let (c0, w0) = (cpu(), Instant::now());

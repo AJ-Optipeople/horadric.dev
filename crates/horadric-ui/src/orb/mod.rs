@@ -23,7 +23,8 @@
 //! - [`set_voice`]: the voice switch as the app has it.
 //! - [`set_listening`]: whether its microphone is open. [`mic_on`]:
 //!   whether its mic switch is on, which the app opens the microphone by.
-//! - [`set_fog`], [`fog`]: the fog setting.
+//! - [`set_fog`], [`fog`]: the fog setting. [`set_simple`], [`simple`]:
+//!   the flat cube in place of the real stone.
 //! - [`window`], [`owns`]: the cube's windows while it is up, for
 //!   takeover's covered check and the Hireling's guards to leave out.
 //! - [`clear_of`]: moves it to another corner when a click's point is on
@@ -47,6 +48,7 @@ pub mod cube;
 pub mod cube_shot;
 pub mod float;
 mod place;
+pub mod stone;
 mod spots;
 
 use std::cell::{Cell, RefCell};
@@ -162,6 +164,8 @@ struct Model {
     /// The microphone is open now.
     listening: bool,
     fog: bool,
+    /// The flat cube in place of the real stone.
+    simple: bool,
     /// The cube has the keyboard, and the window that had it before.
     keys: Option<HWND>,
     /// What the human typed and has not sent: kept when the keyboard went
@@ -179,6 +183,7 @@ impl Default for Model {
             mic: true,
             listening: false,
             fog: true,
+            simple: false,
             keys: None,
             typed: String::new(),
         }
@@ -193,6 +198,7 @@ struct Pushed {
     line: Option<(String, bool)>,
     hint: String,
     fog: Option<bool>,
+    simple: Option<bool>,
 }
 
 thread_local! {
@@ -417,6 +423,17 @@ pub fn fog() -> bool {
     with_model(|m| m.fog)
 }
 
+/// The simple cube setting: the flat cube in place of the real stone.
+pub fn set_simple(on: bool) {
+    if with_model(|m| std::mem::replace(&mut m.simple, on)) != on {
+        refresh();
+    }
+}
+
+pub fn simple() -> bool {
+    with_model(|m| m.simple)
+}
+
 /// Moves it to another corner of its monitor when the screen point `at`
 /// is on the cube or near it: only the cube takes clicks, the fog and the
 /// line let them through. True if it moved.
@@ -519,12 +536,13 @@ fn refresh() {
         return;
     }
     let hearing = crate::dictate::open::hearing();
-    let (mood, line, fog) = with_model(|m| {
+    let (mood, line, fog, simple) = with_model(|m| {
         let shown = shown_state(m.state, m.question.is_some(), m.keys.is_some());
         (
             mood_of(shown, m.listening, m.listening && hearing),
             line_of(m, Instant::now()),
             m.fog,
+            m.simple,
         )
     });
     let hint = hint_for(mood).to_string();
@@ -535,18 +553,23 @@ fn refresh() {
             line: p.line.clone(),
             hint: p.hint.clone(),
             fog: p.fog,
+            simple: p.simple,
         };
         *p = Pushed {
             mood: Some(mood),
             line: Some(line.clone()),
             hint: hint.clone(),
             fog: Some(fog),
+            simple: Some(simple),
         };
         was
     });
     with_float(|f| {
         if was.fog != Some(fog) {
             f.set_fog(fog);
+        }
+        if was.simple != Some(simple) {
+            f.set_simple(simple);
         }
         if was.mood != Some(mood) {
             f.set_mood(mood);

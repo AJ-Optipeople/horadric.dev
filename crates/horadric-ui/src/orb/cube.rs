@@ -1,9 +1,11 @@
 //! Drawing the Hireling's cube (`horadric_core::cube`) with Direct2D: the
 //! fog behind it, the cube, the fog's front wisps, and its one quiet line.
 //!
-//! The cube is flat fills and crisp strokes only, antialiased: no glow, no
-//! blur, no gradient, no shadow, by the standing rule that activity shows
-//! as crisp runes and lines. The fog is the one soft thing, the human's
+//! The cube is the real stone, ray marched on the graphics card
+//! (`orb/stone.rs`) and laid in here as a picture, or, as its fallback and
+//! by the human's choice, flat fills and crisp strokes: either way no glow
+//! round it, no blur, by the standing rule that activity shows as crisp
+//! runes and lines. The fog is the one soft thing, the human's
 //! exception of 2026-12-15: one small alpha bitmap made once, drawn as a
 //! handful of large turning sprites, that never says what the Hireling is
 //! doing.
@@ -14,7 +16,7 @@
 //! at its size.
 
 use horadric_core::cube::{
-    self, apply, line_ink, place, Facet, FaceView, Frame, Rgb, Treatment, CORE_W, CROP_W,
+    self, apply, line_ink, place, place_with, Facet, FaceView, Frame, Rgb, Treatment, CORE_W, CROP_W,
     CUBE_Y, CUT_W, FOG_PX, FOG_RGB, GLYPHS, HALF, LINE_DY, RIM, SPRITES,
 };
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
@@ -53,6 +55,9 @@ pub struct Scene {
     /// The same behind the line: it is light over dark, dark over light.
     pub line_luma: f32,
     pub fog: bool,
+    /// The fog as it was before it was made thicker, for a shot that
+    /// shows the two side by side.
+    pub fog_then: bool,
 }
 
 /// What drawing the cube needs on a target, made once per target.
@@ -60,6 +65,9 @@ pub struct Pen {
     brush: ID2D1SolidColorBrush,
     round: ID2D1StrokeStyle,
     sprite: ID2D1Bitmap,
+    /// The fog as it was before 2026-12-15's thicker one, for the shot
+    /// that shows the two side by side.
+    sprite_then: ID2D1Bitmap,
     factory: ID2D1Factory,
     dw: IDWriteFactory,
     /// The line's face, at 10 DIPs; scaled for a larger crop.
@@ -117,11 +125,12 @@ impl Pen {
                 },
                 None,
             )?;
-            let sprite = sprite(rt)?;
+            let (sprite, sprite_then) = (sprite(rt, FOG_RGB)?, sprite(rt, FOG_RGB_THEN)?);
             Ok(Pen {
                 brush,
                 round,
                 sprite,
+                sprite_then,
                 factory,
                 dw: dw.clone(),
                 font: font(dw),
@@ -159,6 +168,7 @@ impl Pen {
         scale: f32,
         frame: &Frame,
         scene: &Scene,
+        stone: Option<&ID2D1Bitmap>,
     ) -> Result<()> {
         let k = (rect.right - rect.left) / CROP_W;
         let cx = (rect.left + rect.right) / 2.0;
@@ -173,7 +183,7 @@ impl Pen {
             m
         };
         if scene.fog {
-            self.fog(rt, &was, (cx, cy), k, frame, scene.luma, true);
+            self.fog(rt, &was, (cx, cy), k, frame, scene, true);
         }
         let h = HALF * frame.scale * k;
         let x = |p: [f32; 2]| Vector2 {
@@ -185,6 +195,11 @@ impl Pen {
         let px = 1.0 / scale.max(0.5);
         let wide = |w: f32| (w * k).max(px);
         match frame.treatment {
+            Treatment::Stone if stone.is_some() => {
+                if let Some(b) = stone {
+                    self.stone(rt, b, cx, cy, scale);
+                }
+            }
             Treatment::Stone => {
                 for f in &frame.facets {
                     self.facet(rt, f, &x, wide(0.5))?;
@@ -234,11 +249,36 @@ impl Pen {
             }
         }
         if scene.fog {
-            self.fog(rt, &was, (cx, cy), k, frame, scene.luma, false);
+            self.fog(rt, &was, (cx, cy), k, frame, scene, false);
         }
         self.line(rt, scene, frame, cx, cy + LINE_DY * k, k)?;
         rt.SetTransform(&was);
         Ok(())
+    }
+
+    /// The real stone's picture (`orb/stone.rs`), drawn at
+    /// [`super::stone::ss`] times the pixels and shrunk here: its middle on
+    /// the cube's, its texels laid on whole device pixels so halving is an
+    /// even average of four. `density` is device pixels to a DIP of the crop.
+    unsafe fn stone(&self, rt: &ID2D1RenderTarget, b: &ID2D1Bitmap, cx: f32, cy: f32, density: f32) {
+        let (mut dx, mut dy) = (96.0, 96.0);
+        rt.GetDpi(&mut dx, &mut dy);
+        let px = dx / 96.0;
+        let side = cube::stone_side(density) as f32;
+        let left = ((cx * px).round() - side / 2.0) / px;
+        let top = ((cy * px).round() - side / 2.0) / px;
+        rt.DrawBitmap(
+            b,
+            Some(&D2D_RECT_F {
+                left,
+                top,
+                right: left + side / px,
+                bottom: top + side / px,
+            }),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
     }
 
     unsafe fn polygon(&self, pts: impl Iterator<Item = Vector2>) -> Result<ID2D1PathGeometry> {
@@ -336,12 +376,16 @@ impl Pen {
         (cx, cy): (f32, f32),
         k: f32,
         frame: &Frame,
-        luma: f32,
+        scene: &Scene,
         back: bool,
     ) {
         let half = HALF * k;
         for s in SPRITES.iter().filter(|s| s.back == back) {
-            let p = place(s, frame.fog_t, frame.fog_alpha, luma);
+            let p = if scene.fog_then {
+                place_with(s, frame.fog_t, frame.fog_alpha, scene.luma, 1.0, 1.0)
+            } else {
+                place(s, frame.fog_t, frame.fog_alpha, scene.luma)
+            };
             if p.alpha <= 0.002 {
                 continue;
             }
@@ -351,7 +395,7 @@ impl Pen {
                 * *base;
             rt.SetTransform(&m);
             rt.DrawBitmap(
-                &self.sprite,
+                if scene.fog_then { &self.sprite_then } else { &self.sprite },
                 Some(&D2D_RECT_F {
                     left: -w / 2.0,
                     top: -w / 2.0,
@@ -429,17 +473,20 @@ enum Cut {
     Float,
 }
 
-/// The fog bitmap on `rt`: the core's sprite in the fog's colour,
-/// premultiplied as Direct2D wants it.
-unsafe fn sprite(rt: &ID2D1RenderTarget) -> Result<ID2D1Bitmap> {
+/// The fog's colour before it was lifted with its strength.
+const FOG_RGB_THEN: Rgb = [58.0, 61.0, 70.0];
+
+/// The fog bitmap on `rt`: the core's sprite in `rgb`, premultiplied as
+/// Direct2D wants it.
+unsafe fn sprite(rt: &ID2D1RenderTarget, rgb: Rgb) -> Result<ID2D1Bitmap> {
     let alpha = cube::fog_sprite();
     let mut bgra = Vec::with_capacity(alpha.len() * 4);
     for a in alpha {
         let c = |v: f32| (v * a).round().clamp(0.0, 255.0) as u8;
         bgra.extend_from_slice(&[
-            c(FOG_RGB[2]),
-            c(FOG_RGB[1]),
-            c(FOG_RGB[0]),
+            c(rgb[2]),
+            c(rgb[1]),
+            c(rgb[0]),
             (a * 255.0).round().clamp(0.0, 255.0) as u8,
         ]);
     }

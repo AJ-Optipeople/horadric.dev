@@ -336,9 +336,10 @@ The orb is one rune cube floating over whatever is open, with fog round
 it and one quiet line under it: no plate, no buttons, no labels
 (decided 2026-12-15, "just a single awesome animated cube, no
 background, floating in space with smoke or fog, as little text and as
-little fluff as possible"). The stone treatment. Motion is pure in
-`horadric_core::cube`, drawing in `orb/cube.rs`, the window in
-`orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
+little fluff as possible"). The cube is the website's rune stone,
+rendered live (see The real stone below). Motion is pure in
+`horadric_core::cube`, drawing in `orb/cube.rs` and `orb/stone.rs`, the
+window in `orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
 `horadric hireling cube-shot` draws every state offscreen.
 
 - **Summoned by a chord** (a Horadric chord in `hotkey.rs`, set in
@@ -415,7 +416,37 @@ little fluff as possible"). The stone treatment. Motion is pure in
   once; there is no standing mark.
 - **Fog.** On by default, Settings, Hireling, "Fog round the cube", or
   its menu (`hireling_fog`). Still while muted and while Windows saves
-  its battery.
+  its battery. Made a little thicker on 2026-12-15 ("please make the
+  smoke a little more prominent"): one knob, `cube::FOG_STRENGTH` (1.8),
+  with `FOG_GROW` (wisps 15 percent larger) and a lighter smoke
+  (`FOG_RGB`), since a dark smoke can hardly show over a dark terminal
+  however thick. Still thinned over light windows. `cube-shot` draws the
+  fog before and after side by side (`fog-before-after.png`).
+- **The real stone** (2026-12-15, "the more realistic version of the
+  cube"). The website's ray marched stone (`stone-shader.ts`) ported to
+  HLSL (`orb/stone.hlsl`): the rounded basalt box with its roughness,
+  chips and seed, the raking key light and cold rim, the six runes cut in
+  on the same faces as the flat cube, each stroke lit in its cut by the
+  state's colour and the cube's per stroke brightness. Seen straight on
+  without perspective, turned by the cube's own motion (`Frame::rot`), so
+  its outline is the flat cube's and the hand's click shape still fits.
+  No glow in the air round it: the runes burn only in their cuts and on
+  the stone at their lips, and the fog is the one soft thing; its foot
+  sinks into a haze that drifts with the fog. Noise finer than two
+  texels is left out (its mean in its place) and the normal is taken a
+  texel wide, so nothing shimmers as it turns. Drawn by one full screen
+  triangle into a texture at twice the screen's pixels on the window's
+  own Direct3D device, which Direct2D halves as it lays it between the
+  back fog and the front fog; the line stays Direct2D's. A stone that
+  has not moved is not drawn again while the fog drifts round it
+  (`Consts::same_stone`). The shader is compiled once a machine in the
+  background by the system's `d3dcompiler_47.dll` (loaded by hand from
+  System32, about a second) and kept in `%LOCALAPPDATA%\Horadric\cache`
+  by the source's hash. The flat cube stays: while the shader compiles,
+  when it fails or the device refuses it, on Windows' software adapter,
+  while Windows saves its battery, and when the human turns on Settings,
+  Hireling, "Simple cube" (`hireling_simple_cube`), all in
+  `cube::Look::choose`. Cost: see `cube-shot --bench`.
 - **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`).
   Muted by a click on the cube. Each sentence, ended by its pause, goes
   to `say` as a sentence typed would. What keeps cost and privacy in

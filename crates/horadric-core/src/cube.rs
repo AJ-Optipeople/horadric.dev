@@ -187,6 +187,62 @@ pub const GLYPHS: [&[[f32; 4]]; 6] = [
 /// width .94.
 pub const GLYPH_S: f32 = 0.49;
 
+/// The most strokes a rune has.
+pub const STROKES: usize = 5;
+
+// ---------------------------------------------------------------- the real stone
+
+/// How the cube is drawn: the website's stone ray marched on the
+/// graphics card, or the flat facets Direct2D draws, which stay as the
+/// fallback and as a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Real,
+    Flat,
+}
+
+/// Where the real stone's shader stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shader {
+    /// Still compiling, or read from its cache: the flat cube meanwhile.
+    Pending,
+    Ready,
+    /// It would not compile or load, or its device failed it.
+    Failed,
+}
+
+impl Look {
+    /// The look to draw now. The real stone only on a real graphics card
+    /// with its shader ready, and not when the human chose the simple
+    /// cube or Windows saves its battery: a ray marched stone at fifteen
+    /// frames a second is a cost a battery should not pay for a corner
+    /// of the screen.
+    pub fn choose(simple: bool, saver: bool, hardware: bool, shader: Shader) -> Look {
+        if !simple && !saver && hardware && shader == Shader::Ready {
+            Look::Real
+        } else {
+            Look::Flat
+        }
+    }
+}
+
+/// The real stone's picture reaches this far from the cube's middle, in
+/// half edges: a corner (the square root of 3) at the voice's fullest
+/// swell (6 percent), and the stone's roughness, which stands proud of the
+/// facets by under a hundredth.
+pub const STONE_REACH: f32 = 1.9;
+
+/// The side of the real stone's square picture in device pixels at
+/// `density` device pixels to a DIP: even, so the cube's middle, which
+/// sits on a whole pixel, is its middle too.
+pub fn stone_side(density: f32) -> u32 {
+    (STONE_REACH * HALF * density).ceil() as u32 * 2
+}
+
+/// The real stone's own half width in its shader's units: the website's
+/// box of 0.8 rounded by 0.14. A half edge of the cube is this many.
+pub const STONE_HALF: f32 = 0.94;
+
 /// How far the stone's edges are bevelled, in half edges.
 pub const BEV: f32 = 0.16;
 
@@ -834,6 +890,15 @@ impl Cube {
         }
     }
 
+    /// The same view as [`Cube::view`] as a matrix, row by row: the eye's
+    /// x, y and z of a point `p` of the cube are each row dotted with
+    /// `p`. The real stone's shader turns its rays by it.
+    fn rotation(&self) -> [V3; 3] {
+        let tv = self.view();
+        let cols = [tv([1.0, 0.0, 0.0]), tv([0.0, 1.0, 0.0]), tv([0.0, 0.0, 1.0])];
+        [0, 1, 2].map(|r| [cols[0][r], cols[1][r], cols[2][r]])
+    }
+
     /// Everything to draw now, `treatment` the cube's build.
     pub fn frame(&self, treatment: Treatment) -> Frame {
         let tv = self.view();
@@ -872,6 +937,7 @@ impl Cube {
         };
         Frame {
             treatment,
+            rot: self.rotation(),
             scale: self.scale,
             part: self.part,
             faces,
@@ -1011,6 +1077,20 @@ impl Ink {
         self.bright * (self.dim + (1.0 - self.dim) * lit)
     }
 
+    /// Every stroke's brightness, glyph by glyph as [`GLYPHS`] numbers
+    /// them, five a glyph: the real stone's shader table, where a rune of
+    /// four strokes repeats its last, as the website's does.
+    pub fn strokes(&self) -> [[f32; STROKES]; 6] {
+        let mut out = [[0.0; STROKES]; 6];
+        for (g, row) in out.iter_mut().enumerate() {
+            let n = GLYPHS[g].len();
+            for (i, b) in row.iter_mut().enumerate() {
+                *b = self.stroke(i.min(n - 1), n);
+            }
+        }
+        out
+    }
+
     /// The dark cut a stroke sits in, and its bright core, on a face of
     /// colour `face` showing `vis`, at brightness `br`. Muted, both stay
     /// the stone's own dark: a rune cut, not lit.
@@ -1035,6 +1115,9 @@ impl Ink {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub treatment: Treatment,
+    /// The view as a matrix, row by row: eye x, y, z of a point of the
+    /// cube are each row dotted with it.
+    pub rot: [V3; 3],
     /// The cube's size, 1 at rest; a voice swells it.
     pub scale: f32,
     /// How far apart the shards stand.
@@ -1204,21 +1287,35 @@ pub struct Placed {
 /// thin as the backdrop's brightness (0 to 255) rises, to this part.
 const FOG_ON_LIGHT: f32 = 0.35;
 
+/// How thick the fog is, over the sprites' own opacities above: the one
+/// knob for its amount. Raised from 1 on 2026-12-15, "please make the
+/// smoke a little more prominent": in the stills it was hardly there.
+pub const FOG_STRENGTH: f32 = 1.8;
+/// How much larger each wisp is than the sprites above say, raised with
+/// the strength so the fog reads as denser, not only darker.
+pub const FOG_GROW: f32 = 1.15;
+
 /// Where sprite `s` is at fog time `t`, `alpha` the fog's opacity now and
 /// `luma` the backdrop's mean brightness.
 pub fn place(s: &Sprite, t: f64, alpha: f32, luma: f32) -> Placed {
+    place_with(s, t, alpha, luma, FOG_STRENGTH, FOG_GROW)
+}
+
+/// [`place`] with the fog's strength and growth given, for a shot that
+/// shows the fog as it was beside the fog as it is.
+pub fn place_with(s: &Sprite, t: f64, alpha: f32, luma: f32, strength: f32, grow: f32) -> Placed {
     // In f64 until each wave's sine: fog time grows without bound.
     let wave = |k: f32, ph: f32| (t * f64::from(k) + f64::from(ph)).sin() as f32;
     let ang = f64::from(s.ph) + t * f64::from(s.w * 2.4);
     let x = s.ox + ang.cos() as f32 * s.orbit;
     let y = s.oy + (ang * 0.8).sin() as f32 * s.orbit * 0.5 + wave(0.2, s.ph) * 0.15;
-    let width = s.size * (1.0 + 0.08 * wave(0.3, s.ph));
+    let width = s.size * grow * (1.0 + 0.08 * wave(0.3, s.ph));
     let light = if s.back {
         1.0 - (1.0 - FOG_ON_LIGHT) * sstep(90.0, 200.0, luma)
     } else {
         1.0
     };
-    let a = s.a * alpha * (0.7 + 0.3 * wave(0.45, s.ph * 2.0)) * light;
+    let a = s.a * strength * alpha * (0.7 + 0.3 * wave(0.45, s.ph * 2.0)) * light;
     Placed {
         at: [x, y],
         width,
@@ -1230,7 +1327,9 @@ pub fn place(s: &Sprite, t: f64, alpha: f32, luma: f32) -> Placed {
 /// The fog sprite's side in pixels.
 pub const FOG_PX: usize = 128;
 /// The fog's colour: a grey a little blue, so it is smoke, not shadow.
-pub const FOG_RGB: Rgb = [58.0, 61.0, 70.0];
+/// Lifted from 58, 61, 70 with [`FOG_STRENGTH`]: over a dark terminal a
+/// darker smoke could hardly show however thick it was.
+pub const FOG_RGB: Rgb = [70.0, 74.0, 84.0];
 
 /// The prototype's hash: `fract(sin(n 127.1 + 311.7) 43758.5453)`, in f64
 /// as JavaScript has it, so the sprite is the same pixel for pixel.
@@ -1504,6 +1603,89 @@ mod tests {
         let front = &SPRITES[5];
         assert!(place(back, 1.0, 1.0, 240.0).alpha < place(back, 1.0, 1.0, 20.0).alpha * 0.5);
         assert_eq!(place(front, 1.0, 1.0, 240.0).alpha, place(front, 1.0, 1.0, 20.0).alpha);
+    }
+
+    #[test]
+    fn the_rotation_is_the_view_as_a_matrix() {
+        for (mood, t) in [(Mood::Thinking, 1.3), (Mood::Paused, 2.0), (Mood::Error, 0.4)] {
+            let c = at(mood, t);
+            let tv = c.view();
+            let r = c.frame(Treatment::Stone).rot;
+            for i in 0..8 {
+                let p = corner(i);
+                let want = tv(p);
+                for k in 0..3 {
+                    assert!(near(dot(r[k], p), want[k], 1e-5));
+                }
+            }
+            // Orthonormal, so the shader's rays may be turned back by its
+            // transpose.
+            for a in 0..3 {
+                for b in 0..3 {
+                    let want = if a == b { 1.0 } else { 0.0 };
+                    assert!(near(dot(r[a], r[b]), want, 1e-5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_stroke_table_matches_the_strokes_and_repeats_a_short_runes_last() {
+        let ink = Ink {
+            col: Mood::Hearing.ink(),
+            bright: 1.0,
+            lit: 0.5,
+            dim: 0.4,
+        };
+        let table = ink.strokes();
+        for (g, glyph) in GLYPHS.iter().enumerate() {
+            let n = glyph.len();
+            for i in 0..n {
+                assert_eq!(table[g][i], ink.stroke(i, n));
+            }
+            for i in n..STROKES {
+                assert_eq!(table[g][i], table[g][n - 1]);
+            }
+        }
+        // Half lit: the first strokes burn, the last are dim.
+        assert!(table[0][0] > 0.99 && table[0][3] < 0.5);
+    }
+
+    #[test]
+    fn the_real_stone_only_on_a_real_card_with_its_shader_and_no_saver() {
+        assert_eq!(Look::choose(false, false, true, Shader::Ready), Look::Real);
+        assert_eq!(Look::choose(true, false, true, Shader::Ready), Look::Flat);
+        assert_eq!(Look::choose(false, true, true, Shader::Ready), Look::Flat);
+        assert_eq!(Look::choose(false, false, false, Shader::Ready), Look::Flat);
+        assert_eq!(Look::choose(false, false, true, Shader::Pending), Look::Flat);
+        assert_eq!(Look::choose(false, false, true, Shader::Failed), Look::Flat);
+    }
+
+    #[test]
+    fn the_stone_picture_holds_the_cube_at_its_fullest() {
+        for density in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let side = stone_side(density);
+            assert_eq!(side % 2, 0);
+            // A corner at the voice's swell, in device pixels from the middle.
+            let reach = 3f32.sqrt() * 1.06 * HALF * density;
+            assert!(reach + 1.0 < side as f32 / 2.0, "{density}");
+        }
+        let mut c = Cube::new(0.0);
+        c.set_mood(Mood::Hearing, 0.0);
+        c.advance(2.0, 1.0);
+        assert!(c.frame(Treatment::Stone).scale <= 1.06 + 1e-4);
+    }
+
+    #[test]
+    fn the_fog_strength_raises_every_wisp_alike() {
+        for s in &SPRITES {
+            let was = place_with(s, 2.0, 1.0, 20.0, 1.0, 1.0);
+            let now = place(s, 2.0, 1.0, 20.0);
+            assert!(near(now.alpha, (was.alpha * FOG_STRENGTH).min(1.0), 1e-5));
+            assert!(near(now.width, was.width * FOG_GROW, 1e-4));
+            // Still soft: no wisp opaque.
+            assert!(now.alpha < 0.8);
+        }
     }
 
     #[test]

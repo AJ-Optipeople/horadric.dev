@@ -48,7 +48,11 @@ pipes and who may open them (`Win32_System_Pipes`, `Win32_System_IO`,
 the screens (`Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D11`,
 `Win32_Graphics_Dxgi`, `Win32_Graphics_DirectComposition`): it is drawn
 once and moved by the compositor, so it costs the UI thread nothing per
-frame.
+frame. The same four draw the Hireling's real stone, a pixel shader
+on the cube window's own device (2026-12-15). Its shader is compiled by
+`d3dcompiler_47.dll`, which is in every Windows since 8.1, loaded by hand
+from System32 rather than linked, so a machine without it still starts
+and draws the flat cube; no `windows` feature is added for it.
 
 `libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 

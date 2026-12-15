@@ -166,6 +166,8 @@ pub enum Field {
     HirelingInstant,
     /// Whether fog drifts round the Hireling's cube.
     HirelingFog,
+    /// Whether the Hireling's cube is the flat one, not the real stone.
+    HirelingSimpleCube,
     /// When the Hireling asks before a risky action.
     HirelingAsk,
     /// How long the Hireling waits before it answers.
@@ -261,6 +263,9 @@ impl Field {
                 "Clicks land at once, with no glide; your touch, Esc twice and the chord stop it"
             }
             Field::HirelingFog => "Soft fog round the cube; still while muted or saving battery",
+            Field::HirelingSimpleCube => {
+                "The flat cube in place of the carved stone; it is also used while saving battery"
+            }
             Field::HirelingAsk => "Your command is your yes; this asks before sending, deleting and the like",
             Field::HirelingPause => "How long a pause it takes for done; it waits longer when you trail off",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
@@ -531,6 +536,8 @@ pub struct Hireling {
     pub instant: bool,
     /// Fog round the cube.
     pub fog: bool,
+    /// The flat cube in place of the real stone.
+    pub simple: bool,
     /// When it asks before a risky action, by its label.
     pub ask: String,
     /// How long it waits before it answers, by its label.
@@ -783,6 +790,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (elevated, ec) = switch(h.elevated);
             let (instant, ic) = switch(h.instant);
             let (fog, fc) = switch(h.fog);
+            let (simple, sc) = switch(h.simple);
             vec![
                 line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
                 line(Field::HirelingDoer, "Doer's model", &h.doer, Control::List),
@@ -796,6 +804,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     ec,
                 ),
                 line(Field::HirelingFog, "Fog round the cube", fog, fc),
+                line(Field::HirelingSimpleCube, "Simple cube", simple, sc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
                 line(Field::HirelingAsk, "Ask before risky actions", &h.ask, Control::List),
                 line(Field::HirelingPause, "Wait before answering", &h.pause, Control::List),
@@ -2477,6 +2486,7 @@ mod tests {
                 Field::VoiceSpeed,
                 Field::HirelingElevated,
                 Field::HirelingFog,
+                Field::HirelingSimpleCube,
                 Field::HirelingInstant,
                 Field::HirelingAsk,
                 Field::HirelingPause
@@ -2534,8 +2544,10 @@ mod tests {
                 Field::Forge
             ]
         );
-        // The shortcuts, the tallest section.
-        assert_eq!(tallest(&v), height(Section::Keys, &v));
+        // The shortcuts and the Hireling's, the tallest sections since its
+        // cube's Simple cube row (2026-12-15).
+        let keys = height(Section::Keys, &v);
+        assert_eq!(tallest(&v), keys.max(height(Section::Hireling, &v)));
     }
 
     #[test]
