@@ -52,6 +52,7 @@ pub mod hireling_bench;
 pub mod hireling_doer;
 pub mod hireling_grants;
 pub mod hireling_home;
+pub mod hireling_hush;
 pub mod hireling_models;
 pub mod hireling_reach;
 pub mod hireling_risk;

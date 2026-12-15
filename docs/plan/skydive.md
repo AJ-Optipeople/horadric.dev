@@ -970,8 +970,17 @@ touch and Esc twice, switched on the orb and in Settings, Hireling.
 Parakeet is dictation's engine for English (Settings, Dictation). The
 microphone hears silence while the voice speaks and a quarter second
 after. Since 2026-12-15 the orb's microphone is open while it is up
-(see The orb), so the tail is the 0.9 s pause that ends a sentence plus
-the writing, not a key's release.
+(see The orb), so the tail is the pause that ends a sentence, not a
+key's release. That pause no longer waits on the writing
+(`dictate/open.rs`): 250 ms after speech stops what was said is written
+down in the background, and the words decide the pause
+(`hireling_hush::hush`). "Stop" goes at once, a reflex command, a short
+answer or a short sentence with its full stop or question mark ends at
+400 ms of quiet, and one ending in "and", "to", a comma or a filler
+waits the whole 0.9 s. Speech that goes on throws the early words away.
+Drafts reach the orb while the human speaks (every 200 ms with
+Parakeet, 500 ms with Whisper, never two at once), traced as
+`orb.shown`; `speech.end` notes the quiet it ended after.
 
 ### 10. Reflexes
 

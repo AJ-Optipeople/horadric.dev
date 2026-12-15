@@ -611,6 +611,11 @@ impl App {
     /// that waited for the talker, the reflexes' results, the grants'
     /// clock and the stops' rest.
     pub(crate) fn hireling_tend(&mut self) {
+        // Before the sentences heard, so a sentence's own words replace
+        // its last draft and never the other way round.
+        if let Some(draft) = crate::dictate::open::take_draft() {
+            orb::set_heard(&draft);
+        }
         if inbox(|i| !i.heard.is_empty()) {
             // A sentence heard while the Hireling acts is a barge in, as
             // the talk chord was: the run stops first (its interrupt is in

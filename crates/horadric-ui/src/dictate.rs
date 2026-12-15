@@ -440,6 +440,16 @@ enum Job {
         pcm: Vec<f32>,
         turn: Option<String>,
     },
+    /// What the open microphone heard of a sentence so far, written for
+    /// the orb's draft or, once speech stopped, as the sentence's words
+    /// ahead of its pause; handed back as its `seq`. Traced in `turn`
+    /// when it is the early writing.
+    Hearing {
+        gen: u64,
+        seq: u64,
+        pcm: Vec<f32>,
+        turn: Option<String>,
+    },
 }
 
 static NOTES: Mutex<Vec<(isize, Note)>> = Mutex::new(Vec::new());
@@ -1240,7 +1250,7 @@ fn writer() -> &'static Sender<Job> {
                         takes.remove(id);
                         continue;
                     }
-                    Job::Sentence { .. } => NO_PANE,
+                    Job::Sentence { .. } | Job::Hearing { .. } => NO_PANE,
                 };
                 if let Job::Begin {
                     id, hints, project, ..
@@ -1265,7 +1275,10 @@ fn writer() -> &'static Sender<Job> {
                 let with = listening_with();
                 let starts = matches!(
                     job,
-                    Job::Prepare(_) | Job::Begin { .. } | Job::Sentence { .. }
+                    Job::Prepare(_)
+                        | Job::Begin { .. }
+                        | Job::Sentence { .. }
+                        | Job::Hearing { .. }
                 );
                 if starts && listener.as_ref().is_some_and(|(m, _)| *m != with) {
                     listener = None;
@@ -1283,6 +1296,10 @@ fn writer() -> &'static Sender<Job> {
                                 }
                                 Job::Sentence { gen, turn, .. } => {
                                     open::heard(gen, Err(e), turn);
+                                    continue;
+                                }
+                                Job::Hearing { gen, seq, .. } => {
+                                    open::written(gen, seq, Err(e), Duration::ZERO);
                                     continue;
                                 }
                                 _ => {}
@@ -1384,14 +1401,31 @@ fn writer() -> &'static Sender<Job> {
                             }
                         };
                         mark("whisper.phrase.start");
-                        let words = words_file()
-                            .map(|f| Words::load(&f, None))
-                            .unwrap_or_default();
-                        let text = l
-                            .transcribe_from(&pcm, &hints(None, ""), "")
-                            .map(|t| words.apply(&t));
+                        let text = write_open(l, &pcm);
                         mark("whisper.phrase");
                         open::heard(gen, text, turn);
+                    }
+                    Job::Hearing {
+                        gen,
+                        seq,
+                        pcm,
+                        turn,
+                    } => {
+                        let mark = |stage: &str| {
+                            if let Some(t) = &turn {
+                                horadric_core::hireling_trace::mark(
+                                    t,
+                                    stage,
+                                    Some(pcm.len() as u64),
+                                    "open early",
+                                );
+                            }
+                        };
+                        mark("whisper.phrase.start");
+                        let began = Instant::now();
+                        let text = write_open(l, &pcm);
+                        mark("whisper.phrase");
+                        open::written(gen, seq, text, began.elapsed());
                     }
                     Job::Drop(_) => {}
                 }
@@ -1399,6 +1433,15 @@ fn writer() -> &'static Sender<Job> {
         });
         tx
     })
+}
+
+/// What the open microphone heard in `pcm`, with the human's fixes made.
+fn write_open(l: &mut Ears, pcm: &[f32]) -> Result<String, String> {
+    let words = words_file()
+        .map(|f| Words::load(&f, None))
+        .unwrap_or_default();
+    l.transcribe_from(pcm, &hints(None, ""), "")
+        .map(|t| words.apply(&t))
 }
 
 /// The model, fetched first if it is not here, the bar moved on at each
