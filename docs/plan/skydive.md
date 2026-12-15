@@ -36,8 +36,8 @@ Also on 2026-12-15, the human's answers to the open questions:
 - **Two models.** A fast model wherever it makes sense (the talker, the
   work beside the reflexes), a stronger one for hard tasks (the doer).
   Step 6 measures which fast model.
-- **A faster speech model.** A new dependency for it is approved. Which
-  model waits on a hardware check (see step 6).
+- **A faster speech model.** A new dependency for it is approved:
+  Parakeet TDT 0.6B v3 on ONNX Runtime (see step 6).
 - **The name stays.** The Hireling, and the orb for its window.
 
 ## What done feels like
@@ -377,9 +377,8 @@ Off by a switch on the orb.
 
 Speech in: a faster speech model than today's Whisper path, to cut the
 tail after release toward 0.1 s. Decided 2026-12-15: a new dependency
-for it is approved. Which model is chosen after a hardware check on
-this PC (Moonshine and Whisper on the GPU are the candidates named so
-far). It is entered in [dependencies](../dependencies.md) when chosen.
+for it is approved, chosen below. It is entered in
+[dependencies](../dependencies.md) when it is added.
 
 **Speech model, decided 2026-12-15.** NVIDIA Parakeet TDT 0.6B v3
 ([model](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), run from
