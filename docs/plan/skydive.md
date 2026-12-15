@@ -381,8 +381,43 @@ for it is approved. Which model is chosen after a hardware check on
 this PC (Moonshine and Whisper on the GPU are the candidates named so
 far). It is entered in [dependencies](../dependencies.md) when chosen.
 
-> **Speech model: choice pending.** Model, crate, why, and the hardware
-> check's numbers go here.
+**Speech model, decided 2026-12-15.** NVIDIA Parakeet TDT 0.6B v3
+([model](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), run from
+its [ONNX export](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx))
+through the `ort` crate 2.0 (rc) with the `directml` and `load-dynamic`
+features. The hardware check on this PC: RTX 4070 Ti 12 GB, i7-11700K,
+32 GB RAM, and no CUDA toolkit, cmake or clang. Parakeet scores about
+6.3% English WER against 7.4% for Whisper large-v3 and runs roughly 20
+times faster. It knows 25 languages including Danish, but is weaker
+there (FLEURS 18.2% against 12.5% for Whisper turbo). DirectML runs on
+any DirectX 12 GPU with no CUDA toolkit to build against, and the CPU
+runs it as the fallback (the 8-bit model runs 18 to 30 times real time
+on a CPU of this class). Expected from end of speech to final text:
+under 0.1 s on the GPU, 0.2 to 0.4 s on the CPU. These are estimates;
+step 0 measures them. Drafts can re-run every 200 ms instead of 500.
+
+- **Shipping.** onnxruntime.dll and DirectML.dll (about 20 to 40 MB)
+  ship with Horadric and load by full path from its folder, since
+  System32 may hold an older onnxruntime.dll. The model (about 670 MB
+  int8 or 1.2 GB fp16) is fetched on first use and pinned by hash.
+- **Decoding.** TDT greedy decoding is written here (about 300 lines),
+  with parakeet-rs as the reference.
+- **Fallback.** The current candle Whisper path stays untouched in case
+  `ort` proves unworkable.
+- **Danish.** Waits on the human's OK for
+  [svale-600M](https://huggingface.co/3dio-ai/svale-600M), a Danish
+  fine-tune of the same model: 12.4% average on the Danish leaderboard
+  against 30.4% for base Parakeet. Its licence is the NVIDIA Open Model
+  License plus OpenRAIL-D (no speech synthesis, no voice biometrics). It
+  needs our own ONNX export and writes lowercase without punctuation.
+- **Rejected.** Candle on CUDA (needs the CUDA toolkit, NVIDIA only,
+  large DLLs), whisper.cpp (a C++ build with cmake, clang and CUDA or
+  Vulkan), Kyutai (English and French only), Moonshine (no Danish),
+  Canary 1B v2 (4 times slower).
+- **Risks.** `ort` 2.0 is a release candidate. DirectML is in
+  maintenance, but Windows ML uses the same ONNX Runtime API, so moving
+  later is cheap. It is native code, and goes into
+  [dependencies](../dependencies.md) when implemented.
 
 **Why.** The talker's speed is most of what is left after steps 1 to
 5. A spoken line under a second and a half makes a 4 second task feel
