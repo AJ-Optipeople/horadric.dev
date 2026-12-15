@@ -41,6 +41,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE, PAGE_READWRITE,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -122,7 +123,7 @@ pub(crate) fn act() -> Option<u64> {
         return None;
     }
     ACTING.store(true, Ordering::Release);
-    let now = trace::now();
+    let now = clock();
     LAST_ACT.store(now, Ordering::Release);
     write(stops::W_YES, now);
     Some(now)
@@ -156,7 +157,7 @@ pub(crate) fn heard_pending() -> bool {
 /// touch that paused the run already, so a chord right after that pause
 /// counts as during the run.
 pub(crate) fn chord_down() {
-    let now = trace::now();
+    let now = clock();
     let paused = PAUSED_AT.load(Ordering::Acquire);
     let lately = paused != 0 && now.saturating_sub(paused) <= CHORD_GRACE_US;
     if !acting() && !lately {
@@ -196,6 +197,25 @@ fn memory() -> Option<usize> {
     MEMORY.store(at, Ordering::Release);
     write(stops::W_MAGIC, stops::MAGIC);
     Some(at)
+}
+
+/// Now on the stops' clock, every time the memory holds and the yes the
+/// app sends with its answer (`at`): `QueryPerformanceCounter`, one
+/// counter for the whole machine, so the engine's process reads the same
+/// one, and it never goes back. The wall clock, which Windows sets back
+/// now and then, would make a touch after a yes read as one before it.
+/// Kept here and in the engine's `takeover/touch.rs` alike, the
+/// arithmetic in `hireling_stops::ticks_us`.
+fn clock() -> u64 {
+    static PER_SECOND: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let per_second = *PER_SECOND.get_or_init(|| {
+        let mut f = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+        f
+    });
+    let mut ticks = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    stops::ticks_us(ticks, per_second)
 }
 
 /// Writes one word whole, so the engine never reads half of it.
@@ -263,7 +283,7 @@ fn run(ready: Sender<u32>) {
                     let bits = HEARD.swap(0, Ordering::AcqRel);
                     if bits != 0 {
                         if bits & STOPPED == 0 {
-                            PAUSED_AT.store(trace::now(), Ordering::Release);
+                            PAUSED_AT.store(clock(), Ordering::Release);
                         }
                         ACTING.store(false, Ordering::Release);
                         told(bits);
@@ -327,7 +347,7 @@ fn maybe_out() {
     if ACTING.load(Ordering::Acquire) {
         return;
     }
-    let left = TAPS.with(|t| t.borrow().left(trace::now()));
+    let left = TAPS.with(|t| t.borrow().left(clock()));
     if left == 0 {
         end_timer(&LINGER_TIMER);
         hooks_out();
@@ -352,7 +372,7 @@ fn end_timer(timer: &'static std::thread::LocalKey<Cell<usize>>) {
 /// this thread stalled, and Windows may have taken a hook out for being
 /// slow without saying so: both go in again, to be sure.
 fn beat() {
-    let now = trace::now();
+    let now = clock();
     if ACTING.load(Ordering::Acquire)
         && now.saturating_sub(LAST_ACT.load(Ordering::Acquire)) > RUN_IDLE_US
     {
@@ -407,7 +427,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if !stops::key_injected(k.flags.0) {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let acting = ACTING.load(Ordering::Acquire);
-            let now = trace::now();
+            let now = clock();
             if k.vkCode == u32::from(VK_ESCAPE.0) {
                 let swallow = TAPS.with(|t| {
                     let mut t = t.borrow_mut();
@@ -440,7 +460,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         let acting = ACTING.load(Ordering::Acquire);
         match wparam.0 as u32 {
             WM_MOUSEMOVE => {
-                let now = trace::now();
+                let now = clock();
                 let moved = MOVES.with(|v| v.borrow_mut().see(now, m.pt.x, m.pt.y, injected));
                 if moved && acting {
                     touch(now);
@@ -450,7 +470,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
             | WM_MOUSEHWHEEL
                 if !injected && acting =>
             {
-                touch(trace::now());
+                touch(clock());
             }
             _ => {}
         }

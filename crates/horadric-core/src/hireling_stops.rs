@@ -6,8 +6,11 @@
 //! see the human's input and write times into a small piece of named shared
 //! memory, [`flag_name`]. The engine (`horadric mcp`, `takeover/touch.rs`)
 //! reads it right before every `SendInput` and asks [`may_send`]. Times are
-//! on the trace's clock, microseconds since 1970
-//! ([`crate::hireling_trace::now`]), which lines up across processes.
+//! microseconds of `QueryPerformanceCounter` ([`ticks_us`]): one counter
+//! for the whole machine, so both processes read the same clock, and it
+//! never goes back. The wall clock lined up too, but Windows sets it back
+//! now and then, and a touch stamped after that reads as older than the
+//! yes it came after.
 
 /// Two Esc taps this close together are a stop.
 pub const DOUBLE_ESC_US: u64 = 400_000;
@@ -52,7 +55,8 @@ pub fn flag_name(dev: bool) -> String {
 /// The memory is this many little endian u64 words, each written whole.
 pub const WORDS: usize = 5;
 pub const SIZE: usize = WORDS * 8;
-/// Says the memory is laid out as here, so an older app's is not misread.
+/// Says the memory is laid out as here, so an older app's is not misread:
+/// one on another clock as well, whose times are not comparable.
 pub const W_MAGIC: usize = 0;
 /// The last human touch.
 pub const W_TOUCH: usize = 1;
@@ -63,7 +67,19 @@ pub const W_BEAT: usize = 3;
 /// The app's last yes to a Hireling action, written before the answer
 /// leaves: a touch during the answer's way or a glide counts too.
 pub const W_YES: usize = 4;
-pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH01");
+pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH02");
+
+/// Microseconds from a count of `ticks` of a counter that runs `per_second`
+/// ticks a second: `QueryPerformanceCounter` and its frequency, the stops'
+/// clock on both sides. 0 for a frequency that is not one.
+pub fn ticks_us(ticks: i64, per_second: i64) -> u64 {
+    if ticks <= 0 || per_second <= 0 {
+        return 0;
+    }
+    // Wide, since ticks times a million passes u64 after a few days up at
+    // a 10 MHz counter.
+    (ticks as u128 * 1_000_000 / per_second as u128) as u64
+}
 
 /// What the engine read of the memory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,8 +132,9 @@ pub enum Refusal {
     NoGoAhead,
     Touched,
     Stopped,
-    /// The clock is behind a yes it already wrote: Windows set it back.
-    /// A touch stamped then would read as older than the yes and be missed.
+    /// Now is before a yes already written. The stops' clock never goes
+    /// back, so the yes is from another clock (an "at" not of the
+    /// counter): a touch stamped meanwhile could read as older than it.
     Clock,
 }
 
@@ -143,8 +160,8 @@ impl Refusal {
                  was sent and the rest of this is dropped; do not go on until they ask"
             }
             Refusal::Clock => {
-                "the PC's clock was set back while the Hireling acted, so a touch of the human's \
-                 could not be told from before; nothing was sent, ask again"
+                "the time of Horadric's yes could not be lined up with the human's touches, so a \
+                 touch could not be told from before; nothing was sent, ask again"
             }
         }
     }
@@ -179,10 +196,9 @@ pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refus
     if go_ahead == 0 {
         return Err(Refusal::NoGoAhead);
     }
-    // The times are the wall clock, the one both processes share. Both
-    // yeses were written before `now` was read, so one after it means the
-    // clock went back since, and a touch stamped meanwhile reads as older
-    // than the yes.
+    // Both yeses were written before `now` was read, and the counter
+    // never goes back, so one after it is on another clock, where a
+    // touch stamped meanwhile may read as older than the yes.
     if now < go_ahead || now < f.yes {
         return Err(Refusal::Clock);
     }
@@ -440,10 +456,24 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_set_back_since_the_yes_refuses() {
+    fn ticks_turn_into_microseconds_without_overflow() {
+        assert_eq!(ticks_us(10_000_000, 10_000_000), 1_000_000);
+        assert_eq!(ticks_us(15, 10_000_000), 1);
+        // Thirty days up at 10 MHz: ticks times a million passes u64.
+        let month = 30 * 24 * 3600 * 10_000_000i64;
+        assert_eq!(ticks_us(month, 10_000_000), 30 * 24 * 3600 * 1_000_000);
+        // A 3 GHz counter, a year up.
+        let year = 365 * 24 * 3600 * 3_000_000_000i64;
+        assert_eq!(ticks_us(year, 3_000_000_000), 365 * 24 * 3600 * 1_000_000);
+        assert_eq!(ticks_us(5, 0), 0);
+        assert_eq!(ticks_us(-5, 10), 0);
+    }
+
+    #[test]
+    fn a_yes_ahead_of_now_refuses() {
         let now = 10_000_000;
         let yes = now + 2_000_000;
-        // A touch after the yes, stamped before it by the clock set back.
+        // A touch after the yes, stamped before it on another clock.
         assert_eq!(
             may_send(flag(now - 1000, 0, now), yes, now),
             Err(Refusal::Clock)

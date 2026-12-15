@@ -19,13 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use horadric_core::hireling_stops::{self as stops, Flag, Refusal, WORDS};
-use horadric_core::hireling_trace::{self as trace, mark_here};
+use horadric_core::hireling_trace::mark_here;
 use serde_json::Value;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
 };
@@ -38,7 +39,8 @@ use super::{absolute, foreground, integrity, mouse, reach, send, Integrity, Reac
 /// being one.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
-/// When the app said yes to the action under way, on the trace's clock.
+/// When the app said yes to the action under way, on the stops' clock
+/// ([`clock`]).
 static GO_AHEAD: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -108,7 +110,7 @@ pub(crate) fn told(answer: &Value) {
 pub(super) fn heard(answer: &Value) {
     told(answer);
     if answer["allowed"] == true {
-        let at = answer["at"].as_u64().unwrap_or_else(trace::now);
+        let at = answer["at"].as_u64().unwrap_or_else(clock);
         GO_AHEAD.store(at, Ordering::Release);
         REFUSED.set(None);
     }
@@ -151,7 +153,22 @@ pub(super) fn stopped() -> Option<&'static str> {
 }
 
 fn check() -> Result<(), Refusal> {
-    stops::may_send(read(), GO_AHEAD.load(Ordering::Acquire), trace::now())
+    stops::may_send(read(), GO_AHEAD.load(Ordering::Acquire), clock())
+}
+
+/// Now on the stops' clock, the one the app stamps the memory with:
+/// `QueryPerformanceCounter`, one counter for the whole machine that
+/// never goes back, where the wall clock does when Windows sets it.
+fn clock() -> u64 {
+    static PER_SECOND: OnceLock<i64> = OnceLock::new();
+    let per_second = *PER_SECOND.get_or_init(|| {
+        let mut f = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+        f
+    });
+    let mut ticks = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    stops::ticks_us(ticks, per_second)
 }
 
 fn refused(r: Refusal) -> &'static str {
