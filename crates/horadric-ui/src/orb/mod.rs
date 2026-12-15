@@ -94,6 +94,8 @@ pub enum Event {
     Answer { id: u64, yes: bool },
     Voice(bool),
     Mic(bool),
+    /// Show the session at work on the stage.
+    Show,
     Hidden,
 }
 

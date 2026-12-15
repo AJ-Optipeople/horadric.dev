@@ -81,6 +81,12 @@ pub(crate) fn hireling() -> bool {
         || TOLD.load(Ordering::Acquire)
 }
 
+/// Whether this thread runs one of the Hireling's reflexes, in the app's
+/// own process.
+pub(crate) fn in_reflex() -> bool {
+    REFLEX.get()
+}
+
 /// Runs `f` as the Hireling, on this thread: for its reflexes, whose
 /// engine runs in the app's process.
 pub(crate) fn as_reflex<T>(f: impl FnOnce() -> T) -> T {

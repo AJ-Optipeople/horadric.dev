@@ -2188,19 +2188,21 @@ unsafe extern "system" fn each(h: HWND, list: LPARAM) -> windows::core::BOOL {
 }
 
 /// The windows a person could see on the desktop, frontmost first,
-/// Horadric's own left out.
+/// Horadric's own left out but for the Hireling, which may work in them
+/// (see [`horadric_core::hireling_home`]).
 pub fn list_windows() -> Vec<Window> {
     let mut all: Vec<isize> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
     }
+    // Never on a reflex's thread: that runs in the app's own process, where
+    // UI Automation into the app's windows would wait on the thread that
+    // draws them.
+    let home = serves_hireling() && !touch::in_reflex();
     all.into_iter()
         .filter(|&id| unsafe {
             let h = hwnd(id);
             if !IsWindowVisible(h).as_bool() {
-                return false;
-            }
-            if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
                 return false;
             }
             let mut cloaked = 0u32;
@@ -2211,8 +2213,25 @@ pub fn list_windows() -> Vec<Window> {
             let r = window_rect(id);
             r.right > r.left && r.bottom > r.top
         })
-        .map(info)
-        .filter(|w| !w.title.is_empty() && !is_horadric(&w.exe))
+        .filter_map(|id| {
+            // Horadric's tiles and stage are tool windows, kept out of the
+            // taskbar; any other program's are not what a person works in.
+            let tool = unsafe { GetWindowLongW(hwnd(id), GWL_EXSTYLE) } as u32
+                & WS_EX_TOOLWINDOW.0
+                != 0;
+            if tool && !home {
+                return None;
+            }
+            let mut w = info(id);
+            if is_horadric(&w.exe) {
+                if !home || !horadric_core::hireling_home::listed(&w.class) {
+                    return None;
+                }
+                w.title = horadric_core::hireling_home::title_for(&w.class, &w.title);
+                return Some(w);
+            }
+            (!tool && !w.title.is_empty()).then_some(w)
+        })
         .collect()
 }
 

@@ -70,6 +70,36 @@ helper with no glide:
   mute"). The chord puts the orb up listening or away; holding it to
   talk is gone. This brings open mic forward from later.
 
+Also on 2026-12-15, after the human saw the Hireling come up as a tile:
+"The Hireling is something that sits on top of everything, almost like
+Tristram. It should be able to work in all projects if I want to. I
+should even be able to use it to work inside Horadric. It is not good
+that it isolates itself, sessions inside its own tile and project."
+
+- **No tile, no project** (2026-12-15). The talker and the doer belong
+  to the orb: no tile, no cluster, no pane on the stage unless asked, no
+  recent project, no count, no quest runner, no notification, no saved
+  session. The `hireling` folder stays its home, its memory and rules,
+  and the app still knows its sessions by it. The orb's Show puts the
+  one at work on the stage when the human wants to look. See Whose
+  session it is.
+- **It works in every project** (2026-12-15). It acts for whichever
+  project the human names or has on the stage, through a few Horadric
+  tools: list the projects and their sessions, show one on the stage,
+  start a session in a project with a task, send a session a message,
+  add a quest to a project's log. Work inside a project's code goes to
+  a session of that project, never to the Hireling, which has no shell.
+  Each sentence carries what the stage shows, so "this project" and
+  "this session" mean something.
+- **It may work inside Horadric** (2026-12-15, narrows the reviewer's
+  rule that it never operates Horadric's windows). It looks at and
+  operates the tiles, the stage, the Folios and Settings as any
+  program's, but never its own orb and never a window where Horadric
+  asks the human for a permission or a confirmation: a dialog, a
+  question, a notification a click answers, the Thinking plate, and the
+  stage or a cluster while a session there waits on a permission. It
+  prefers its Horadric tools to clicking where both would do.
+
 ## What done feels like
 
 The human taps a chord and says "reply that Thursday works". At the
@@ -151,13 +181,15 @@ tried on screen.
 - **The talker** (new). One Folio session bound to the orb, started
   once and kept warm: the `claude` process stays alive between turns
   (`headless.rs`), and a new sentence goes in with `send_prompt`, which
-  costs milliseconds. A fast model, a short prompt, and only the
-  takeover tools (step 1).
+  costs milliseconds. A fast model, a short prompt, the takeover tools
+  and a few Horadric tools to act for any project (step 1, and Whose
+  session it is).
 - **The doer** (a second session of the Hireling's). For a task the
   talker should not try alone, it hands over to a session on a stronger
-  model, which shows on the stage as any session does and uses the same
-  engine. It is under every rule the talker is under: the same few
-  tools, the same stops, no Bypass (step 6).
+  model, which uses the same engine. Like the talker it has no tile;
+  the orb's Show puts it on the stage. It is under every rule the
+  talker is under: the same few tools, the same stops, no Bypass
+  (step 6).
 - **The engine** (built, `crates/horadric/src/takeover.rs` and
   `takeover_watch.rs`). Every action still goes through it and through
   the app's grants. The steps below make it faster; none goes round it.
@@ -175,6 +207,34 @@ app knows a Hireling session by that folder, as `companions_own` in
 "for the Hireling" hangs on that: no glide, no Bypass, the wider risk,
 the stops, no elevated programs. The session can not change which
 folder it was started in, so it can not opt out.
+
+The folder is the Hireling's home, never a project (decided
+2026-12-15). The app starts its sessions there but hides them in the
+registry (`Registry::hide`, set in `App::register_folio` by the
+folder): `Registry::all`, `waiting` and `len` leave them out, so no
+cluster, tile, tray count, quit count, notification, quest runner,
+brother's list or saved state has them, while `get` still finds them
+and their hooks still reach them. The folder is never remembered as a
+recent project, so Tristram's list and the start window never name it.
+What an older build saved of it (its sessions, its cluster, its place
+in a column, its recent entry) is dropped at start
+(`hireling::forget_saved`); one still running after a reload is hidden
+as it is taken up again. To look, the orb's Show puts the doer at work,
+else the talker, on the stage (`App::hireling_show_own`); it goes when
+the stage shows another project.
+
+It acts for any project with six tools of `horadric mcp`, listed only
+to its sessions (`crates/horadric/src/hireling_reach.rs`, the app's
+side `crates/horadric-ui/src/hireling/reach.rs`, the names and the
+rules in `horadric_core::hireling_reach`). Two read: `hireling_projects`
+and `hireling_sessions`. Four change something, each by the human's own
+path: `hireling_show` (the stage, as a tile click), `hireling_start` (a
+new Folio in the project, as the cluster's plus), `hireling_send` (a
+prompt, as typed) and `hireling_quest_add` (`horadric quest add
+--project`). While the human has it stopped, the four are refused. Its
+prompt says to hand work in a project's code to a session of that
+project, starting one if none fits, and to start, send and add only
+what the human said in their own words.
 
 The folder is not the companion's, on purpose. `companion_call` in
 `drive.rs` refuses `trail_recall` to the companion's own session and to
@@ -223,6 +283,10 @@ says plainly that it can not see what the human did before.
   Hireling has no hands: every takeover call is refused by the app, as
   for any session. The orb still listens and answers, and says that
   takeover is off and where to turn it on.
+- **Show** (decided 2026-12-15). The Hireling's sessions have no tile,
+  so the orb has a Show button beside its mic switch: it puts the doer
+  at work, else the talker, on the stage as a Folio, to read what it
+  does. Nothing else shows them.
 - **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`).
   Its mic switch, beside the voice switch, mutes it; the switch is
   filled while the microphone is open, and idle the orb says Listening,
@@ -353,8 +417,12 @@ levers for later, they come with the session:
   shell to do it with. Built in tools are taken away, not merely left
   unapproved (`--tools` or `--disallowedTools`, whichever the pinned
   CLI honours), and `--strict-mcp-config` leaves only `horadric mcp`,
-  of which it gets the takeover tools, `trail_recall` and the hand
-  over. The doer gets the same list.
+  of which it gets the takeover tools, `trail_recall`, the hand over
+  and, since 2026-12-15, the six Horadric tools that act for a project
+  (Whose session it is). The doer gets the same list but the hand over.
+  A session it starts or tells is that project's own, with the tools
+  its project gives it; the talker's prompt says to start, send and add
+  only what the human said.
 - **Screen text is fenced.** Whatever is read off the screen (the front
   window's line now, step 8's diff later) comes after the human's own
   words, under the companion's `FRAMING` from `companion/takeover.rs`,
@@ -662,12 +730,10 @@ talker holds it.
 - The talker calls a hand over tool with the task in a sentence and the
   programs it is about. The app starts the doer in the Hireling's
   folder, on the stronger model, with the talker's tool list and its
-  fence. It shows on the stage.
-- **The hold moves.** The talker's operate grants for those programs
-  pass to the doer, and the talker loses the hold on them for as long:
-  it may still look. Nothing new is granted, so nothing is asked. A
-  program the talker may not operate is asked about as ever, by the
-  doer.
+  fence. It has no tile; the orb's Show puts it on the stage.
+- **The hold moves.** The talker loses the hold on those programs for
+  as long: it may still look. The doer is granted what it uses at its
+  first call, as the talker is (2026-12-15), so nothing is asked.
 - **It comes back.** When the doer's turn ends, when the human stops
   it, or when it has been quiet for the grants' 15 minutes, the grants
   and the hold go back to the talker, which is told what was done in a
@@ -691,7 +757,7 @@ program again in 3 of 3.
 
 **Risk.** The doer works longer and is watched less closely than a
 single click. It has the same few tools, the same stops and the same
-questions, and it is on the stage.
+questions, and the orb's Show puts it on the stage to be watched.
 
 **Built** (2026-12-15): `hireling_hand_over`, the doer on its own model
 setting, the loan of the talker's grants (`hireling_grants`) and the

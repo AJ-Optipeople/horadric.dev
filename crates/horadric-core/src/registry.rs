@@ -1,6 +1,6 @@
 //! All known sessions, keyed by Horadric id.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use crate::event::HookEvent;
@@ -23,6 +23,10 @@ pub struct Registry {
     /// Sessions closed here, and when. A program dying after its tile went
     /// still sends its last hooks, and those must not bring the tile back.
     closed: BTreeMap<String, SystemTime>,
+    /// Sessions that are no tile: the Hireling's, which belong to its orb.
+    /// Found by id, never listed. Kept after they end, so a late hook
+    /// that adopts one again does not make it a tile.
+    hidden: BTreeSet<String>,
 }
 
 /// How long a closed session's late hooks are turned away.
@@ -50,6 +54,22 @@ impl Registry {
 
     pub fn remove(&mut self, id: &str) -> Option<Session> {
         self.sessions.remove(id)
+    }
+
+    /// Keeps session `id` off every list, count and tile: [`Self::get`]
+    /// still finds it, and its hooks still reach it.
+    pub fn hide(&mut self, id: &str) {
+        self.hidden.insert(id.to_string());
+    }
+
+    /// Whether session `id` is kept off the lists.
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.contains(id)
+    }
+
+    /// The hidden sessions there are now.
+    pub fn hidden(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.values().filter(|s| self.hidden.contains(&s.id))
     }
 
     /// Takes a session off the tiles for good, as the human or Horadric
@@ -123,18 +143,17 @@ impl Registry {
         }
     }
 
-    /// Every session, in a stable order.
+    /// Every session but the hidden, in a stable order: what the tiles,
+    /// the counts, the stage and the saved state are made of.
     pub fn all(&self) -> impl Iterator<Item = &Session> {
-        self.sessions.values()
+        self.sessions
+            .values()
+            .filter(|s| !self.hidden.contains(&s.id))
     }
 
     /// The inbox: sessions blocked on the human, oldest wait first.
     pub fn waiting(&self) -> Vec<&Session> {
-        let mut v: Vec<&Session> = self
-            .sessions
-            .values()
-            .filter(|s| s.phase.is_waiting())
-            .collect();
+        let mut v: Vec<&Session> = self.all().filter(|s| s.phase.is_waiting()).collect();
         v.sort_by_key(|s| s.since);
         v
     }
@@ -159,21 +178,47 @@ impl Registry {
     }
 
     pub fn count_in(&self, phase: &Phase) -> usize {
-        self.sessions.values().filter(|s| &s.phase == phase).count()
+        self.all().filter(|s| &s.phase == phase).count()
     }
 
     pub fn len(&self) -> usize {
-        self.sessions.len()
+        self.all().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        self.all().next().is_none()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_session_is_found_but_never_listed_or_counted() {
+        let mut r = Registry::new();
+        let wait = HookEvent::from_json(
+            br#"{"session_id":"c","hook_event_name":"PermissionRequest","cwd":"C:/h","tool_name":"Bash"}"#,
+        )
+        .unwrap();
+        let work = HookEvent::from_json(
+            br#"{"session_id":"d","hook_event_name":"UserPromptSubmit","cwd":"C:/p"}"#,
+        )
+        .unwrap();
+        let now = SystemTime::now();
+        r.apply("talker", &wait, now);
+        r.apply("tile", &work, now);
+        r.hide("talker");
+        assert!(r.get("talker").is_some());
+        assert_eq!(r.all().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["tile"]);
+        assert_eq!(r.len(), 1);
+        assert!(r.waiting().is_empty());
+        assert_eq!(r.hidden().count(), 1);
+        // Gone and adopted again by a late hook, it stays hidden.
+        r.remove("talker");
+        r.apply("talker", &work, now);
+        assert!(r.is_hidden("talker") && r.len() == 1);
+    }
 
     #[test]
     fn adopts_unknown_session_named_by_id() {

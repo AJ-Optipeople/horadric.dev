@@ -33,10 +33,12 @@
 
 pub(crate) mod doer;
 mod guard;
+mod home;
 pub(crate) mod reflex;
+mod reach;
 mod talker;
 
-pub(crate) use talker::{env_for, is_folder};
+pub(crate) use talker::{env_for, forget_saved, is_folder};
 
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -519,6 +521,10 @@ impl App {
             None => crate::companion::takeover::front(),
         };
         let mut prompt = talk::prompt(&words, &screen, framing);
+        // What the stage shows, before the human's words: "this project"
+        // and "this session" mean those.
+        let staged = horadric_core::hireling_reach::stage_line(self.hireling_staged().as_ref());
+        prompt = format!("{staged}\n\n{prompt}");
         let told = reflex::take_told();
         if !told.is_empty() {
             prompt = format!("{}\n\n{prompt}", told.join("\n"));

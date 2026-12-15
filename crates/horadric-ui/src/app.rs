@@ -829,7 +829,10 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     store::trim_journal(unix_now());
     browsers::watch(notify, WM_HORADRIC_WINDOW_SHOWN, WM_HORADRIC_WINDOW_GONE);
 
-    let saved = store::load();
+    let mut saved = store::load();
+    // The Hireling is no project: what an older build kept of it as one
+    // would come back as tiles.
+    hireling::forget_saved(&mut saved);
     let keys = chords(&saved.hotkeys);
     // Before the keys: the companion's are registered only while it is on.
     crate::companion::link::restore(saved.companion, saved.companion_paused);
@@ -4725,8 +4728,14 @@ impl App {
     fn live_counts(&self) -> (usize, usize) {
         let live = self.consoles.values().filter(|c| c.exit_code().is_none());
         let shells = live.clone().filter(|c| c.shell).count();
-        let chats = self.running_folios().count();
+        let chats = self.running_folios().filter(|id| !self.unlisted(id)).count();
         (live.count() - shells + chats, shells)
+    }
+
+    /// Whether session `id` is kept off the tiles and the counts: the
+    /// Hireling's.
+    fn unlisted(&self, id: &str) -> bool {
+        (self.shared.registry.lock()).is_ok_and(|r| r.is_hidden(id))
     }
 
     /// The Folios whose claude.exe runs, by id.
@@ -4744,7 +4753,7 @@ impl App {
             .filter(|(_, c)| c.exit_code().is_none())
             .map(|(id, _)| id)
             .chain(self.running_folios())
-            .filter(|id| r.get(id).is_some_and(|s| s.phase.mid_turn()))
+            .filter(|id| !r.is_hidden(id) && r.get(id).is_some_and(|s| s.phase.mid_turn()))
             .count()
     }
 
@@ -7742,16 +7751,26 @@ impl App {
     /// Ends every session of the project with this key, or of every
     /// project.
     fn end_all(&mut self, key: Option<&str>) {
-        let ids: Vec<String> = match self.shared.registry.lock() {
-            Ok(r) => r
-                .all()
-                .filter(|s| key.is_none_or(|k| project_key(s) == k))
-                .map(|s| s.id.clone())
-                .collect(),
+        let (ids, hidden): (Vec<String>, Vec<String>) = match self.shared.registry.lock() {
+            Ok(r) => (
+                r.all()
+                    .filter(|s| key.is_none_or(|k| project_key(s) == k))
+                    .map(|s| s.id.clone())
+                    .collect(),
+                // Ending every session ends the Hireling's too, which are
+                // no project's and kept for no reopening.
+                match key {
+                    None => r.hidden().map(|s| s.id.clone()).collect(),
+                    Some(_) => Vec::new(),
+                },
+            ),
             Err(_) => return,
         };
         for id in &ids {
             self.remember_closed(id);
+            self.forget(id);
+        }
+        for id in &hidden {
             self.forget(id);
         }
         self.reconcile(false);
@@ -7892,6 +7911,7 @@ impl App {
             .filter(|(_, c)| c.exit_code().is_none())
             .map(|(id, _)| id)
             .chain(self.running_folios())
+            .filter(|id| !r.is_hidden(id))
             .filter_map(|id| r.get(id))
             .filter(|s| key.is_none_or(|k| project_key(s) == k))
             .collect();
@@ -9065,7 +9085,8 @@ impl App {
         trace: Option<String>,
     ) -> Result<(), String> {
         let fresh = self.new_trees.remove(id);
-        if fresh.is_none() {
+        // The Hireling's folder is its home, never a project to go back to.
+        if fresh.is_none() && !hireling::is_folder(&dir) {
             recent::remember(&mut self.recent, &dir.to_string_lossy());
         }
         // A worktree just made of a trusted project is as trusted: a quest
@@ -9197,7 +9218,8 @@ impl App {
         Ok(())
     }
 
-    /// Gives a Folio its tile, as `launch` does a terminal session's.
+    /// Gives a Folio its tile, as `launch` does a terminal session's. The
+    /// Hireling's get none: they belong to the orb, found by id only.
     fn register_folio(&mut self, id: &str, dir: &Path, name: &str, resume: Option<&str>) {
         let register = HookEvent {
             cwd: dir.to_string_lossy().to_string(),
@@ -9205,6 +9227,9 @@ impl App {
             ..HookEvent::synthetic(HookEvent::REGISTER)
         };
         if let Ok(mut r) = self.shared.registry.lock() {
+            if hireling::is_folder(dir) {
+                r.hide(id);
+            }
             r.apply(id, &register, SystemTime::now());
             if let Some(s) = r.get_mut(id) {
                 s.shell = false;

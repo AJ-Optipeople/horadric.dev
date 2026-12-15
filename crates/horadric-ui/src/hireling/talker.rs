@@ -5,6 +5,12 @@
 //! can not change the folder it was started in, so it can not opt out of
 //! the rules hung on it. The doer works in the same folder and is under
 //! the same rules; the talker is told from it by its name.
+//!
+//! The folder is the Hireling's home, its memory and its rules, and never
+//! a project (decided 2026-12-15): its sessions belong to the orb. They are
+//! hidden in the registry (`Registry::hide`), so no tile, cluster, count,
+//! notification or saved state has them, and the folder is never a recent
+//! project. The orb's Show puts one on the stage when the human asks.
 
 use std::path::{Path, PathBuf};
 
@@ -88,6 +94,24 @@ impl App {
             trace: rolling_turn(),
             ..SessionSpec::new(dir, true)
         })
+    }
+}
+
+/// Drops from the saved state what an earlier build kept of the
+/// Hireling as a project: its sessions, which would come back as tiles,
+/// and its folder as a cluster, a column's place or a recent project.
+pub(crate) fn forget_saved(saved: &mut horadric_core::SavedState) {
+    let Some(ours) = horadric_hooks::state_dir().map(|d| d.join(talk::FOLDER)) else {
+        return;
+    };
+    let key = folder_key(&ours.to_string_lossy());
+    let is_ours = |dir: &str| !dir.is_empty() && folder_key(dir) == key;
+    saved.sessions.retain(|s| !is_ours(&s.cwd));
+    saved.clusters.retain(|c| c.key != key);
+    saved.recent.retain(|r| !is_ours(r));
+    saved.closed.retain(|k| *k != key);
+    for column in &mut saved.columns {
+        column.retain(|k| *k != key);
     }
 }
 

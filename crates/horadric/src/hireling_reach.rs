@@ -1,0 +1,168 @@
+//! The Hireling's reach into Horadric's projects in `horadric mcp`
+//! (docs/plan/skydive.md, decided 2026-12-15): it lists the projects and
+//! their sessions, shows one on the stage, starts a session in a project,
+//! tells a session something and adds a quest to a project's log. Each is
+//! a call to the app, which decides; nothing is done here. Listed only to
+//! a Hireling session, as the hand over is.
+
+use serde_json::{json, Map, Value};
+
+use crate::mcp::{text, tool};
+
+fn is_hireling() -> bool {
+    horadric_core::hireling_stops::is_hireling(
+        std::env::var(crate::hand_over::HIRELING_ENV).ok().as_deref(),
+    )
+}
+
+/// The app's op for tool `name`, None for a tool not of these.
+fn op_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "hireling_projects" => "hireling.projects",
+        "hireling_sessions" => "hireling.sessions",
+        "hireling_show" => "hireling.show",
+        "hireling_start" => "hireling.start",
+        "hireling_send" => "hireling.send",
+        "hireling_quest_add" => "hireling.quest_add",
+        _ => return None,
+    })
+}
+
+pub(crate) fn tools() -> Vec<Value> {
+    tools_for(is_hireling())
+}
+
+fn tools_for(hireling: bool) -> Vec<Value> {
+    if !cfg!(windows) || !hireling {
+        return Vec::new();
+    }
+    let s = |d: &str| json!({ "type": "string", "description": d });
+    vec![
+        tool(
+            "hireling_projects",
+            "The projects Horadric knows: name, folder, how many sessions run there, and a line \
+             of what each is. Reads only.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "hireling_sessions",
+            "The sessions Horadric runs, or one project's: each one's name, id, project, whether \
+             it works, waits or is done, and the last thing it said. Reads only.",
+            json!({ "project": s("A project's name or folder; left out, every project") }),
+            &[],
+        ),
+        tool(
+            "hireling_show",
+            "Shows a project, or one session of it, on Horadric's stage, the window where the \
+             human works with sessions.",
+            json!({
+                "project": s("The project's name or folder"),
+                "session": s("A session's name or id, to bring that one forward"),
+            }),
+            &[],
+        ),
+        tool(
+            "hireling_start",
+            "Starts a new session in a project, with the task as its first prompt: how work \
+             inside a project's code gets done. Its tile shows in that project. Answers with \
+             the session's name and id.",
+            json!({
+                "project": s("The project's name or folder"),
+                "prompt": s("The task, in the human's words and with what matters"),
+                "name": s("A short name for the session's tile"),
+            }),
+            &["project", "prompt"],
+        ),
+        tool(
+            "hireling_send",
+            "Sends a message to a session, as if the human typed it there and pressed Enter.",
+            json!({
+                "session": s("The session's name or id, from hireling_sessions"),
+                "text": s("What to tell it"),
+                "project": s("The project, when the name alone could mean two sessions"),
+            }),
+            &["session", "text"],
+        ),
+        tool(
+            "hireling_quest_add",
+            "Adds a quest to a project's quest log, for a session to take up.",
+            json!({
+                "project": s("The project's name or folder"),
+                "title": s("The quest in a line"),
+                "notes": s("What the session working on it should know"),
+            }),
+            &["project", "title"],
+        ),
+    ]
+}
+
+/// Answers one of these tools through `app`, None for any other tool.
+pub(crate) fn call(
+    name: &str,
+    args: &Value,
+    app: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> Option<Result<Vec<Value>, String>> {
+    answer(is_hireling(), name, args, app)
+}
+
+fn answer(
+    hireling: bool,
+    name: &str,
+    args: &Value,
+    app: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> Option<Result<Vec<Value>, String>> {
+    let op = op_of(name)?;
+    Some((|| {
+        if !cfg!(windows) || !hireling {
+            return Err("Only the Hireling has this tool.".to_string());
+        }
+        // Only the words it named, as plain strings, reach the app.
+        let mut body = Map::new();
+        body.insert("op".into(), json!(op));
+        for key in ["project", "session", "prompt", "name", "text", "title", "notes"] {
+            if let Some(v) = args.get(key).and_then(Value::as_str) {
+                body.insert(key.into(), json!(v));
+            }
+        }
+        let said = app(Value::Object(body))?;
+        Ok(vec![text(said["text"].as_str().unwrap_or("Done."))])
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tool_asks_the_app_with_its_words_and_only_the_hireling_has_them() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut sent = Value::Null;
+        let mut app = |body: Value| {
+            sent = body;
+            Ok(json!({ "text": "Started fix-1." }))
+        };
+        let args = json!({ "project": "website", "prompt": "fix the footer", "extra": 3 });
+        let a = answer(true, "hireling_start", &args, &mut app).unwrap().unwrap();
+        assert_eq!(a[0]["text"], "Started fix-1.");
+        assert_eq!(
+            sent,
+            json!({ "op": "hireling.start", "project": "website", "prompt": "fix the footer" })
+        );
+        assert!(answer(true, "takeover_click", &args, &mut |_| Ok(json!({}))).is_none());
+        assert!(answer(false, "hireling_send", &args, &mut |_| Ok(json!({})))
+            .unwrap()
+            .is_err());
+        let names: Vec<String> = (tools_for(true).iter())
+            .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let expected: Vec<String> = (horadric_core::hireling_reach::TOOLS.iter())
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(names, expected);
+        assert!(names.iter().all(|n| op_of(n).is_some()));
+        assert!(tools_for(false).is_empty());
+    }
+}

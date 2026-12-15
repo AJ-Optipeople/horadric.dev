@@ -177,7 +177,10 @@ pub const PERMISSION_MODE: &str = "dontAsk";
 /// The talker's own arguments, as a session's `args` hold them. Each
 /// flag in the `--x=value` form, so a value is never read as a flag.
 pub fn args() -> Vec<String> {
-    let allowed: Vec<String> = TOOLS.iter().map(|t| mcp_tool(t)).collect();
+    // Horadric's own tools beside takeover: it acts for any project.
+    let allowed: Vec<String> = (TOOLS.iter().chain(crate::hireling_reach::TOOLS))
+        .map(|t| mcp_tool(t))
+        .collect();
     let denied: Vec<String> = (BUILT_IN_DENIED.iter().map(|t| t.to_string()))
         .chain(DENIED.iter().map(|t| mcp_tool(t)))
         .collect();
@@ -190,7 +193,7 @@ pub fn args() -> Vec<String> {
         format!("--permission-mode={PERMISSION_MODE}"),
         "--disable-slash-commands".to_string(),
         format!("--settings={SETTINGS}"),
-        format!("--system-prompt={SYSTEM}"),
+        format!("--system-prompt={SYSTEM} {}", crate::hireling_reach::PROMPT),
     ]
 }
 
@@ -496,6 +499,20 @@ mod tests {
     fn no_tool_is_both_allowed_and_denied() {
         assert!(TOOLS.iter().all(|t| !DENIED.contains(t)));
         assert!(TOOLS.iter().all(|t| t.starts_with("takeover_") || *t == "trail_recall"));
+    }
+
+    #[test]
+    fn horadrics_own_tools_are_allowed_and_told_of() {
+        let a = args();
+        let allowed = a.iter().find(|x| x.starts_with("--allowedTools=")).unwrap();
+        let denied = a.iter().find(|x| x.starts_with("--disallowedTools=")).unwrap();
+        for t in crate::hireling_reach::TOOLS {
+            assert!(allowed.contains(&mcp_tool(t)), "{t}");
+            assert!(!denied.contains(&mcp_tool(t)), "{t}");
+            assert!(!DENIED.contains(t), "{t}");
+        }
+        let system = a.iter().find(|x| x.starts_with("--system-prompt=")).unwrap();
+        assert!(system.contains("hireling_start"));
     }
 
     #[test]

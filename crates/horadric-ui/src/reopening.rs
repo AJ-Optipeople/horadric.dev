@@ -70,8 +70,9 @@ impl App {
     fn closed_entry(&self, id: &str) -> Option<Closed> {
         let r = self.shared.registry.lock().ok()?;
         let s = r.get(id)?;
-        // Not this PC's to start: a brother's session, or the daemon's.
-        if s.brother.is_some() || s.background.is_some() {
+        // Not this PC's to start: a brother's session, or the daemon's. Nor
+        // the Hireling's, which its orb starts.
+        if s.brother.is_some() || s.background.is_some() || r.is_hidden(id) {
             return None;
         }
         let (args, chat) = if let Some(p) = self.paused.get(id) {

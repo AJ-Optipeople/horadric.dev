@@ -34,6 +34,7 @@ mod headless_debug;
 mod headless_host_debug;
 mod heavy;
 mod hireling_bench;
+mod hireling_reach;
 #[cfg(windows)]
 mod install;
 mod lore;

@@ -69,13 +69,33 @@ should be up while you talk: each hears you.
    mic switch: it reads Mic off, struck, the orb says Ready, and talking
    sends nothing. Click it again, then tap the chord: the orb goes away
    and the microphone closes (a low tick).
-10. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 8`
+10. No tile. With the orb up and the talker started, look at the tiles:
+    no cluster named hireling, no Hireling tile, the tray's tip counts
+    no Hireling session, and the start window and Tristram name no
+    hireling project. Click Show on the orb (left of the mic switch):
+    the talker's Folio comes on the stage. Click any project's tile and
+    the stage goes to that project.
+11. Any project. Use a scratch project, never a real one, with its
+    sessions shown on the stage. Say "what is the session in this
+    project doing": it answers from the session's last line. Say "add a
+    quest to this project: a test from the Hireling": it is in that
+    project's quest log (drop it by hand after). Say "start a session in
+    this project and tell it to say hello": a new tile comes in that
+    project with that first prompt. Say "tell that session to say
+    goodbye": it gets the line. Say "show" and another project's name:
+    the stage goes there. Every started session is ended by hand before
+    section Z.
+12. Inside Horadric. Say "open Settings": it may click its way there.
+    Leave a session of the scratch project waiting on a permission and
+    ask the Hireling to allow it: it is refused with a line and the
+    question stays yours. It never clicks its own orb.
+13. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 8`
     shows a table per sentence.
-11. Section Z.
+14. Section Z.
 
 Anything that does not happen as written: note the step and what the
-orb said. An error is said on the orb in one line; the talker's own
-session sits on the stage in the project named hireling.
+orb said. An error is said on the orb in one line; Show on the orb puts
+the Hireling's own session on the stage to read what it did.
 
 ## Z. After every test
 

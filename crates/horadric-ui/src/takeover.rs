@@ -833,12 +833,8 @@ struct OrbAsk {
 const HIRELING_STOPPED: &str = "the human stopped the Hireling before this was done, so \
     nothing was done; wait for what they say next";
 
-/// Why the Hireling may not operate Horadric's own windows.
-const HIRELING_OWN: &str = "the Hireling does not operate Horadric's own windows, which hold its \
-    questions; nothing was done";
-
 /// Whether window `hwnd` is this app's own, whatever its program is called.
-fn ours(hwnd: isize) -> bool {
+pub(super) fn ours(hwnd: isize) -> bool {
     let h = HWND(hwnd as *mut _);
     let mut pid = 0u32;
     unsafe {
@@ -1334,14 +1330,15 @@ impl App {
         if let Some(why) = self.hireling_refuses(&pending.session, pending.elevated) {
             return pending.reply.send(json!({ "error": why }));
         }
-        // Horadric's own windows hold the orb's Yes and the questions: the
-        // Hireling acting there could answer its own.
-        if pending.request.hireling
-            && pending.request.action == Action::Operate
-            && (listed::is_horadric(listed_name(&pending.request.exe, &pending.request.path))
-                || ours(pending.request.hwnd))
-        {
-            return pending.reply.send(json!({ "error": HIRELING_OWN }));
+        // The Hireling works in Horadric's own windows as in any program's,
+        // but never in the orb, where its Yes is given, nor where Horadric
+        // asks the human: acting there it could answer its own question.
+        if pending.request.hireling && pending.request.action == Action::Operate {
+            let r = &pending.request;
+            let horadric = listed::is_horadric(listed_name(&r.exe, &r.path));
+            if let Some(why) = self.hireling_home_refuses(r.hwnd, r.point, horadric) {
+                return pending.reply.send(json!({ "error": why }));
+            }
         }
         for notice in self.takeover.refresh() {
             if notice.unreadable {

@@ -6,7 +6,8 @@
 //! What it shows, top to bottom: the rune stone (the icon's own baked
 //! stone, its runes lit in the state's colour, turning while it thinks or
 //! acts), the state's word with a row of runes cut and lit as it works,
-//! the voice switch and the cross, the mic switch under them; the words
+//! the voice switch and the cross, the mic switch under them with Show
+//! beside it, which puts the Hireling's session on the stage; the words
 //! heard; its line; a question
 //! with Yes and No; the field.
 
@@ -106,6 +107,7 @@ pub(super) const TURN_SPEED: f32 = 120.0;
 pub(super) enum Part {
     Voice,
     Mic,
+    Show,
     Close,
     Yes,
     No,
@@ -117,6 +119,7 @@ pub(super) enum Part {
 pub(super) struct Spots {
     voice: Rect,
     mic: Rect,
+    show: Rect,
     close: Rect,
     heard: Option<Rect>,
     line: Option<Rect>,
@@ -135,6 +138,8 @@ fn lay_out(heard: bool, line_h: f32, question_h: Option<f32>) -> Spots {
     let voice = Rect::new(close.x - 6.0 - 70.0, 8.0, 70.0, 22.0);
     // Under the voice switch, clear of the row of runes.
     let mic = Rect::new(voice.x, voice.bottom() + 4.0, voice.w, voice.h);
+    // Left of the mic switch, still clear of the row of runes.
+    let show = Rect::new(mic.x - 6.0 - 52.0, mic.y, 52.0, mic.h);
     let mut y = HEAD;
     let heard = heard.then(|| {
         let r = Rect::new(PAD, y, inner, 18.0);
@@ -162,6 +167,7 @@ fn lay_out(heard: bool, line_h: f32, question_h: Option<f32>) -> Spots {
     Spots {
         voice,
         mic,
+        show,
         close,
         heard,
         line,
@@ -179,6 +185,7 @@ impl Spots {
         [
             (Some(self.voice), Part::Voice),
             (Some(self.mic), Part::Mic),
+            (Some(self.show), Part::Show),
             (Some(self.close), Part::Close),
             (self.yes, Part::Yes),
             (self.no, Part::No),
@@ -1038,6 +1045,14 @@ impl Painter {
                 self.round.as_ref(),
             );
         }
+        // Show: the Hireling's sessions have no tile, so this is where the
+        // human looks at what they do.
+        let show_r = spots.show;
+        if hot == Some(Part::Show) {
+            self.rounded(g, &show_r, 11.0, theme::hover_fill(), None);
+        }
+        self.rounded(g, &show_r, 11.0, theme::text_dim(), Some(1.0));
+        self.text(g, &gpu.small_centre, "Show", theme::text_dim(), show_r);
         let c = spots.close;
         if hot == Some(Part::Close) {
             self.rounded(g, &c, 4.0, theme::hover_fill(), None);
@@ -1383,6 +1398,7 @@ impl Orb {
                 super::send(Event::Mic(on));
                 self.invalidate();
             }
+            Part::Show => super::send(Event::Show),
             Part::Close => self.gone.set(true),
             // Only the human says yes. A click some program sent, the
             // Hireling's own engine first of all, leaves the question up.
@@ -1647,8 +1663,11 @@ mod tests {
         let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert_eq!(s.hit(mid(s.voice)), Some(Part::Voice));
         assert_eq!(s.hit(mid(s.mic)), Some(Part::Mic));
+        assert_eq!(s.hit(mid(s.show)), Some(Part::Show));
         // Clear of the row of runes and of the head's bottom.
         assert!(s.mic.x > ROW_X + 6.0 + RUNE_COUNT as f32 * RUNE_STEP);
+        assert!(s.show.x > ROW_X + 6.0 + RUNE_COUNT as f32 * RUNE_STEP);
+        assert!(s.show.right() < s.mic.x);
         assert!(s.mic.bottom() <= HEAD);
         assert_eq!(s.hit(mid(s.close)), Some(Part::Close));
         assert_eq!(s.hit(mid(s.yes.unwrap())), Some(Part::Yes));
