@@ -761,7 +761,12 @@ pub fn select_quiet(key: &str, id: u64) {
 
 /// Loads the tab `id`'s page again from disk, past the cache, since a file
 /// the Forge shows changed under it and so may its stylesheet or images.
+/// A tab whose page was never asked for has nothing to reload: it loads
+/// the file as it is then once it is shown.
 pub fn reload_fresh(key: &str, id: u64) {
+    if read_tab(key, Some(id), |t| t.asked) != Some(true) {
+        return;
+    }
     with_view(key, id, |view| {
         let Some(view) = view else { return };
         rouse(&view);
