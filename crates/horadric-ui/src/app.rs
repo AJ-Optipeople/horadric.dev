@@ -1103,6 +1103,12 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.dictation_language.as_deref(),
         saved.dictation_translate,
     ));
+    crate::dictate::use_model_before_translate(
+        saved
+            .dictation_model_before_translate
+            .as_deref()
+            .and_then(horadric_memory::speech::Model::from_folder),
+    );
     crate::dictate::use_engine(
         saved
             .dictation_engine
@@ -7491,19 +7497,7 @@ impl App {
             }
             Field::DictationWords => crate::dictate::edit_words(),
             Field::TranslateDictation => {
-                let v = crate::dictate::voice();
-                let translate = !v.translate;
-                // Only the small multilingual model translates well.
-                let model = if translate {
-                    crate::dictate::translating_model(v.model)
-                } else {
-                    v.model
-                };
-                crate::dictate::use_voice(crate::dictate::Voice {
-                    model,
-                    translate,
-                    ..v
-                });
+                crate::dictate::use_translate(!crate::dictate::voice().translate);
                 self.save();
             }
             Field::TidyDictation => {
@@ -7651,8 +7645,10 @@ impl App {
             Field::DictationModel => {
                 if let Some(m) = horadric_memory::speech::Model::ALL.get(i) {
                     let v = crate::dictate::voice();
-                    // A model that cannot translate, picked last, wins
-                    // over the switch, which then reads off.
+                    // A model picked is the one wanted, so none is put
+                    // back later; one that cannot translate wins over
+                    // the switch, which then reads off.
+                    crate::dictate::use_model_before_translate(None);
                     crate::dictate::use_voice(crate::dictate::Voice {
                         model: *m,
                         translate: v.translate && m.can_translate(),
@@ -7664,6 +7660,10 @@ impl App {
             Field::DictationLanguage => {
                 use horadric_memory::speech::Model;
                 if let Some(l) = crate::dictate::Language::ALL.get(i) {
+                    // English is no language to translate from.
+                    if *l == crate::dictate::Language::English {
+                        crate::dictate::use_translate(false);
+                    }
                     let v = crate::dictate::voice();
                     // Danish asked of an English model means a model for
                     // any language, the small one so it stays quick.
@@ -9999,6 +9999,8 @@ impl App {
                 .filter(|m| *m != horadric_memory::speech::Model::SmallEn)
                 .map(|m| m.folder().to_string()),
             dictation_translate: crate::dictate::voice().translate,
+            dictation_model_before_translate: crate::dictate::model_before_translate()
+                .map(|m| m.folder().to_string()),
             dictation_language: Some(crate::dictate::voice().language)
                 .filter(|l| *l != crate::dictate::Language::English)
                 .map(|l| l.code().to_string()),

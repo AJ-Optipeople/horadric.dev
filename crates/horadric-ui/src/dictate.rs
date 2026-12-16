@@ -389,17 +389,65 @@ fn listening_with() -> Which {
     }
 }
 
+/// The voice with translating turned `on` or off. Turning it on needs the
+/// small any-language model and a spoken language that is not English,
+/// since English with the translate task is no translating: the model
+/// the human had is returned as the second value so turning it off puts
+/// it back, and Danish, the one other language, is picked.
+pub fn with_translate(v: Voice, on: bool, before: Option<Model>) -> (Voice, Option<Model>) {
+    if on {
+        let model = translating_model(v.model);
+        let language = match v.language {
+            Language::English => Language::Danish,
+            l => l,
+        };
+        let before = if model != v.model { Some(v.model) } else { before };
+        (Voice { model, language, translate: true }, before)
+    } else {
+        let model = before.filter(|_| v.translate).unwrap_or(v.model);
+        (Voice { model, translate: false, ..v }, None)
+    }
+}
+
+/// The model the human had before translating switched them to the small
+/// one, so turning translating off puts it back.
+static BEFORE_TRANSLATE: Mutex<Option<Model>> = Mutex::new(None);
+
+pub fn model_before_translate() -> Option<Model> {
+    BEFORE_TRANSLATE.lock().ok().and_then(|b| *b)
+}
+
+pub fn use_model_before_translate(model: Option<Model>) {
+    if let Ok(mut b) = BEFORE_TRANSLATE.lock() {
+        *b = model;
+    }
+}
+
+/// Translating on or off from Settings, with the model and language it
+/// needs ([`with_translate`]).
+pub fn use_translate(on: bool) {
+    let (v, before) = with_translate(voice(), on, model_before_translate());
+    use_model_before_translate(before);
+    use_voice(v);
+}
+
 /// The voice saved settings name, the small English model and English
 /// for what they do not. A state file that translates with a model that
 /// cannot is read with the one that can.
 pub fn saved_voice(model: Option<&str>, language: Option<&str>, translate: bool) -> Voice {
     let model = model.and_then(Model::from_folder).unwrap_or(Model::SmallEn);
-    Voice {
-        model: if translate { translating_model(model) } else { model },
-        language: language
-            .and_then(Language::from_code)
-            .unwrap_or(Language::English),
-        translate,
+    let language = language
+        .and_then(Language::from_code)
+        .unwrap_or(Language::English);
+    let v = Voice {
+        model,
+        language,
+        translate: false,
+    };
+    if translate {
+        with_translate(v, true, None).0
+    } else {
+        v
     }
 }
 
@@ -1587,6 +1635,14 @@ mod tests {
         assert_eq!(translating_model(Model::Small), Model::Small);
         let v = saved_voice(Some("whisper-large-v3-turbo"), Some("da"), true);
         assert_eq!((v.model, v.translate), (Model::Small, true));
+        // English is no language to translate from, and the old model
+        // comes back when translating goes off.
+        let e = Voice { model: Model::LargeEn, language: Language::English, translate: false };
+        let (on, before) = with_translate(e, true, None);
+        assert_eq!((on.model, on.language), (Model::Small, Language::Danish));
+        assert_eq!(before, Some(Model::LargeEn));
+        let (off, before) = with_translate(on, false, before);
+        assert_eq!((off.model, off.translate, before), (Model::LargeEn, false, None));
         assert_eq!(saved_voice(Some("whisper-large-v3-turbo"), None, false).model, Model::Turbo);
     }
 
