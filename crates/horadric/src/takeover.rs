@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::drag::{self, Drag};
 use horadric_core::hireling_trace::mark_here;
 use horadric_core::hireling_waits::{Quiet, KEYS_LAND, QUIET_MOST};
 use horadric_core::remote::{parse_key, Chord, Key, FRAME_WIDTH};
@@ -2693,6 +2694,164 @@ fn mouse_let_go() -> bool {
     true
 }
 
+/// Where point `p` of a picture of the whole window `o` (as
+/// takeover_screenshot takes it, no wider than [`FRAME_WIDTH`]) is in the
+/// window's own pixels, none when it is off the picture.
+fn picture_to_window(o: RECT, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+    let (width, height) = (o.right - o.left, o.bottom - o.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let (pw, ph) = share::scaled(width as u32, height as u32, Some(FRAME_WIDTH));
+    if x >= pw as i32 || y >= ph as i32 {
+        return None;
+    }
+    let along = |at: i32, whole: i32, shown: u32| {
+        ((f64::from(at) * f64::from(whole) / f64::from(shown)).round() as i32).min(whole - 1)
+    };
+    Some((along(x, width, pw), along(y, height, ph)))
+}
+
+/// Glides the mouse through `drag`'s strokes in window `w`, whose points
+/// are pixels of takeover_screenshot's picture of the whole window. Every
+/// point must be on the window and on nothing of another program, as a
+/// click's is. The pointer is put back after.
+fn drag_in(w: &Window, drag: &Drag) -> Result<String, String> {
+    bring_forward(w)?;
+    if !mouse_let_go() {
+        return Err(
+            "the user is holding a mouse button (dragging something), and a drag now would \
+             drop it, so nothing was dragged; try again in a moment"
+                .into(),
+        );
+    }
+    let o = window_rect(w.hwnd);
+    for p in drag.points() {
+        let Some((x, y)) = picture_to_window(o, p) else {
+            let (pw, ph) = share::scaled(
+                (o.right - o.left).max(0) as u32,
+                (o.bottom - o.top).max(0) as u32,
+                Some(FRAME_WIDTH),
+            );
+            return Err(format!(
+                "{},{} is outside the window, whose picture from takeover_screenshot is {pw} by \
+                 {ph}, so nothing was dragged",
+                p.0, p.1
+            ));
+        };
+        unsafe {
+            let under = WindowFromPoint(POINT {
+                x: o.left + x,
+                y: o.top + y,
+            });
+            let top = GetAncestor(under, GA_ROOT);
+            let mut pid = 0;
+            GetWindowThreadProcessId(top, Some(&mut pid));
+            if covered(!under.is_invalid(), pid, w.pid) {
+                let c = info(top.0 as isize);
+                return Err(format!(
+                    "{},{} is covered by {:?} ({}), so the drag would land on that; nothing \
+                     was dragged",
+                    p.0, p.1, c.title, c.exe
+                ));
+            }
+        }
+    }
+    let on_screen = drag.map(|p| {
+        let (x, y) = picture_to_window(o, p).unwrap_or(p);
+        (o.left + x, o.top + y)
+    });
+    let desk = unsafe {
+        [
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        ]
+    };
+    let mut was = POINT::default();
+    let had = unsafe { GetCursorPos(&mut was) }.is_ok();
+    let glided = glide_in(w, &on_screen, desk);
+    thread::sleep(Duration::from_millis(60));
+    if had {
+        touch::put_back(was.x, was.y, desk);
+    }
+    glided?;
+    let mut said = drag.done();
+    if let Some(first) = said.get(..1) {
+        said.replace_range(..1, &first.to_uppercase());
+    }
+    Ok(format!("{said} in the window."))
+}
+
+/// The strokes of [`drag_in`], in screen pixels, sent: a stroke that stops midway lets go
+/// of its button and keys, so nothing stays held down.
+fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
+    let at = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+    let (down, up) = match drag.button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+    let screen = |(x, y): (i32, i32)| absolute(x, y, desk);
+    let keys = |up: bool| drag.hold.iter().map(move |&(vk, _)| key_input(Stroke::Vk { vk, up }));
+    let paths = drag.paths();
+    let n = paths.len();
+    for (i, path) in paths.iter().enumerate() {
+        let (fx, fy) = screen(path[0]);
+        let (lx, ly) = screen(path[path.len() - 1]);
+        let mut lift = vec![mouse(lx, ly, at | up)];
+        lift.extend(keys(true).collect::<Vec<_>>().into_iter().rev());
+        // Sent past `send`'s stops: a stop must never leave the human's
+        // button or Shift held down.
+        let let_go = |lift: &[INPUT]| unsafe {
+            SendInput(lift, std::mem::size_of::<INPUT>() as i32);
+        };
+        let stopped = |why: &str| {
+            let more = if i > 0 {
+                format!(" ({i} of {n} strokes were done)")
+            } else {
+                String::new()
+            };
+            format!("{why}, so the drag stopped and the button was let go{more}")
+        };
+        front_is(w.pid).map_err(|why| stopped(&why))?;
+        let mut press: Vec<INPUT> = keys(false).collect();
+        press.push(mouse(fx, fy, at));
+        press.push(mouse(fx, fy, at | down));
+        if !send(&press) {
+            let_go(&lift);
+            return Err(stopped(BLOCKED));
+        }
+        thread::sleep(Duration::from_millis(drag::PRESS_MS));
+        for (j, &p) in path[1..].iter().enumerate() {
+            if esc_held() {
+                let_go(&lift);
+                return Err(stopped(ESC_STOPPED));
+            }
+            // Something that took the front since would get the rest.
+            if j % 25 == 24 {
+                if let Err(why) = front_is(w.pid) {
+                    let_go(&lift);
+                    return Err(stopped(&why));
+                }
+            }
+            let (x, y) = screen(p);
+            if !send(&[mouse(x, y, at)]) {
+                let_go(&lift);
+                return Err(stopped(BLOCKED));
+            }
+            thread::sleep(Duration::from_millis(drag::MOVE_MS));
+        }
+        thread::sleep(Duration::from_millis(drag::DROP_MS));
+        if !send(&lift) {
+            let_go(&lift);
+            return Err(stopped(BLOCKED));
+        }
+    }
+    Ok(())
+}
+
 const BLOCKED: &str = "Windows blocked the input (the program may run as administrator, or \
                        the screen is locked)";
 
@@ -3260,7 +3419,7 @@ impl Takeover {
         }
         // Windows drops input sent to an elevated window without a word,
         // so nothing that types, clicks or copies is sent there at all.
-        if let (Some(why), "click" | "type" | "press" | "text") = (&walled, verb) {
+        if let (Some(why), "click" | "type" | "press" | "drag" | "text") = (&walled, verb) {
             return Err(why.clone());
         }
         if w.exe == UNKNOWN_EXE {
@@ -3445,6 +3604,47 @@ impl Takeover {
                 let back = after_action(front.as_ref(), &w, settle, pressed.is_ok(), mark);
                 let result = pressed.map(|()| {
                     let mut said = format!("Pressed {key} in {:?}.", w.title);
+                    said.push_str(&came_of(&before, &w, mark));
+                    said.push_str(&back);
+                    (vec![text(said.clone())], said)
+                });
+                report(app, &root, &what, result)
+            }
+            "drag" => {
+                let drag = Drag::parse(args)?;
+                let what = format!("{} in {:?}", drag.what(), w.title);
+                let asked = self.ask_first(app, &w, &root, true, what.clone(), &reason)?;
+                let said = self.said(&w);
+                looked(app, &root, asked, Ok(()))?;
+                // A drag aims at points, not at an element, so only the
+                // window and its dialog are judged.
+                let scene = Scene {
+                    title: &w.title,
+                    dialog: is_dialog(&w),
+                    elevated: self.part,
+                    said: &said,
+                    target: Target {
+                        control: "",
+                        name: "",
+                        automation_id: "",
+                    },
+                };
+                let risky = flag("risky") || session_risk(Doing::Click, &scene).is_some();
+                let act = act_of(Kind::Click, &w, &said, "", "", "");
+                let o = window_rect(w.hwnd);
+                let point = (drag.points().next())
+                    .and_then(|p| picture_to_window(o, p))
+                    .map(|(x, y)| (o.left + x, o.top + y));
+                let answer = allow_act(app, &root, &what, risky, &act, point, &reason);
+                self.heard(&w, true, answer)?;
+                watch::follow(&root);
+                let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                self.snap.acting(&w);
+                mark_here("input.start", None, "drag");
+                let acted = same_window(&w).and_then(|()| drag_in(&w, &drag));
+                mark_here("input.sent", None, "drag");
+                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
+                let result = acted.map(|mut said| {
                     said.push_str(&came_of(&before, &w, mark));
                     said.push_str(&back);
                     (vec![text(said.clone())], said)
@@ -5141,6 +5341,25 @@ unsafe fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_point_of_the_picture_is_found_in_the_window() {
+        let rect = |w, h| RECT {
+            left: 100,
+            top: 50,
+            right: 100 + w,
+            bottom: 50 + h,
+        };
+        // Shown whole: the picture's pixels are the window's.
+        assert_eq!(picture_to_window(rect(800, 600), (10, 20)), Some((10, 20)));
+        assert_eq!(picture_to_window(rect(800, 600), (800, 20)), None);
+        // Wider than the picture: scaled back up.
+        let wide = rect(3200, 1800);
+        assert_eq!(picture_to_window(wide, (800, 450)), Some((1600, 900)));
+        assert_eq!(picture_to_window(wide, (1599, 899)), Some((3198, 1798)));
+        assert_eq!(picture_to_window(wide, (1600, 10)), None);
+        assert_eq!(picture_to_window(rect(0, 0), (0, 0)), None);
+    }
 
     fn win(hwnd: isize, title: &str, exe: &str) -> Window {
         Window {

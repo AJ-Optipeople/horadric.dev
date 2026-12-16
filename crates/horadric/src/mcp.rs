@@ -1357,7 +1357,8 @@ fn takeover_tools() -> Vec<Value> {
             "takeover_screenshot",
             "A picture of a window, mostly even when it is covered (one Windows will not draw \
              for you must be in front and uncovered). For what a snapshot can not tell: a \
-             chart, a ladder diagram, colours.",
+             chart, a ladder diagram, colours, and where to draw or drag with takeover_drag, \
+             whose points are this picture's pixels when it is of the whole window.",
             json!({
                 "window": window(),
                 "ref": { "type": "string", "description": "Only this element, a ref from takeover_snapshot" },
@@ -1427,6 +1428,27 @@ fn takeover_tools() -> Vec<Value> {
                 "reason": reason(),
             }),
             &["window", "key"],
+        ),
+        tool(
+            "takeover_drag",
+            &format!(
+                "Drag the mouse in a window: press at a point, glide to another and let go. {} \
+                 Points are pixels of takeover_screenshot's picture of the whole window (no \
+                 ref), from its top left, and every point must be on the window with nothing \
+                 of another program over it. The window comes forward, nothing is done while \
+                 the user holds a mouse button, holding Esc stops it, and the user's pointer is \
+                 put back.",
+                crate::remote::DRAG
+            ),
+            with(
+                crate::remote::drag_schema(None),
+                json!({
+                    "window": window(),
+                    "risky": risky(),
+                    "reason": reason(),
+                }),
+            ),
+            &["window"],
         ),
         tool(
             "takeover_do",
@@ -1697,7 +1719,7 @@ the user's own use of it, so take care on sites where they are logged in.";
 /// What the Hireling is told of takeover in place of [`TAKEOVER`]: the
 /// human's command is the approval (decided 2026-12-15), so nothing waits
 /// on a question by default and no reason is asked for.
-const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and no risky action unless the user set the Hireling to ask, so act at once. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again.";
+const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and no risky action unless the user set the Hireling to ask, so act at once. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. To draw, as in Paint, or to drag and drop, use takeover_drag with points read off a takeover_screenshot of the whole window.";
 
 /// The takeover tools as the Hireling is given them, when `hireling`: no
 /// `reason`, which nothing shows the human now that their command is the
@@ -1726,7 +1748,7 @@ fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
 }
 
 /// What a Windows session is told of takeover, after the desk.
-const TAKEOVER: &str = "The takeover_ tools (not listed while the user has takeover off) operate a program on the user's own desktop and take their mouse and keyboard while they act: only for a program that is open there or works only there (it runs as administrator, or is bound to hardware or a licence). When the program you need there is not open, takeover_open starts it, with the user's approval. A closed desk is never a reason to take over: say the desk is closed and ask. The user approves each program once per session and confirms each risky action, so give every takeover call but takeover_windows a reason: one short sentence, in the user's language, saying what you are about to do and why. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again.";
+const TAKEOVER: &str = "The takeover_ tools (not listed while the user has takeover off) operate a program on the user's own desktop and take their mouse and keyboard while they act: only for a program that is open there or works only there (it runs as administrator, or is bound to hardware or a licence). When the program you need there is not open, takeover_open starts it, with the user's approval. A closed desk is never a reason to take over: say the desk is closed and ask. The user approves each program once per session and confirms each risky action, so give every takeover call but takeover_windows a reason: one short sentence, in the user's language, saying what you are about to do and why. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. To draw, as in Paint, or to drag and drop there, use takeover_drag with points read off a takeover_screenshot of the whole window.";
 
 #[cfg(test)]
 mod tests {
