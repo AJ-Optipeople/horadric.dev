@@ -121,7 +121,7 @@ impl Which {
     /// The model in `dir`, as [`Which::ensure`] gave it.
     pub fn load(self, dir: &Path) -> Result<Ears, String> {
         match self {
-            Which::Whisper(_) => speech::Listener::load(dir).map(Ears::Whisper),
+            Which::Whisper(_) => speech::Listener::load(dir).map(|l| Ears::Whisper(Box::new(l))),
             Which::Parakeet => parakeet::Listener::load(dir).map(|l| Ears::Parakeet(Box::new(l))),
         }
     }
@@ -129,7 +129,7 @@ impl Which {
 
 /// A loaded model, either kind.
 pub enum Ears {
-    Whisper(speech::Listener),
+    Whisper(Box<speech::Listener>),
     Parakeet(Box<parakeet::Listener>),
 }
 

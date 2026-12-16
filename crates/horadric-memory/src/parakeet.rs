@@ -215,8 +215,10 @@ impl Listener {
                     )
                     .build()
                     .error_on_failure()])
-                .and_then(|b| b.with_memory_pattern(false))
-                .and_then(|b| b.with_parallel_execution(false))
+                .map_err(|e| e.to_string())?
+                .with_memory_pattern(false)
+                .map_err(|e| e.to_string())?
+                .with_parallel_execution(false)
                 .map_err(|e| e.to_string())?;
         }
         let encoder = builder
@@ -546,8 +548,10 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
         bytes[data..]
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32_768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b) as f32 / 32_768.0)
             .collect()
     }
 }

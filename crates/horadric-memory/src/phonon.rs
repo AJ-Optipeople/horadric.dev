@@ -388,7 +388,7 @@ impl Speaker {
     /// A voice from a file of its own, `[1, 512, frames]` float32 as the
     /// fetched ones are: for hearing a catalogue voice not offered yet.
     pub fn use_voice_file(&mut self, id: &str, path: &Path) -> Result<(), String> {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let frames: Vec<f32> = bytes
             .as_chunks::<4>()
             .0
