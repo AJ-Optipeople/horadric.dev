@@ -52,7 +52,7 @@ pub fn consider() {
     let Some(models) = super::models() else {
         return;
     };
-    let language = super::voice().language.code();
+    let language = super::voice().engine_language();
     if !wanted(
         super::engine(),
         language,

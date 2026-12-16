@@ -156,6 +156,10 @@ pub struct SavedState {
     /// None is English.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation_language: Option<String>,
+    /// Dictation is written as English whatever language is spoken, by
+    /// Whisper's translate task.
+    #[serde(default)]
+    pub dictation_translate: bool,
     /// The engine dictation hears English with, by `ears::Engine`'s name.
     /// None is automatic.
     #[serde(default, skip_serializing_if = "Option::is_none")]

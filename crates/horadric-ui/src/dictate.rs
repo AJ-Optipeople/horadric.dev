@@ -225,12 +225,37 @@ static MIC: Mutex<Option<String>> = Mutex::new(None);
 static PICKED: Mutex<Voice> = Mutex::new(Voice {
     model: Model::SmallEn,
     language: Language::English,
+    translate: false,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Voice {
     pub model: Model,
     pub language: Language,
+    /// Written as English whatever is spoken, by Whisper's translate task.
+    pub translate: bool,
+}
+
+impl Voice {
+    /// The language Parakeet is asked about. Translating is Whisper's
+    /// task, so Parakeet is never picked for it, whatever is spoken.
+    pub fn engine_language(self) -> &'static str {
+        if self.translate {
+            "translate"
+        } else {
+            self.language.code()
+        }
+    }
+}
+
+/// The model translating needs: the one asked for when it can translate,
+/// else the small multilingual one, so it stays quick.
+pub fn translating_model(model: Model) -> Model {
+    if model.can_translate() {
+        model
+    } else {
+        Model::Small
+    }
 }
 
 /// The languages Settings offers. Whisper hears some ninety; these are
@@ -288,6 +313,7 @@ pub fn voice() -> Voice {
     PICKED.lock().map(|v| *v).unwrap_or(Voice {
         model: Model::SmallEn,
         language: Language::English,
+        translate: false,
     })
 }
 
@@ -358,19 +384,22 @@ pub fn engine_label(engine: Engine) -> String {
 fn listening_with() -> Which {
     let v = voice();
     match models() {
-        Some(m) => ears::pick(engine(), v.model, v.language.code(), &m),
+        Some(m) => ears::pick(engine(), v.model, v.engine_language(), &m),
         None => Which::Whisper(v.model),
     }
 }
 
 /// The voice saved settings name, the small English model and English
-/// for what they do not.
-pub fn saved_voice(model: Option<&str>, language: Option<&str>) -> Voice {
+/// for what they do not. A state file that translates with a model that
+/// cannot is read with the one that can.
+pub fn saved_voice(model: Option<&str>, language: Option<&str>, translate: bool) -> Voice {
+    let model = model.and_then(Model::from_folder).unwrap_or(Model::SmallEn);
     Voice {
-        model: model.and_then(Model::from_folder).unwrap_or(Model::SmallEn),
+        model: if translate { translating_model(model) } else { model },
         language: language
             .and_then(Language::from_code)
             .unwrap_or(Language::English),
+        translate,
     }
 }
 
@@ -1318,6 +1347,7 @@ fn writer() -> &'static Sender<Job> {
                     // Only the codes Settings offers are given, and every
                     // multilingual model knows them.
                     let _ = l.set_language(wanted.language.code());
+                    let _ = l.set_translate(wanted.translate);
                 }
                 match job {
                     Job::Prepare(_) => note(pane, Note::Ready),
@@ -1548,6 +1578,17 @@ unsafe fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translating_keeps_only_a_model_that_can() {
+        assert_eq!(translating_model(Model::SmallEn), Model::Small);
+        assert_eq!(translating_model(Model::LargeEn), Model::Small);
+        assert_eq!(translating_model(Model::Turbo), Model::Small);
+        assert_eq!(translating_model(Model::Small), Model::Small);
+        let v = saved_voice(Some("whisper-large-v3-turbo"), Some("da"), true);
+        assert_eq!((v.model, v.translate), (Model::Small, true));
+        assert_eq!(saved_voice(Some("whisper-large-v3-turbo"), None, false).model, Model::Turbo);
+    }
 
     /// `secs` of a tone `loud` RMS, in 20 ms chunks as WASAPI gives them.
     fn sound(loud: f32, secs: f32) -> Vec<Vec<f32>> {

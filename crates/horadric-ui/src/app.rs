@@ -1101,6 +1101,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::dictate::use_voice(crate::dictate::saved_voice(
         saved.dictation_model.as_deref(),
         saved.dictation_language.as_deref(),
+        saved.dictation_translate,
     ));
     crate::dictate::use_engine(
         saved
@@ -6650,6 +6651,7 @@ impl App {
                     "English, as the model hears no other".to_string()
                 }
             },
+            translate: crate::dictate::voice().translate,
             tidy: crate::dictate::tidies(),
             companion: crate::companion::link::is_on(),
             towns: crate::town_settings::views(),
@@ -7488,6 +7490,22 @@ impl App {
                 self.save();
             }
             Field::DictationWords => crate::dictate::edit_words(),
+            Field::TranslateDictation => {
+                let v = crate::dictate::voice();
+                let translate = !v.translate;
+                // Only the small multilingual model translates well.
+                let model = if translate {
+                    crate::dictate::translating_model(v.model)
+                } else {
+                    v.model
+                };
+                crate::dictate::use_voice(crate::dictate::Voice {
+                    model,
+                    translate,
+                    ..v
+                });
+                self.save();
+            }
             Field::TidyDictation => {
                 crate::dictate::use_tidy(!crate::dictate::tidies());
                 self.save();
@@ -7633,7 +7651,13 @@ impl App {
             Field::DictationModel => {
                 if let Some(m) = horadric_memory::speech::Model::ALL.get(i) {
                     let v = crate::dictate::voice();
-                    crate::dictate::use_voice(crate::dictate::Voice { model: *m, ..v });
+                    // A model that cannot translate, picked last, wins
+                    // over the switch, which then reads off.
+                    crate::dictate::use_voice(crate::dictate::Voice {
+                        model: *m,
+                        translate: v.translate && m.can_translate(),
+                        ..v
+                    });
                     self.save();
                 }
             }
@@ -7650,6 +7674,7 @@ impl App {
                     crate::dictate::use_voice(crate::dictate::Voice {
                         model,
                         language: *l,
+                        ..v
                     });
                     self.save();
                 }
@@ -9973,6 +9998,7 @@ impl App {
             dictation_model: Some(crate::dictate::voice().model)
                 .filter(|m| *m != horadric_memory::speech::Model::SmallEn)
                 .map(|m| m.folder().to_string()),
+            dictation_translate: crate::dictate::voice().translate,
             dictation_language: Some(crate::dictate::voice().language)
                 .filter(|l| *l != crate::dictate::Language::English)
                 .map(|l| l.code().to_string()),
