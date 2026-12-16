@@ -214,6 +214,11 @@ pub fn send_input(dest: &str, dev: bool, bodies: &[String]) -> Result<(), String
 /// first stopped and nothing is typed twice.
 pub(crate) fn post_input(link: &Link, bodies: &[String], sent: &mut usize) -> Result<(), Failed> {
     while *sent < bodies.len() {
+        if *sent > 0 {
+            // Windows merges the moves a program has not read yet, so the
+            // moves of a drag go apart or Paint draws a straight line.
+            std::thread::sleep(Duration::from_millis(horadric_core::drag::MOVE_MS));
+        }
         let failed = match link.post(remote::INPUT_PATH, &bodies[*sent], SHORT_WAIT) {
             Ok(r) if r.status == 204 => {
                 *sent += 1;
@@ -1043,6 +1048,7 @@ pub(crate) fn is_tool(name: &str) -> bool {
             | "remote_type"
             | "remote_press"
             | "remote_scroll"
+            | "remote_drag"
     )
 }
 
@@ -1082,9 +1088,9 @@ pub fn tools() -> Vec<Value> {
                  on over SSH that runs Horadric with HORADRIC_SCREEN_SHARE=1: after a step, to \
                  see what came up, before you say something worked there. {ASKED} Its text \
                  line gives the screen in physical pixels and the factor to multiply a spot in \
-                 the picture by for the x and y remote_click and remote_scroll take, since the \
-                 picture may be scaled down to width. While the desktop there is locked or \
-                 shows a UAC prompt there is no picture, and the error says so."
+                 the picture by for the points remote_click, remote_scroll and remote_drag \
+                 take, since the picture may be scaled down to width. While the desktop there \
+                 is locked or shows a UAC prompt there is no picture, and the error says so."
             ),
             json!({
                 "ssh": ssh(),
@@ -1162,7 +1168,72 @@ pub fn tools() -> Vec<Value> {
             }),
             &["ssh", "x", "y", "delta"],
         ),
+        crate::mcp::tool(
+            "remote_drag",
+            &format!(
+                "Drag the mouse on a remote Windows machine's desktop: press at a point, glide \
+                 to another and let go. {DRAG} {ACT} Points are screen pixels, as for \
+                 remote_click."
+            ),
+            drag_schema(Some(ssh())),
+            &["ssh"],
+        ),
     ]
+}
+
+/// What every drag tool's description says of using it.
+pub(crate) const DRAG: &str = "For drag and drop (a file onto a folder, a slider, a window's \
+     edge, selecting text) give from and to. To draw, as in Paint, give strokes: each a list \
+     of points the pointer passes through with the button down, so a figure is drawn in one \
+     call (a line is two points, a circle twenty or more round it; pick the tool and colour \
+     first). The glide goes in small steps with short pauses, so programs see the motion.";
+
+/// The arguments of a drag tool, `ssh` first for the remote's.
+pub(crate) fn drag_schema(ssh: Option<Value>) -> Value {
+    let point = |what: &str| {
+        json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": what,
+        })
+    };
+    let mut props = serde_json::Map::new();
+    if let Some(ssh) = ssh {
+        props.insert("ssh".into(), ssh);
+    }
+    props.insert("from".into(), point("Where to press: [x, y]"));
+    props.insert("to".into(), point("Where to let go: [x, y]"));
+    props.insert(
+        "strokes".into(),
+        json!({
+            "type": "array",
+            "items": { "type": "array", "items": point("[x, y]") },
+            "description": format!(
+                "In place of from and to: strokes to draw, each a list of [x, y] points, pressed \
+                 at its first and let go at its last (at most {} strokes and {} points)",
+                horadric_core::drag::STROKES_MOST,
+                horadric_core::drag::POINTS_MOST
+            ),
+        }),
+    );
+    props.insert(
+        "button".into(),
+        json!({
+            "type": "string",
+            "enum": ["left", "right", "middle"],
+            "description": "Which button is held (default left)",
+        }),
+    );
+    props.insert(
+        "hold".into(),
+        json!({
+            "type": "string",
+            "description": "Modifier keys held while dragging: Shift, Ctrl or Alt, or some joined by +, e.g. Shift for a straight line or Ctrl to copy",
+        }),
+    );
+    Value::Object(props)
 }
 
 /// What every tool's description says of the question the human gets.
@@ -1314,6 +1385,12 @@ pub(crate) fn input_events(
                 ),
             ))
         })(),
+        "drag" => horadric_core::drag::Drag::parse(args).and_then(|drag| {
+            Ok((
+                drag.hand_bodies(horadric_core::drag::MOVE_MS)?,
+                drag.done(),
+            ))
+        }),
         _ => return None,
     })
 }
@@ -1361,6 +1438,10 @@ mod tests {
             (
                 "remote_scroll",
                 json!({ "ssh": "vm", "x": 1, "y": 2, "delta": 1 }),
+            ),
+            (
+                "remote_drag",
+                json!({ "ssh": "vm", "from": [1, 2], "to": [3, 4] }),
             ),
         ];
         for (name, args) in calls {
@@ -1436,6 +1517,7 @@ mod tests {
         )
         .contains("notches"));
         assert!(e("remote_press", json!({ "key": "Enter" })).contains("ssh"));
+        assert!(e("remote_drag", json!({ "ssh": "vm", "from": [1, 2] })).contains("to"));
     }
 
     #[test]
@@ -1471,6 +1553,13 @@ mod tests {
         assert_eq!(
             done("remote_scroll", json!({ "x": 5, "y": 6, "delta": 250 })),
             "scrolled up 100 notches at 5,6 (250 were asked, 100 is the most at once)"
+        );
+        assert_eq!(
+            done(
+                "remote_drag",
+                json!({ "strokes": [[[0, 0], [40, 40]], [[5, 5]]], "button": "right" })
+            ),
+            "drew 2 strokes through 3 points with the right button"
         );
         assert!(input_events("remote_open", &json!({})).is_none());
     }
