@@ -1521,10 +1521,15 @@ impl QuestLog {
             WM_SIZE => {
                 let w = (lparam.0 & 0xffff) as u32;
                 let h = ((lparam.0 >> 16) & 0xffff) as u32;
-                if let Some(t) = self.target.borrow().as_ref() {
-                    if t.resize(w, h).is_err() {
-                        self.target.replace(None);
-                    }
+                // The borrow ends before the target is dropped: replacing
+                // it inside the borrow panics.
+                let failed = self
+                    .target
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| t.resize(w, h).is_err());
+                if failed {
+                    self.target.replace(None);
                 }
                 self.clamp_scroll();
                 self.invalidate();

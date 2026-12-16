@@ -160,10 +160,15 @@ impl Caption {
             );
         }
         if resized {
-            if let Some(t) = self.target.borrow().as_ref() {
-                if t.resize(width.max(1) as u32, height.max(1) as u32).is_err() {
-                    self.target.replace(None);
-                }
+            // The borrow ends before the target is dropped: replacing it
+            // inside the borrow panicked, as a display change showed.
+            let failed = self
+                .target
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.resize(width.max(1) as u32, height.max(1) as u32).is_err());
+            if failed {
+                self.target.replace(None);
             }
         }
         self.invalidate();

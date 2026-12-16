@@ -752,10 +752,15 @@ impl AwayCard {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        if let Some(t) = self.target.borrow().as_ref() {
-            if t.resize(size.0 as u32, size.1 as u32).is_err() {
-                *self.target.borrow_mut() = None;
-            }
+        // The borrow ends before the target is dropped: taking it inside
+        // the borrow panics.
+        let failed = self
+            .target
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| t.resize(size.0 as u32, size.1 as u32).is_err());
+        if failed {
+            *self.target.borrow_mut() = None;
         }
         let open = self.open_slots();
         if !open.get(self.focus.get()).copied().unwrap_or(false) {
