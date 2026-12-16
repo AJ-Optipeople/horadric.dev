@@ -114,6 +114,8 @@ struct Tab {
     /// for every saved tab at once kept the browser starting while the
     /// stage waited on it, and left the stage white.
     asked: bool,
+    /// Brought back from the last run rather than opened in this one.
+    restored: bool,
     /// The window its page was last put in, 0 before it has one, and
     /// whether it was last made visible. Each change is a call into the
     /// browser's process that waits on it, so a tab already where it goes
@@ -242,6 +244,7 @@ impl Tab {
             id,
             controller: None,
             asked: false,
+            restored: false,
             parent: 0,
             visible: false,
             webview: None,
@@ -1809,6 +1812,7 @@ pub fn restore(key: &str, saved: &SavedPages) {
             tab.url = t.url.clone();
             tab.icon = favicon::of(&t.url);
             tab.driver = t.driver.clone();
+            tab.restored = true;
             web.tabs.push(tab);
         }
         web.active = start + saved.active.min(saved.tabs.len().saturating_sub(1));
@@ -2582,10 +2586,10 @@ fn make_controller(env: &ICoreWebView2Environment, key: &str, id: u64) {
     if !synced(env, key, id) {
         return;
     }
-    // Made in the pane when one is waiting for it, so it shows at once.
-    let parent = WEBS
-        .with(|w| w.borrow().get(key).and_then(|w| w.pane))
-        .unwrap_or_else(park_hwnd);
+    // Made on the park window and moved into its pane once ready: a pane
+    // can be destroyed while the page is made (a quick project switch),
+    // and a page made in a window gone fails.
+    let parent = park_hwnd();
     let owned = key.to_string();
     let made_in = parent.0 as isize;
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -2640,14 +2644,32 @@ unsafe fn with_profile(
 }
 
 /// A tab WebView2 could not make goes, and the browser with it when it
-/// was the only one. Whoever waits on it hears so.
+/// was the only one. Whoever waits on it hears so. A tab restored from
+/// the last run stays, its page not asked for, to be tried again when it
+/// is next shown or driven: it was saved, not opened just now, and a
+/// browser that failed for a moment must not lose it for good.
 fn lost(key: &str, id: u64) {
-    let at = WEBS.with(|w| {
-        let w = w.borrow();
-        w.get(key)?.tabs.iter().position(|t| t.id == id)
+    let found = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let web = w.get_mut(key)?;
+        let at = web.tabs.iter().position(|t| t.id == id)?;
+        let t = &mut web.tabs[at];
+        if !t.restored {
+            return Some(Err(at));
+        }
+        t.asked = false;
+        Some(Ok((
+            std::mem::take(&mut t.waiting),
+            std::mem::take(&mut t.loading),
+        )))
     });
-    if let Some(at) = at {
-        tab(key, TabStep::Close(Some(at)));
+    match found {
+        Some(Err(at)) => tab(key, TabStep::Close(Some(at))),
+        Some(Ok((waiting, loading))) => {
+            settle(waiting, loading);
+            changed(key, Some(id), |_| {});
+        }
+        None => {}
     }
 }
 
