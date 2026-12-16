@@ -1036,10 +1036,12 @@ impl App {
     /// Ends the talker that called `hireling_clear` once the turn it called
     /// from is over, as a rotation ends one, and drops the memory a fresh
     /// talker would be told: a clear that carried the last commands over
-    /// would clear nothing. Before the sentences waiting are sent, so what
-    /// the human said meanwhile goes to the fresh one. The grants pass on
-    /// as in a rotation: forgetting the talk takes back nothing the human
-    /// allowed.
+    /// would clear nothing. A sentence already sent during the turn joined
+    /// the old talker's turn; one still waiting (held, a reflex at work, the
+    /// window in front still being read) goes to the fresh one, started
+    /// here since nothing else would start it before the human spoke again.
+    /// The grants pass on as in a rotation: forgetting the talk takes back
+    /// nothing the human allowed.
     fn hireling_clear_if_asked(&mut self) {
         let (asked, out, superseded) = with(|s| (s.clear, s.turn_out, s.superseded));
         if !horadric_core::hireling_reach::clear_now(asked, out, superseded) {
@@ -1054,6 +1056,9 @@ impl App {
         if let Some(id) = talker {
             self.end(&id);
             with(|s| s.rotated = Some(id));
+        }
+        if !with(|s| s.waiting.is_empty()) {
+            self.hireling_summon();
         }
     }
 
