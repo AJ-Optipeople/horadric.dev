@@ -138,6 +138,10 @@ pub fn end(folder: &Path) {
         if tree[0].1.wait(wait) {
             continue;
         }
+        // A Horadric that started meanwhile may have joined it.
+        if shown_elsewhere(&pids(&tree)) {
+            continue;
+        }
         for (_, h) in &tree {
             h.end();
         }
