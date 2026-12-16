@@ -21,9 +21,9 @@ use windows::core::{Error, Interface, HRESULT};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{
@@ -32,24 +32,26 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_ConstrainedBase,
-    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
-    MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTransform,
+    METransformHaveOutput, METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Variant::VARIANT;
 
 /// Sends one message to the watching phone; a frame comes with the count
@@ -434,7 +436,10 @@ impl Dup {
             ctx,
             device,
             dup,
-            size: ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32),
+            size: (
+                (r.right - r.left).max(0) as u32,
+                (r.bottom - r.top).max(0) as u32,
+            ),
             turn,
             staging: None,
         })
@@ -443,7 +448,12 @@ impl Dup {
     /// Waits up to `timeout` ms for the screen to change and, when it
     /// did or nothing is drawn yet, draws it into `nv12` at `dst`. An
     /// error means the duplication is lost and must start over.
-    unsafe fn next(&mut self, timeout: u32, dst: (u32, u32), nv12: &mut Vec<u8>) -> Result<Got, Error> {
+    unsafe fn next(
+        &mut self,
+        timeout: u32,
+        dst: (u32, u32),
+        nv12: &mut Vec<u8>,
+    ) -> Result<Got, Error> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
         match self.dup.AcquireNextFrame(timeout, &mut info, &mut res) {
@@ -468,7 +478,12 @@ impl Dup {
         drawn.map(|()| got)
     }
 
-    unsafe fn draw(&mut self, tex: &ID3D11Texture2D, dst: (u32, u32), nv12: &mut Vec<u8>) -> Result<(), Error> {
+    unsafe fn draw(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        dst: (u32, u32),
+        nv12: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
         let fits = self.staging.as_ref().is_some_and(|s| {
@@ -491,7 +506,8 @@ impl Dup {
                 ..desc
             };
             let mut staging = None;
-            self.device.CreateTexture2D(&want, None, Some(&mut staging))?;
+            self.device
+                .CreateTexture2D(&want, None, Some(&mut staging))?;
             self.staging = staging;
         }
         let staging = self.staging.as_ref().ok_or_else(Error::empty)?;
@@ -508,7 +524,8 @@ impl Dup {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         staging.GetDesc(&mut desc);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        self.ctx
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pitch = map.RowPitch as usize;
         let src = std::slice::from_raw_parts(map.pData as *const u8, pitch * desc.Height as usize);
         display::nv12(src, (desc.Width, desc.Height), pitch, self.turn, dst, nv12);
@@ -582,7 +599,15 @@ unsafe fn encoders(hardware: bool) -> Vec<IMFActivate> {
     let flags = MFT_ENUM_FLAG(kind.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut n = 0u32;
-    if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut n).is_err()
+    if MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        flags,
+        Some(&input),
+        Some(&output),
+        &mut list,
+        &mut n,
+    )
+    .is_err()
         || list.is_null()
     {
         return Vec::new();
@@ -612,7 +637,10 @@ impl Encoder {
                 Ok(e) => {
                     if std::env::var_os("HORADRIC_DEBUG").is_some() {
                         let kind = if hw { "a hardware" } else { "Windows' own" };
-                        eprintln!("portal: the screen encodes with {kind} H.264 encoder at {}x{}", size.0, size.1);
+                        eprintln!(
+                            "portal: the screen encodes with {kind} H.264 encoder at {}x{}",
+                            size.0, size.1
+                        );
                     }
                     return Ok(e);
                 }
@@ -625,10 +653,16 @@ impl Encoder {
         Err(why)
     }
 
-    unsafe fn with(activate: &IMFActivate, (w, h): (u32, u32), bitrate: u32, hardware: bool) -> Result<Encoder, Error> {
+    unsafe fn with(
+        activate: &IMFActivate,
+        (w, h): (u32, u32),
+        bitrate: u32,
+        hardware: bool,
+    ) -> Result<Encoder, Error> {
         let mft: IMFTransform = activate.ActivateObject()?;
         let events = if hardware {
-            mft.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            mft.GetAttributes()?
+                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             Some(mft.cast::<IMFMediaEventGenerator>()?)
         } else {
             None
@@ -644,12 +678,18 @@ impl Encoder {
             let set = |what, v: VARIANT| {
                 let _ = api.SetValue(what, &v);
             };
-            set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32));
+            set(
+                &CODECAPI_AVEncCommonRateControlMode,
+                VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            );
             set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate));
             set(&CODECAPI_AVEncCommonBufferSize, VARIANT::from(BUFFER_BITS));
             set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
-            set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(FPS * KEY_EVERY.as_secs() as u32));
+            set(
+                &CODECAPI_AVEncMPVGOPSize,
+                VARIANT::from(FPS * KEY_EVERY.as_secs() as u32),
+            );
         }
         let video = |subtype| -> Result<_, Error> {
             let t = MFCreateMediaType()?;
@@ -665,7 +705,10 @@ impl Encoder {
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         // Constrained baseline where it is taken, since every phone
         // decodes it; plain baseline where not.
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_ConstrainedBase.0 as u32)?;
+        out.SetUINT32(
+            &MF_MT_MPEG2_PROFILE,
+            eAVEncH264VProfile_ConstrainedBase.0 as u32,
+        )?;
         if mft.SetOutputType(outs[0], &out, 0).is_err() {
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
             mft.SetOutputType(outs[0], &out, 0)?;
@@ -674,10 +717,13 @@ impl Encoder {
         input.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
         mft.SetInputType(ins[0], &input, 0)?;
         let info = mft.GetOutputStreamInfo(outs[0])?;
-        let brings = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        let brings =
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
         let spare = if info.dwFlags & brings == 0 {
             let s = MFCreateSample()?;
-            s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(w * h * 3 / 2 + 65_536))?)?;
+            s.AddBuffer(&MFCreateMemoryBuffer(
+                info.cbSize.max(w * h * 3 / 2 + 65_536),
+            )?)?;
             Some(s)
         } else {
             None
@@ -701,7 +747,8 @@ impl Encoder {
     /// running and must be made anew.
     fn set_bitrate(&self, bitrate: u32) -> bool {
         self.api.as_ref().is_some_and(|api| unsafe {
-            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate)).is_ok()
+            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate))
+                .is_ok()
         })
     }
 
@@ -732,12 +779,14 @@ impl Encoder {
                 if e.code() != MF_E_NOTACCEPTING {
                     return Err(fail("the encoder took no picture", e));
                 }
-                self.drain(&mut out).map_err(|e| fail("the encoder failed", e))?;
+                self.drain(&mut out)
+                    .map_err(|e| fail("the encoder failed", e))?;
                 self.mft
                     .ProcessInput(self.ins, &sample, 0)
                     .map_err(|e| fail("the encoder took no picture", e))?;
             }
-            self.drain(&mut out).map_err(|e| fail("the encoder failed", e))?;
+            self.drain(&mut out)
+                .map_err(|e| fail("the encoder failed", e))?;
         }
         Ok(out)
     }
@@ -753,13 +802,20 @@ impl Encoder {
 
     /// A hardware encoder's turn: waits for it to want input, gives it
     /// the picture, then waits a little for what it makes of it.
-    unsafe fn feed_async(&mut self, sample: &IMFSample, out: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    unsafe fn feed_async(
+        &mut self,
+        sample: &IMFSample,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
         let until = Instant::now() + Duration::from_secs(1);
         while self.inputs == 0 {
             self.pump(out)?;
             if self.inputs == 0 {
                 if Instant::now() > until {
-                    return Err(Error::new(HRESULT(0x80004005u32 as i32), "it asked for no input"));
+                    return Err(Error::new(
+                        HRESULT(0x80004005u32 as i32),
+                        "it asked for no input",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -882,9 +938,8 @@ pub fn works() -> bool {
             .spawn(|| {
                 let ok = unsafe {
                     let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-                    let ok = Dup::new().is_ok()
-                        && MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok()
-                        && {
+                    let ok =
+                        Dup::new().is_ok() && MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok() && {
                             let any = !encoders(false).is_empty() || !encoders(true).is_empty();
                             let _ = MFShutdown();
                             any
@@ -929,7 +984,12 @@ mod tests {
         let list = || -> (Arc<Mutex<Vec<Value>>>, Sink) {
             let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
             let into = heard.clone();
-            (heard, Arc::new(move |msg: &Value, _: Option<&Arc<AtomicUsize>>| lock(&into).push(msg.clone())))
+            (
+                heard,
+                Arc::new(move |msg: &Value, _: Option<&Arc<AtomicUsize>>| {
+                    lock(&into).push(msg.clone())
+                }),
+            )
         };
         let (_, sink) = list();
         let cast = Cast::start((1280, 1280), sink);
@@ -961,7 +1021,10 @@ mod tests {
         eprintln!("told: {first}");
         let frames: Vec<&Value> = heard.iter().filter(|m| m["t"] == "display_frame").collect();
         assert!(frames[0]["key"] == true);
-        assert!(frames.iter().filter(|f| f["key"] == true).count() >= 2, "display_key gave no keyframe");
+        assert!(
+            frames.iter().filter(|f| f["key"] == true).count() >= 2,
+            "display_key gave no keyframe"
+        );
         let mut stream = Vec::new();
         for (n, f) in frames.iter().enumerate() {
             assert_eq!(f["seq"], n as u64);
@@ -972,7 +1035,10 @@ mod tests {
             }
             stream.extend(au);
         }
-        let sizes: Vec<usize> = frames.iter().map(|f| f["b64"].as_str().unwrap().len() * 3 / 4).collect();
+        let sizes: Vec<usize> = frames
+            .iter()
+            .map(|f| f["b64"].as_str().unwrap().len() * 3 / 4)
+            .collect();
         eprintln!("{} frames, bytes {:?}", frames.len(), sizes);
         if let Some(path) = std::env::var_os("HORADRIC_CAST_OUT") {
             std::fs::write(path, stream).unwrap();

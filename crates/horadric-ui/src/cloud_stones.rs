@@ -406,7 +406,9 @@ impl Record {
     }
 
     fn label(&self) -> &str {
-        self.ck.split_once('\n').map_or(self.ck.as_str(), |(_, l)| l)
+        self.ck
+            .split_once('\n')
+            .map_or(self.ck.as_str(), |(_, l)| l)
     }
 }
 
@@ -583,10 +585,7 @@ impl Left {
         let count = self.armed.len() + self.unsure.len() + self.owed.len();
         let (lead, them) = match count {
             0 => return None,
-            1 => (
-                format!("A cloud schedule of {project} keeps running"),
-                "it",
-            ),
+            1 => (format!("A cloud schedule of {project} keeps running"), "it"),
             n => (
                 format!("{n} cloud schedules of {project} keep running"),
                 "them",
@@ -605,10 +604,7 @@ impl Left {
             which.push(format!("Maybe armed: {}.", self.unsure.join(", ")));
         }
         if !self.owed.is_empty() {
-            which.push(format!(
-                "Disarmed and still on: {}.",
-                self.owed.join(", ")
-            ));
+            which.push(format!("Disarmed and still on: {}.", self.owed.join(", ")));
         }
         said.push(which.join("\n"));
         let mut choice = format!(
@@ -1457,7 +1453,8 @@ impl App {
         // As it was asked: still there, and still this stone's clock.
         let offset = crate::questlog::utc_offset(unix_now());
         let fits = cloud::schedulable(&stone, offset).is_ok_and(|(cron, prompt)| {
-            (self.cloud_named(key, label).iter()).any(|t| t.id == id && adoptable(t, &cron, &prompt))
+            (self.cloud_named(key, label).iter())
+                .any(|t| t.id == id && adoptable(t, &cron, &prompt))
         });
         if !fits {
             return;
@@ -1676,8 +1673,7 @@ impl App {
         ending: Option<&str>,
     ) -> Option<Closing> {
         let state = &self.tome.cloud;
-        left(key, &self.tome.errands, &state.records, &state.off)
-            .asked(&project_name(key), ending)
+        left(key, &self.tome.errands, &state.records, &state.off).asked(&project_name(key), ending)
     }
 
     /// Switches off what the project with this key leaves in the cloud,
@@ -1914,7 +1910,13 @@ impl App {
     /// [`SETTLE`] seconds, so their triggers are switched off. `files`
     /// says how the files read in the read `stones` came from. True when
     /// a stone was disarmed or what one shows changed.
-    pub(super) fn cloud_watch(&mut self, key: &str, stones: &[Stone], files: Files, now: u64) -> bool {
+    pub(super) fn cloud_watch(
+        &mut self,
+        key: &str,
+        stones: &[Stone],
+        files: Files,
+        now: u64,
+    ) -> bool {
         let here = format!("{key}\n");
         let held: Vec<String> = (self.tome.errands.iter())
             .filter(|(ck, a)| a.trigger.is_some() && ck.starts_with(&here))
@@ -2478,7 +2480,10 @@ mod tests {
             ..facts.clone()
         };
         assert!(ready(&none).is_err());
-        let local = Facts { repo: None, ..facts };
+        let local = Facts {
+            repo: None,
+            ..facts
+        };
         assert!(ready(&local).unwrap_err().contains("GitHub"));
     }
 
@@ -2913,15 +2918,34 @@ mod tests {
         // Two do, a minute apart, and not a second sooner.
         assert!(!after(&[(1000, Gone), (1000 + SETTLE - 1, Gone)]));
         assert!(after(&[(1000, Gone), (1000 + SETTLE, Gone)]));
-        assert!(after(&[(1000, Changed), (1001, Changed), (1000 + SETTLE, Changed)]));
+        assert!(after(&[
+            (1000, Changed),
+            (1001, Changed),
+            (1000 + SETTLE, Changed)
+        ]));
         // A `git stash` and its pop, a checkout and back: within the
         // minute the stone is there again and nothing is switched off.
         assert!(!after(&[(1000, Gone), (1030, Fine), (1000 + SETTLE, Fine)]));
         // Back for one read, the count starts again from the next.
-        assert!(!after(&[(1000, Gone), (1030, Fine), (1031, Gone), (1061, Gone)]));
-        assert!(after(&[(1000, Gone), (1030, Fine), (1031, Gone), (1091, Gone)]));
+        assert!(!after(&[
+            (1000, Gone),
+            (1030, Fine),
+            (1031, Gone),
+            (1061, Gone)
+        ]));
+        assert!(after(&[
+            (1000, Gone),
+            (1030, Fine),
+            (1031, Gone),
+            (1091, Gone)
+        ]));
         // A read that cannot be believed breaks the run as well.
-        assert!(!after(&[(1000, Gone), (1030, Hidden), (1061, Gone), (1062, Gone)]));
+        assert!(!after(&[
+            (1000, Gone),
+            (1030, Hidden),
+            (1061, Gone),
+            (1062, Gone)
+        ]));
         // Missing or half written never disarms, for however long.
         assert!(!after(&[(1000, Hidden), (2000, Hidden), (9000, Hidden)]));
         // Gone and changed are not one run.
@@ -3087,7 +3111,11 @@ mod tests {
             "{}",
             asked.text
         );
-        assert!(asked.text.contains("\n\nArmed: Nightly.\n\n"), "{}", asked.text);
+        assert!(
+            asked.text.contains("\n\nArmed: Nightly.\n\n"),
+            "{}",
+            asked.text
+        );
         assert!(!asked.text.contains("maybe armed"), "{}", asked.text);
         assert_eq!(
             asked.buttons,
@@ -3098,8 +3126,12 @@ mod tests {
             ]
         );
         // Only an owed switch off or only an arming record asks too.
-        assert!(left("q", &BTreeMap::new(), &[], &offs).asked("gadgets", None).is_some());
-        assert!(left("q", &BTreeMap::new(), &records, &[]).asked("gadgets", None).is_some());
+        assert!(left("q", &BTreeMap::new(), &[], &offs)
+            .asked("gadgets", None)
+            .is_some());
+        assert!(left("q", &BTreeMap::new(), &records, &[])
+            .asked("gadgets", None)
+            .is_some());
         // A project with nothing there closes without the question, and a
         // key that another's begins with is not taken for it.
         assert_eq!(left("r", &held, &records, &offs), Left::default());

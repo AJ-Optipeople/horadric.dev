@@ -895,7 +895,11 @@ impl Cube {
     /// `p`. The real stone's shader turns its rays by it.
     fn rotation(&self) -> [V3; 3] {
         let tv = self.view();
-        let cols = [tv([1.0, 0.0, 0.0]), tv([0.0, 1.0, 0.0]), tv([0.0, 0.0, 1.0])];
+        let cols = [
+            tv([1.0, 0.0, 0.0]),
+            tv([0.0, 1.0, 0.0]),
+            tv([0.0, 0.0, 1.0]),
+        ];
         [0, 1, 2].map(|r| [cols[0][r], cols[1][r], cols[2][r]])
     }
 
@@ -1003,7 +1007,10 @@ impl Cube {
         let by_geo = (geo > 0.02).then(|| STEP_PX / geo);
         let by_ink = (ink > 1e-3).then(|| STEP_INK / ink);
         let by_fog = (fog && !self.fog_held && self.fog_speed > 0.0).then_some(1.0 / FOG_FPS);
-        [by_geo, by_ink, by_fog].into_iter().flatten().reduce(f32::min)
+        [by_geo, by_ink, by_fog]
+            .into_iter()
+            .flatten()
+            .reduce(f32::min)
     }
 }
 
@@ -1211,7 +1218,10 @@ pub fn said_line(text: &str) -> String {
 /// Words being heard, as the line shows them: the newest that fit, from
 /// a word's start, since the newest are what the human looks for.
 pub fn heard_line(text: &str) -> String {
-    tail(&text.split_whitespace().collect::<Vec<_>>().join(" "), LINE_CHARS)
+    tail(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+        LINE_CHARS,
+    )
 }
 
 /// The end of `text` in at most `most` characters, from a word's start
@@ -1247,7 +1257,17 @@ pub struct Sprite {
     pub ph: f32,
 }
 
-const fn sprite(back: bool, ox: f32, oy: f32, orbit: f32, w: f32, size: f32, rot: f32, a: f32, ph: f32) -> Sprite {
+const fn sprite(
+    back: bool,
+    ox: f32,
+    oy: f32,
+    orbit: f32,
+    w: f32,
+    size: f32,
+    rot: f32,
+    a: f32,
+    ph: f32,
+) -> Sprite {
     Sprite {
         back,
         ox,
@@ -1388,8 +1408,14 @@ mod tests {
     #[test]
     fn the_line_says_the_first_sentence_in_whole_words_that_fit() {
         assert_eq!(said_line("On it."), "On it");
-        assert_eq!(said_line("Stopped. Nothing more is done until you say."), "Stopped");
-        assert_eq!(said_line("Drafted the reply for Thursday at ten"), "Drafted the reply for…");
+        assert_eq!(
+            said_line("Stopped. Nothing more is done until you say."),
+            "Stopped"
+        );
+        assert_eq!(
+            said_line("Drafted the reply for Thursday at ten"),
+            "Drafted the reply for…"
+        );
         assert_eq!(said_line("clicking reply"), "clicking reply");
         for s in [
             "That did not finish: the window went away before it could be read",
@@ -1400,7 +1426,10 @@ mod tests {
             assert!(l.chars().count() <= LINE_CHARS, "{l}");
             assert!(l.ends_with('…'), "{l}");
         }
-        assert_eq!(said_line("Paused, since you took the mouse"), "Paused, since you took…");
+        assert_eq!(
+            said_line("Paused, since you took the mouse"),
+            "Paused, since you took…"
+        );
     }
 
     #[test]
@@ -1419,7 +1448,10 @@ mod tests {
         let f = facets();
         assert_eq!(f.len(), 26);
         for facet in &f {
-            let mid = facet.pts.iter().fold([0.0; 3], |m, p| [m[0] + p[0], m[1] + p[1], m[2] + p[2]]);
+            let mid = facet
+                .pts
+                .iter()
+                .fold([0.0; 3], |m, p| [m[0] + p[0], m[1] + p[1], m[2] + p[2]]);
             assert!(dot(mid, facet.n) > 0.0);
             // Flat: every corner the same distance along the normal.
             let d0 = dot(facet.pts[0], facet.n);
@@ -1447,7 +1479,11 @@ mod tests {
         let f = at(Mood::Listening, 0.0).frame(Treatment::Stone);
         let top = &f.faces[2];
         assert!(top.z > 0.0);
-        assert!(f.faces.iter().filter(|x| x.z > 0.0).all(|x| x.col[0] <= top.col[0]));
+        assert!(f
+            .faces
+            .iter()
+            .filter(|x| x.z > 0.0)
+            .all(|x| x.col[0] <= top.col[0]));
     }
 
     #[test]
@@ -1502,7 +1538,10 @@ mod tests {
         c.act(1.0);
         c.advance(1.5, 0.0);
         let first = c.yaw;
-        assert!(near((first - FRAC_PI_4).rem_euclid(FRAC_PI_2), 0.0, 1e-4) || near((first - FRAC_PI_4).rem_euclid(FRAC_PI_2), FRAC_PI_2, 1e-4));
+        assert!(
+            near((first - FRAC_PI_4).rem_euclid(FRAC_PI_2), 0.0, 1e-4)
+                || near((first - FRAC_PI_4).rem_euclid(FRAC_PI_2), FRAC_PI_2, 1e-4)
+        );
         c.act(1.5);
         c.advance(1.5 + f64::from(SNAP_DUR) / 2.0, 0.0);
         // Halfway through, it is partway there, eased out.
@@ -1602,12 +1641,19 @@ mod tests {
         let back = &SPRITES[0];
         let front = &SPRITES[5];
         assert!(place(back, 1.0, 1.0, 240.0).alpha < place(back, 1.0, 1.0, 20.0).alpha * 0.5);
-        assert_eq!(place(front, 1.0, 1.0, 240.0).alpha, place(front, 1.0, 1.0, 20.0).alpha);
+        assert_eq!(
+            place(front, 1.0, 1.0, 240.0).alpha,
+            place(front, 1.0, 1.0, 20.0).alpha
+        );
     }
 
     #[test]
     fn the_rotation_is_the_view_as_a_matrix() {
-        for (mood, t) in [(Mood::Thinking, 1.3), (Mood::Paused, 2.0), (Mood::Error, 0.4)] {
+        for (mood, t) in [
+            (Mood::Thinking, 1.3),
+            (Mood::Paused, 2.0),
+            (Mood::Error, 0.4),
+        ] {
             let c = at(mood, t);
             let tv = c.view();
             let r = c.frame(Treatment::Stone).rot;
@@ -1657,7 +1703,10 @@ mod tests {
         assert_eq!(Look::choose(true, false, true, Shader::Ready), Look::Flat);
         assert_eq!(Look::choose(false, true, true, Shader::Ready), Look::Flat);
         assert_eq!(Look::choose(false, false, false, Shader::Ready), Look::Flat);
-        assert_eq!(Look::choose(false, false, true, Shader::Pending), Look::Flat);
+        assert_eq!(
+            Look::choose(false, false, true, Shader::Pending),
+            Look::Flat
+        );
         assert_eq!(Look::choose(false, false, true, Shader::Failed), Look::Flat);
     }
 

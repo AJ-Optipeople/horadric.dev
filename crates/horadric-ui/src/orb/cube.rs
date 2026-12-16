@@ -16,8 +16,8 @@
 //! at its size.
 
 use horadric_core::cube::{
-    self, apply, line_ink, place, place_with, Facet, FaceView, Frame, Rgb, Treatment, CORE_W, CROP_W,
-    CUBE_Y, CUT_W, FOG_PX, FOG_RGB, GLYPHS, HALF, LINE_DY, RIM, SPRITES,
+    self, apply, line_ink, place, place_with, FaceView, Facet, Frame, Rgb, Treatment, CORE_W,
+    CROP_W, CUBE_Y, CUT_W, FOG_PX, FOG_RGB, GLYPHS, HALF, LINE_DY, RIM, SPRITES,
 };
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -91,7 +91,11 @@ unsafe fn font(dw: &IDWriteFactory) -> PCWSTR {
     };
     for name in FONTS {
         let (mut index, mut exists) = (0u32, BOOL(0));
-        if collection.FindFamilyName(name, &mut index, &mut exists).is_ok() && exists.as_bool() {
+        if collection
+            .FindFamilyName(name, &mut index, &mut exists)
+            .is_ok()
+            && exists.as_bool()
+        {
             return name;
         }
     }
@@ -210,7 +214,11 @@ impl Pen {
                 self.runes(rt, frame, cx, cy, h, 1.0, Cut::Stone, &wide)?;
             }
             Treatment::Cage => {
-                let tint = cube::mixc([125.0, 130.0, 141.0], frame.ink.col, 0.25 * frame.ink.bright);
+                let tint = cube::mixc(
+                    [125.0, 130.0, 141.0],
+                    frame.ink.col,
+                    0.25 * frame.ink.bright,
+                );
                 let seen: Vec<_> = cube::edges()
                     .into_iter()
                     .filter(|e| frame.faces[e.2].z > 0.0 || frame.faces[e.3].z > 0.0)
@@ -221,23 +229,31 @@ impl Pen {
                     self.brush.SetColor(&rgb(c, a));
                     for e in &seen {
                         let (p, q) = (frame.corners[e.0], frame.corners[e.1]);
-                        rt.DrawLine(x([p[0], p[1]]), x([q[0], q[1]]), &self.brush, wide(w), &self.round);
+                        rt.DrawLine(
+                            x([p[0], p[1]]),
+                            x([q[0], q[1]]),
+                            &self.brush,
+                            wide(w),
+                            &self.round,
+                        );
                     }
                 }
                 self.runes(rt, frame, cx, cy, h, 1.0, Cut::Float, &wide)?;
             }
             Treatment::Shards => {
                 let push = 1.0 + frame.part;
-                let mut plates: Vec<&FaceView> = frame.faces.iter().filter(|f| f.z > 1e-4).collect();
+                let mut plates: Vec<&FaceView> =
+                    frame.faces.iter().filter(|f| f.z > 1e-4).collect();
                 plates.sort_by(|a, b| a.z.total_cmp(&b.z));
                 for f in plates {
                     let c = [f.n[0] * push, f.n[1] * push];
-                    let pts = [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]].map(|s: [f32; 2]| {
-                        x([
-                            c[0] + (f.u[0] * s[0] + f.v[0] * s[1]) * 0.84,
-                            c[1] + (f.u[1] * s[0] + f.v[1] * s[1]) * 0.84,
-                        ])
-                    });
+                    let pts =
+                        [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]].map(|s: [f32; 2]| {
+                            x([
+                                c[0] + (f.u[0] * s[0] + f.v[0] * s[1]) * 0.84,
+                                c[1] + (f.u[1] * s[0] + f.v[1] * s[1]) * 0.84,
+                            ])
+                        });
                     let g = self.polygon(pts.into_iter())?;
                     self.brush.SetColor(&rgb(f.col, 1.0));
                     rt.FillGeometry(&g, &self.brush, None);
@@ -260,7 +276,14 @@ impl Pen {
     /// [`super::stone::ss`] times the pixels and shrunk here: its middle on
     /// the cube's, its texels laid on whole device pixels so halving is an
     /// even average of four. `density` is device pixels to a DIP of the crop.
-    unsafe fn stone(&self, rt: &ID2D1RenderTarget, b: &ID2D1Bitmap, cx: f32, cy: f32, density: f32) {
+    unsafe fn stone(
+        &self,
+        rt: &ID2D1RenderTarget,
+        b: &ID2D1Bitmap,
+        cx: f32,
+        cy: f32,
+        density: f32,
+    ) {
         let (mut dx, mut dy) = (96.0, 96.0);
         rt.GetDpi(&mut dx, &mut dy);
         let px = dx / 96.0;
@@ -395,7 +418,11 @@ impl Pen {
                 * *base;
             rt.SetTransform(&m);
             rt.DrawBitmap(
-                if scene.fog_then { &self.sprite_then } else { &self.sprite },
+                if scene.fog_then {
+                    &self.sprite_then
+                } else {
+                    &self.sprite
+                },
                 Some(&D2D_RECT_F {
                     left: -w / 2.0,
                     top: -w / 2.0,

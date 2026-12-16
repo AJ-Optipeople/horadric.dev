@@ -224,7 +224,10 @@ impl App {
             None => String::new(),
         };
         let (now_line, said_before) = (self.shared.registry.lock().ok())
-            .and_then(|r| r.get(&doer).map(|s| (s.last_line.clone(), s.last_turn.clone())))
+            .and_then(|r| {
+                r.get(&doer)
+                    .map(|s| (s.last_line.clone(), s.last_turn.clone()))
+            })
             .unwrap_or_default();
         let first = watch(|w| !std::mem::replace(&mut w.tasked, true));
         let prompt = loans::doer_prompt(&task, &lent);
@@ -247,7 +250,10 @@ impl App {
         let names: Vec<String> = lent.iter().map(loans::Program::name).collect();
         let may = match names.is_empty() {
             true => String::new(),
-            false => format!("You may only look at {} until it is done. ", names.join(", ")),
+            false => format!(
+                "You may only look at {} until it is done. ",
+                names.join(", ")
+            ),
         };
         let before = match superseded {
             Some(t) => format!("Its task before, \"{t}\", was stopped for this one. "),
@@ -281,9 +287,8 @@ impl App {
     /// is taken up rather than a second started beside it.
     fn hireling_doer_up(&mut self, why: Why) -> Result<String, String> {
         if let Some(id) = watch(|w| w.doer.clone()) {
-            let coming = watch(|w| {
-                !w.up && w.started.is_some_and(|t| t.elapsed() < doers::COMING_UP)
-            });
+            let coming =
+                watch(|w| !w.up && w.started.is_some_and(|t| t.elapsed() < doers::COMING_UP));
             if coming || crate::folio::running(&id) {
                 return Ok(id);
             }
@@ -308,7 +313,8 @@ impl App {
         }
         let now = Instant::now();
         watch(|w| w.starts.may(now, why)).map_err(|e| e.text().to_string())?;
-        let dir = talker::folder().ok_or("The Hireling has no folder to work in. Tell the user.")?;
+        let dir =
+            talker::folder().ok_or("The Hireling has no folder to work in. Tell the user.")?;
         watch(|w| w.starts.started(now));
         let id = self.unique_id(DOER_ID);
         // No prompt: the CLI comes up and waits, and no model is called
@@ -420,8 +426,7 @@ impl App {
                     w.rested = Some(now);
                     w.starts.came_up();
                 });
-            } else if started.is_none_or(|t| now.saturating_duration_since(t) >= doers::COMING_UP)
-            {
+            } else if started.is_none_or(|t| now.saturating_duration_since(t) >= doers::COMING_UP) {
                 // Not started again on its own: only a task tries once more.
                 watch(|w| w.starts.failed());
                 self.hireling_doer_drop(&id);
@@ -488,26 +493,28 @@ impl App {
             if busy {
                 w.ran = Some(now);
             }
-            w.sent.map(|t| (t, w.ran.map(|r| now.saturating_duration_since(r))))
+            w.sent
+                .map(|t| (t, w.ran.map(|r| now.saturating_duration_since(r))))
         });
         let mut said = String::new();
         let state = match sent {
             _ if !ours || (up && !crate::folio::running(&doer)) => Doer::Gone,
             // Its prompt waits: not begun, so not over.
             None => Doer::Idle,
-            Some((at, quiet)) => match doers::turn(at, busy, settled, since, quiet.unwrap_or_default())
-            {
-                Turn::Running => Doer::Working,
-                Turn::Over { fresh } => {
-                    let before = watch(|w| w.said_before.clone());
-                    // Without the hook's word the last words are told only
-                    // when they changed since the task was sent.
-                    if fresh || last != before {
-                        said = last.unwrap_or_default();
+            Some((at, quiet)) => {
+                match doers::turn(at, busy, settled, since, quiet.unwrap_or_default()) {
+                    Turn::Running => Doer::Working,
+                    Turn::Over { fresh } => {
+                        let before = watch(|w| w.said_before.clone());
+                        // Without the hook's word the last words are told only
+                        // when they changed since the task was sent.
+                        if fresh || last != before {
+                            said = last.unwrap_or_default();
+                        }
+                        Doer::Idle
                     }
-                    Doer::Idle
                 }
-            },
+            }
         };
         let moved = watch(|w| std::mem::replace(&mut w.line, line.clone()) != line);
         if let Some(h) = self.takeover.loan_mut() {

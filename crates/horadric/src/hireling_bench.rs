@@ -169,7 +169,11 @@ mod windows_side {
         }
         trace::mark(&turn, "app.ask", None, &op);
         let answer = crate::mcp::ask_app(port, Some(session), &body);
-        let how = if answer.is_ok() { op.as_str() } else { "refused" };
+        let how = if answer.is_ok() {
+            op.as_str()
+        } else {
+            "refused"
+        };
         trace::mark(&turn, "app.answer", None, how);
         answer
     }
@@ -266,8 +270,14 @@ mod windows_side {
             .and_then(bench::field_in)
             .ok_or_else(|| format!("found no document in Notepad: {}", said(&tree)))?;
         let warm = [
-            ("takeover_type", json!({ "window": notepad.hwnd, "name": field, "text": "bench ", "reason": reason })),
-            ("takeover_click", json!({ "window": calc.hwnd, "name": "clearButton", "reason": reason })),
+            (
+                "takeover_type",
+                json!({ "window": notepad.hwnd, "name": field, "text": "bench ", "reason": reason }),
+            ),
+            (
+                "takeover_click",
+                json!({ "window": calc.hwnd, "name": "clearButton", "reason": reason }),
+            ),
         ];
         for (tool, args) in warm {
             if stop.load(Ordering::Acquire) {
@@ -335,7 +345,8 @@ mod windows_side {
         // moment to land before the file is read.
         thread::sleep(Duration::from_millis(500));
         let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("no state folder")?;
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let turns = trace::turns(&text, usize::MAX);
         let actions = done
             .iter()
@@ -350,7 +361,10 @@ mod windows_side {
             actions,
         };
         print!("\n{}", bench::report(&run));
-        println!("\nEach action's stages: horadric hireling trace {}", steps.len());
+        println!(
+            "\nEach action's stages: horadric hireling trace {}",
+            steps.len()
+        );
         if let Some(name) = name {
             let dir = kept_dir()?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

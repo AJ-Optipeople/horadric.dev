@@ -100,7 +100,8 @@ impl Starts {
 
     /// A doer was started at `now`.
     pub fn started(&mut self, now: Instant) {
-        self.at.retain(|t| now.saturating_duration_since(*t) < STARTS_WITHIN);
+        self.at
+            .retain(|t| now.saturating_duration_since(*t) < STARTS_WITHIN);
         self.at.push(now);
     }
 
@@ -176,14 +177,22 @@ pub enum Turn {
     /// Over. `fresh` when a hook said so after the task was sent, so the
     /// session's last words are this task's; else they may be the task
     /// before's, and are not told.
-    Over { fresh: bool },
+    Over {
+        fresh: bool,
+    },
 }
 
 /// Where the turn for the task `sent` at is: `busy` whether the doer's
 /// stream has a turn running, `settled` whether its hooks put it at rest
 /// (done, idle or failed) and `since` when they did, `quiet` how long no
 /// turn has run.
-pub fn turn(sent: SystemTime, busy: bool, settled: bool, since: SystemTime, quiet: Duration) -> Turn {
+pub fn turn(
+    sent: SystemTime,
+    busy: bool,
+    settled: bool,
+    since: SystemTime,
+    quiet: Duration,
+) -> Turn {
     if busy {
         return Turn::Running;
     }
@@ -229,7 +238,10 @@ mod tests {
         let now = t0 + Duration::from_secs(60);
         assert_eq!(s.may(now, Why::Task), Err(NoStart::TooMany));
         // Once the window has passed, one may start again.
-        assert_eq!(s.may(t0 + STARTS_WITHIN + Duration::from_secs(60), Why::Warm), Ok(()));
+        assert_eq!(
+            s.may(t0 + STARTS_WITHIN + Duration::from_secs(60), Why::Warm),
+            Ok(())
+        );
 
         let mut s = Starts::default();
         s.started(t0);
@@ -253,7 +265,10 @@ mod tests {
         // The orb away a while is kept; away long, or locked, ends it.
         let away = Some(ORB_AWAY - Duration::from_secs(1));
         assert_eq!(between(Some(1.0), short, away, false), Between::Keep);
-        assert_eq!(between(Some(1.0), short, Some(ORB_AWAY), false), Between::End);
+        assert_eq!(
+            between(Some(1.0), short, Some(ORB_AWAY), false),
+            Between::End
+        );
         assert_eq!(between(Some(1.0), short, None, true), Between::End);
         assert_eq!(between(Some(full), hour, None, true), Between::End);
     }
@@ -273,12 +288,21 @@ mod tests {
         let after = sent + Duration::from_secs(3);
         let none = Duration::ZERO;
         assert_eq!(turn(sent, true, true, after, none), Turn::Running);
-        assert_eq!(turn(sent, false, true, after, none), Turn::Over { fresh: true });
+        assert_eq!(
+            turn(sent, false, true, after, none),
+            Turn::Over { fresh: true }
+        );
         // At rest since before the task was sent: the task before's end,
         // not this one's, until the quiet says otherwise.
         assert_eq!(turn(sent, false, true, before, none), Turn::Running);
-        assert_eq!(turn(sent, false, true, before, SETTLE), Turn::Over { fresh: false });
-        assert_eq!(turn(sent, false, false, after, SETTLE), Turn::Over { fresh: false });
+        assert_eq!(
+            turn(sent, false, true, before, SETTLE),
+            Turn::Over { fresh: false }
+        );
+        assert_eq!(
+            turn(sent, false, false, after, SETTLE),
+            Turn::Over { fresh: false }
+        );
     }
 
     #[test]

@@ -172,7 +172,10 @@ mod tests {
         let list = tasks::parse(&text);
         assert_eq!(tiles(&list, at + 60)[0].phase, Phase::Working);
         let late = at + cloud::STUCK;
-        assert_eq!(tiles(&list, late)[0].phase, Phase::Waiting(WaitReason::Input));
+        assert_eq!(
+            tiles(&list, late)[0].phase,
+            Phase::Waiting(WaitReason::Input)
+        );
         // The tile leads to the quest, so its click can ask.
         assert!(quest_of("cloud-fix-the-login", &list, late).is_some());
     }

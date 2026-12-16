@@ -19,8 +19,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -78,12 +79,18 @@ fn line(mood: Mood) -> (String, bool) {
     let said = |s: &str| (said_line(s), true);
     match mood {
         Mood::Listening | Mood::Muted => (String::new(), false),
-        Mood::Hearing => (heard_line("please move the meeting with acme to friday at ten"), false),
+        Mood::Hearing => (
+            heard_line("please move the meeting with acme to friday at ten"),
+            false,
+        ),
         Mood::Thinking => said("On it."),
         Mood::Acting => said("click reply button"),
         Mood::Speaking => said("Drafted the reply for Thursday at ten. Shall I send it?"),
         Mood::Asking => said("click Send?"),
-        Mood::Typing => (format!("{}\u{258F}", tail("move it to fri", LINE_CHARS - 1)), false),
+        Mood::Typing => (
+            format!("{}\u{258F}", tail("move it to fri", LINE_CHARS - 1)),
+            false,
+        ),
         Mood::Paused => said("Paused, since you took the mouse or keys."),
         Mood::Error => said("That did not finish: Outlook is not answering"),
     }
@@ -200,12 +207,13 @@ pub fn run(args: &[String]) -> Res<()> {
                 save_png(&wic, &bitmap, &path).map_err(err)?;
             }
         }
-        let mut sheet = |name: &str, scale: f32, zoom: f32, cols: &[Column], rows: &[Mood]| -> Res<()> {
-            let path = args.out.join(name);
-            contact(&wic, &gpu, &mut real, &path, scale, zoom, cols, rows).map_err(err)?;
-            println!("{}", path.display());
-            Ok(())
-        };
+        let mut sheet =
+            |name: &str, scale: f32, zoom: f32, cols: &[Column], rows: &[Mood]| -> Res<()> {
+                let path = args.out.join(name);
+                contact(&wic, &gpu, &mut real, &path, scale, zoom, cols, rows).map_err(err)?;
+                println!("{}", path.display());
+                Ok(())
+            };
         // Every state at three moments over a dark and a light window with
         // fog, then once more without.
         let mut cols = Vec::new();
@@ -224,13 +232,23 @@ pub fn run(args: &[String]) -> Res<()> {
         sheet("flat-contact-sheet.png", 1.0, 1.0, &flat, &Mood::ALL)?;
         sheet("flat-contact-sheet-200.png", 2.0, 1.0, &flat, &Mood::ALL)?;
         // Three times the size, as the prototype's zoom, to look closely.
-        let zoom: Vec<Column> = (0..desks().len()).map(|d| Column::new(d, TIMES[1], true)).collect();
+        let zoom: Vec<Column> = (0..desks().len())
+            .map(|d| Column::new(d, TIMES[1], true))
+            .collect();
         sheet(
             "zoom.png",
             1.0,
             3.0,
             &zoom,
-            &[Mood::Listening, Mood::Hearing, Mood::Thinking, Mood::Acting, Mood::Asking, Mood::Muted, Mood::Error],
+            &[
+                Mood::Listening,
+                Mood::Hearing,
+                Mood::Thinking,
+                Mood::Acting,
+                Mood::Asking,
+                Mood::Muted,
+                Mood::Error,
+            ],
         )?;
         // The fog as it was and as it is now, side by side, the real stone
         // and the flat one, so its amount can be judged.
@@ -251,7 +269,12 @@ pub fn run(args: &[String]) -> Res<()> {
             1.5,
             1.0,
             &fogs,
-            &[Mood::Listening, Mood::Thinking, Mood::Speaking, Mood::Paused],
+            &[
+                Mood::Listening,
+                Mood::Thinking,
+                Mood::Speaking,
+                Mood::Paused,
+            ],
         )?;
         let mut treatments = Vec::new();
         for tr in Treatment::ALL {
@@ -290,7 +313,11 @@ impl Real {
             let code = stone::wait()?;
             println!(
                 "the real stone's shader: {} in {:.0} ms",
-                if code.cached { "read from its cache" } else { "compiled" },
+                if code.cached {
+                    "read from its cache"
+                } else {
+                    "compiled"
+                },
                 code.took.as_secs_f64() * 1000.0
             );
             let device = super::float::hardware_device().map_err(|e| e.to_string())?;
@@ -432,7 +459,11 @@ unsafe fn contact(
                 } else {
                     format!(" {}", col.treatment.name())
                 },
-                if col.real || col.treatment != Treatment::Stone { "" } else { " flat" }
+                if col.real || col.treatment != Treatment::Stone {
+                    ""
+                } else {
+                    " flat"
+                }
             );
             let wide: Vec<u16> = label.encode_utf16().collect();
             rt.DrawText(
@@ -509,7 +540,10 @@ unsafe fn cell(
         right: x + CROP_W * zoom,
         bottom: y + CROP_H * zoom,
     };
-    rt.PushAxisAlignedClip(&rect, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.PushAxisAlignedClip(
+        &rect,
+        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+    );
     let drawn = pen.draw(rt, rect, scale * zoom, &frame, &scene, stone.as_ref());
     rt.PopAxisAlignedClip();
     rt.SetTransform(&Matrix3x2::identity());

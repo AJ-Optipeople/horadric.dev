@@ -11,7 +11,9 @@ use crate::mcp::{text, tool};
 
 fn is_hireling() -> bool {
     horadric_core::hireling_stops::is_hireling(
-        std::env::var(crate::hand_over::HIRELING_ENV).ok().as_deref(),
+        std::env::var(crate::hand_over::HIRELING_ENV)
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -120,7 +122,9 @@ fn answer(
         // Only the words it named, as plain strings, reach the app.
         let mut body = Map::new();
         body.insert("op".into(), json!(op));
-        for key in ["project", "session", "prompt", "name", "text", "title", "notes"] {
+        for key in [
+            "project", "session", "prompt", "name", "text", "title", "notes",
+        ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));
             }
@@ -145,16 +149,20 @@ mod tests {
             Ok(json!({ "text": "Started fix-1." }))
         };
         let args = json!({ "project": "website", "prompt": "fix the footer", "extra": 3 });
-        let a = answer(true, "hireling_start", &args, &mut app).unwrap().unwrap();
+        let a = answer(true, "hireling_start", &args, &mut app)
+            .unwrap()
+            .unwrap();
         assert_eq!(a[0]["text"], "Started fix-1.");
         assert_eq!(
             sent,
             json!({ "op": "hireling.start", "project": "website", "prompt": "fix the footer" })
         );
         assert!(answer(true, "takeover_click", &args, &mut |_| Ok(json!({}))).is_none());
-        assert!(answer(false, "hireling_send", &args, &mut |_| Ok(json!({})))
-            .unwrap()
-            .is_err());
+        assert!(
+            answer(false, "hireling_send", &args, &mut |_| Ok(json!({})))
+                .unwrap()
+                .is_err()
+        );
         let names: Vec<String> = (tools_for(true).iter())
             .map(|t| t["name"].as_str().unwrap_or_default().to_string())
             .collect();

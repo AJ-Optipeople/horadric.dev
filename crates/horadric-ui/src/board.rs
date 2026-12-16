@@ -514,7 +514,10 @@ mod tests {
         let at = sent().at;
         let row = |text: &str, i: usize, now| cloud_row(&parse(text)[i], false, now);
         assert_eq!(row(CLOUD, 0, at), Some(CloudRow::Waiting));
-        assert_eq!(cloud_row(&parse(CLOUD)[0], true, at), Some(CloudRow::Unready));
+        assert_eq!(
+            cloud_row(&parse(CLOUD)[0], true, at),
+            Some(CloudRow::Unready)
+        );
         assert_eq!(row(CLOUD, 2, at), None);
         assert_eq!(row(&out(), 0, at + 60), Some(CloudRow::Out(at)));
         let quiet = at + cloud::QUIET;
@@ -526,7 +529,10 @@ mod tests {
         let back = cloud::take_back(&out(), 0, "Fix the login").unwrap();
         assert_eq!(row(&back, 0, at), None);
         // A failed try says nothing of a quest that is out by now.
-        assert_eq!(cloud_row(&parse(&out())[0], true, at), Some(CloudRow::Out(at)));
+        assert_eq!(
+            cloud_row(&parse(&out())[0], true, at),
+            Some(CloudRow::Out(at))
+        );
     }
 
     #[test]
@@ -539,7 +545,10 @@ mod tests {
         assert_eq!(cloud_row(t, false, at + 60), Some(CloudRow::Sending(at)));
         assert_eq!(cloud_row(t, false, late), Some(CloudRow::Stuck(at)));
         // However long, it is never silent: it has no run to hear from.
-        assert_eq!(cloud_row(t, false, at + cloud::QUIET), Some(CloudRow::Stuck(at)));
+        assert_eq!(
+            cloud_row(t, false, at + cloud::QUIET),
+            Some(CloudRow::Stuck(at))
+        );
         let state = row_state(t, None);
         assert_eq!(state, RowState::Cloud);
         assert_eq!(stuck_at(state, t, late - 1), RowState::Cloud);
@@ -562,9 +571,15 @@ mod tests {
         assert_eq!(RowState::Stuck.color(), RowState::Blocked.color());
         // One that is out is never stuck, and neither is any other row.
         let out = parse(&out());
-        assert_eq!(stuck_at(RowState::Cloud, &out[0], at + cloud::QUIET), RowState::Cloud);
+        assert_eq!(
+            stuck_at(RowState::Cloud, &out[0], at + cloud::QUIET),
+            RowState::Cloud
+        );
         assert_eq!(stuck_at(RowState::Open, t, late), RowState::Open);
-        assert!(board(&text).why(t).unwrap().starts_with("Written down as being sent"));
+        assert!(board(&text)
+            .why(t)
+            .unwrap()
+            .starts_with("Written down as being sent"));
     }
 
     #[test]
@@ -574,9 +589,18 @@ mod tests {
         assert_eq!(branch(&out()), None);
         assert_eq!(branch(CLOUD), None);
         // Another branch, another ask, or a session holding it: not it.
-        assert_eq!(branch(&landed().replace("Review claude/fix", "Review claude/mix")), None);
-        assert_eq!(branch(&landed().replace("{you: Review", "{you: Merge")), None);
-        assert_eq!(branch("- [!] A @a-1: why {you: Review claude/a}\n  Runs: cloud\n"), None);
+        assert_eq!(
+            branch(&landed().replace("Review claude/fix", "Review claude/mix")),
+            None
+        );
+        assert_eq!(
+            branch(&landed().replace("{you: Review", "{you: Merge")),
+            None
+        );
+        assert_eq!(
+            branch("- [!] A @a-1: why {you: Review claude/a}\n  Runs: cloud\n"),
+            None
+        );
     }
 
     #[test]
@@ -588,9 +612,15 @@ mod tests {
             let state = gated(row_state(&list[i], None), &ready[i]);
             (state, row_note(&list[i], &ready[i], state, now))
         };
-        assert_eq!(said(CLOUD, 0, at), (RowState::Open, Some("to the cloud".into())));
+        assert_eq!(
+            said(CLOUD, 0, at),
+            (RowState::Open, Some("to the cloud".into()))
+        );
         // What waits for another quest says that, as any quest does.
-        assert_eq!(said(CLOUD, 1, at), (RowState::After, Some("after Fix the login".into())));
+        assert_eq!(
+            said(CLOUD, 1, at),
+            (RowState::After, Some("after Fix the login".into()))
+        );
         assert_eq!(said(CLOUD, 2, at), (RowState::Open, None));
         assert_eq!(
             said(&out(), 0, at + 2 * 3600),
@@ -621,7 +651,10 @@ mod tests {
             b.row_note(t, &ready[0], RowState::Open, 0).as_deref(),
             Some("not ready")
         );
-        assert_eq!(b.why(t).as_deref(), Some("Not sent to the cloud: Push first."));
+        assert_eq!(
+            b.why(t).as_deref(),
+            Some("Not sent to the cloud: Push first.")
+        );
         assert_eq!(b.row_note(&b.tasks[2], &ready[2], RowState::Open, 0), None);
         assert_eq!(b.why(&b.tasks[2]), None);
         // Sent since, the old reason is not said of it.
@@ -629,12 +662,15 @@ mod tests {
         b.unsent = vec![("Fix the login".into(), "Push first.".into())];
         let at = sent().at;
         assert_eq!(
-            b.row_note(&b.tasks[0], &Ready::Yes, RowState::Cloud, at + 3600).as_deref(),
+            b.row_note(&b.tasks[0], &Ready::Yes, RowState::Cloud, at + 3600)
+                .as_deref(),
             Some("in the cloud 1h")
         );
         assert_eq!(
             b.why(&b.tasks[0]).as_deref(),
-            Some("Sent to the cloud 2026-12-09T10:00Z. Its work comes back on claude/fix-the-login.")
+            Some(
+                "Sent to the cloud 2026-12-09T10:00Z. Its work comes back on claude/fix-the-login."
+            )
         );
     }
 

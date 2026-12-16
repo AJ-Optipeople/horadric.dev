@@ -71,7 +71,11 @@ impl Feed {
     /// The reply is over: what is left is spoken as a last sentence, and
     /// the next push begins a new reply.
     pub fn finish(&mut self) -> Vec<String> {
-        let out = if self.hushed { Vec::new() } else { self.cut(true) };
+        let out = if self.hushed {
+            Vec::new()
+        } else {
+            self.cut(true)
+        };
         *self = Self::new();
         out
     }
@@ -358,10 +362,7 @@ pub fn clean(raw: &str) -> Option<String> {
         })
         .collect();
     let spoken = spoken.split_whitespace().collect::<Vec<_>>().join(" ");
-    spoken
-        .chars()
-        .any(char::is_alphanumeric)
-        .then_some(spoken)
+    spoken.chars().any(char::is_alphanumeric).then_some(spoken)
 }
 
 /// Inline code as heard: a path as its file, `a::b::c` as `c`, a call as
@@ -435,9 +436,9 @@ const DANISH: &[&str] = &[
 ];
 
 const ENGLISH: &[&str] = &[
-    "the", "is", "and", "to", "of", "it", "you", "on", "done", "was", "for", "this", "that", "with",
-    "a", "i", "are", "have", "can", "not", "in", "be", "has", "what", "where", "now", "here",
-    "opened", "closed", "ready",
+    "the", "is", "and", "to", "of", "it", "you", "on", "done", "was", "for", "this", "that",
+    "with", "a", "i", "are", "have", "can", "not", "in", "be", "has", "what", "where", "now",
+    "here", "opened", "closed", "ready",
 ];
 
 /// Danish if it has æ, ø or å, or more Danish small words than English
@@ -732,7 +733,11 @@ mod tests {
         assert_eq!(by_char(text), whole(text));
         assert_eq!(
             whole(text),
-            vec!["Done.", "The file is voice.rs now!", "It runs off the UI thread."]
+            vec![
+                "Done.",
+                "The file is voice.rs now!",
+                "It runs off the UI thread."
+            ]
         );
     }
 
@@ -772,7 +777,10 @@ mod tests {
             Some("Call clean then too".into())
         );
         assert_eq!(clean("Yes and/or no"), Some("Yes and/or no".into()));
-        assert_eq!(clean("**Bold** and _soft_ 🎉"), Some("Bold and soft".into()));
+        assert_eq!(
+            clean("**Bold** and _soft_ 🎉"),
+            Some("Bold and soft".into())
+        );
         assert_eq!(clean("```"), None);
     }
 
@@ -822,11 +830,23 @@ mod tests {
         use Engine::*;
         assert!(natural(Auto, Lang::English, true, None));
         assert!(natural(Auto, Lang::English, true, Some(6.0)));
-        assert!(!natural(Auto, Lang::English, true, Some(1.2)), "too slow here");
-        assert!(natural(Phonon, Lang::English, true, Some(1.2)), "asked for anyway");
-        assert!(!natural(Auto, Lang::English, false, None), "not fetched yet");
+        assert!(
+            !natural(Auto, Lang::English, true, Some(1.2)),
+            "too slow here"
+        );
+        assert!(
+            natural(Phonon, Lang::English, true, Some(1.2)),
+            "asked for anyway"
+        );
+        assert!(
+            !natural(Auto, Lang::English, false, None),
+            "not fetched yet"
+        );
         assert!(!natural(Phonon, Lang::English, false, None));
-        assert!(!natural(Auto, Lang::Danish, true, None), "Danish goes to Windows");
+        assert!(
+            !natural(Auto, Lang::Danish, true, None),
+            "Danish goes to Windows"
+        );
         assert!(!natural(Phonon, Lang::Danish, true, None));
         assert!(!natural(Windows, Lang::English, true, None));
     }
@@ -855,11 +875,18 @@ mod tests {
             id: id.into(),
             language: l.into(),
         };
-        let voices = [v("aria", "en-US"), v("helle", "da-DK"), v("george", "en-GB")];
+        let voices = [
+            v("aria", "en-US"),
+            v("helle", "da-DK"),
+            v("george", "en-GB"),
+        ];
         let pick = |d, p, l| choose(&voices, d, p, l).map(|v| v.id.as_str());
         assert_eq!(pick(Some("aria"), None, Lang::English), Some("aria"));
         assert_eq!(pick(Some("aria"), None, Lang::Danish), Some("helle"));
-        assert_eq!(pick(Some("aria"), Some("george"), Lang::English), Some("george"));
+        assert_eq!(
+            pick(Some("aria"), Some("george"), Lang::English),
+            Some("george")
+        );
         assert_eq!(pick(Some("helle"), None, Lang::English), Some("aria"));
         let english = [v("aria", "en-US")];
         assert_eq!(

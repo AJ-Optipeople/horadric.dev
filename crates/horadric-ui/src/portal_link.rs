@@ -258,10 +258,10 @@ impl Outbox {
     ) {
         let sealed = seal(key, msg.to_string().as_bytes());
         flight.fetch_add(1, Ordering::SeqCst);
-        let sent = self
-            .0
-            .as_ref()
-            .is_some_and(|out| out.send((false, frame(ch, &sealed), Some(flight.clone()))).is_ok());
+        let sent = self.0.as_ref().is_some_and(|out| {
+            out.send((false, frame(ch, &sealed), Some(flight.clone())))
+                .is_ok()
+        });
         if !sent {
             flight.fetch_sub(1, Ordering::SeqCst);
         }

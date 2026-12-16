@@ -368,18 +368,8 @@ fn chroma([r, g, b]: [i32; 3]) -> (u8, u8) {
 /// The pointer, as an arrow 12 rows tall: `#` its dark edge, `o` its
 /// light inside.
 const POINTER: [&str; 12] = [
-    "#",
-    "##",
-    "#o#",
-    "#oo#",
-    "#ooo#",
-    "#oooo#",
-    "#ooooo#",
-    "#oooooo#",
-    "#ooo####",
-    "#o#o#",
-    "## #o#",
-    "#   ##",
+    "#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#", "#ooo####", "#o#o#",
+    "## #o#", "#   ##",
 ];
 
 /// Draws the pointer into an NV12 picture of `size` with its tip at `at`,
@@ -547,8 +537,14 @@ mod tests {
 
     #[test]
     fn the_pointer_scales_from_the_desktop_to_the_stream() {
-        assert_eq!(pointer_at((1280, 720), (2560, 1440), (1280, 720)), (640, 360));
-        assert_eq!(pointer_at((100, 2000), (1440, 2560), (562, 1000)), (39, 781));
+        assert_eq!(
+            pointer_at((1280, 720), (2560, 1440), (1280, 720)),
+            (640, 360)
+        );
+        assert_eq!(
+            pointer_at((100, 2000), (1440, 2560), (562, 1000)),
+            (39, 781)
+        );
         assert_eq!(pointer_at((5, 5), (0, 0), (10, 10)), (50, 50));
     }
 
@@ -576,14 +572,35 @@ mod tests {
     #[test]
     fn nv12_has_the_right_planes_and_colours() {
         let mut out = Vec::new();
-        nv12(&bgra(8, 6, [255, 255, 255, 255]), (8, 6), 32, Turn::None, (4, 2), &mut out);
+        nv12(
+            &bgra(8, 6, [255, 255, 255, 255]),
+            (8, 6),
+            32,
+            Turn::None,
+            (4, 2),
+            &mut out,
+        );
         assert_eq!(out.len(), 4 * 2 * 3 / 2);
         assert!(out[..8].iter().all(|&y| y == 235));
         assert!(out[8..].iter().all(|&c| c == 128));
-        nv12(&bgra(4, 4, [0, 0, 0, 255]), (4, 4), 16, Turn::None, (4, 4), &mut out);
+        nv12(
+            &bgra(4, 4, [0, 0, 0, 255]),
+            (4, 4),
+            16,
+            Turn::None,
+            (4, 4),
+            &mut out,
+        );
         assert!(out[..16].iter().all(|&y| y == 16));
         // Pure red: low luma, V high, U low.
-        nv12(&bgra(2, 2, [0, 0, 255, 255]), (2, 2), 8, Turn::None, (2, 2), &mut out);
+        nv12(
+            &bgra(2, 2, [0, 0, 255, 255]),
+            (2, 2),
+            8,
+            Turn::None,
+            (2, 2),
+            &mut out,
+        );
         assert_eq!(out[0], 63);
         assert!(out[4] < 128 && out[5] > 200);
     }

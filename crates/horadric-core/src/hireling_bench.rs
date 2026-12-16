@@ -233,13 +233,17 @@ pub enum Step {
 /// are plain, so no typing is asked as risky.
 pub fn script() -> Vec<Step> {
     const WORDS: [&str; 10] = [
-        "alpha ", "bravo ", "charlie ", "delta ", "echo ", "foxtrot ", "golf ", "hotel ",
-        "india ", "juliett ",
+        "alpha ", "bravo ", "charlie ", "delta ", "echo ", "foxtrot ", "golf ", "hotel ", "india ",
+        "juliett ",
     ];
     let mut out = Vec::new();
     for (i, word) in WORDS.iter().enumerate() {
         out.push(Step::Click(format!("num{}Button", (i + 1) % 10)));
-        let op = if i == WORDS.len() - 1 { "equalButton" } else { "plusButton" };
+        let op = if i == WORDS.len() - 1 {
+            "equalButton"
+        } else {
+            "plusButton"
+        };
         out.push(Step::Click(op.into()));
         out.push(Step::Type(word.to_string()));
     }
@@ -315,7 +319,14 @@ mod tests {
             "click",
             true,
             "Clicked",
-            &turn(&[("mcp.call", 0), ("app.ask", 100), ("app.answer", 2_000), ("app.ask", 50), ("app.answer", 30), ("mcp.result", 20)]),
+            &turn(&[
+                ("mcp.call", 0),
+                ("app.ask", 100),
+                ("app.answer", 2_000),
+                ("app.ask", 50),
+                ("app.answer", 30),
+                ("mcp.result", 20),
+            ]),
         );
         assert_eq!(a.total, 2_200);
         assert_eq!(
@@ -327,8 +338,18 @@ mod tests {
                 ("mcp.result".to_string(), 20)
             ]
         );
-        let b = action("click", false, "no", &turn(&[("mcp.call", 0), ("mcp.result", 600)]));
-        let c = action("type", true, "Typed", &turn(&[("mcp.call", 0), ("input.sent", 400), ("mcp.result", 100)]));
+        let b = action(
+            "click",
+            false,
+            "no",
+            &turn(&[("mcp.call", 0), ("mcp.result", 600)]),
+        );
+        let c = action(
+            "type",
+            true,
+            "Typed",
+            &turn(&[("mcp.call", 0), ("input.sent", 400), ("mcp.result", 100)]),
+        );
         let s = summary(&[&a, &b, &c]);
         assert_eq!((s.count, s.failed, s.total), (3, 1, Some(600)));
         let answer = s.stages.iter().find(|e| e.0 == "app.answer").unwrap();
@@ -346,7 +367,10 @@ mod tests {
             ok: true,
             said: said.into(),
             total,
-            stages: vec![("settled".into(), total / 2), ("mcp.result".into(), total / 2)],
+            stages: vec![
+                ("settled".into(), total / 2),
+                ("mcp.result".into(), total / 2),
+            ],
         };
         let before = Run {
             name: "before".into(),
@@ -375,7 +399,10 @@ mod tests {
                     - MenuItem \"Edit\" id=Edit [ref=e1]\n\
                     \x20 - Document \"Text editor\" value=\"x id=no\" id=RichEditBox at 0,0 9x9 [ref=e2]";
         assert_eq!(field_in(tree).as_deref(), Some("RichEditBox"));
-        assert_eq!(field_in("- Edit \"Text Editor\" [ref=e0]").as_deref(), Some("Text Editor"));
+        assert_eq!(
+            field_in("- Edit \"Text Editor\" [ref=e0]").as_deref(),
+            Some("Text Editor")
+        );
         assert_eq!(field_in("- Button \"OK\" [ref=e0]"), None);
 
         assert!(fit_name("before-5"));

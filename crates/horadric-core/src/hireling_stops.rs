@@ -974,7 +974,12 @@ mod tests {
         let said = helper(now - 50_000, 0, now - 300_000);
         assert!(helper_spares(&said, true, Input::Move, now));
         assert!(!helper_spares(&said, true, Input::Button, now));
-        assert!(!helper_spares(&said, true, Input::Move, now - 300_000 + ORB_YES_GRACE_US));
+        assert!(!helper_spares(
+            &said,
+            true,
+            Input::Move,
+            now - 300_000 + ORB_YES_GRACE_US
+        ));
         assert!(!helper_spares(&helper(now, 0, 0), true, Input::Move, now));
     }
 
@@ -1020,9 +1025,18 @@ mod tests {
             "$$$Secure UAP Dummy Window Class For Interim Dialog",
             ""
         ));
-        assert!(consent_window("Whatever", r"C:\Windows\System32\consent.exe"));
-        assert!(consent_window("Whatever", r"C:\WINDOWS\system32\Consent.EXE"));
-        assert!(!consent_window("Notepad", r"C:\Windows\System32\notepad.exe"));
+        assert!(consent_window(
+            "Whatever",
+            r"C:\Windows\System32\consent.exe"
+        ));
+        assert!(consent_window(
+            "Whatever",
+            r"C:\WINDOWS\system32\Consent.EXE"
+        ));
+        assert!(!consent_window(
+            "Notepad",
+            r"C:\Windows\System32\notepad.exe"
+        ));
         assert!(!consent_window("Notepad", "notconsent.exe"));
     }
 

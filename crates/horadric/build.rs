@@ -219,7 +219,9 @@ fn commit() {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let ci = env::var("GITHUB_SHA").ok().map(|s| s.chars().take(12).collect());
+    let ci = env::var("GITHUB_SHA")
+        .ok()
+        .map(|s| s.chars().take(12).collect());
     if let Some(commit) = git.or(ci).filter(|c: &String| !c.is_empty()) {
         println!("cargo:rustc-env=HORADRIC_COMMIT={commit}");
     }

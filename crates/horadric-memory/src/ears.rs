@@ -51,7 +51,13 @@ pub enum Which {
 /// What `engine` means for `language` (Whisper's two letters), with
 /// `whisper` the Whisper model picked, given whether Parakeet's runtime
 /// is here and its model fetched.
-pub fn choose(engine: Engine, whisper: Model, language: &str, runtime: bool, fetched: bool) -> Which {
+pub fn choose(
+    engine: Engine,
+    whisper: Model,
+    language: &str,
+    runtime: bool,
+    fetched: bool,
+) -> Which {
     let parakeet = language == "en"
         && runtime
         && match engine {
@@ -139,7 +145,12 @@ impl Ears {
 
     /// What was said in `pcm`, beginning with the settled words `start`.
     /// Whisper reads `prompt` as what came before; Parakeet takes none.
-    pub fn transcribe_from(&mut self, pcm: &[f32], prompt: &str, start: &str) -> Result<String, String> {
+    pub fn transcribe_from(
+        &mut self,
+        pcm: &[f32],
+        prompt: &str,
+        start: &str,
+    ) -> Result<String, String> {
         match self {
             Ears::Whisper(l) => l.transcribe_from(pcm, prompt, start),
             Ears::Parakeet(l) => l.transcribe_from(pcm, start),
@@ -156,12 +167,24 @@ mod tests {
         let w = Which::Whisper(Model::SmallEn);
         let c = |e, lang, runtime, fetched| choose(e, Model::SmallEn, lang, runtime, fetched);
         assert_eq!(c(Engine::Auto, "en", true, true), Which::Parakeet);
-        assert_eq!(c(Engine::Auto, "en", true, false), w, "auto never starts a fetch");
+        assert_eq!(
+            c(Engine::Auto, "en", true, false),
+            w,
+            "auto never starts a fetch"
+        );
         assert_eq!(c(Engine::Auto, "en", false, true), w);
         assert_eq!(c(Engine::Parakeet, "en", true, false), Which::Parakeet);
-        assert_eq!(c(Engine::Parakeet, "en", false, true), w, "no runtime, no Parakeet");
+        assert_eq!(
+            c(Engine::Parakeet, "en", false, true),
+            w,
+            "no runtime, no Parakeet"
+        );
         assert_eq!(c(Engine::Whisper, "en", true, true), w);
-        assert_eq!(c(Engine::Parakeet, "da", true, true), w, "Danish stays on Whisper");
+        assert_eq!(
+            c(Engine::Parakeet, "da", true, true),
+            w,
+            "Danish stays on Whisper"
+        );
         assert_eq!(c(Engine::Auto, "da", true, true), w);
     }
 

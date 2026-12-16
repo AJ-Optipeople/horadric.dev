@@ -116,9 +116,7 @@ static RUNTIME_LOADED: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 /// ONNX Runtime, loaded once from `dir` (the first caller's), or why not.
 pub fn runtime_from(dir: &Path) -> Result<Environment, String> {
-    RUNTIME_LOADED
-        .get_or_init(|| load_runtime(dir))
-        .clone()
+    RUNTIME_LOADED.get_or_init(|| load_runtime(dir)).clone()
 }
 
 pub(crate) fn runtime() -> Result<Environment, String> {
@@ -212,7 +210,9 @@ impl Listener {
             // across runs of different lengths.
             builder = builder
                 .with_execution_providers([ort::ep::DirectML::default()
-                    .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+                    .with_performance_preference(
+                        ort::ep::directml::PerformancePreference::HighPerformance,
+                    )
                     .build()
                     .error_on_failure()])
                 .and_then(|b| b.with_memory_pattern(false))
@@ -231,10 +231,20 @@ impl Listener {
             .commit_from_file(dir.join(JOINT))
             .map_err(|e| format!("{JOINT}: {e}"))?;
         let vocab = Vocab::load(&dir.join("vocab.txt"))?;
-        check(&encoder, &["audio_signal", "length"], &["outputs", "encoded_lengths"])?;
+        check(
+            &encoder,
+            &["audio_signal", "length"],
+            &["outputs", "encoded_lengths"],
+        )?;
         check(
             &joint,
-            &["encoder_outputs", "targets", "target_length", "input_states_1", "input_states_2"],
+            &[
+                "encoder_outputs",
+                "targets",
+                "target_length",
+                "input_states_1",
+                "input_states_2",
+            ],
             &["outputs", "output_states_1", "output_states_2"],
         )?;
         let state_shape = shape_of(&joint, "input_states_1")
@@ -291,7 +301,9 @@ impl Listener {
             .map_err(err)?;
         let (shape, encoded) = out["outputs"].try_extract_tensor::<f32>().map_err(err)?;
         let (width, time) = (shape[1] as usize, shape[2] as usize);
-        let (_, lengths) = out["encoded_lengths"].try_extract_tensor::<i64>().map_err(err)?;
+        let (_, lengths) = out["encoded_lengths"]
+            .try_extract_tensor::<i64>()
+            .map_err(err)?;
         let frames = (lengths.first().copied().unwrap_or(time as i64).max(0) as usize).min(time);
         let encoded = encoded.to_vec();
         drop(out);
@@ -357,8 +369,12 @@ impl Joint for OrtJoint<'_> {
         }
         .map_err(err)?;
         let (_, logits) = out["outputs"].try_extract_tensor::<f32>().map_err(err)?;
-        let (_, h) = out["output_states_1"].try_extract_tensor::<f32>().map_err(err)?;
-        let (_, c) = out["output_states_2"].try_extract_tensor::<f32>().map_err(err)?;
+        let (_, h) = out["output_states_1"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?;
+        let (_, c) = out["output_states_2"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?;
         self.next = Some((h.to_vec(), c.to_vec()));
         Ok(logits.to_vec())
     }
@@ -427,8 +443,14 @@ mod tests {
     #[test]
     fn settled_words_are_kept() {
         assert_eq!(keep_start("", " Hello there. "), "Hello there.");
-        assert_eq!(keep_start("Hello there", "Hello their friend."), "Hello there friend.");
-        assert_eq!(keep_start("Hello there friend", "Hello."), "Hello there friend");
+        assert_eq!(
+            keep_start("Hello there", "Hello their friend."),
+            "Hello there friend."
+        );
+        assert_eq!(
+            keep_start("Hello there friend", "Hello."),
+            "Hello there friend"
+        );
     }
 
     #[test]
@@ -487,7 +509,10 @@ mod tests {
                     worst = worst.max(d);
                 }
             }
-            eprintln!("features: {frames} frames theirs, {} ours, largest difference {worst}", ours.frames);
+            eprintln!(
+                "features: {frames} frames theirs, {} ours, largest difference {worst}",
+                ours.frames
+            );
             assert!(worst < 1e-2, "{worst}");
         }
         for device in [Device::Gpu, Device::Cpu] {
@@ -503,7 +528,10 @@ mod tests {
             for run in 0..3 {
                 let t = std::time::Instant::now();
                 let text = l.transcribe(&pcm).unwrap();
-                eprintln!("{device:?} run {run}: {seconds:.1} s of speech in {:?}: {text}", t.elapsed());
+                eprintln!(
+                    "{device:?} run {run}: {seconds:.1} s of speech in {:?}: {text}",
+                    t.elapsed()
+                );
             }
             for cut in [1.0, 2.0, 3.0] {
                 let n = ((cut * 16_000.0) as usize).min(pcm.len());

@@ -971,11 +971,14 @@ impl App {
             }
             // A refused start was asked for by a click, and the click
             // would otherwise seem dead.
-            Heard::Error { text, .. } if matches!(msg["for"].as_str(), Some("start" | "create")) => {
-                let shown = self.far.peers.get(&name).map_or_else(
-                    || crate::project::brother_name(&name),
-                    |p| p.name.clone(),
-                );
+            Heard::Error { text, .. }
+                if matches!(msg["for"].as_str(), Some("start" | "create")) =>
+            {
+                let shown = self
+                    .far
+                    .peers
+                    .get(&name)
+                    .map_or_else(|| crate::project::brother_name(&name), |p| p.name.clone());
                 let why = if text.is_empty() {
                     "It would not start a session."
                 } else {

@@ -134,10 +134,9 @@ const LONG_WORDS: usize = 25;
 /// them ("close it", "luk den", "turn it on", "luk den så").
 const UNFINISHED: &[&str] = &[
     // English: conjunctions, prepositions, articles, possessives.
-    "and", "or", "but", "to", "the", "a", "an", "of", "with", "from", "for", "into", "onto",
-    "at", "my", "your", "our", "their", "because", "if", "than", "which", "whose", "about",
-    "by", "in", "as", "then", "also", "plus",
-    // Danish.
+    "and", "or", "but", "to", "the", "a", "an", "of", "with", "from", "for", "into", "onto", "at",
+    "my", "your", "our", "their", "because", "if", "than", "which", "whose", "about", "by", "in",
+    "as", "then", "also", "plus", // Danish.
     "og", "eller", "men", "at", "til", "af", "med", "fra", "fordi", "hvis", "når", "end", "min",
     "mit", "mine", "din", "dit", "dine", "vores", "en", "et", "som", "om", "på", "hos", "mod",
     "efter", "også", "plus",
@@ -148,9 +147,9 @@ const UNFINISHED: &[&str] = &[
 /// I can"), which [`open_end`] lets by.
 const AUX: &[&str] = &[
     "is", "are", "was", "were", "be", "been", "am", "have", "has", "had", "do", "does", "did",
-    "can", "could", "will", "would", "should", "shall", "may", "might", "must", "gonna",
-    "wanna", "er", "var", "har", "havde", "skal", "skulle", "vil", "ville", "kan", "kunne",
-    "må", "bliver", "blev",
+    "can", "could", "will", "would", "should", "shall", "may", "might", "must", "gonna", "wanna",
+    "er", "var", "har", "havde", "skal", "skulle", "vil", "ville", "kan", "kunne", "må", "bliver",
+    "blev",
 ];
 
 /// Verbs that want an object and are left hanging without one ("Can you
@@ -163,12 +162,14 @@ const DANGLING: &[&str] = &[
 /// "That" ends "do that" but not "I think that": these before it mean a
 /// clause is still to come.
 const THAT_OPENS: &[&str] = &[
-    "think", "said", "say", "know", "sure", "so", "believe", "hope", "mean", "means", "is",
-    "was", "except", "such", "tror", "ved", "siger", "sagde", "mener", "håber",
+    "think", "said", "say", "know", "sure", "so", "believe", "hope", "mean", "means", "is", "was",
+    "except", "such", "tror", "ved", "siger", "sagde", "mener", "håber",
 ];
 
 /// "So" ends "I think so" but is a filler anywhere else.
-const SO_CLOSES: &[&str] = &["think", "guess", "hope", "believe", "said", "do", "not", "it"];
+const SO_CLOSES: &[&str] = &[
+    "think", "guess", "hope", "believe", "said", "do", "not", "it",
+];
 
 /// Question words that open a question still to be asked ("what", "how
 /// do").
@@ -188,14 +189,45 @@ const FILLERS: &[&str] = &[
 /// thinking. Matched on the words with fillers and a leading "okay" or
 /// "no" taken off.
 const HOLDS: &[&str] = &[
-    "wait", "wait wait", "wait a second", "wait a sec", "wait a moment", "wait a minute",
-    "hold on", "hang on", "one moment", "one second", "one sec", "just a second",
-    "just a moment", "just a sec", "a moment", "a second", "let me think", "let me see",
-    "let me check", "let me just think", "give me a second", "give me a moment",
-    "lets see", "vent", "vent lige", "vent vent", "vent et øjeblik",
-    "vent lige et øjeblik", "et øjeblik", "lige et øjeblik", "øjeblik", "et sekund",
-    "lige et sekund", "lad mig tænke", "lad mig se", "lad mig lige se", "lad mig lige tænke",
-    "two secs", "to sekunder",
+    "wait",
+    "wait wait",
+    "wait a second",
+    "wait a sec",
+    "wait a moment",
+    "wait a minute",
+    "hold on",
+    "hang on",
+    "one moment",
+    "one second",
+    "one sec",
+    "just a second",
+    "just a moment",
+    "just a sec",
+    "a moment",
+    "a second",
+    "let me think",
+    "let me see",
+    "let me check",
+    "let me just think",
+    "give me a second",
+    "give me a moment",
+    "lets see",
+    "vent",
+    "vent lige",
+    "vent vent",
+    "vent et øjeblik",
+    "vent lige et øjeblik",
+    "et øjeblik",
+    "lige et øjeblik",
+    "øjeblik",
+    "et sekund",
+    "lige et sekund",
+    "lad mig tænke",
+    "lad mig se",
+    "lad mig lige se",
+    "lad mig lige tænke",
+    "two secs",
+    "to sekunder",
 ];
 
 /// Leading words that do not change a hold ("Okay, wait", "Nej vent").
@@ -204,17 +236,54 @@ const HOLD_LEADS: &[&str] = &["ok", "okay", "oh", "no", "nej", "so", "and", "og"
 /// Thinking phrases that leave a sentence open when it ends on them
 /// ("Open the mail from, you know").
 const OPEN_TAILS: &[&str] = &[
-    "you know", "i mean", "or something", "and so on", "hvad hedder det", "eller sådan",
+    "you know",
+    "i mean",
+    "or something",
+    "and so on",
+    "hvad hedder det",
+    "eller sådan",
     "ikke også",
 ];
 
 /// Whole sentences that answer the Hireling: done however short.
 const ANSWERS: &[&str] = &[
-    "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "thanks", "thank you", "go on",
-    "carry on", "continue", "cancel", "do it", "go ahead", "yes please", "no thanks",
-    "no thank you", "that s it", "thats it", "that s all", "perfect", "great", "ja", "nej", "jo",
-    "ja tak", "nej tak", "tak", "fortsæt", "gør det", "annuller", "okay tak", "det er fint",
-    "perfekt", "super",
+    "yes",
+    "yeah",
+    "yep",
+    "no",
+    "nope",
+    "ok",
+    "okay",
+    "sure",
+    "thanks",
+    "thank you",
+    "go on",
+    "carry on",
+    "continue",
+    "cancel",
+    "do it",
+    "go ahead",
+    "yes please",
+    "no thanks",
+    "no thank you",
+    "that s it",
+    "thats it",
+    "that s all",
+    "perfect",
+    "great",
+    "ja",
+    "nej",
+    "jo",
+    "ja tak",
+    "nej tak",
+    "tak",
+    "fortsæt",
+    "gør det",
+    "annuller",
+    "okay tak",
+    "det er fint",
+    "perfekt",
+    "super",
 ];
 
 /// When a quiet ends `text`, the sentence as written down so far. `asked`
@@ -321,12 +390,19 @@ fn filler(word: &str) -> bool {
 /// Whether `words` is only a hold ("wait", "hmm", "okay, let me think"),
 /// nothing the Hireling could act on.
 fn holds(words: &[String]) -> bool {
-    let said: Vec<&str> = words.iter().map(String::as_str).filter(|w| !filler(w)).collect();
+    let said: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !filler(w))
+        .collect();
     if said.is_empty() {
         return true;
     }
     // "No" and "Okay" alone are answers, so a lead counts only before a hold.
-    let rest: Vec<&str> = said.into_iter().skip_while(|w| HOLD_LEADS.contains(w)).collect();
+    let rest: Vec<&str> = said
+        .into_iter()
+        .skip_while(|w| HOLD_LEADS.contains(w))
+        .collect();
     !rest.is_empty() && HOLDS.contains(&rest.join(" ").as_str())
 }
 
@@ -334,14 +410,20 @@ fn holds(words: &[String]) -> bool {
 /// when it does not. The model writes a full stop after nearly anything,
 /// so a word before the stop still counts.
 fn open_end(text: &str, words: &[String]) -> Option<f32> {
-    if text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}']) || text.ends_with("..") {
+    if text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}'])
+        || text.ends_with("..")
+    {
         return Some(0.1);
     }
     let n = words.len();
     let last = words.last()?.as_str();
     let before = n.checked_sub(2).map(|i| words[i].as_str());
     let all = words.join(" ");
-    if filler(last) || OPEN_TAILS.iter().any(|t| all.ends_with(t) && all.len() > t.len()) {
+    if filler(last)
+        || OPEN_TAILS
+            .iter()
+            .any(|t| all.ends_with(t) && all.len() > t.len())
+    {
         return Some(0.0);
     }
     if last == "so" && !before.is_some_and(|b| SO_CLOSES.contains(&b)) {
@@ -349,7 +431,11 @@ fn open_end(text: &str, words: &[String]) -> Option<f32> {
     }
     // A sentence that ends on a hold keeps the turn ("Open the mail, hold
     // on"), though unlike a hold alone it is said once the pause is over.
-    if n > 1 && HOLDS.iter().any(|h| h.contains(' ') && all.ends_with(&format!(" {h}"))) {
+    if n > 1
+        && HOLDS
+            .iter()
+            .any(|h| h.contains(' ') && all.ends_with(&format!(" {h}")))
+    {
         return Some(0.0);
     }
     if UNFINISHED.contains(&last) {
@@ -424,11 +510,33 @@ mod tests {
     #[test]
     fn only_reflexes_and_short_answers_get_the_floor() {
         for said in [
-            "Yes", "no", "Okay.", "Go on.", "Ja.", "Nej tak", "Fortsæt", "Tak.", "next tab",
-            "Scroll down.", "go back", "Close this.", "volume up", "Næste.", "Luk den så.",
-            "Skift til Outlook", "Åbn LinkedIn.", "luk vinduet", "Gå tilbage.", "Click Send",
-            "Switch to Outlook.", "go to youtube", "start spotify", "Press control enter",
-            "Search for cheap flights to Rome", "Yes please.", "That's it.",
+            "Yes",
+            "no",
+            "Okay.",
+            "Go on.",
+            "Ja.",
+            "Nej tak",
+            "Fortsæt",
+            "Tak.",
+            "next tab",
+            "Scroll down.",
+            "go back",
+            "Close this.",
+            "volume up",
+            "Næste.",
+            "Luk den så.",
+            "Skift til Outlook",
+            "Åbn LinkedIn.",
+            "luk vinduet",
+            "Gå tilbage.",
+            "Click Send",
+            "Switch to Outlook.",
+            "go to youtube",
+            "start spotify",
+            "Press control enter",
+            "Search for cheap flights to Rome",
+            "Yes please.",
+            "That's it.",
         ] {
             assert_eq!(hush(said, false), Hush::Done(1.0), "{said}");
             assert_eq!(wait(said), Pace::Normal.floor_ms(), "{said}");
@@ -438,8 +546,16 @@ mod tests {
     #[test]
     fn stop_in_either_language_acts_at_once() {
         for said in [
-            "Stop.", "stop", "Stop, stop.", "Stop stop!", "No, stop!", "Stands!", "Stands nu.",
-            "Hold op.", "hold op", "Nej, stop.",
+            "Stop.",
+            "stop",
+            "Stop, stop.",
+            "Stop stop!",
+            "No, stop!",
+            "Stands!",
+            "Stands nu.",
+            "Hold op.",
+            "hold op",
+            "Nej, stop.",
         ] {
             assert_eq!(hush(said, false), Hush::Now, "{said}");
             assert_eq!(hush(said, true), Hush::Now, "{said}");
@@ -506,7 +622,14 @@ mod tests {
 
     #[test]
     fn ending_on_a_word_that_closes_is_not_trailing_off() {
-        for said in ["I think so.", "Do that.", "Undo that.", "Yes I can.", "It is.", "Close it."] {
+        for said in [
+            "I think so.",
+            "Do that.",
+            "Undo that.",
+            "Yes I can.",
+            "It is.",
+            "Close it.",
+        ] {
             assert!(done(said) >= SENTENCE, "{said}: {}", done(said));
         }
     }
@@ -514,10 +637,31 @@ mod tests {
     #[test]
     fn a_hold_said_alone_keeps_the_turn() {
         for said in [
-            "Wait.", "wait", "Wait, wait.", "Hold on.", "Hang on", "One second.", "Let me think.",
-            "Um, let me think.", "Hmm...", "Hmmm.", "Um.", "Uh", "Øh.", "Øhm", "Okay, wait.",
-            "No, wait.", "Let me see.", "Vent.", "Vent lige.", "Lige et øjeblik.", "Et øjeblik.",
-            "Lad mig tænke.", "Øh, lad mig lige se.", "Nej vent.", "Give me a second.",
+            "Wait.",
+            "wait",
+            "Wait, wait.",
+            "Hold on.",
+            "Hang on",
+            "One second.",
+            "Let me think.",
+            "Um, let me think.",
+            "Hmm...",
+            "Hmmm.",
+            "Um.",
+            "Uh",
+            "Øh.",
+            "Øhm",
+            "Okay, wait.",
+            "No, wait.",
+            "Let me see.",
+            "Vent.",
+            "Vent lige.",
+            "Lige et øjeblik.",
+            "Et øjeblik.",
+            "Lad mig tænke.",
+            "Øh, lad mig lige se.",
+            "Nej vent.",
+            "Give me a second.",
         ] {
             assert_eq!(hush(said, false), Hush::Hold, "{said}");
         }
@@ -526,7 +670,10 @@ mod tests {
         assert_ne!(hush("Wait for the page to load.", false), Hush::Hold);
         assert_ne!(hush("Vent på at siden er klar.", false), Hush::Hold);
         // Ending on one, it is said after the longest pause.
-        assert_eq!(hush("Open the mail from Acme, hold on.", false), Hush::Done(0.0));
+        assert_eq!(
+            hush("Open the mail from Acme, hold on.", false),
+            Hush::Done(0.0)
+        );
     }
 
     #[test]
@@ -544,12 +691,21 @@ mod tests {
         assert!(short > bare, "{short} {bare}");
         assert_eq!(bare, BARE);
         assert_eq!(done("Hvad sker der?"), SENTENCE);
-        assert!(wait("I want you to look at the mail from Acme and once you have read it write a reply.") > 1800);
+        assert!(
+            wait(
+                "I want you to look at the mail from Acme and once you have read it write a reply."
+            ) > 1800
+        );
     }
 
     #[test]
     fn after_a_question_a_short_reply_is_the_answer() {
-        for said in ["The one from Acme.", "Tomorrow at ten.", "Den fra Globex.", "In the inbox"] {
+        for said in [
+            "The one from Acme.",
+            "Tomorrow at ten.",
+            "Den fra Globex.",
+            "In the inbox",
+        ] {
             assert_eq!(hush(said, true), Hush::Done(ANSWERED), "{said}");
             assert!(done(said) < ANSWERED, "{said}");
         }

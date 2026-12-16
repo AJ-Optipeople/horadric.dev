@@ -56,11 +56,21 @@ fn pick(out: &[f32], vocab: usize) -> (u32, usize) {
     let argmax = |v: &[f32]| {
         v.iter()
             .enumerate()
-            .fold((0, f32::NEG_INFINITY), |best, (i, &x)| if x > best.1 { (i, x) } else { best })
+            .fold((0, f32::NEG_INFINITY), |best, (i, &x)| {
+                if x > best.1 {
+                    (i, x)
+                } else {
+                    best
+                }
+            })
             .0
     };
     let (tokens, durations) = out.split_at(vocab.min(out.len()));
-    let skip = if durations.is_empty() { 0 } else { argmax(durations) };
+    let skip = if durations.is_empty() {
+        0
+    } else {
+        argmax(durations)
+    };
     (argmax(tokens) as u32, skip)
 }
 
@@ -109,7 +119,9 @@ impl Vocab {
     pub fn text(&self, tokens: &[u32]) -> String {
         let mut out = String::new();
         for &t in tokens {
-            let Some(p) = self.pieces.get(t as usize) else { continue };
+            let Some(p) = self.pieces.get(t as usize) else {
+                continue;
+            };
             if p.starts_with("<|") || matches!(p.as_str(), "<unk>" | "<pad>" | "<blk>") {
                 continue;
             }
@@ -185,8 +197,10 @@ mod tests {
 
     #[test]
     fn the_vocabulary_spells_words() {
-        let v = Vocab::parse("<unk> 0\n\u{2581}Hel 1\nlo 2\n\u{2581}world 3\n. 4\n<|endoftext|> 5\n<blk> 6\n")
-            .unwrap();
+        let v = Vocab::parse(
+            "<unk> 0\n\u{2581}Hel 1\nlo 2\n\u{2581}world 3\n. 4\n<|endoftext|> 5\n<blk> 6\n",
+        )
+        .unwrap();
         assert_eq!(v.blank, 6);
         assert_eq!(v.len(), 7);
         assert_eq!(v.text(&[1, 2, 3, 4, 5]), "Hello world.");

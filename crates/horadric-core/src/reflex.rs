@@ -240,14 +240,20 @@ const TAIL: &[&[&str]] = &[
 ];
 
 /// Sounds the recogniser writes down anywhere in a sentence.
-const FILLER: &[&str] = &["um", "umm", "uh", "uhm", "erm", "ehm", "hmm", "øh", "øhm", "øhh"];
+const FILLER: &[&str] = &[
+    "um", "umm", "uh", "uhm", "erm", "ehm", "hmm", "øh", "øhm", "øhh",
+];
 
 fn starts(ws: &[Word], phrase: &[&str]) -> bool {
     ws.len() >= phrase.len() && ws.iter().zip(phrase).all(|(w, p)| w.w == *p)
 }
 
 fn ends(ws: &[Word], phrase: &[&str]) -> bool {
-    ws.len() >= phrase.len() && ws[ws.len() - phrase.len()..].iter().zip(phrase).all(|(w, p)| w.w == *p)
+    ws.len() >= phrase.len()
+        && ws[ws.len() - phrase.len()..]
+            .iter()
+            .zip(phrase)
+            .all(|(w, p)| w.w == *p)
 }
 
 fn is(ws: &[Word], phrase: &[&str]) -> bool {
@@ -399,10 +405,43 @@ const SCROLL_SOME: &[&str] = &[
 /// Keys by name: "press Enter" is a key, which can commit, so it is the
 /// talker's.
 const KEY_WORDS: &[&str] = &[
-    "enter", "return", "escape", "esc", "tab", "space", "spacebar", "backspace", "delete", "del",
-    "home", "end", "page", "up", "down", "left", "right", "ctrl", "control", "alt", "shift",
-    "windows", "win", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
-    "mellemrum", "slet",
+    "enter",
+    "return",
+    "escape",
+    "esc",
+    "tab",
+    "space",
+    "spacebar",
+    "backspace",
+    "delete",
+    "del",
+    "home",
+    "end",
+    "page",
+    "up",
+    "down",
+    "left",
+    "right",
+    "ctrl",
+    "control",
+    "alt",
+    "shift",
+    "windows",
+    "win",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    "mellemrum",
+    "slet",
 ];
 
 /// Words that join two commands: one sentence, two acts, the talker's.
@@ -426,7 +465,10 @@ pub fn parse(text: &str) -> Option<Command> {
     }
     // Typing first: its text is the human's own and is not trimmed of
     // what would be a tail elsewhere ("type thanks").
-    if let Some(p) = TYPE.iter().find(|p| starts(head, p) && head.len() > p.len()) {
+    if let Some(p) = TYPE
+        .iter()
+        .find(|p| starts(head, p) && head.len() > p.len())
+    {
         // "type hello and press Enter" is two acts, not a text to type.
         if then_more(&head[p.len()..]) {
             return None;
@@ -462,8 +504,15 @@ pub fn parse(text: &str) -> Option<Command> {
     if let Some(p) = CLICK.iter().find(|p| starts(ws, p)) {
         let rest = &ws[p.len()..];
         // "press Home" is the key, "click Home" the ribbon's tab.
-        let keyish = matches!(*p, ["press"] | ["hit"] | ["push"] | ["tryk"] | ["tryk", "på"]);
-        if keyish && rest.first().is_some_and(|w| KEY_WORDS.contains(&w.w.as_str())) {
+        let keyish = matches!(
+            *p,
+            ["press"] | ["hit"] | ["push"] | ["tryk"] | ["tryk", "på"]
+        );
+        if keyish
+            && rest
+                .first()
+                .is_some_and(|w| KEY_WORDS.contains(&w.w.as_str()))
+        {
             return None;
         }
         return target(rest).map(Command::Click);
@@ -479,7 +528,12 @@ pub fn parse(text: &str) -> Option<Command> {
 /// sentence with, when it is the only one.
 fn typed(rest: &str) -> Option<String> {
     let mut t = rest.trim().trim_start_matches(':').trim();
-    for (a, b) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\'', '\''), ('\u{2018}', '\u{2019}')] {
+    for (a, b) in [
+        ('"', '"'),
+        ('\u{201c}', '\u{201d}'),
+        ('\'', '\''),
+        ('\u{2018}', '\u{2019}'),
+    ] {
         if t.len() >= 2 && t.starts_with(a) && t.ends_with(b) {
             t = t[a.len_utf8()..t.len() - b.len_utf8()].trim();
         }
@@ -555,7 +609,10 @@ fn then_more(ws: &[Word]) -> bool {
 }
 
 fn join(ws: &[Word]) -> String {
-    ws.iter().map(|w| w.w.as_str()).collect::<Vec<_>>().join(" ")
+    ws.iter()
+        .map(|w| w.w.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn role_word(w: &str) -> Option<RoleHint> {
@@ -629,7 +686,10 @@ pub struct Win {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     /// The element at this index of those given.
-    Click { element: usize, double: bool },
+    Click {
+        element: usize,
+        double: bool,
+    },
     Scroll(Dir),
     Type(String),
     /// Keys in takeover's notation, like `alt+left`.
@@ -672,19 +732,105 @@ impl Refused {
 /// languages, and what does the same in another word: a reflex has no
 /// question to ask, so the doubtful are left out too.
 const RISKY_WORDS: &[&str] = &[
-    "send", "pay", "buy", "submit", "post", "publish", "delete", "save", "apply", "order",
-    "purchase", "checkout", "confirm", "accept", "decline", "approve", "reject", "sign", "transfer",
-    "remove", "discard", "erase", "empty", "reset", "restore", "format", "install", "uninstall",
-    "run", "execute", "print", "share", "invite", "call", "ok", "yes", "finish", "stop", "overwrite",
-    "replace", "upload", "commit", "push", "merge", "deploy", "book", "betal", "køb", "indsend",
-    "udgiv", "slet", "gem", "anvend", "bestil", "bekræft", "accepter", "acceptér", "afvis",
-    "godkend", "underskriv", "overfør", "fjern", "kassér", "tøm", "nulstil", "gendan", "installer",
-    "afinstaller", "kør", "udskriv", "del", "inviter", "ring", "ja", "afslut", "udfør", "overskriv",
-    "erstat", "upload", "book",
+    "send",
+    "pay",
+    "buy",
+    "submit",
+    "post",
+    "publish",
+    "delete",
+    "save",
+    "apply",
+    "order",
+    "purchase",
+    "checkout",
+    "confirm",
+    "accept",
+    "decline",
+    "approve",
+    "reject",
+    "sign",
+    "transfer",
+    "remove",
+    "discard",
+    "erase",
+    "empty",
+    "reset",
+    "restore",
+    "format",
+    "install",
+    "uninstall",
+    "run",
+    "execute",
+    "print",
+    "share",
+    "invite",
+    "call",
+    "ok",
+    "yes",
+    "finish",
+    "stop",
+    "overwrite",
+    "replace",
+    "upload",
+    "commit",
+    "push",
+    "merge",
+    "deploy",
+    "book",
+    "betal",
+    "køb",
+    "indsend",
+    "udgiv",
+    "slet",
+    "gem",
+    "anvend",
+    "bestil",
+    "bekræft",
+    "accepter",
+    "acceptér",
+    "afvis",
+    "godkend",
+    "underskriv",
+    "overfør",
+    "fjern",
+    "kassér",
+    "tøm",
+    "nulstil",
+    "gendan",
+    "installer",
+    "afinstaller",
+    "kør",
+    "udskriv",
+    "del",
+    "inviter",
+    "ring",
+    "ja",
+    "afslut",
+    "udfør",
+    "overskriv",
+    "erstat",
+    "upload",
+    "book",
     // What gives a permission or goes on through a flow: a site's camera,
     // the firewall, the step before paying.
-    "allow", "grant", "trust", "unlock", "authorize", "authorise", "enable", "disable", "continue",
-    "proceed", "tillad", "giv", "lås", "aktiver", "aktivér", "deaktiver", "fortsæt",
+    "allow",
+    "grant",
+    "trust",
+    "unlock",
+    "authorize",
+    "authorise",
+    "enable",
+    "disable",
+    "continue",
+    "proceed",
+    "tillad",
+    "giv",
+    "lås",
+    "aktiver",
+    "aktivér",
+    "deaktiver",
+    "fortsæt",
 ];
 
 /// Phrases that commit, as whole words in a row.
@@ -701,8 +847,22 @@ const RISKY_PHRASES: &[&[&str]] = &[
 
 /// Program files that run when opened.
 const RUNS: &[&str] = &[
-    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".lnk", ".scr", ".hta", ".com", ".js", ".jse",
-    ".wsf", ".jar", ".reg", ".appref-ms",
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".msi",
+    ".lnk",
+    ".scr",
+    ".hta",
+    ".com",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".jar",
+    ".reg",
+    ".appref-ms",
 ];
 
 /// The words of a name, split also where a capital follows a small
@@ -789,10 +949,9 @@ pub fn find(t: &Target, els: &[Element], roles: &[&str]) -> Result<usize, Refuse
     // With a ref the engine aims at this very element, so one on screen
     // is enough; by name it takes the first of that name.
     let counts = |e: &Element| able(e) && (e.on_screen || e.ref_id.is_none());
-    let tiers: [&dyn Fn(&Element, &str) -> bool; 2] = [
-        &|e, n| norm(&e.name) == n,
-        &|e, n| loose(&e.name).is_some_and(|l| l == n),
-    ];
+    let tiers: [&dyn Fn(&Element, &str) -> bool; 2] = [&|e, n| norm(&e.name) == n, &|e, n| {
+        loose(&e.name).is_some_and(|l| l == n)
+    }];
     let wanted: Vec<(&str, Option<RoleHint>)> = t
         .whole
         .iter()
@@ -815,7 +974,10 @@ pub fn find(t: &Target, els: &[Element], roles: &[&str]) -> Result<usize, Refuse
             }
             // A role the human said may leave one of several.
             let fitting: Vec<usize> = hint.map_or(Vec::new(), |h| {
-                hits.iter().copied().filter(|&i| fits(&els[i].role, h)).collect()
+                hits.iter()
+                    .copied()
+                    .filter(|&i| fits(&els[i].role, h))
+                    .collect()
             });
             return match fitting.as_slice() {
                 [i] => Ok(*i),
@@ -856,7 +1018,9 @@ pub fn find_window(name: &str, wins: &[Win]) -> Result<usize, Refused> {
         let e = w.exe.to_lowercase();
         e.strip_suffix(".exe").map(str::to_string).unwrap_or(e)
     };
-    let by_exe: Vec<usize> = (0..wins.len()).filter(|&i| stem(&wins[i]) == file).collect();
+    let by_exe: Vec<usize> = (0..wins.len())
+        .filter(|&i| stem(&wins[i]) == file)
+        .collect();
     let hits = if by_exe.is_empty() {
         let padded = format!(" {name} ");
         (0..wins.len())

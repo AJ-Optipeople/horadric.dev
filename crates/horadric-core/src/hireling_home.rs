@@ -119,7 +119,12 @@ mod tests {
         assert_eq!(may_operate(kind_of("HoradricOrb"), false), Err(ORB));
         assert_eq!(may_operate(kind_of("HoradricCube"), false), Err(ORB));
         assert!(!listed("HoradricCube"));
-        for class in ["HoradricDialog", "HoradricAsk", "HoradricToast", "HoradricGhost"] {
+        for class in [
+            "HoradricDialog",
+            "HoradricAsk",
+            "HoradricToast",
+            "HoradricGhost",
+        ] {
             assert_eq!(may_operate(kind_of(class), false), Err(ASKS), "{class}");
             assert!(!listed(class), "{class}");
         }
@@ -154,7 +159,10 @@ mod tests {
 
     #[test]
     fn a_window_with_no_title_is_named_by_what_it_is() {
-        assert_eq!(title_for("HoradricCluster", ""), "Horadric tiles of a project");
+        assert_eq!(
+            title_for("HoradricCluster", ""),
+            "Horadric tiles of a project"
+        );
         assert_eq!(title_for("HoradricTerminal", "Horadric"), "Horadric stage");
         assert_eq!(title_for("HoradricRetinue", ""), "Horadric Retinue");
         assert_eq!(title_for("HoradricSettings", "Settings"), "Settings");

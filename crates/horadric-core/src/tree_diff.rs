@@ -171,7 +171,14 @@ fn was(before: &Item, now: &Item) -> String {
         }
     }
     if before.enabled != now.enabled {
-        parts.push(if before.enabled { "enabled" } else { "disabled" }.to_string());
+        parts.push(
+            if before.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+            .to_string(),
+        );
     }
     if before.state != now.state {
         if before.state.is_empty() {
@@ -252,7 +259,11 @@ pub fn diff(before: &[Item], after: &[Item], most_lines: usize, most_bytes: usiz
     let mut lines = vec![focus_line(after)];
     lines.extend(added);
     lines.extend(changed);
-    lines.extend(gone.iter().take(GONE_NAMED).map(|i| format!("- {}", what(i))));
+    lines.extend(
+        gone.iter()
+            .take(GONE_NAMED)
+            .map(|i| format!("- {}", what(i))),
+    );
     if gone.len() > GONE_NAMED {
         lines.push(format!("- and {} more", gone.len() - GONE_NAMED));
     }
@@ -465,7 +476,10 @@ pub fn likeness(name: &str, wanted: &str) -> f32 {
     } else {
         let met = want
             .iter()
-            .filter(|w| have.iter().any(|h| h.starts_with(w.as_str()) || w.starts_with(h.as_str())))
+            .filter(|w| {
+                have.iter()
+                    .any(|h| h.starts_with(w.as_str()) || w.starts_with(h.as_str()))
+            })
             .count();
         met as f32 / want.len().max(have.len()) as f32
     };
@@ -588,7 +602,11 @@ pub enum Named {
 /// The place in a read of the element whose ref is `r`, from the refs of
 /// that read in its order.
 pub fn named(refs: &[String], r: &str) -> Named {
-    let mut at = refs.iter().enumerate().filter(|(_, k)| *k == r).map(|(i, _)| i);
+    let mut at = refs
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| *k == r)
+        .map(|(i, _)| i);
     match (at.next(), at.next()) {
         (Some(i), None) => Named::One(i),
         (Some(_), Some(_)) => Named::Two,
@@ -688,8 +706,14 @@ mod tests {
         };
         assert_eq!(lines, 5);
         assert!(text.starts_with("focus: none of these"), "{text}");
-        assert!(text.contains("~ Button \"B0\" value=\"x\" [e0] (was no value)"), "{text}");
-        assert!(text.contains("~ Button \"B1\" checked [e1] (was no state)"), "{text}");
+        assert!(
+            text.contains("~ Button \"B0\" value=\"x\" [e0] (was no value)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("~ Button \"B1\" checked [e1] (was no state)"),
+            "{text}"
+        );
         assert!(text.contains("+ Button \"Send\" [enew]"), "{text}");
         // A gone element's ref names nothing, so it is not told.
         assert!(text.ends_with("- Button \"B3\""), "{text}");
@@ -729,7 +753,9 @@ mod tests {
             .collect();
         assert_eq!(diff(&before, &after, 400, 40_000), Told::Whole);
         let few = vec![item("ea", "Button", "x")];
-        let more: Vec<Item> = (0..5).map(|n| item(&format!("e{n}"), "Button", "z")).collect();
+        let more: Vec<Item> = (0..5)
+            .map(|n| item(&format!("e{n}"), "Button", "z"))
+            .collect();
         assert_eq!(diff(&few, &more, 3, 4000), Told::Whole);
         assert_eq!(diff(&few, &more, 40, 20), Told::Whole);
     }
@@ -830,7 +856,9 @@ mod tests {
         assert!(text.contains("file34.txt\" selected"), "{text}");
         assert!(!text.contains("file33.txt"), "{text}");
         assert!(
-            text.contains("(30 of 500 rows listed, the rest out of view: click one by its name, or scroll)"),
+            text.contains(
+                "(30 of 500 rows listed, the rest out of view: click one by its name, or scroll)"
+            ),
             "{text}"
         );
         // What comes after the list is still told, not cut away by it.
@@ -842,10 +870,16 @@ mod tests {
     fn a_list_note_says_only_what_is_so() {
         assert_eq!(list_note(10, 10, None), None);
         assert_eq!(list_note(10, 10, Some(10)), None);
-        assert!(list_note(30, 40, None).unwrap().contains("10 more rows in view"));
-        assert!(list_note(30, 40, Some(500)).unwrap().contains("30 of 500 rows"));
+        assert!(list_note(30, 40, None)
+            .unwrap()
+            .contains("10 more rows in view"));
+        assert!(list_note(30, 40, Some(500))
+            .unwrap()
+            .contains("30 of 500 rows"));
         // A count below what was read is no count.
-        assert!(list_note(30, 40, Some(12)).unwrap().contains("10 more rows in view"));
+        assert!(list_note(30, 40, Some(12))
+            .unwrap()
+            .contains("10 more rows in view"));
     }
 
     #[test]
@@ -863,7 +897,11 @@ mod tests {
         burst[1].enabled = false;
         burst.push(item("enew", "Button", "Undo"));
         let (told, _) = tell(&mut seen, 1, burst.clone(), 40, 6000);
-        for line in ["~ Button \"Saved\"", "~ Button \"B1\" disabled", "+ Button \"Undo\""] {
+        for line in [
+            "~ Button \"Saved\"",
+            "~ Button \"B1\" disabled",
+            "+ Button \"Undo\"",
+        ] {
             assert!(told.contains(line), "{line} in {told}");
         }
         let mut later = burst.clone();
@@ -875,9 +913,17 @@ mod tests {
 
     #[test]
     fn closest_names_are_offered_best_first() {
-        let names: Vec<String> = ["Reply", "Reply all", "Forward", "", "Delete", "Reply all", "Archive"]
-            .map(String::from)
-            .to_vec();
+        let names: Vec<String> = [
+            "Reply",
+            "Reply all",
+            "Forward",
+            "",
+            "Delete",
+            "Reply all",
+            "Archive",
+        ]
+        .map(String::from)
+        .to_vec();
         assert_eq!(closest(&names, "Reply to all", 3), vec![1, 0]);
         assert_eq!(closest(&names, "Fwd", 3), vec![2]);
         assert_eq!(closest(&names, "Forwad", 3), vec![2]);
@@ -909,12 +955,23 @@ mod tests {
         assert_eq!(human_window(&under), Some(3));
         // A question took it while the human worked in the stage: the
         // stage is theirs (and never read, so nothing is told).
-        let stage = [l("HoradricAsk", true, true, false), l("HoradricApp", true, false, true), mail];
+        let stage = [
+            l("HoradricAsk", true, true, false),
+            l("HoradricApp", true, false, true),
+            mail,
+        ];
         assert_eq!(human_window(&stage), Some(1));
         // The human typing in a Horadric terminal is in that terminal.
-        assert_eq!(human_window(&[l("HoradricTerminal", true, false, true), mail]), Some(0));
+        assert_eq!(
+            human_window(&[l("HoradricTerminal", true, false, true), mail]),
+            Some(0)
+        );
         // Another program's tool window under the orb floats.
-        let floats = [l("HoradricOrb", true, true, true), l("Palette", false, false, true), mail];
+        let floats = [
+            l("HoradricOrb", true, true, true),
+            l("Palette", false, false, true),
+            mail,
+        ];
         assert_eq!(human_window(&floats), Some(2));
         assert_eq!(human_window(&[l("HoradricOrb", true, true, true)]), None);
         assert_eq!(human_window(&[]), None);

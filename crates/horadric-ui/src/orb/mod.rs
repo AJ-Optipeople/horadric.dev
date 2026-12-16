@@ -48,8 +48,8 @@ pub mod cube;
 pub mod cube_shot;
 pub mod float;
 mod place;
-pub mod stone;
 mod spots;
+pub mod stone;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -787,7 +787,14 @@ fn open_menu() {
         bold: false,
     };
     let items = [
-        Item::action(MIC, if mic { "Mute microphone" } else { "Unmute microphone" }),
+        Item::action(
+            MIC,
+            if mic {
+                "Mute microphone"
+            } else {
+                "Unmute microphone"
+            },
+        ),
         check(VOICE, "Voice", voice),
         Item::action(SHOW, "Show what it is doing"),
         Item::action(TYPE, "Type to it"),
@@ -888,7 +895,11 @@ fn monitor_info(monitor: HMONITOR) -> (Box4, String) {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     unsafe {
-        if GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+        if GetMonitorInfoW(
+            monitor,
+            &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+        )
+        .as_bool()
         {
             let w = info.monitorInfo.rcWork;
             let end = info
@@ -953,9 +964,18 @@ mod tests {
 
     #[test]
     fn a_question_shows_over_typing_and_typing_over_the_work() {
-        assert_eq!(shown_state(OrbState::Thinking, true, true), OrbState::Asking);
-        assert_eq!(shown_state(OrbState::Thinking, false, true), OrbState::Typing);
-        assert_eq!(shown_state(OrbState::Thinking, false, false), OrbState::Thinking);
+        assert_eq!(
+            shown_state(OrbState::Thinking, true, true),
+            OrbState::Asking
+        );
+        assert_eq!(
+            shown_state(OrbState::Thinking, false, true),
+            OrbState::Typing
+        );
+        assert_eq!(
+            shown_state(OrbState::Thinking, false, false),
+            OrbState::Thinking
+        );
         assert_eq!(mood_of(OrbState::Typing, false, false), Mood::Typing);
     }
 

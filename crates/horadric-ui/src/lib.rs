@@ -92,8 +92,6 @@ mod accounts;
 #[cfg(windows)]
 mod agents;
 #[cfg(windows)]
-mod cloud_tiles;
-#[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
 mod appear;
@@ -111,6 +109,8 @@ mod browsers;
 mod caption;
 #[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
+mod cloud_tiles;
 #[cfg(windows)]
 mod console;
 #[cfg(windows)]

@@ -161,7 +161,10 @@ pub struct SavedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation_engine: Option<String>,
     /// The Hireling's voice: on or off, which voice and how fast.
-    #[serde(default, skip_serializing_if = "crate::speak_split::VoiceSetting::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::speak_split::VoiceSetting::is_default"
+    )]
     pub voice: crate::speak_split::VoiceSetting,
     /// Tristram's tile was hidden, from before there were several towns.
     /// Read once into [`SavedState::towns`] and never written again.
@@ -245,17 +248,11 @@ pub struct SavedState {
     pub hireling_instant: Option<bool>,
     /// When the Hireling asks before a risky action, from Settings.
     /// Never, the default, is not written.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::hireling_risk::Ask::is_never"
-    )]
+    #[serde(default, skip_serializing_if = "crate::hireling_risk::Ask::is_never")]
     pub hireling_ask: crate::hireling_risk::Ask,
     /// How long the Hireling waits before it answers, from Settings.
     /// Normal, the default, is not written.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::hireling_hush::Pace::is_normal"
-    )]
+    #[serde(default, skip_serializing_if = "crate::hireling_hush::Pace::is_normal")]
     pub hireling_pause: crate::hireling_hush::Pace,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.

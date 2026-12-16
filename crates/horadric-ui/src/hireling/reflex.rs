@@ -228,8 +228,7 @@ pub(super) fn tell_again(line: String) {
 /// Whether a reflex may still act: taken on and not yet finished, unless
 /// it hangs (see [`HUNG`]), which must not hold every later sentence.
 pub(super) fn busy() -> bool {
-    IN_FLIGHT.load(Ordering::Acquire) > 0
-        && lock(&SENT_AT).is_some_and(|at| at.elapsed() < HUNG)
+    IN_FLIGHT.load(Ordering::Acquire) > 0 && lock(&SENT_AT).is_some_and(|at| at.elapsed() < HUNG)
 }
 
 /// Shows on the orb what the reflexes finished. On the thread that draws,
@@ -368,7 +367,12 @@ fn run(job: Job) {
             if let Some(name) = everyday::program_said(&job.command, Some(&why)) {
                 return everyday::start_program(&job.text, turn, &name, job.stops);
             }
-            trace::mark(turn, "reflex.miss", Some(front.elements.len() as u64), &why.why());
+            trace::mark(
+                turn,
+                "reflex.miss",
+                Some(front.elements.len() as u64),
+                &why.why(),
+            );
             return give_back(&job.text);
         }
     };
@@ -389,8 +393,15 @@ fn run(job: Job) {
             json!({ "window": window, "ref": items[*element].key, "double": double, "reason": reason }),
         )),
         Act::Scroll(d) => {
-            let key = if *d == Dir::Down { "pagedown" } else { "pageup" };
-            Some(("takeover_press", json!({ "window": window, "key": key, "reason": reason })))
+            let key = if *d == Dir::Down {
+                "pagedown"
+            } else {
+                "pageup"
+            };
+            Some((
+                "takeover_press",
+                json!({ "window": window, "key": key, "reason": reason }),
+            ))
         }
         Act::Type(t) => match items.iter().find(|i| i.focused) {
             Some(f) => Some((
@@ -402,13 +413,25 @@ fn run(job: Job) {
                 return give_back(&job.text);
             }
         },
-        Act::Keys(k) => Some(("takeover_press", json!({ "window": window, "key": k, "reason": reason }))),
+        Act::Keys(k) => Some((
+            "takeover_press",
+            json!({ "window": window, "key": k, "reason": reason }),
+        )),
         Act::Switch(_) | Act::Stop => None,
     };
-    trace::mark(turn, "reflex.match", Some(front.elements.len() as u64), act_word(&act));
+    trace::mark(
+        turn,
+        "reflex.match",
+        Some(front.elements.len() as u64),
+        act_word(&act),
+    );
     let program = shown_name(&job.program);
     if let Act::Switch(i) = &act {
-        if !may_go_alone(turn, job.stops, &format!("bring {:?} to the front", wins[*i].1.title)) {
+        if !may_go_alone(
+            turn,
+            job.stops,
+            &format!("bring {:?} to the front", wins[*i].1.title),
+        ) {
             return;
         }
     }
@@ -501,7 +524,8 @@ fn program_of(hwnd: isize) -> String {
         };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let ok =
+            QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(p);
         if ok.is_err() {
             return String::new();

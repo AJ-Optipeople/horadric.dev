@@ -749,7 +749,10 @@ pub enum BotHeard {
         text: String,
     },
     /// The whole of a session's last reply, asked for with `reply`.
-    Reply { id: String, text: String },
+    Reply {
+        id: String,
+        text: String,
+    },
 }
 
 /// The messages a bot answers a controller's with.
@@ -836,7 +839,11 @@ pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
 /// way it does not is left out, as a task is.
 fn listed<T: serde::de::DeserializeOwned>(msg: &Value, k: &str) -> Vec<T> {
     (msg.get(k).and_then(Value::as_array))
-        .map(|l| (l.iter()).filter_map(|v| serde_json::from_value(v.clone()).ok()).collect())
+        .map(|l| {
+            (l.iter())
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -901,7 +908,12 @@ pub fn intent(millis: u64, count: u64) -> String {
 }
 
 /// `task`: a home task when `project` is None or empty.
-pub fn task_message(intent: &str, project: Option<&str>, prompt: &str, model: Option<&str>) -> Value {
+pub fn task_message(
+    intent: &str,
+    project: Option<&str>,
+    prompt: &str,
+    model: Option<&str>,
+) -> Value {
     told(bot::Heard::Task(bot::Ask {
         intent: intent.to_string(),
         project: project.unwrap_or("").to_string(),
@@ -948,7 +960,10 @@ pub fn close_finished_message() -> Value {
 
 /// Whether a task is over: what "Close finished tasks" takes.
 pub fn finished(t: &Task) -> bool {
-    matches!(t.state, bot::State::Done | bot::State::Failed | bot::State::Stopped)
+    matches!(
+        t.state,
+        bot::State::Done | bot::State::Failed | bot::State::Stopped
+    )
 }
 
 /// Whether closing a task asks first: one still at work, or waiting on
@@ -1079,7 +1094,11 @@ pub fn schedule_run_message(id: &str) -> Value {
 /// Whether a bot's hello says it runs sensors. None is shown for or sent
 /// to a bot that did not say so.
 pub fn is_sensors(hello: &Value) -> bool {
-    is_bot(hello) && hello.get("sensors").and_then(Value::as_u64).is_some_and(|v| v >= 1)
+    is_bot(hello)
+        && hello
+            .get("sensors")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= 1)
 }
 
 /// What a sensor's last run said.
@@ -1189,7 +1208,10 @@ pub fn rhythm_input(w: &When) -> String {
         When::Day { at } => format!("every day {at}"),
         When::Weekdays { at } => format!("weekdays {at}"),
         When::Week { day, at } => {
-            let name = DAYS.iter().find(|(d, _)| d == day).map_or(day.as_str(), |(_, n)| n);
+            let name = DAYS
+                .iter()
+                .find(|(d, _)| d == day)
+                .map_or(day.as_str(), |(_, n)| n);
             format!("{} {at}", name.to_lowercase())
         }
         When::Hours { hours: 1 } => "every hour".into(),
@@ -1243,12 +1265,21 @@ pub fn parse_rhythm(text: &str) -> Result<When, String> {
     match words.as_slice() {
         [w] if hourly(w) => return Ok(When::Hours { hours: 1 }),
         [n, w] if hourly(w) => {
-            let hours = n.parse().ok().filter(|h| (1..=24).contains(h)).ok_or(RHYTHM_HELP)?;
+            let hours = n
+                .parse()
+                .ok()
+                .filter(|h| (1..=24).contains(h))
+                .ok_or(RHYTHM_HELP)?;
             return Ok(When::Hours { hours });
         }
         [w] if w.ends_with('h') && w[..w.len() - 1].parse::<u32>().is_ok() => {
-            let hours = w[..w.len() - 1].parse().ok().filter(|h| (1..=24).contains(h));
-            return hours.map(|hours| When::Hours { hours }).ok_or_else(|| RHYTHM_HELP.into());
+            let hours = w[..w.len() - 1]
+                .parse()
+                .ok()
+                .filter(|h| (1..=24).contains(h));
+            return hours
+                .map(|hours| When::Hours { hours })
+                .ok_or_else(|| RHYTHM_HELP.into());
         }
         _ => {}
     }
@@ -1267,7 +1298,8 @@ pub fn parse_rhythm(text: &str) -> Result<When, String> {
             w if w.len() >= 3 => {
                 let day = DAYS.iter().find(|(d, name)| {
                     let name = name.to_lowercase();
-                    w.starts_with(d) && (name.starts_with(w) || w.strip_suffix('s') == Some(name.as_str()))
+                    w.starts_with(d)
+                        && (name.starts_with(w) || w.strip_suffix('s') == Some(name.as_str()))
                 });
                 day.map(|(d, _)| *d).ok_or(RHYTHM_HELP)?
             }
@@ -1295,15 +1327,23 @@ pub fn find_schedule<'a>(list: &'a [Schedule], word: &str) -> Result<&'a Schedul
     if let Some(s) = list.iter().find(|s| s.id == word) {
         return Ok(s);
     }
-    let named: Vec<&Schedule> = list.iter().filter(|s| s.name.eq_ignore_ascii_case(word)).collect();
+    let named: Vec<&Schedule> = list
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case(word))
+        .collect();
     match named.as_slice() {
         [s] => Ok(s),
         [] if list.is_empty() => Err("The bot has no schedules.".into()),
         [] => Err(format!(
             "No schedule is `{word}`. There is: {}.",
-            list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+            list.iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
-        _ => Err(format!("Several schedules are called `{word}`. Say which by its id.")),
+        _ => Err(format!(
+            "Several schedules are called `{word}`. Say which by its id."
+        )),
     }
 }
 
@@ -1508,23 +1548,32 @@ pub fn push_first(branch: &str, ahead: Option<u64>) -> Option<String> {
 /// branch and the last thing it said, at most [`CONTEXT_MOST`] bytes. The
 /// reply is cut, never the lines above it.
 pub fn handover(goal: &str, branch: &str, reply: &str) -> String {
-    let mut head = String::from("Handed over from a session on the human's PC.
-");
+    let mut head = String::from(
+        "Handed over from a session on the human's PC.
+",
+    );
     if !goal.trim().is_empty() {
-        head.push_str(&format!("Its goal: {}
-", goal.trim()));
+        head.push_str(&format!(
+            "Its goal: {}
+",
+            goal.trim()
+        ));
     }
     if !branch.is_empty() {
-        head.push_str(&format!("Its branch: {branch}
-"));
+        head.push_str(&format!(
+            "Its branch: {branch}
+"
+        ));
     }
     let reply = reply.trim();
     if reply.is_empty() {
         return cut_bytes(&head, CONTEXT_MOST);
     }
-    head.push_str("Its last reply:
+    head.push_str(
+        "Its last reply:
 
-");
+",
+    );
     let room = CONTEXT_MOST.saturating_sub(head.len());
     head.push_str(&cut_bytes(reply, room));
     head
@@ -1699,9 +1748,18 @@ pub fn bot_tile(name: &str, tasks: &Tasks) -> Entry {
 /// What the bot's own tile says: whether it is held, and how many of its
 /// tasks wait for the human or are at work.
 pub fn bot_line(tasks: &Tasks) -> String {
-    let waits = tasks.list.iter().filter(|t| t.state == bot::State::Waiting).count();
+    let waits = tasks
+        .list
+        .iter()
+        .filter(|t| t.state == bot::State::Waiting)
+        .count();
     let works = (tasks.list.iter())
-        .filter(|t| matches!(t.state, bot::State::Queued | bot::State::Starting | bot::State::Working))
+        .filter(|t| {
+            matches!(
+                t.state,
+                bot::State::Queued | bot::State::Starting | bot::State::Working
+            )
+        })
         .count();
     let mut parts = Vec::new();
     if tasks.usage {
@@ -2061,7 +2119,9 @@ pub fn wished_bot(bots: &[(String, String)], on: Option<&str>) -> Result<String,
                 [(key, _)] => Ok(key.clone()),
                 [] if bots.is_empty() => Err("No bot is joined to this PC.".into()),
                 [] => Err(format!("No bot is called `{on}`. There is: {}.", names())),
-                _ => Err(format!("Several bots are called `{on}`. Say which by its key.")),
+                _ => Err(format!(
+                    "Several bots are called `{on}`. Say which by its key."
+                )),
             }
         }
         None => match bots {
@@ -2613,7 +2673,9 @@ mod tests {
 
     #[test]
     fn a_bot_says_so_in_its_hello() {
-        assert!(is_bot(&json!({"t":"hello","v":3,"control":true,"s":"S","bot":1})));
+        assert!(is_bot(
+            &json!({"t":"hello","v":3,"control":true,"s":"S","bot":1})
+        ));
         assert!(!is_bot(&json!({"t":"hello","v":3,"control":true,"s":"S"})));
         assert!(!is_bot(&json!({"t":"hello","v":3,"bot":0})));
         assert!(!is_bot(&json!({"t":"hello","v":3,"bot":"yes"})));
@@ -2673,7 +2735,10 @@ mod tests {
         };
         assert!(t.held());
         assert_eq!(t.list.len(), 1);
-        assert_eq!((t.list[0].intent.as_str(), t.list[0].state), ("i2", bot::State::Queued));
+        assert_eq!(
+            (t.list[0].intent.as_str(), t.list[0].state),
+            ("i2", bot::State::Queued)
+        );
         assert_eq!(t.list[0].kind, bot::Kind::None);
     }
 
@@ -2708,8 +2773,14 @@ mod tests {
             })
         );
         // Any other error is the session client's to hear.
-        assert_eq!(hear_bot(&json!({"t":"error","id":"a","text":"paused"})), None);
-        assert_eq!(hear_bot(&json!({"t":"error","text":"view only","for":"start"})), None);
+        assert_eq!(
+            hear_bot(&json!({"t":"error","id":"a","text":"paused"})),
+            None
+        );
+        assert_eq!(
+            hear_bot(&json!({"t":"error","text":"view only","for":"start"})),
+            None
+        );
         assert_eq!(hear_bot(&json!({"t":"tasked","id":"a"})), None);
         assert_eq!(hear_bot(&json!({"t":"sessions","list":[]})), None);
         assert_eq!(
@@ -2724,7 +2795,12 @@ mod tests {
     #[test]
     fn what_is_said_to_a_bot_is_as_the_protocol_says() {
         assert_eq!(
-            task_message("7f3a9c", Some("/home/me/widgets"), "Fix the login redirect", Some("opus")),
+            task_message(
+                "7f3a9c",
+                Some("/home/me/widgets"),
+                "Fix the login redirect",
+                Some("opus")
+            ),
             json!({"t":"task","intent":"7f3a9c","project":"/home/me/widgets",
                 "prompt":"Fix the login redirect","model":"opus"})
         );
@@ -2734,12 +2810,18 @@ mod tests {
             task_message("7f3a9d", None, home, None),
             json!({"t":"task","intent":"7f3a9d","prompt":home})
         );
-        assert_eq!(task_message("i", Some(""), "x", Some(" ")), json!({"t":"task","intent":"i","prompt":"x"}));
+        assert_eq!(
+            task_message("i", Some(""), "x", Some(" ")),
+            json!({"t":"task","intent":"i","prompt":"x"})
+        );
         assert_eq!(
             say_message("7f3a9c", "Also fix the logout"),
             json!({"t":"task_say","intent":"7f3a9c","text":"Also fix the logout"})
         );
-        assert_eq!(stop_message("7f3a9c"), json!({"t":"task_stop","intent":"7f3a9c"}));
+        assert_eq!(
+            stop_message("7f3a9c"),
+            json!({"t":"task_stop","intent":"7f3a9c"})
+        );
         assert_eq!(hold_message(true), json!({"t":"bot_hold","on":true}));
         // The node reads each of them as its own.
         assert!(matches!(
@@ -2777,7 +2859,9 @@ mod tests {
         assert_eq!(t.projects[0].mirror, "ready");
         let task = &t.list[0];
         assert_eq!((task.base.as_str(), task.behind), ("feature/export", true));
-        assert!(task.branch_url.ends_with("/tree/bot/finish-the-export-dialog"));
+        assert!(task
+            .branch_url
+            .ends_with("/tree/bot/finish-the-export-dialog"));
         assert!(pullable(task));
         // An older bot's tasks read as before.
         assert!(tasks().projects.is_empty() && !tasks().list[0].behind);
@@ -2792,7 +2876,9 @@ mod tests {
         );
         // A refused project is named by its name, as it has no intent.
         assert_eq!(
-            hear_bot(&json!({"t":"error","for":"bot_project","name":"widgets","text":"No access."})),
+            hear_bot(
+                &json!({"t":"error","for":"bot_project","name":"widgets","text":"No access."})
+            ),
             Some(BotHeard::Refused {
                 what: "bot_project".into(),
                 intent: Some("widgets".into()),
@@ -2804,14 +2890,19 @@ mod tests {
     #[test]
     fn a_project_goes_to_the_bot_only_from_github() {
         let remotes = |list: &[(&str, &str)]| -> Vec<(String, String)> {
-            list.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect()
+            list.iter()
+                .map(|(n, u)| (n.to_string(), u.to_string()))
+                .collect()
         };
         assert_eq!(
             bot_repo(&remotes(&[("origin", "git@github.com:acme/widgets.git")])),
             Some(("widgets".into(), "https://github.com/acme/widgets".into()))
         );
         assert_eq!(
-            bot_repo(&remotes(&[("origin", "https://gitlab.com/acme/widgets.git")])),
+            bot_repo(&remotes(&[(
+                "origin",
+                "https://gitlab.com/acme/widgets.git"
+            )])),
             None
         );
         assert_eq!(bot_repo(&[]), None);
@@ -2839,7 +2930,12 @@ mod tests {
 
     #[test]
     fn a_handed_session_goes_with_its_branch_and_background() {
-        let task = task_message("i", Some("/home/bot/work/widgets"), "Take over: export", None);
+        let task = task_message(
+            "i",
+            Some("/home/bot/work/widgets"),
+            "Take over: export",
+            None,
+        );
         assert_eq!(
             handed_message(task.clone(), Some("feature/export"), Some("Goal: export.")),
             json!({"t":"task","intent":"i","project":"/home/bot/work/widgets",
@@ -2867,15 +2963,24 @@ mod tests {
     #[test]
     fn a_branch_is_pushed_before_the_bot_takes_it_over() {
         assert_eq!(push_first("feature/export", Some(0)), None);
-        assert!(push_first("feature/export", Some(2))
-            .is_some_and(|w| w.starts_with("Push feature/export first") && w.contains("2 commits")));
+        assert!(
+            push_first("feature/export", Some(2)).is_some_and(|w| w
+                .starts_with("Push feature/export first")
+                && w.contains("2 commits"))
+        );
         assert!(push_first("feature/export", None).is_some_and(|w| w.contains("not on GitHub")));
     }
 
     #[test]
     fn the_bots_branch_is_worked_on_beside_the_project() {
-        assert_eq!(pull_folder("C:/code/app", "bot/fix-login"), "C:/code/app.bot-fix-login");
-        assert_eq!(pull_folder("C:\\code\\app\\", "bot/fix-login"), "C:/code/app.bot-fix-login");
+        assert_eq!(
+            pull_folder("C:/code/app", "bot/fix-login"),
+            "C:/code/app.bot-fix-login"
+        );
+        assert_eq!(
+            pull_folder("C:\\code\\app\\", "bot/fix-login"),
+            "C:/code/app.bot-fix-login"
+        );
         let mut t = tasks().list.remove(0);
         assert!(pullable(&t));
         t.turn = 0;
@@ -2915,7 +3020,10 @@ mod tests {
     #[test]
     fn a_task_the_bot_lists_is_answered_and_one_never_answered_is_given_up() {
         let mut asks = Asks::default();
-        asks.ask(&task_message("7f3a9c", None, "Fix the login redirect", None), 100);
+        asks.ask(
+            &task_message("7f3a9c", None, "Fix the login redirect", None),
+            100,
+        );
         asks.ask(&task_message("lost", None, "Lost", None), 100);
         // Its `tasked` was lost with the link, but the list shows it.
         assert_eq!(asks.listed(&tasks()), ["7f3a9c"]);
@@ -2974,8 +3082,14 @@ mod tests {
         assert_eq!(home.since, Some(1_800_000_300));
         assert_eq!(home.agent, None);
         // Each tile leads back to its task.
-        assert_eq!(tile_task(&t.list, "0b6e").map(|t| t.intent.as_str()), Some("7f3a9c"));
-        assert_eq!(tile_task(&t.list, &home.id).map(|t| t.intent.as_str()), Some("7f3a9d"));
+        assert_eq!(
+            tile_task(&t.list, "0b6e").map(|t| t.intent.as_str()),
+            Some("7f3a9c")
+        );
+        assert_eq!(
+            tile_task(&t.list, &home.id).map(|t| t.intent.as_str()),
+            Some("7f3a9d")
+        );
         assert_eq!(tile_task(&t.list, "other"), None);
         assert_eq!(tile_task(&t.list, ""), None);
     }
@@ -2992,8 +3106,14 @@ mod tests {
             ..listed("9c1d", Phase::Working, "Bash")
         };
         let shown = bot_tiles("vps", &[session], &t, &names, t.list[1].at);
-        let own = shown.iter().find(|e| is_bot_tile(&e.id)).map(|e| e.project.clone());
-        let home = shown.iter().find(|e| e.id == "9c1d").map(|e| e.project.clone());
+        let own = shown
+            .iter()
+            .find(|e| is_bot_tile(&e.id))
+            .map(|e| e.project.clone());
+        let home = shown
+            .iter()
+            .find(|e| e.id == "9c1d")
+            .map(|e| e.project.clone());
         assert_eq!(own.as_deref(), Some(HOME));
         assert_eq!(home, own);
         // Once its session is gone, its tile stays in that cluster.
@@ -3027,9 +3147,15 @@ mod tests {
         assert_eq!(task_line(&task(Working, "old reply"), "Bash"), "Bash");
         assert_eq!(task_line(&task(Waiting, ""), "Allow Bash?"), "Allow Bash?");
         assert_eq!(task_line(&task(Waiting, ""), ""), "Waits for you");
-        assert_eq!(task_line(&task(Done, "All\n\n  done   now."), "idle"), "All done now.");
+        assert_eq!(
+            task_line(&task(Done, "All\n\n  done   now."), "idle"),
+            "All done now."
+        );
         assert_eq!(task_line(&task(Done, ""), ""), "Done");
-        assert_eq!(task_line(&task(Failed, "No route."), "x"), "Failed: No route.");
+        assert_eq!(
+            task_line(&task(Failed, "No route."), "x"),
+            "Failed: No route."
+        );
         let long = task_line(&task(Done, &"word ".repeat(200)), "");
         assert_eq!(long.chars().count(), LINE_MOST);
         assert!(long.ends_with('\u{2026}'));
@@ -3108,7 +3234,13 @@ mod tests {
         assert!(text.contains("\"do\":\"task\""));
         assert_eq!(serde_json::from_str::<Wish>(&text).unwrap(), wish);
         let bare: Wish = serde_json::from_str(r#"{"do":"hold","hold":true}"#).unwrap();
-        assert_eq!(bare, Wish::Hold { on: None, hold: true });
+        assert_eq!(
+            bare,
+            Wish::Hold {
+                on: None,
+                hold: true
+            }
+        );
         assert_eq!(bare.on(), None);
         let one = [("node-vps".to_string(), "vps".to_string())];
         let two = [one[0].clone(), ("abc".to_string(), "Desk".to_string())];
@@ -3116,14 +3248,22 @@ mod tests {
         assert_eq!(wished_bot(&two, Some("desk")), Ok("abc".into()));
         assert_eq!(wished_bot(&two, Some("node-vps")), Ok("node-vps".into()));
         assert!(wished_bot(&two, None).unwrap_err().contains("--on"));
-        assert!(wished_bot(&two, Some("laptop")).unwrap_err().contains("vps, Desk"));
+        assert!(wished_bot(&two, Some("laptop"))
+            .unwrap_err()
+            .contains("vps, Desk"));
         assert!(wished_bot(&[], None).unwrap_err().contains("No bot"));
     }
 
     #[test]
     fn closing_a_task_asks_only_while_it_works() {
-        assert_eq!(close_message("7f3a9c"), json!({"t":"task_close","intent":"7f3a9c"}));
-        assert_eq!(close_finished_message(), json!({"t":"task_close","finished":true}));
+        assert_eq!(
+            close_message("7f3a9c"),
+            json!({"t":"task_close","intent":"7f3a9c"})
+        );
+        assert_eq!(
+            close_finished_message(),
+            json!({"t":"task_close","finished":true})
+        );
         let t = |state| Task {
             intent: "i".into(),
             id: String::new(),
@@ -3165,7 +3305,10 @@ mod tests {
             })
         );
         let all = json!({"t":"error","for":"task_close","text":"busy"});
-        assert!(matches!(hear_bot(&all), Some(BotHeard::Refused { intent: None, .. })));
+        assert!(matches!(
+            hear_bot(&all),
+            Some(BotHeard::Refused { intent: None, .. })
+        ));
     }
 
     #[test]
@@ -3182,8 +3325,16 @@ mod tests {
         assert_eq!(one.on(), Some("vps"));
         assert!(one.asks_first());
         assert!(!all.asks_first());
-        assert!(!Wish::Hold { on: None, hold: true }.asks_first());
-        assert!(Wish::Hold { on: None, hold: false }.asks_first());
+        assert!(!Wish::Hold {
+            on: None,
+            hold: true
+        }
+        .asks_first());
+        assert!(Wish::Hold {
+            on: None,
+            hold: false
+        }
+        .asks_first());
     }
     #[test]
     fn a_bots_schedules_are_heard_and_said_as_the_contract_says() {
@@ -3234,20 +3385,36 @@ mod tests {
             json!({"t":"bot_schedule","name":"Weekly","when":{"every":"week","day":"mon","at":"09:00"},
                    "prompt":"Plan the week","project":"/home/bot/work/widgets"})
         );
-        assert_eq!(schedule_remove_message("s1"), json!({"t":"bot_schedule_remove","id":"s1"}));
-        assert_eq!(schedule_run_message("s1"), json!({"t":"bot_schedule_run","id":"s1"}));
+        assert_eq!(
+            schedule_remove_message("s1"),
+            json!({"t":"bot_schedule_remove","id":"s1"})
+        );
+        assert_eq!(
+            schedule_run_message("s1"),
+            json!({"t":"bot_schedule_run","id":"s1"})
+        );
         // A refusal names the schedule by its id.
         assert_eq!(
-            hear_bot(&json!({"t":"error","for":"bot_schedule","id":"s1","text":"No such schedule."})),
+            hear_bot(
+                &json!({"t":"error","for":"bot_schedule","id":"s1","text":"No such schedule."})
+            ),
             Some(BotHeard::Refused {
                 what: "bot_schedule".into(),
                 intent: Some("s1".into()),
                 text: "No such schedule.".into(),
             })
         );
-        assert_eq!(find_schedule(&t.schedules, "tidy").map(|s| s.id.as_str()), Ok("s2"));
-        assert_eq!(find_schedule(&t.schedules, "s1").map(|s| s.id.as_str()), Ok("s1"));
-        assert!(find_schedule(&t.schedules, "nope").unwrap_err().contains("Morning brief, Tidy"));
+        assert_eq!(
+            find_schedule(&t.schedules, "tidy").map(|s| s.id.as_str()),
+            Ok("s2")
+        );
+        assert_eq!(
+            find_schedule(&t.schedules, "s1").map(|s| s.id.as_str()),
+            Ok("s1")
+        );
+        assert!(find_schedule(&t.schedules, "nope")
+            .unwrap_err()
+            .contains("Morning brief, Tidy"));
     }
 
     #[test]
@@ -3273,13 +3440,29 @@ mod tests {
             ("6h", When::Hours { hours: 6 }),
         ] {
             assert_eq!(parse_rhythm(typed), Ok(when.clone()), "{typed}");
-            assert_eq!(parse_rhythm(&rhythm_input(&when)), Ok(when), "{typed} round trip");
+            assert_eq!(
+                parse_rhythm(&rhythm_input(&when)),
+                Ok(when),
+                "{typed} round trip"
+            );
         }
-        for bad in ["", "daily", "25:00", "7:3", "monday tuesday 9", "every 0 hours", "13pm", "soon 9"] {
+        for bad in [
+            "",
+            "daily",
+            "25:00",
+            "7:3",
+            "monday tuesday 9",
+            "every 0 hours",
+            "13pm",
+            "soon 9",
+        ] {
             assert_eq!(parse_rhythm(bad), Err(RHYTHM_HELP.into()), "{bad}");
         }
         assert_eq!(rhythm_words(&day("07:30")), "Every day at 07:30");
-        assert_eq!(rhythm_words(&When::Weekdays { at: "07:30".into() }), "Weekdays at 07:30");
+        assert_eq!(
+            rhythm_words(&When::Weekdays { at: "07:30".into() }),
+            "Weekdays at 07:30"
+        );
         assert_eq!(rhythm_words(&week("wed", "18:00")), "Wednesdays at 18:00");
         assert_eq!(rhythm_words(&When::Hours { hours: 1 }), "Every hour");
         assert_eq!(rhythm_words(&When::Hours { hours: 3 }), "Every 3 hours");
@@ -3291,7 +3474,10 @@ mod tests {
         let now = 1_797_163_200;
         let cph = 3600;
         assert_eq!(local_when(now + 2 * 3600, now, cph), "today 15:00");
-        assert_eq!(local_when(now + 19 * 3600 + 30 * 60, now, cph), "tomorrow 08:30");
+        assert_eq!(
+            local_when(now + 19 * 3600 + 30 * 60, now, cph),
+            "tomorrow 08:30"
+        );
         assert_eq!(local_when(now + 3 * 86_400, now, cph), "Wed 13:00");
         assert_eq!(local_when(now + 20 * 86_400, now, cph), "2 Jan 13:00");
         assert_eq!(local_when(now - 86_400, now, cph), "yesterday 13:00");
@@ -3300,9 +3486,18 @@ mod tests {
 
     #[test]
     fn the_pcs_zone_is_named_as_a_bot_on_linux_knows_it() {
-        assert_eq!(pc_zone(Some("Romance Standard Time"), 3600), "Europe/Copenhagen");
-        assert_eq!(pc_zone(Some("Eastern Standard Time"), -5 * 3600), "America/New_York");
-        assert_eq!(pc_zone(Some("Nowhere Standard Time"), 2 * 3600), "Etc/GMT-2");
+        assert_eq!(
+            pc_zone(Some("Romance Standard Time"), 3600),
+            "Europe/Copenhagen"
+        );
+        assert_eq!(
+            pc_zone(Some("Eastern Standard Time"), -5 * 3600),
+            "America/New_York"
+        );
+        assert_eq!(
+            pc_zone(Some("Nowhere Standard Time"), 2 * 3600),
+            "Etc/GMT-2"
+        );
         assert_eq!(pc_zone(None, -3 * 3600), "Etc/GMT+3");
         assert_eq!(pc_zone(None, 0), "UTC");
         assert_eq!(pc_zone(None, 5 * 3600 + 1800), "UTC");
@@ -3329,15 +3524,26 @@ mod tests {
         assert_eq!(errors.last_result, Some(SensorResult::Fired));
         assert_eq!(errors.project.as_deref(), Some("site"));
         assert!(errors.by_bot() && !ci.by_bot());
-        assert_eq!((ci.last_result, ci.project.as_deref(), ci.on), (None, None, false));
+        assert_eq!(
+            (ci.last_result, ci.project.as_deref(), ci.on),
+            (None, None, false)
+        );
         assert_eq!(
             sensor_switch_message("n2", true),
             json!({"t":"bot_sensor","id":"n2","on":true})
         );
-        assert_eq!(sensor_remove_message("n2"), json!({"t":"bot_sensor_remove","id":"n2"}));
-        assert_eq!(sensor_run_message("n2"), json!({"t":"bot_sensor_run","id":"n2"}));
         assert_eq!(
-            hear_bot(&json!({"t":"error","for":"bot_sensor_run","id":"n2","text":"It is running now."})),
+            sensor_remove_message("n2"),
+            json!({"t":"bot_sensor_remove","id":"n2"})
+        );
+        assert_eq!(
+            sensor_run_message("n2"),
+            json!({"t":"bot_sensor_run","id":"n2"})
+        );
+        assert_eq!(
+            hear_bot(
+                &json!({"t":"error","for":"bot_sensor_run","id":"n2","text":"It is running now."})
+            ),
             Some(BotHeard::Refused {
                 what: "bot_sensor_run".into(),
                 intent: Some("n2".into()),

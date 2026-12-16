@@ -98,8 +98,13 @@ pub fn table(turns: &[Turn]) -> String {
     };
     for (turn, t) in turns.iter().zip(&all) {
         let id: String = turn.id.chars().take(22).collect();
-        let nums = [t.models, t.snapshots, t.actions, t.reflexes, t.diff_bytes].map(|n| n.to_string());
-        out.push_str(&row(&id, nums, [t.to_text, t.to_token, t.to_audio, t.to_action]));
+        let nums =
+            [t.models, t.snapshots, t.actions, t.reflexes, t.diff_bytes].map(|n| n.to_string());
+        out.push_str(&row(
+            &id,
+            nums,
+            [t.to_text, t.to_token, t.to_audio, t.to_action],
+        ));
     }
     let med = |f: fn(&Tally) -> Option<u64>| {
         let v: Vec<u64> = all.iter().filter_map(f).collect();
@@ -156,7 +161,12 @@ mod tests {
                 mark(1_500_000, "model.start", None, ""),
                 mark(2_500_000, "model.first_token", None, "text_delta"),
                 mark(2_700_000, "voice.first_audio", None, ""),
-                mark(3_000_000, "mcp.call", None, "mcp__horadric__takeover_snapshot"),
+                mark(
+                    3_000_000,
+                    "mcp.call",
+                    None,
+                    "mcp__horadric__takeover_snapshot",
+                ),
                 mark(3_100_000, "mcp.call", None, "mcp__horadric__takeover_click"),
                 mark(3_200_000, "changes.told", Some(300), ""),
                 mark(3_300_000, "model.diff", Some(40), ""),

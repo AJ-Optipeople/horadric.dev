@@ -680,7 +680,10 @@ impl OpenEar {
             self.resumed = true;
             out.push(Out::Resumed);
         }
-        let held = self.got.as_ref().filter(|(r, _)| r.covers(self.phrase, voice));
+        let held = self
+            .got
+            .as_ref()
+            .filter(|(r, _)| r.covers(self.phrase, voice));
         if let Some(text) = held.map(|(_, t)| t.clone()) {
             let (wait, hold) = self.wait(&text);
             if hold {
@@ -927,10 +930,13 @@ mod tests {
                     outs.extend(ear.hear(&c, EVERY));
                     for o in outs {
                         match o {
-                            Out::Write { seq, pcm, early, .. } => {
+                            Out::Write {
+                                seq, pcm, early, ..
+                            } => {
                                 self.writings += 1;
                                 self.early += usize::from(early);
-                                self.due.push((tick + self.late, seq, (self.says)(pcm.len())));
+                                self.due
+                                    .push((tick + self.late, seq, (self.says)(pcm.len())));
                             }
                             Out::Draft { text, .. } => self.drafts.push(text),
                             Out::Said { text, .. } => came.push(Came::Said(ear.end, text)),
@@ -980,10 +986,21 @@ mod tests {
         let mut ear = OpenEar::new();
         let came = hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.5), (0.001, 1.5), (0.1, 1.0), (0.001, 3.5)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.5),
+                (0.001, 1.5),
+                (0.1, 1.0),
+                (0.001, 3.5),
+            ],
         );
-        let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
-        assert!(on_time(at - ms(5000), pause("Open the settings and")), "{at}");
+        let [Came::Said(at, _)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        assert!(
+            on_time(at - ms(5000), pause("Open the settings and")),
+            "{at}"
+        );
     }
 
     #[test]
@@ -991,7 +1008,13 @@ mod tests {
         let mut ear = OpenEar::new();
         let came = hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 3.2), (0.1, 1.0), (0.001, 3.2)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 3.2),
+                (0.1, 1.0),
+                (0.001, 3.2),
+            ],
         );
         assert_eq!(came.len(), 2, "{came:?}");
     }
@@ -1001,7 +1024,9 @@ mod tests {
         let mut ear = OpenEar::new();
         let says = said("Stop.");
         let mut w = Writer::new(2, &says);
-        assert!(w.hear(&mut ear, &[(0.001, 1.0), (0.2, 0.15), (0.001, 3.5)]).is_empty());
+        assert!(w
+            .hear(&mut ear, &[(0.001, 1.0), (0.2, 0.15), (0.001, 3.5)])
+            .is_empty());
         assert_eq!(w.writings, 0);
         // A cough as long as a short word may be drafted, never said.
         assert!(hear(&mut ear, &[(0.2, 0.25), (0.001, 3.5)]).is_empty());
@@ -1030,7 +1055,11 @@ mod tests {
         let mut w = Writer::new(2, &says);
         w.hear(&mut ear, &[(0.001, 30.0)]);
         assert_eq!(w.writings, 0);
-        assert!(ear.pcm.len() <= super::super::LEAD + ms(20), "{}", ear.pcm.len());
+        assert!(
+            ear.pcm.len() <= super::super::LEAD + ms(20),
+            "{}",
+            ear.pcm.len()
+        );
     }
 
     #[test]
@@ -1052,10 +1081,15 @@ mod tests {
         let mut w = Writer::new(5, &says);
         let came = w.hear(&mut ear, &parts);
         assert_eq!(came.len(), 1, "{came:?}");
-        let Came::Said(at, text) = &came[0] else { panic!("{came:?}") };
+        let Came::Said(at, text) = &came[0] else {
+            panic!("{came:?}")
+        };
         assert_eq!(text, "Open LinkedIn in a new browser window.");
         let after = at - last_word(&parts);
-        assert!(on_time(after, ms(Pace::Normal.floor_ms() as usize)), "{after}");
+        assert!(
+            on_time(after, ms(Pace::Normal.floor_ms() as usize)),
+            "{after}"
+        );
         assert_eq!(w.early, 1);
         assert!(!w.drafts.is_empty());
     }
@@ -1069,7 +1103,9 @@ mod tests {
             let says = |_: usize| text.to_string();
             let mut w = Writer::new(5, &says);
             let came = w.hear(&mut ear, &parts);
-            let [Came::Said(at, _)] = came.as_slice() else { panic!("{text}: {came:?}") };
+            let [Came::Said(at, _)] = came.as_slice() else {
+                panic!("{text}: {came:?}")
+            };
             let after = at - last_word(&parts);
             assert!(on_time(after, pause(text)), "{text}: {after}");
             assert!((ms(1300)..ms(1800)).contains(&after), "{text}: {after}");
@@ -1086,7 +1122,9 @@ mod tests {
             let says = said("What's happening?");
             let mut w = Writer::new(5, &says);
             let came = w.hear(&mut ear, &parts);
-            let [Came::Said(at, _)] = came.as_slice() else { panic!("{pace:?}: {came:?}") };
+            let [Came::Said(at, _)] = came.as_slice() else {
+                panic!("{pace:?}: {came:?}")
+            };
             after.push(at - last_word(&parts));
         }
         // Short is the pause before the feedback, about 0.9 s.
@@ -1103,7 +1141,9 @@ mod tests {
             ear.set_turn(Pace::Normal, asked, false);
             let mut w = Writer::new(5, &says);
             let came = w.hear(&mut ear, &parts);
-            let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
+            let [Came::Said(at, _)] = came.as_slice() else {
+                panic!("{came:?}")
+            };
             at - last_word(&parts)
         };
         assert!(at(true) < ms(900), "{}", at(true));
@@ -1117,7 +1157,9 @@ mod tests {
         let says = said("Open LinkedIn and");
         let mut w = Writer::new(5, &says);
         let came = w.hear(&mut ear, &parts);
-        let [Came::Said(at, _)] = came.as_slice() else { panic!("{came:?}") };
+        let [Came::Said(at, _)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
         let after = at - last_word(&parts);
         assert!(on_time(after, pause("Open LinkedIn and")), "{after}");
         assert!(after > ms(2500), "{after}");
@@ -1126,7 +1168,13 @@ mod tests {
 
     #[test]
     fn speech_after_the_early_writing_throws_it_away() {
-        let parts = [(0.001, 1.0), (0.1, 1.0), (0.001, 0.32), (0.1, 1.0), (0.001, 3.5)];
+        let parts = [
+            (0.001, 1.0),
+            (0.1, 1.0),
+            (0.001, 0.32),
+            (0.1, 1.0),
+            (0.001, 3.5),
+        ];
         let mut ear = OpenEar::new();
         // The first writing is short; the one after the breath holds it all.
         let says = |len: usize| {
@@ -1138,7 +1186,9 @@ mod tests {
         };
         let mut w = Writer::new(3, &says);
         let came = w.hear(&mut ear, &parts);
-        let [Came::Said(_, text)] = came.as_slice() else { panic!("{came:?}") };
+        let [Came::Said(_, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
         assert_eq!(text, "Open LinkedIn and the inbox from Acme.");
         assert_eq!(w.early, 2);
     }
@@ -1150,7 +1200,9 @@ mod tests {
         let says = said("Stop.");
         let mut w = Writer::new(4, &says);
         let came = w.hear(&mut ear, &parts);
-        let [Came::Said(at, text)] = came.as_slice() else { panic!("{came:?}") };
+        let [Came::Said(at, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
         assert_eq!(text, "Stop.");
         let after = at - last_word(&parts);
         assert!(after < EARLY_QUIET, "{after}");
@@ -1178,7 +1230,13 @@ mod tests {
     #[test]
     fn a_hold_lets_the_human_think_then_hears_the_rest() {
         // "Hold on." then four seconds to think, then the command.
-        let parts = [(0.001, 1.0), (0.1, 0.6), (0.001, 4.0), (0.1, 1.5), (0.001, 2.5)];
+        let parts = [
+            (0.001, 1.0),
+            (0.1, 0.6),
+            (0.001, 4.0),
+            (0.1, 1.5),
+            (0.001, 2.5),
+        ];
         let mut ear = OpenEar::new();
         let says = |len: usize| match len < ms(1500) {
             true => "Hold on.".to_string(),
@@ -1186,7 +1244,9 @@ mod tests {
         };
         let mut w = Writer::new(5, &says);
         let came = w.hear(&mut ear, &parts);
-        let [Came::Said(_, text)] = came.as_slice() else { panic!("{came:?}") };
+        let [Came::Said(_, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
         assert_eq!(text, "Open the mail from Acme.");
         assert_eq!(w.dropped, 0);
     }
@@ -1228,7 +1288,13 @@ mod tests {
         let mut w = Writer::new(5, &says);
         w.hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 0.3), (0.001, 7.0)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 2.0),
+                (0.1, 0.3),
+                (0.001, 7.0),
+            ],
         );
         assert_eq!((w.resumed, w.dropped), (1, 1));
     }
@@ -1245,7 +1311,13 @@ mod tests {
         let mut w = Writer::new(5, &says);
         let came = w.hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 1.2), (0.001, 2.0)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 2.0),
+                (0.1, 1.2),
+                (0.001, 2.0),
+            ],
         );
         assert_eq!(came.len(), 2, "{came:?}");
         assert_eq!((w.resumed, w.dropped), (1, 0));
@@ -1254,7 +1326,13 @@ mod tests {
         let mut w = Writer::new(5, &says);
         w.hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 4.0), (0.1, 1.2), (0.001, 2.0)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 4.0),
+                (0.1, 1.2),
+                (0.001, 2.0),
+            ],
         );
         assert_eq!(w.resumed, 0);
     }
@@ -1266,14 +1344,23 @@ mod tests {
         let mut w = Writer::new(5, &says);
         let came = w.hear(
             &mut ear,
-            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.2, 0.25), (0.001, 3.5)],
+            &[
+                (0.001, 1.0),
+                (0.1, 1.0),
+                (0.001, 2.0),
+                (0.2, 0.25),
+                (0.001, 3.5),
+            ],
         );
         assert_eq!(came.len(), 1, "{came:?}");
         assert_eq!((w.resumed, w.dropped), (1, 1));
         // And speech the ear goes deaf to.
         let mut ear = OpenEar::new();
         let mut w = Writer::new(5, &says);
-        w.hear(&mut ear, &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 0.5)]);
+        w.hear(
+            &mut ear,
+            &[(0.001, 1.0), (0.1, 1.0), (0.001, 2.0), (0.1, 0.5)],
+        );
         assert_eq!(w.resumed, 1);
         assert!(matches!(ear.deaf(), Some(Out::Dropped)));
     }
@@ -1288,7 +1375,9 @@ mod tests {
         let says = said("Open the inbox and");
         let mut w = Writer::new(165, &says);
         let came = w.hear(&mut ear, &parts);
-        let [Came::Said(at, text)] = came.as_slice() else { panic!("{came:?}") };
+        let [Came::Said(at, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
         assert_eq!(text, "Open the inbox and");
         let after = at - last_word(&parts);
         let ceiling = ms(Pace::Normal.ceiling_ms() as usize);

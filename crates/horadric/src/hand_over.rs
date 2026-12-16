@@ -114,7 +114,9 @@ mod tests {
         assert!(none.unwrap().is_err());
         assert!(answer(true, "other_tool", &args, &mut |_| Ok(json!({}))).is_none());
         // Any other session is neither offered it nor answered.
-        assert!(answer(false, NAME, &args, &mut |_| Ok(json!({}))).unwrap().is_err());
+        assert!(answer(false, NAME, &args, &mut |_| Ok(json!({})))
+            .unwrap()
+            .is_err());
         assert_eq!(tools_for(true).len(), 1);
         assert!(tools_for(false).is_empty());
     }

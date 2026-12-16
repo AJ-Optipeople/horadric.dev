@@ -329,7 +329,10 @@ pub fn engine_label(engine: Engine) -> String {
     match engine {
         Engine::Auto => match ahead::state() {
             ahead::State::Fetching(got) => {
-                format!("Automatic, fetching Parakeet, {} of {mb} MB", got / 1_000_000)
+                format!(
+                    "Automatic, fetching Parakeet, {} of {mb} MB",
+                    got / 1_000_000
+                )
             }
             ahead::State::Failed(_) => {
                 "Automatic, Whisper; Parakeet's fetch failed and tries again at the next start"

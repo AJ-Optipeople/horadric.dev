@@ -53,13 +53,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
-};
-use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::*;
@@ -94,12 +94,12 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod open;
-/// The Hireling's stops: the human's touch, looked at before every send.
-pub(crate) mod touch;
 pub(crate) mod reflex;
 pub(crate) mod ride;
 /// `takeover_do`, a few checked actions in one call.
 mod script;
+/// The Hireling's stops: the human's touch, looked at before every send.
+pub(crate) mod touch;
 
 /// The most elements one snapshot holds, so a vast window can not take
 /// minutes or fill the context.
@@ -446,7 +446,11 @@ pub fn risk(doing: Doing, scene: &Scene) -> Option<String> {
 /// `hireling_risk` on top (docs/plan/skydive.md step 2). It acts with no
 /// glide, so nobody sees the aim: what commits must ask. Only ever adds.
 fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
-    let wider = || serves_hireling().then(|| wider_risk(doing, scene)).flatten();
+    let wider = || {
+        serves_hireling()
+            .then(|| wider_risk(doing, scene))
+            .flatten()
+    };
     risk(doing, scene).or_else(wider)
 }
 
@@ -1780,7 +1784,13 @@ enum Found {
 }
 
 impl Snap {
-    fn keep(&mut self, hwnd: isize, refs: Vec<String>, elements: Vec<IUIAutomationElement>, nodes: &[Node]) {
+    fn keep(
+        &mut self,
+        hwnd: isize,
+        refs: Vec<String>,
+        elements: Vec<IUIAutomationElement>,
+        nodes: &[Node],
+    ) {
         self.reads.retain(|k| k.hwnd != hwnd);
         self.reads.push(WindowRead {
             hwnd,
@@ -2297,9 +2307,8 @@ pub fn list_windows() -> Vec<Window> {
         .filter_map(|id| {
             // Horadric's tiles and stage are tool windows, kept out of the
             // taskbar; any other program's are not what a person works in.
-            let tool = unsafe { GetWindowLongW(hwnd(id), GWL_EXSTYLE) } as u32
-                & WS_EX_TOOLWINDOW.0
-                != 0;
+            let tool =
+                unsafe { GetWindowLongW(hwnd(id), GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
             if tool && !home {
                 return None;
             }
@@ -3007,9 +3016,13 @@ impl Takeover {
                 };
                 let lean = || -> windows::core::Result<IUIAutomationCacheRequest> {
                     let r = request(TreeScope_Subtree)?;
-                    let shown = uia
-                        .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
-                    r.SetTreeFilter(&uia.CreateAndCondition(&uia.ControlViewCondition()?, &shown)?)?;
+                    let shown = uia.CreatePropertyCondition(
+                        UIA_IsOffscreenPropertyId,
+                        &VARIANT::from(false),
+                    )?;
+                    r.SetTreeFilter(
+                        &uia.CreateAndCondition(&uia.ControlViewCondition()?, &shown)?,
+                    )?;
                     Ok(r)
                 };
                 Com {
@@ -4028,7 +4041,9 @@ impl Takeover {
             origin.bottom - origin.top
         );
         if !lean {
-            head.push_str(" Places are x,y from the window's top left corner, then width x height.");
+            head.push_str(
+                " Places are x,y from the window's top left corner, then width x height.",
+            );
         }
         head.push_str(REFS_HOLD);
         let count = nodes.len();
@@ -4107,7 +4122,11 @@ impl Takeover {
     fn aim(&mut self, w: &Window, args: &Value, typing: bool) -> Result<Aim, String> {
         mark_here("aim.start", None, "");
         let aim = self.aim_untimed(w, args, typing);
-        mark_here("aim.found", None, if aim.is_ok() { "" } else { "not found" });
+        mark_here(
+            "aim.found",
+            None,
+            if aim.is_ok() { "" } else { "not found" },
+        );
         aim
     }
 
@@ -4778,10 +4797,12 @@ fn not_named(title: &str, found: &[Aim], wanted: &str) -> String {
     }
     let near: Vec<String> = near
         .iter()
-        .map(|&i| match runtime_id(&found[i].el).filter(|id| !id.is_empty()) {
-            Some(id) => format!("{} [{}]", found[i].what(), tree_diff::ref_of(&id)),
-            None => found[i].what(),
-        })
+        .map(
+            |&i| match runtime_id(&found[i].el).filter(|id| !id.is_empty()) {
+                Some(id) => format!("{} [{}]", found[i].what(), tree_diff::ref_of(&id)),
+                None => found[i].what(),
+            },
+        )
         .collect();
     why.push_str(&format!(
         ". Closest there: {}. Act by one of these, or take a takeover_snapshot",
@@ -6187,7 +6208,10 @@ mod tests {
             view,
             ..Default::default()
         };
-        assert_eq!(list_rows(Some(&list(Some(500), Some(5.0))), 25, 25), Some(500));
+        assert_eq!(
+            list_rows(Some(&list(Some(500), Some(5.0))), 25, 25),
+            Some(500)
+        );
         assert_eq!(list_rows(Some(&list(None, Some(5.0))), 25, 25), Some(500));
         // A view of all of it, or none said: as many as were read.
         assert_eq!(list_rows(Some(&list(None, Some(100.0))), 25, 25), Some(25));
@@ -6219,8 +6243,16 @@ mod tests {
             state: vec!["offscreen"],
             ..button.clone()
         };
-        let refs: Vec<String> = ["e0000000", "e1111111", "e2222222"].map(String::from).to_vec();
-        let lean = lean_text("Head.", &[text, button.clone(), hidden], &refs, false, 10_000);
+        let refs: Vec<String> = ["e0000000", "e1111111", "e2222222"]
+            .map(String::from)
+            .to_vec();
+        let lean = lean_text(
+            "Head.",
+            &[text, button.clone(), hidden],
+            &refs,
+            false,
+            10_000,
+        );
         assert_eq!(
             lean,
             "Head. Only what can be acted on is listed.\nfocus: Button \"Reply\" [e1111111]"
@@ -6431,7 +6463,6 @@ mod tests {
         assert_eq!((back(ax, 1920), back(ay, 1080)), (1919, 0));
         assert_eq!(absolute(3, 3, [0, 0, 0, 0]), (0, 0));
     }
-
 
     /// Not a check but a run to watch: opens a file in Notepad, reads it,
     /// types, selects all, takes pictures, closes the tab without saving.

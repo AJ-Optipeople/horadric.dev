@@ -187,7 +187,10 @@ mod tests {
 
         // The pinned DLLs are 36 MB, too much for a test, so a stand in
         // for each shows only that a wrong one is refused.
-        assert!(sign(&key_path, &dir, "Notes").is_err(), "signed without the runtime");
+        assert!(
+            sign(&key_path, &dir, "Notes").is_err(),
+            "signed without the runtime"
+        );
         for extra in release::EXTRAS {
             std::fs::write(dir.join(extra.name), b"not it").unwrap();
         }

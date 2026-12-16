@@ -102,7 +102,10 @@ mod tests {
         assert!(wanted(Engine::Auto, "en", true, false));
         assert!(!wanted(Engine::Auto, "en", true, true), "already here");
         assert!(!wanted(Engine::Auto, "en", false, false), "no runtime");
-        assert!(!wanted(Engine::Auto, "da", true, false), "Danish stays on Whisper");
+        assert!(
+            !wanted(Engine::Auto, "da", true, false),
+            "Danish stays on Whisper"
+        );
         assert!(!wanted(Engine::Whisper, "en", true, false));
         // Picking Parakeet fetches at its first recording, with the bar.
         assert!(!wanted(Engine::Parakeet, "en", true, false));

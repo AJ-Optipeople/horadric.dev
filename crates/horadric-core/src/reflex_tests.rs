@@ -120,7 +120,10 @@ const SAID: &[(&str, &str)] = &[
     ("type hello", "type:hello"),
     ("Type Hello.", "type:Hello"),
     ("type Hello, world.", "type:Hello, world"),
-    ("type I'll be there at 5. See you.", "type:I'll be there at 5. See you."),
+    (
+        "type I'll be there at 5. See you.",
+        "type:I'll be there at 5. See you.",
+    ),
     ("type \"Thanks, Bob\"", "type:Thanks, Bob"),
     ("type: invoice 42", "type:invoice 42"),
     ("type in Copenhagen", "type:Copenhagen"),
@@ -240,7 +243,10 @@ const SAID: &[(&str, &str)] = &[
     ("skriv hej", "type:hej"),
     ("Skriv Hej Anna.", "type:Hej Anna"),
     ("skriv ind København", "type:København"),
-    ("skriv mødet er flyttet til 14", "type:mødet er flyttet til 14"),
+    (
+        "skriv mødet er flyttet til 14",
+        "type:mødet er flyttet til 14",
+    ),
     ("tilbage", "back"),
     ("gå tilbage", "back"),
     ("Gå tilbage.", "back"),
@@ -322,17 +328,25 @@ fn said_with_noise() {
         "just ",
         "go ahead and ",
     ];
-    let en_tail = ["", ".", "!", "?", " please", " please.", ", thanks", " now", " for me"];
-    let da_lead = ["", "øh ", "Øhm, ", "kan du ", "vil du lige ", "Okay, ", "så ", "gider du "];
-    let da_tail = ["", ".", "!", " tak", " lige", ", tak.", " for mig", " nu"];
-    let cases: [&dyn Fn(&str) -> String; 3] = [
-        &|s| s.to_string(),
-        &|s| s.to_uppercase(),
-        &|s| {
-            let mut c = s.chars();
-            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
-        },
+    let en_tail = [
+        "", ".", "!", "?", " please", " please.", ", thanks", " now", " for me",
     ];
+    let da_lead = [
+        "",
+        "øh ",
+        "Øhm, ",
+        "kan du ",
+        "vil du lige ",
+        "Okay, ",
+        "så ",
+        "gider du ",
+    ];
+    let da_tail = ["", ".", "!", " tak", " lige", ", tak.", " for mig", " nu"];
+    let cases: [&dyn Fn(&str) -> String; 3] = [&|s| s.to_string(), &|s| s.to_uppercase(), &|s| {
+        let mut c = s.chars();
+        c.next()
+            .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+    }];
     let mut wrong = Vec::new();
     let mut n = 0;
     let mut run = |table: &[(&str, &str)], lead: &[&str], tail: &[&str]| {
@@ -354,7 +368,12 @@ fn said_with_noise() {
     run(english, &en_lead, &en_tail);
     run(danish, &da_lead, &da_tail);
     assert!(n > 1000, "only {n} phrasings");
-    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 fn el(name: &str, role: &str) -> Element {
@@ -465,7 +484,10 @@ fn a_count_or_a_key_hint_is_left_out_only_when_nothing_else_fits() {
             double: false
         })
     );
-    let els = vec![el("Reply (Ctrl+R)", "Button"), el("Inbox 3 unread", "TreeItem")];
+    let els = vec![
+        el("Reply (Ctrl+R)", "Button"),
+        el("Inbox 3 unread", "TreeItem"),
+    ];
     assert_eq!(
         act("click reply", &els),
         Ok(Act::Click {
@@ -493,7 +515,11 @@ fn a_count_or_a_key_hint_is_left_out_only_when_nothing_else_fits() {
 
 #[test]
 fn two_of_a_name_go_to_the_talker() {
-    let els = vec![el("Close", "Button"), el("Close", "Button"), el("OK", "Button")];
+    let els = vec![
+        el("Close", "Button"),
+        el("Close", "Button"),
+        el("OK", "Button"),
+    ];
     assert_eq!(act("click close", &els), Err(Refused::Ambiguous(2)));
     let els = vec![el("New", "Button"), el("new", "MenuItem")];
     assert_eq!(act("click new", &els), Err(Refused::Ambiguous(2)));
@@ -536,7 +562,11 @@ fn a_name_with_its_role_word_in_it_is_tried_whole_first() {
 #[test]
 fn only_what_can_be_acted_on_counts() {
     // The text "Reply" beside the button is no second Reply.
-    let els = vec![el("Reply", "Text"), el("Reply", "Button"), el("Reply", "Pane")];
+    let els = vec![
+        el("Reply", "Text"),
+        el("Reply", "Button"),
+        el("Reply", "Pane"),
+    ];
     assert_eq!(
         act("click reply", &els),
         Ok(Act::Click {
@@ -605,7 +635,10 @@ fn nothing_risky_is_a_reflex() {
         "click stop",
     ] {
         let got = act(said, &els);
-        assert!(matches!(got, Err(Refused::Risky(_))), "{said:?} gave {got:?}");
+        assert!(
+            matches!(got, Err(Refused::Risky(_))),
+            "{said:?} gave {got:?}"
+        );
     }
 }
 
@@ -617,9 +650,17 @@ fn a_permission_is_never_given_by_reflex() {
         el("Continue", "Button"),
         el("Turn off", "Button"),
     ];
-    for said in ["click allow", "klik på tillad", "click continue", "click turn off"] {
+    for said in [
+        "click allow",
+        "klik på tillad",
+        "click continue",
+        "click turn off",
+    ] {
         let got = act(said, &els);
-        assert!(matches!(got, Err(Refused::Risky(_))), "{said:?} gave {got:?}");
+        assert!(
+            matches!(got, Err(Refused::Risky(_))),
+            "{said:?} gave {got:?}"
+        );
     }
 }
 
@@ -638,8 +679,14 @@ fn risky_words_are_whole_words_split_where_the_case_turns() {
 fn the_wider_judgement_is_asked_too() {
     // Words only the Hireling's wider list holds.
     let els = vec![el("Videresend", "Button"), el("Subscribe", "Button")];
-    assert!(matches!(act("klik på videresend", &els), Err(Refused::Risky(_))));
-    assert!(matches!(act("click subscribe", &els), Err(Refused::Risky(_))));
+    assert!(matches!(
+        act("klik på videresend", &els),
+        Err(Refused::Risky(_))
+    ));
+    assert!(matches!(
+        act("click subscribe", &els),
+        Err(Refused::Risky(_))
+    ));
 }
 
 #[test]

@@ -186,8 +186,7 @@ pub const REPLY_SHORT: usize = 1000;
 /// The most files a task lists.
 pub const FILES_MOST: usize = 50;
 
-const USAGE: &str =
-    "It stopped on a usage limit. The bot is on hold until a controller frees it.";
+const USAGE: &str = "It stopped on a usage limit. The bot is on hold until a controller frees it.";
 const USAGE_ALONE: &str = "It stopped on a usage limit. Say go on when the limit is over.";
 const NEVER_STARTED: &str = "The session never started: is claude logged in on the bot?";
 const BOOT_STARTING: &str = "The node restarted while it was starting. It was not started again.";
@@ -872,17 +871,15 @@ impl Refused {
             Refused::LongPrompt => {
                 format!("The task is longer than {PROMPT_MOST} characters.")
             }
-            Refused::NoHome => {
-                "This bot has no home, so a task must name a project.".into()
-            }
+            Refused::NoHome => "This bot has no home, so a task must name a project.".into(),
             Refused::Held => "The bot is on hold. Free it to send tasks.".into(),
             Refused::Usage => {
                 "The bot is on hold: a session stopped on a usage limit. Free it to send tasks."
                     .into()
             }
-            Refused::Full => format!(
-                "The bot is full: {MOST_ACTIVE} tasks are at work and {MOST_QUEUED} wait."
-            ),
+            Refused::Full => {
+                format!("The bot is full: {MOST_ACTIVE} tasks are at work and {MOST_QUEUED} wait.")
+            }
             Refused::Unknown => "The bot has no such task.".into(),
             Refused::AtWork => {
                 "The task is at work. Say more when its turn has ended, or answer what it asks \
@@ -890,19 +887,16 @@ impl Refused {
                     .into()
             }
             Refused::Closed => {
-                "This task's session was closed, so it hears no more. Give it as a new task."
-                    .into()
+                "This task's session was closed, so it hears no more. Give it as a new task.".into()
             }
-            Refused::NoPlace => format!(
-                "{MOST_ACTIVE} tasks are at work. Say it again when one of them has ended."
-            ),
+            Refused::NoPlace => {
+                format!("{MOST_ACTIVE} tasks are at work. Say it again when one of them has ended.")
+            }
             Refused::BadBase => "The task's base is not a plain branch name.".into(),
             Refused::LongContext => {
                 format!("The task's context is longer than {CONTEXT_MOST} bytes.")
             }
-            Refused::HomeBase => {
-                "A task with no project has no branch to start from.".into()
-            }
+            Refused::HomeBase => "A task with no project has no branch to start from.".into(),
         }
     }
 }
@@ -996,32 +990,54 @@ pub enum Event {
     /// The node started. `live` are the sessions with a host now, and
     /// `home` the folder a task with no project runs in, empty when the
     /// node has none.
-    Boot { live: Vec<String>, home: String },
+    Boot {
+        live: Vec<String>,
+        home: String,
+    },
     /// The launch of a task answered with its session's id. A session
     /// whose task is not starting any more (it failed meanwhile) is
     /// stopped: nothing runs outside the cap.
-    Started { intent: String, session: String },
+    Started {
+        intent: String,
+        session: String,
+    },
     /// The launch found the task's branch taken since the task was taken,
     /// and works on `branch` instead, a free name [`branch`] would give.
-    Renamed { intent: String, branch: String },
+    Renamed {
+        intent: String,
+        branch: String,
+    },
     /// The bot's clock, looked at now and then: a turn that has worked
     /// for longer than `limit` seconds, its waits on its human left out,
     /// is stopped and fails; a question unanswered for longer than `ask`
     /// seconds is a no and the turn goes on; and the session of a task
     /// whose turn ended more than `idle` seconds ago is closed. An `idle`
     /// of 0 keeps them.
-    Clock { limit: u64, idle: u64, ask: u64 },
-    LaunchFailed { intent: String, why: String },
+    Clock {
+        limit: u64,
+        idle: u64,
+        ask: u64,
+    },
+    LaunchFailed {
+        intent: String,
+        why: String,
+    },
     /// The session said something, any hook at all: it did start, see
     /// [`START_LIMIT`].
-    Heard { session: String },
+    Heard {
+        session: String,
+    },
     /// The session is blocked on its human: a permission, a question
     /// card.
-    Waiting { session: String },
+    Waiting {
+        session: String,
+    },
     /// It works: again after waiting, or because its human typed into
     /// the session itself after its turn ended (UserPromptSubmit), which
     /// opens a new turn as [`say`] does.
-    Working { session: String },
+    Working {
+        session: String,
+    },
     /// The Stop hook: its turn ended. `head` is the commit its branch is
     /// at when that is not where the branch began, None when it made no
     /// commits and for a home task. `files` is what [`Ledger::listing`]
@@ -1034,26 +1050,42 @@ pub enum Event {
         reply: String,
     },
     /// StopFailure with `rate_limit`.
-    RateLimited { session: String },
+    RateLimited {
+        session: String,
+    },
     /// Any other StopFailure, or words of [`Effect::Say`] that did not
     /// reach the session.
-    Failed { session: String, why: String },
+    Failed {
+        session: String,
+        why: String,
+    },
     /// The session is gone. `asked` when a controller's plain `stop`
     /// ended it; one ended by [`Effect::Stop`] is known here already.
-    Ended { session: String, asked: bool },
+    Ended {
+        session: String,
+        asked: bool,
+    },
     /// The push went through. `remote` is what the remote lists after
     /// it, as [`ls_remote`] reads it.
     Pushed {
         intent: String,
         remote: Vec<(String, String)>,
     },
-    PushFailed { intent: String, why: String },
+    PushFailed {
+        intent: String,
+        why: String,
+    },
     /// The push was refused and the remote's branch holds commits the
     /// task's lacks: its human pushed to it meanwhile. Not a failure:
     /// the next turn takes those commits in.
-    Behind { intent: String },
+    Behind {
+        intent: String,
+    },
     /// A controller's `bot_hold`.
-    Hold { on: bool, by: String },
+    Hold {
+        on: bool,
+        by: String,
+    },
 }
 
 /// Takes a controller's task, or answers an intent it already took with
@@ -1141,9 +1173,7 @@ fn take_full(
         Some(Refused::Held)
     } else if ledger.usage && !queue_held {
         Some(Refused::Usage)
-    } else if ledger.queued() >= MOST_QUEUED
-        && (ledger.active() >= MOST_ACTIVE || ledger.held())
-    {
+    } else if ledger.queued() >= MOST_QUEUED && (ledger.active() >= MOST_ACTIVE || ledger.held()) {
         Some(Refused::Full)
     } else {
         None
@@ -1322,7 +1352,11 @@ pub fn close(
     let mut effects = Vec::new();
     if ask.finished {
         let mut count = 0;
-        for t in ledger.tasks.iter_mut().filter(|t| !t.closed && t.state.ended()) {
+        for t in ledger
+            .tasks
+            .iter_mut()
+            .filter(|t| !t.closed && t.state.ended())
+        {
             shut(t, &mut effects);
             count += 1;
         }
@@ -1342,7 +1376,13 @@ pub fn close(
     if t.closed {
         return (ledger, Ok(0), effects);
     }
-    effects.push(Effect::Audit(line_by(t, "closed", by, &prompt_hash(&t.prompt), now)));
+    effects.push(Effect::Audit(line_by(
+        t,
+        "closed",
+        by,
+        &prompt_hash(&t.prompt),
+        now,
+    )));
     if t.state.ended() {
         shut(t, &mut effects);
     } else {
@@ -1474,7 +1514,10 @@ fn step_with(mut l: Ledger, event: &Event, now: u64, pushes: bool) -> (Ledger, V
             }
         }
         Event::LaunchFailed { intent, why } => {
-            if let Some(i) = l.at(intent).filter(|&i| l.tasks[i].state == State::Starting) {
+            if let Some(i) = l
+                .at(intent)
+                .filter(|&i| l.tasks[i].state == State::Starting)
+            {
                 let reply = format!("It could not be started: {why}");
                 end_saying(&mut l.tasks[i], State::Failed, reply, now, &mut out);
             }
@@ -1776,7 +1819,10 @@ fn boot(l: &mut Ledger, live: &[String], now: u64, pushes: bool, out: &mut Vec<E
             if pushes {
                 out.push(push_of(t));
             } else {
-                let reply = format!("Its work is on `{}` on the node. It was not pushed.", t.branch);
+                let reply = format!(
+                    "Its work is on `{}` on the node. It was not pushed.",
+                    t.branch
+                );
                 end_saying(t, State::Done, reply, now, out);
             }
         } else if t.state == State::Starting {
@@ -2002,13 +2048,16 @@ fn free(base: String, taken: impl Fn(&str) -> bool) -> String {
 /// share one. Case is not told apart, since the remote's other clones
 /// may sit on a disk that does not.
 pub fn branch(prompt: &str, ledger: &Ledger, heads: &[String]) -> String {
-    free(format!("{BRANCHES}{}", tasks::slug(&title(prompt))), |name| {
-        ledger
-            .tasks
-            .iter()
-            .any(|t| t.branch.eq_ignore_ascii_case(name))
-            || heads.iter().any(|h| head(h).eq_ignore_ascii_case(name))
-    })
+    free(
+        format!("{BRANCHES}{}", tasks::slug(&title(prompt))),
+        |name| {
+            ledger
+                .tasks
+                .iter()
+                .any(|t| t.branch.eq_ignore_ascii_case(name))
+                || heads.iter().any(|h| head(h).eq_ignore_ascii_case(name))
+        },
+    )
 }
 
 /// The slug of a new home task's folder: its title's, with a number
@@ -2018,10 +2067,15 @@ pub fn branch(prompt: &str, ledger: &Ledger, heads: &[String]) -> String {
 pub fn slug(prompt: &str, ledger: &Ledger, folders: &[String]) -> String {
     free(tasks::slug(&title(prompt)), |name| {
         let dir = out_dir(name);
-        ledger.tasks.iter().any(|t| t.out.eq_ignore_ascii_case(&dir))
-            || folders
-                .iter()
-                .any(|f| f.trim().trim_end_matches(['/', '\\']).eq_ignore_ascii_case(name))
+        ledger
+            .tasks
+            .iter()
+            .any(|t| t.out.eq_ignore_ascii_case(&dir))
+            || folders.iter().any(|f| {
+                f.trim()
+                    .trim_end_matches(['/', '\\'])
+                    .eq_ignore_ascii_case(name)
+            })
     })
 }
 
@@ -2082,7 +2136,10 @@ pub fn plain_branch(name: &str) -> Option<String> {
 /// or reads as an option.
 pub fn plain_name(name: &str) -> bool {
     name.len() <= 100
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -2105,7 +2162,8 @@ pub fn github_repo(url: &str) -> Option<(String, String)> {
         !p.is_empty()
             && p.len() <= 100
             && !p.starts_with(['.', '-'])
-            && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
     (part(owner) && part(repo)).then(|| (owner.to_string(), repo.to_string()))
 }
@@ -2183,9 +2241,9 @@ pub fn remote_head(branch: &str, remote: &[(String, String)]) -> Option<String> 
 /// there at another commit is not this work.
 pub fn delivered(branch: &str, expected: &str, remote: &[(String, String)]) -> bool {
     !expected.is_empty()
-        && remote.iter().any(|(name, sha)| {
-            name.strip_prefix("refs/heads/") == Some(branch) && sha == expected
-        })
+        && remote
+            .iter()
+            .any(|(name, sha)| name.strip_prefix("refs/heads/") == Some(branch) && sha == expected)
 }
 
 // The prompt.
@@ -2505,7 +2563,9 @@ pub fn plain_owner(owner: &str) -> bool {
 /// registered, each once whatever its case.
 pub fn trusted_owners(kept: &[String], registered: &[(String, String)]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
-    let theirs = registered.iter().filter_map(|(_, url)| github_repo(url).map(|(o, _)| o));
+    let theirs = registered
+        .iter()
+        .filter_map(|(_, url)| github_repo(url).map(|(o, _)| o));
     for owner in kept.iter().map(|o| o.trim().to_string()).chain(theirs) {
         if !owner.is_empty() && !all.iter().any(|o| o.eq_ignore_ascii_case(&owner)) {
             all.push(owner);
@@ -2540,7 +2600,10 @@ pub fn plan_project(
     now: u64,
 ) -> Result<Plan, String> {
     let (owner, repo_name, url) = requested_repo(repo).ok_or_else(|| {
-        format!("`{}` is not a GitHub repository: give it as owner/name or its GitHub url.", repo.trim())
+        format!(
+            "`{}` is not a GitHub repository: give it as owner/name or its GitHub url.",
+            repo.trim()
+        )
     })?;
     if let Some((had, had_url)) = registered.iter().find(|(_, u)| same_repo(u, &url)) {
         return Ok(Plan::Known {
@@ -2597,10 +2660,11 @@ pub fn request_task(
     taken: &[String],
     now: u64,
 ) -> (Ledger, Result<Tasked, String>, Vec<Effect>) {
-    let refused = |l: Ledger, by: &str, why: String| -> (Ledger, Result<Tasked, String>, Vec<Effect>) {
-        let line = request_line(now, by, session, "request refused", "task", &why);
-        (l, Err(why), vec![Effect::Audit(line)])
-    };
+    let refused =
+        |l: Ledger, by: &str, why: String| -> (Ledger, Result<Tasked, String>, Vec<Effect>) {
+            let line = request_line(now, by, session, "request refused", "task", &why);
+            (l, Err(why), vec![Effect::Audit(line)])
+        };
     let by = match asker(&ledger, session) {
         Ok(by) => by,
         Err(why) => return refused(ledger, &format!("session:{session}"), why),
@@ -2609,7 +2673,8 @@ pub fn request_task(
         return refused(ledger, &by, NO_ASKER.to_string());
     };
     let intent = request_intent(&parent.intent, project, prompt);
-    let again = ledger.task(&intent).is_some() || ledger.gone.iter().any(|g| g.tasked.intent == intent);
+    let again =
+        ledger.task(&intent).is_some() || ledger.gone.iter().any(|g| g.tasked.intent == intent);
     if !again {
         if parent.depth >= REQUEST_DEPTH {
             return refused(
@@ -2645,7 +2710,14 @@ pub fn request_task(
             let ledger = count_request(ledger, Took::Task, now);
             effects.insert(
                 0,
-                Effect::Audit(request_line(now, &by, session, "requested task", &intent, "")),
+                Effect::Audit(request_line(
+                    now,
+                    &by,
+                    session,
+                    "requested task",
+                    &intent,
+                    "",
+                )),
             );
             (ledger, Ok(tasked), effects)
         }
@@ -2657,7 +2729,14 @@ pub fn request_task(
 /// `requested project`, `requested task` or `request refused`; `about` is
 /// the project's name and remote, or the task's intent; `why` says why it
 /// was refused, empty when it was not.
-pub fn request_line(now: u64, by: &str, session: &str, outcome: &str, about: &str, why: &str) -> String {
+pub fn request_line(
+    now: u64,
+    by: &str,
+    session: &str,
+    outcome: &str,
+    about: &str,
+    why: &str,
+) -> String {
     line(&Audit {
         at: now,
         outcome: outcome.to_string(),
@@ -3117,7 +3196,14 @@ mod tests {
         }));
         // A session that said anything at all did start, and has the
         // whole turn.
-        let (l, _) = step_with(l, &Event::Heard { session: "s1".into() }, 1010, true);
+        let (l, _) = step_with(
+            l,
+            &Event::Heard {
+                session: "s1".into(),
+            },
+            1010,
+            true,
+        );
         let (l, out) = step_with(l, &clock, 1000 + START_LIMIT * 10, true);
         assert_eq!(state(&l, "i1"), State::Working);
         assert!(out.is_empty());
@@ -3181,9 +3267,8 @@ mod tests {
             },
         );
         assert!(out.is_empty());
-        let remote = ls_remote(
-            "def456\trefs/heads/main\nabc123\trefs/heads/bot/fix-the-login-redirect\n",
-        );
+        let remote =
+            ls_remote("def456\trefs/heads/main\nabc123\trefs/heads/bot/fix-the-login-redirect\n");
         let (l, out) = stepped(
             l,
             Event::Pushed {
@@ -3252,7 +3337,10 @@ mod tests {
         assert_eq!(t.state, State::Done);
         // The branch is kept for a later turn and shown to no one.
         assert_eq!(t.branch, "bot/fix-the-login-redirect");
-        assert_eq!((t.entry().kind, t.entry().branch), (Kind::None, String::new()));
+        assert_eq!(
+            (t.entry().kind, t.entry().branch),
+            (Kind::None, String::new())
+        );
         assert_eq!(t.tasked().branch, "");
         assert_eq!(t.reply, "I fixed it.");
         assert_eq!(notes(&out), [Note::Done]);
@@ -3261,7 +3349,15 @@ mod tests {
 
     #[test]
     fn with_the_push_switched_off_nothing_leaves_the_node() {
-        let (l, _, _) = take_with(Ledger::default(), &ask("i1", "Fix it"), "pc", &[], 1, false, 0);
+        let (l, _, _) = take_with(
+            Ledger::default(),
+            &ask("i1", "Fix it"),
+            "pc",
+            &[],
+            1,
+            false,
+            0,
+        );
         let l = step_with(
             l,
             &Event::Started {
@@ -3397,7 +3493,10 @@ mod tests {
             },
         );
         let t = l.task("i1").unwrap();
-        assert_eq!((t.state, t.session.as_str(), t.open), (State::Working, "fix-the-login-redirect-4242", true));
+        assert_eq!(
+            (t.state, t.session.as_str(), t.open),
+            (State::Working, "fix-the-login-redirect-4242", true)
+        );
         assert_eq!(audits(&out)[0].outcome, "adopted");
         // The other had no session and fails; the place count never grew.
         assert_eq!(state(&l, "i2"), State::Failed);
@@ -3462,7 +3561,9 @@ mod tests {
             },
         );
         assert_eq!(state(&l, "i1"), State::Done);
-        assert!(out.iter().any(|e| matches!(e, Effect::Stop { session, .. } if session == "s1")));
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Effect::Stop { session, .. } if session == "s1")));
     }
 
     #[test]
@@ -3523,7 +3624,15 @@ mod tests {
         for by in ["schedule:aff7cce6", "sensor:170dd8ba", "bot:i1"] {
             assert!(unattended(by), "{by}");
         }
-        for by in ["terminal", "pc", "phone:sLTIm", "", "bot", "schedulex:1", "Schedule:1"] {
+        for by in [
+            "terminal",
+            "pc",
+            "phone:sLTIm",
+            "",
+            "bot",
+            "schedulex:1",
+            "Schedule:1",
+        ] {
             assert!(!unattended(by), "{by}");
         }
         let launched = |by: &str| {
@@ -3733,10 +3842,19 @@ mod tests {
             assert!(github_repo(url).is_none(), "{url}");
             assert!(registering(&[], "widgets", url).is_err(), "{url}");
         }
-        let had = [("widgets".to_string(), "https://github.com/acme/widgets.git".to_string())];
-        assert_eq!(registering(&had, "gadgets", "git@github.com:acme/gadgets"), Ok(true));
+        let had = [(
+            "widgets".to_string(),
+            "https://github.com/acme/widgets.git".to_string(),
+        )];
+        assert_eq!(
+            registering(&had, "gadgets", "git@github.com:acme/gadgets"),
+            Ok(true)
+        );
         // The same repository however written is the same project again.
-        assert_eq!(registering(&had, "widgets", "git@github.com:Acme/widgets"), Ok(false));
+        assert_eq!(
+            registering(&had, "widgets", "git@github.com:Acme/widgets"),
+            Ok(false)
+        );
         assert!(registering(&had, "widgets", "https://github.com/globex/widgets").is_err());
         assert!(registering(&had, "../widgets", "https://github.com/acme/w").is_err());
         assert_eq!(
@@ -3808,7 +3926,15 @@ mod tests {
         assert_eq!(notes(&out), [Note::Done]);
         assert_eq!(audits(&out)[0].outcome, "behind");
         // More words carry the reminder to rebase, said strongly.
-        let (l, answer, out) = say(l, &SayAsk { intent: "i1".into(), text: "Go on".into() }, "pc", 300);
+        let (l, answer, out) = say(
+            l,
+            &SayAsk {
+                intent: "i1".into(),
+                text: "Go on".into(),
+            },
+            "pc",
+            300,
+        );
         answer.expect("said");
         let Some(Effect::Say { text, .. }) = out.iter().find(|e| matches!(e, Effect::Say { .. }))
         else {
@@ -3856,10 +3982,13 @@ mod tests {
     fn at_boot_a_session_that_is_gone_fails_and_a_lost_push_is_made_again() {
         let l = working_beside(working());
         let (l, _) = stepped(l, stop("s2", Some("abc123")));
-        let (l, out) = stepped(l, Event::Boot {
+        let (l, out) = stepped(
+            l,
+            Event::Boot {
                 live: Vec::new(),
                 home: String::new(),
-            });
+            },
+        );
         assert_eq!(state(&l, "i1"), State::Failed);
         assert_eq!(l.task("i1").unwrap().reply, BOOT_GONE);
         // Its session is gone too, but its commits are there to push.
@@ -3938,7 +4067,10 @@ mod tests {
         assert!(!line.contains("secretly"));
         assert!(line.starts_with("{\"at\":1800000000,\"outcome\":\"done\",\"by\":\"phone-1\""));
         let audit: Audit = serde_json::from_str(&line).unwrap();
-        assert_eq!(audit.prompt, prompt_hash("Fix the \"login\"\nredirect, secretly"));
+        assert_eq!(
+            audit.prompt,
+            prompt_hash("Fix the \"login\"\nredirect, secretly")
+        );
         assert_eq!(audit.prompt.len(), 16);
         assert_eq!(audit.session, "s1");
         assert_eq!(audit.branch, "bot/fix-the-login-redirect");
@@ -3989,7 +4121,10 @@ mod tests {
         );
         let mut answer = json!({"t": "hello", "v": 3});
         hello(&mut answer);
-        assert_eq!(answer, json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1, "schedules": 1, "sensors": 1}));
+        assert_eq!(
+            answer,
+            json!({"t": "hello", "v": 3, "bot": 1, "cowork": 1, "schedules": 1, "sensors": 1})
+        );
         assert_eq!(
             Told::BotProjected(Projected {
                 name: "widgets".into(),
@@ -4003,8 +4138,10 @@ mod tests {
                 "project": "/home/bot/work/widgets", "ok": true})
         );
         assert_eq!(
-            Heard::read(&json!({"t": "task", "intent": "i1", "project": "/p", "prompt": "Go",
-                "base": "feature/x", "context": "Goal"})),
+            Heard::read(
+                &json!({"t": "task", "intent": "i1", "project": "/p", "prompt": "Go",
+                "base": "feature/x", "context": "Goal"})
+            ),
             Some(Heard::Task(Ask {
                 intent: "i1".into(),
                 project: "/p".into(),
@@ -4089,7 +4226,15 @@ mod tests {
         assert_eq!(after, l);
         // A week after it ended it is forgotten.
         let week = 100 + GONE_FOR;
-        let (l, _) = step_with(l, &Event::Hold { on: false, by: "pc".into() }, week, true);
+        let (l, _) = step_with(
+            l,
+            &Event::Hold {
+                on: false,
+                by: "pc".into(),
+            },
+            week,
+            true,
+        );
         assert!(!l.gone.iter().any(|g| g.tasked.intent == "i0"));
         assert!(l.gone.iter().any(|g| g.tasked.intent == "i4"));
         // And never more than the most remembered, oldest forgotten.
@@ -4105,7 +4250,15 @@ mod tests {
                 },
             })
             .collect();
-        let (l, _) = step_with(l, &Event::Hold { on: false, by: "pc".into() }, week, true);
+        let (l, _) = step_with(
+            l,
+            &Event::Hold {
+                on: false,
+                by: "pc".into(),
+            },
+            week,
+            true,
+        );
         assert_eq!(l.gone.len(), GONE_MOST);
         assert_eq!(l.gone[0].tasked.intent, "g3");
         assert_eq!(Ledger::read(&l.write()), Ok(l.clone()));
@@ -4210,7 +4363,10 @@ mod tests {
         else {
             panic!("no launch");
         };
-        assert_eq!((*kind, dir.as_str(), branch.as_str()), (Kind::Files, "/home/bot", ""));
+        assert_eq!(
+            (*kind, dir.as_str(), branch.as_str()),
+            (Kind::Files, "/home/bot", "")
+        );
         assert_eq!(folder, "out/find-a-dentist");
         assert_eq!(folder, &out_dir("find-a-dentist"));
         let rules = &prompt[prompt.rfind(RULES_HEAD).expect("the rules")..];
@@ -4248,14 +4404,19 @@ mod tests {
         let e = l.task("h1").unwrap().entry();
         assert_eq!((e.state, e.kind, e.turn), (State::Done, Kind::Files, 1));
         assert_eq!(e.files, [file("a.pdf", 1000), file("notes/b.md", 20)]);
-        assert_eq!((e.branch.as_str(), e.reply.as_str()), ("", "Three near you."));
+        assert_eq!(
+            (e.branch.as_str(), e.reply.as_str()),
+            ("", "Three near you.")
+        );
         assert!(!out.iter().any(|e| matches!(e, Effect::Push { .. })));
         assert_eq!(notes(&out), [Note::Done]);
         assert!(matches!(&out[1], Effect::Notify { text, .. } if text.contains("2 files")));
         // A turn that wrote nothing has only its reply.
         let (l, _) = stepped(at_home(), stop("h1", None));
         assert_eq!(l.task("h1").unwrap().entry().kind, Kind::None);
-        let many: Vec<File> = (0..FILES_MOST + 9).map(|k| file(&format!("{k:03}"), 1)).collect();
+        let many: Vec<File> = (0..FILES_MOST + 9)
+            .map(|k| file(&format!("{k:03}"), 1))
+            .collect();
         let (l, _) = stepped(
             at_home(),
             Event::Stopped {
@@ -4276,7 +4437,10 @@ mod tests {
         let folders = ["Find-A-Dentist-3/".to_string()];
         let (l, _, _) = take(l, &home_ask("h3", "Find a dentist"), "pc", &folders, 1);
         assert_eq!(l.task("h3").unwrap().out, "out/find-a-dentist-4");
-        assert_eq!(slug("Find a dentist", &Ledger::default(), &[]), "find-a-dentist");
+        assert_eq!(
+            slug("Find a dentist", &Ledger::default(), &[]),
+            "find-a-dentist"
+        );
     }
 
     fn said(intent: &str, text: &str) -> SayAsk {
@@ -4304,12 +4468,18 @@ mod tests {
     fn a_follow_up_sets_a_done_task_to_work_and_its_turn_is_delivered_again() {
         let l = done();
         let first = l.task("i1").unwrap().entry();
-        assert_eq!((first.state, first.turn, first.ended), (State::Done, 1, false));
+        assert_eq!(
+            (first.state, first.turn, first.ended),
+            (State::Done, 1, false)
+        );
         let (l, answer, out) = say(l, &said("i1", "Also the logout"), "pc-2", 300);
         assert_eq!(answer.map(|t| t.id), Ok("s1".to_string()));
         assert_eq!(state(&l, "i1"), State::Working);
         let audit = &audits(&out)[0];
-        assert_eq!((audit.outcome.as_str(), audit.by.as_str()), ("said", "pc-2"));
+        assert_eq!(
+            (audit.outcome.as_str(), audit.by.as_str()),
+            ("said", "pc-2")
+        );
         assert_eq!(audit.prompt, prompt_hash("Also the logout"));
         assert_eq!(
             out[1],
@@ -4322,9 +4492,11 @@ mod tests {
         let Effect::Say { text, .. } = &out[1] else {
             panic!("no say");
         };
-        assert!(text.starts_with("Also the logout
+        assert!(text.starts_with(
+            "Also the logout
 
-(Horadric: Before anything else"));
+(Horadric: Before anything else"
+        ));
         // The same words sent again meet a task at work.
         assert_eq!(
             say(l.clone(), &said("i1", "Also the logout"), "pc-2", 301).1,
@@ -4351,7 +4523,10 @@ mod tests {
             },
         );
         let e = l.task("i1").unwrap().entry();
-        assert_eq!((e.state, e.turn, e.reply.as_str()), (State::Done, 2, "Logout too."));
+        assert_eq!(
+            (e.state, e.turn, e.reply.as_str()),
+            (State::Done, 2, "Logout too.")
+        );
         assert_eq!(notes(&out), [Note::Done]);
         assert_eq!(audits(&out)[0].head.as_deref(), Some("def456"));
     }
@@ -4512,7 +4687,10 @@ mod tests {
         let (l, out) = halted(working(), "i1");
         assert_eq!(stops(&out), ["s1"]);
         let audit = &audits(&out)[0];
-        assert_eq!((audit.outcome.as_str(), audit.by.as_str()), ("stop asked", "pc-2"));
+        assert_eq!(
+            (audit.outcome.as_str(), audit.by.as_str()),
+            ("stop asked", "pc-2")
+        );
         assert_eq!(state(&l, "i1"), State::Working);
         // The glue need not say who asked: the ledger knows.
         let (l, out) = stepped(
@@ -4624,7 +4802,10 @@ mod tests {
         let (l, out) = closed(working(), "i1");
         assert_eq!(stops(&out), ["s1"]);
         let audit = &audits(&out)[0];
-        assert_eq!((audit.outcome.as_str(), audit.by.as_str()), ("closed", "pc-2"));
+        assert_eq!(
+            (audit.outcome.as_str(), audit.by.as_str()),
+            ("closed", "pc-2")
+        );
         assert!(listed_intents(&l).is_empty());
         let (l, _) = stepped(
             l,
@@ -4731,7 +4912,10 @@ mod tests {
         assert_eq!(stops(&out), ["s1", "s2"]);
         let lines = audits(&out);
         assert_eq!(lines.len(), 1);
-        assert_eq!((lines[0].outcome.as_str(), lines[0].count), ("closed all", Some(3)));
+        assert_eq!(
+            (lines[0].outcome.as_str(), lines[0].count),
+            ("closed all", Some(3))
+        );
         assert_eq!(listed_intents(&l), ["i3", "i4"]);
         // The same again closes none and still says so.
         let (_, answer, out) = close(l, &ask, "pc-2", 401);
@@ -4793,7 +4977,10 @@ mod tests {
     #[test]
     fn a_session_registers_only_a_trusted_owners_repository_and_never_changes_one() {
         let l = Ledger::default();
-        let had = vec![("widgets".to_string(), "https://github.com/acme/widgets.git".to_string())];
+        let had = vec![(
+            "widgets".to_string(),
+            "https://github.com/acme/widgets.git".to_string(),
+        )];
         let none: Vec<String> = Vec::new();
         // An owner of a registered project is trusted, by any case.
         assert_eq!(
@@ -4814,12 +5001,21 @@ mod tests {
         );
         // Nobody else's.
         let why = plan_project(&l, &had, &none, "globex/tools", "", 0).unwrap_err();
-        assert!(why.contains("acme's only") && why.contains("owners add globex"), "{why}");
+        assert!(
+            why.contains("acme's only") && why.contains("owners add globex"),
+            "{why}"
+        );
         assert!(plan_project(&l, &[], &none, "acme/widgets", "", 0)
             .unwrap_err()
             .contains("nobody's"));
         // Not GitHub, or more than a repository.
-        for bad in ["https://gitlab.com/acme/x", "/srv/x.git", "acme", "acme/x/y", "file:///tmp/acme/x"] {
+        for bad in [
+            "https://gitlab.com/acme/x",
+            "/srv/x.git",
+            "acme",
+            "acme/x/y",
+            "file:///tmp/acme/x",
+        ] {
             assert!(plan_project(&l, &had, &none, bad, "", 0).is_err(), "{bad}");
         }
         // A repository registered already is answered under its own name,
@@ -4840,7 +5036,10 @@ mod tests {
 
     #[test]
     fn a_session_registers_at_most_five_projects_a_day() {
-        let had = vec![("widgets".to_string(), "https://github.com/acme/widgets.git".to_string())];
+        let had = vec![(
+            "widgets".to_string(),
+            "https://github.com/acme/widgets.git".to_string(),
+        )];
         let mut l = Ledger::default();
         for n in 0..REQUESTED_PROJECTS as u64 {
             assert!(plan_project(&l, &had, &[], "acme/more", "", 1000 + n).is_ok());
@@ -4864,7 +5063,12 @@ mod tests {
         ];
         let kept = vec!["globex".to_string(), " ".to_string(), "ACME".to_string()];
         assert_eq!(trusted_owners(&kept, &had), vec!["globex", "ACME"]);
-        assert!(plain_owner("acme-1") && !plain_owner("acme/x") && !plain_owner("-x") && !plain_owner(""));
+        assert!(
+            plain_owner("acme-1")
+                && !plain_owner("acme/x")
+                && !plain_owner("-x")
+                && !plain_owner("")
+        );
     }
 
     /// A ledger with a task at `depth` at work in session `s1`.
@@ -4876,14 +5080,21 @@ mod tests {
 
     #[test]
     fn a_task_queues_a_follow_on_task_held_to_the_caps_and_the_holds() {
-        let (l, answer, out) = request_task(asking(0), "s1", "", "Now the same in gadgets", &[], 300);
+        let (l, answer, out) =
+            request_task(asking(0), "s1", "", "Now the same in gadgets", &[], 300);
         // The ledger has no home, so a task with no project is refused.
         assert!(answer.unwrap_err().contains("no home"));
         assert!(matches!(&out[..], [Effect::Audit(a)] if a.contains("request refused")));
         let mut l = l;
         l.home = "/home/bot/me".into();
-        let (l, answer, out) =
-            request_task(l, "s1", "/home/bot/work/gadgets", "Now the same in gadgets", &[], 300);
+        let (l, answer, out) = request_task(
+            l,
+            "s1",
+            "/home/bot/work/gadgets",
+            "Now the same in gadgets",
+            &[],
+            300,
+        );
         let tasked = answer.expect("queued");
         let t = l.task(&tasked.intent).unwrap();
         assert_eq!(t.by, "bot:i1");
@@ -4891,11 +5102,19 @@ mod tests {
         assert_eq!(t.project, "/home/bot/work/gadgets");
         // One place is free of two, so it starts.
         assert_eq!(launches(&out), vec![tasked.intent.as_str()]);
-        assert!(matches!(&out[0], Effect::Audit(a) if a.contains("requested task") && a.contains("bot:i1")));
+        assert!(
+            matches!(&out[0], Effect::Audit(a) if a.contains("requested task") && a.contains("bot:i1"))
+        );
         assert_eq!(taken_today(&l, Took::Task, 300), 1);
         // The same again is the same task, counted once.
-        let (l, again, out) =
-            request_task(l, "s1", "/home/bot/work/gadgets", "Now the same in gadgets", &[], 301);
+        let (l, again, out) = request_task(
+            l,
+            "s1",
+            "/home/bot/work/gadgets",
+            "Now the same in gadgets",
+            &[],
+            301,
+        );
         assert_eq!(again.unwrap().intent, tasked.intent);
         assert!(launches(&out).is_empty());
         assert_eq!(taken_today(&l, Took::Task, 301), 1);
@@ -4929,7 +5148,9 @@ mod tests {
         }
         let (_, answer, out) = request_task(l, "s1", "", "And more", &[], 300);
         assert!(answer.unwrap_err().contains("last day"));
-        assert!(matches!(&out[..], [Effect::Audit(a)] if a.contains("request refused") && a.contains("\"why\"")));
+        assert!(
+            matches!(&out[..], [Effect::Audit(a)] if a.contains("request refused") && a.contains("\"why\""))
+        );
     }
 
     #[test]

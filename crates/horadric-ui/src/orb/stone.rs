@@ -24,14 +24,16 @@ use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIA
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11Query,
     ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
     D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 const SOURCE: &str = include_str!("stone.hlsl");
 
@@ -97,7 +99,9 @@ pub fn shader() -> Shader {
                     let done = match build() {
                         Ok(c) => State::Ready(Arc::new(c)),
                         Err(e) => {
-                            eprintln!("horadric: the real cube's shader failed, the flat one stays: {e}");
+                            eprintln!(
+                                "horadric: the real cube's shader failed, the flat one stays: {e}"
+                            );
                             State::Failed(e)
                         }
                     };
@@ -168,7 +172,11 @@ fn cache_path() -> Option<PathBuf> {
         b"vs_4_0 ps_4_0",
         &D3DCOMPILE_OPTIMIZATION_LEVEL3.to_le_bytes(),
     ]);
-    Some(crate::store::local_dir()?.join("cache").join(format!("stone-{key:016x}.cso")))
+    Some(
+        crate::store::local_dir()?
+            .join("cache")
+            .join(format!("stone-{key:016x}.cso")),
+    )
 }
 
 /// The cache file: the vertex shader's length, it, then the pixel shader.
@@ -190,7 +198,11 @@ fn pack(vs: &[u8], ps: &[u8]) -> Vec<u8> {
 fn build() -> std::result::Result<Code, String> {
     let start = std::time::Instant::now();
     let path = cache_path();
-    if let Some((vs, ps)) = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| unpack(&b)) {
+    if let Some((vs, ps)) = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| unpack(&b))
+    {
         return Ok(Code {
             vs,
             ps,
@@ -238,7 +250,10 @@ fn compiler() -> std::result::Result<D3DCompileFn, String> {
             .map_err(|e| format!("d3dcompiler_47.dll: {e}"))?;
         let f = GetProcAddress(lib, s!("D3DCompile")).ok_or("no D3DCompile")?;
         // SAFETY: D3DCompile's documented signature.
-        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, D3DCompileFn>(f))
+        Ok(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            D3DCompileFn,
+        >(f))
     }
 }
 
@@ -263,7 +278,9 @@ fn compile(entry: PCSTR, target: PCSTR) -> std::result::Result<Vec<u8>, String> 
             &mut code,
             &mut errors,
         );
-        let said = errors.as_ref().map(|e| String::from_utf8_lossy(&blob(e)).into_owned());
+        let said = errors
+            .as_ref()
+            .map(|e| String::from_utf8_lossy(&blob(e)).into_owned());
         match (hr.ok(), code) {
             (Ok(()), Some(c)) => Ok(blob(&c)),
             (r, _) => Err(format!(
@@ -286,7 +303,10 @@ pub unsafe fn on_hardware(device: &ID3D11Device) -> bool {
     let Ok(adapter) = dxgi.GetAdapter() else {
         return false;
     };
-    adapter.GetDesc().map(|d| d.VendorId != 0x1414).unwrap_or(false)
+    adapter
+        .GetDesc()
+        .map(|d| d.VendorId != 0x1414)
+        .unwrap_or(false)
 }
 
 /// The shader's constants, as `stone.hlsl`'s `Stone` lays them out.
@@ -340,8 +360,18 @@ impl Consts {
             light: [linear(c[0]), linear(c[1]), linear(c[2]), 0.0],
             // Times kept small: a float's grain at a day's seconds would
             // show as the crawl stepping.
-            view: [STONE_HALF / half, side as f32, (p.time % 600.0) as f32, BRIGHT],
-            look: [p.fog.clamp(0.0, 1.0), (p.luma / 255.0).clamp(0.0, 1.0), (frame.fog_t % 1000.0) as f32, CUT],
+            view: [
+                STONE_HALF / half,
+                side as f32,
+                (p.time % 600.0) as f32,
+                BRIGHT,
+            ],
+            look: [
+                p.fog.clamp(0.0, 1.0),
+                (p.luma / 255.0).clamp(0.0, 1.0),
+                (frame.fog_t % 1000.0) as f32,
+                CUT,
+            ],
             strokes,
         }
     }
@@ -424,7 +454,10 @@ impl Stone {
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                     CPUAccessFlags: 0,
@@ -435,7 +468,8 @@ impl Stone {
             )?;
             let tex: ID3D11Texture2D = tex.ok_or_else(windows::core::Error::empty)?;
             let mut rtv = None;
-            self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+            self.device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
             self.target = Some(Target {
                 tex,
                 rtv: rtv.ok_or_else(windows::core::Error::empty)?,
@@ -456,7 +490,14 @@ impl Stone {
         }
         let rtv = self.target(side)?.rtv.clone();
         let ctx = &self.ctx;
-        ctx.UpdateSubresource(&self.cb, 0, None, &k as *const Consts as *const c_void, 0, 0);
+        ctx.UpdateSubresource(
+            &self.cb,
+            0,
+            None,
+            &k as *const Consts as *const c_void,
+            0,
+            0,
+        );
         ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
         ctx.OMSetBlendState(None, None, 0xffff_ffff);
         ctx.RSSetState(None);
@@ -483,7 +524,10 @@ impl Stone {
     /// The texture's pixels, premultiplied BGRA rows with no gap, for an
     /// offscreen shot.
     pub unsafe fn read(&self) -> Result<(u32, Vec<u8>)> {
-        let t = self.target.as_ref().ok_or_else(windows::core::Error::empty)?;
+        let t = self
+            .target
+            .as_ref()
+            .ok_or_else(windows::core::Error::empty)?;
         let mut staging = None;
         self.device.CreateTexture2D(
             &D3D11_TEXTURE2D_DESC {
@@ -492,7 +536,10 @@ impl Stone {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -520,7 +567,13 @@ impl Stone {
     pub unsafe fn gpu_ms(&mut self, frame: &Frame, p: &Params) -> Result<f64> {
         let query = |kind| -> Result<ID3D11Query> {
             let mut q = None;
-            self.device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut q))?;
+            self.device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: kind,
+                    MiscFlags: 0,
+                },
+                Some(&mut q),
+            )?;
             q.ok_or_else(windows::core::Error::empty)
         };
         let (disjoint, a, b) = (
@@ -548,7 +601,8 @@ impl Stone {
         let read = |q: &ID3D11Query| -> Result<u64> {
             let mut v = u64::MAX;
             while v == u64::MAX {
-                self.ctx.GetData(q, Some(&mut v as *mut u64 as *mut c_void), 8, 0)?;
+                self.ctx
+                    .GetData(q, Some(&mut v as *mut u64 as *mut c_void), 8, 0)?;
             }
             Ok(v)
         };

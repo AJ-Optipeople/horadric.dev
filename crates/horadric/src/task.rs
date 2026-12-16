@@ -518,8 +518,7 @@ fn sweep(project: &Path) {
 /// right under, from `--below`. `--cloud` adds the line that asks for the
 /// quest to run in Claude's cloud.
 fn title_and_notes(args: &[String]) -> Result<(String, String, Option<String>), String> {
-    let is_flag =
-        |a: &String| a == "--notes" || a == "--after" || a == "--below" || a == "--cloud";
+    let is_flag = |a: &String| a == "--notes" || a == "--after" || a == "--below" || a == "--cloud";
     let first = args.iter().position(is_flag).unwrap_or(args.len());
     let title = tasks::one_line(&args[..first].join(" "));
     let mut notes = Vec::new();

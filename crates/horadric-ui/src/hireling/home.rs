@@ -39,7 +39,9 @@ fn class_of(h: HWND) -> String {
 /// Settings does.
 fn owned_by_settings(h: HWND) -> bool {
     // SAFETY: plain calls on a handle that may be stale, which they allow.
-    let owner = unsafe { GetWindow(h, GW_OWNER) }.ok().filter(|o| !o.is_invalid());
+    let owner = unsafe { GetWindow(h, GW_OWNER) }
+        .ok()
+        .filter(|o| !o.is_invalid());
     owner.is_some_and(|o| class_of(o) == home::SETTINGS_CLASS)
 }
 

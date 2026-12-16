@@ -443,7 +443,11 @@ fn sentence_end(text: &str) -> Option<usize> {
 /// hook listener alike. Spelled as the app's project keys spell a folder,
 /// so a project key of its passes too.
 pub fn is_folder(dir: &str, state: &std::path::Path) -> bool {
-    let spelled = |d: &str| d.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let spelled = |d: &str| {
+        d.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
     let ours = spelled(&state.join(FOLDER).to_string_lossy());
     !dir.trim().is_empty() && spelled(dir) == ours
 }
@@ -480,13 +484,18 @@ mod tests {
         assert!(a.contains(&"--tools=".to_string()));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.contains(&"--permission-mode=dontAsk".to_string()));
-        assert!(!a.iter().any(|x| x.contains("bypass") || x.contains("skip-permissions")));
+        assert!(!a
+            .iter()
+            .any(|x| x.contains("bypass") || x.contains("skip-permissions")));
         let allowed = a.iter().find(|x| x.starts_with("--allowedTools=")).unwrap();
         assert!(!allowed.contains("Bash") && !allowed.contains("browser_"));
         // The scripted actions are allowed, or the model's first one would
         // be denied.
         assert!(allowed.contains("mcp__horadric__takeover_do"));
-        let denied = a.iter().find(|x| x.starts_with("--disallowedTools=")).unwrap();
+        let denied = a
+            .iter()
+            .find(|x| x.starts_with("--disallowedTools="))
+            .unwrap();
         assert!(denied.contains("Bash,") && denied.contains("mcp__horadric__browser_open"));
         // Every flag carries its value with it.
         assert!(a.iter().all(|x| x.starts_with("--")));
@@ -505,20 +514,28 @@ mod tests {
     #[test]
     fn no_tool_is_both_allowed_and_denied() {
         assert!(TOOLS.iter().all(|t| !DENIED.contains(t)));
-        assert!(TOOLS.iter().all(|t| t.starts_with("takeover_") || *t == "trail_recall"));
+        assert!(TOOLS
+            .iter()
+            .all(|t| t.starts_with("takeover_") || *t == "trail_recall"));
     }
 
     #[test]
     fn horadrics_own_tools_are_allowed_and_told_of() {
         let a = args();
         let allowed = a.iter().find(|x| x.starts_with("--allowedTools=")).unwrap();
-        let denied = a.iter().find(|x| x.starts_with("--disallowedTools=")).unwrap();
+        let denied = a
+            .iter()
+            .find(|x| x.starts_with("--disallowedTools="))
+            .unwrap();
         for t in crate::hireling_reach::TOOLS {
             assert!(allowed.contains(&mcp_tool(t)), "{t}");
             assert!(!denied.contains(&mcp_tool(t)), "{t}");
             assert!(!DENIED.contains(t), "{t}");
         }
-        let system = a.iter().find(|x| x.starts_with("--system-prompt=")).unwrap();
+        let system = a
+            .iter()
+            .find(|x| x.starts_with("--system-prompt="))
+            .unwrap();
         assert!(system.contains("hireling_start"));
     }
 
@@ -547,7 +564,10 @@ mod tests {
         let got = r.see(&delta("On it. Opening Outlook"));
         assert_eq!(got, vec![Heard::Sentence("On it.".into())]);
         let stop = json!({"type": "stream_event", "event": {"type": "content_block_stop"}});
-        assert_eq!(r.see(&stop), vec![Heard::Sentence("Opening Outlook".into())]);
+        assert_eq!(
+            r.see(&stop),
+            vec![Heard::Sentence("Opening Outlook".into())]
+        );
     }
 
     #[test]
@@ -585,7 +605,13 @@ mod tests {
         );
         // The next turn starts with nothing said.
         let again = r.see(&end);
-        assert_eq!(again, vec![Heard::End { said: String::new(), ok: true }]);
+        assert_eq!(
+            again,
+            vec![Heard::End {
+                said: String::new(),
+                ok: true
+            }]
+        );
     }
 
     #[test]
@@ -644,11 +670,23 @@ mod tests {
     #[test]
     fn the_hireling_folder_is_known_however_it_is_spelled() {
         let state = std::path::Path::new(r"C:\Users\Ann\AppData\Roaming\Horadric");
-        assert!(is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric\hireling", state));
-        assert!(is_folder("c:/users/ann/appdata/roaming/horadric/hireling/", state));
+        assert!(is_folder(
+            r"C:\Users\Ann\AppData\Roaming\Horadric\hireling",
+            state
+        ));
+        assert!(is_folder(
+            "c:/users/ann/appdata/roaming/horadric/hireling/",
+            state
+        ));
         assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric", state));
-        assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric\hireling\x", state));
-        assert!(!is_folder(r"C:\Users\Ann\AppData\Roaming\Horadric-dev\hireling", state));
+        assert!(!is_folder(
+            r"C:\Users\Ann\AppData\Roaming\Horadric\hireling\x",
+            state
+        ));
+        assert!(!is_folder(
+            r"C:\Users\Ann\AppData\Roaming\Horadric-dev\hireling",
+            state
+        ));
         assert!(!is_folder("", state));
     }
 }

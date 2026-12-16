@@ -281,7 +281,9 @@ pub(crate) fn traced(id: &str, turn: &str) {
 pub(crate) fn hook_heard(id: &str, event: &str) {
     let turn = {
         let t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
-        t.iter().find(|(s, _)| s == id).map(|(_, turn)| turn.clone())
+        t.iter()
+            .find(|(s, _)| s == id)
+            .map(|(_, turn)| turn.clone())
     };
     if let Some(turn) = turn {
         trace::mark(&turn, &format!("hook.{event}"), None, "");

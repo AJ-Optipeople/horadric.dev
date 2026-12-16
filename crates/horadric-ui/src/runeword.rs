@@ -36,10 +36,10 @@ use crate::window::{folder_key, project_key, project_name};
 /// takes each as typed rather than as one paste.
 const KEYS_APART: Duration = Duration::from_millis(400);
 
-#[path = "errand.rs"]
-mod errand;
 #[path = "cloud_stones.rs"]
 mod cloud_stones;
+#[path = "errand.rs"]
+mod errand;
 use cloud_stones::{Click, Odd};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1255,7 +1255,9 @@ pub(in crate::app) fn stone_clicked(key: &str, label: &str) {
         let stone = a.any_stone(key, label).filter(|s| s.cloud());
         // One that is neither armed nor plainly not has nothing to ask
         // before arming: its menu says what it waits for.
-        let odd = stone.as_ref().is_some_and(|s| a.cloud_odd(key, s).is_some());
+        let odd = stone
+            .as_ref()
+            .is_some_and(|s| a.cloud_odd(key, s).is_some());
         (stone.is_some(), a.unarmed(key, label).is_some() && !odd)
     })
     .unwrap_or_default();
@@ -1422,7 +1424,11 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
             } else if s.steps.is_ok() {
                 // Said in full on a cloud stone: its menu is what a click
                 // opens, and its work is otherwise the cloud's.
-                let cast = if cloud.stone { "Cast once on this PC" } else { "Cast" };
+                let cast = if cloud.stone {
+                    "Cast once on this PC"
+                } else {
+                    "Cast"
+                };
                 items.push(Item::action(CAST, cast));
             }
             match (cloud.odd, armed) {
@@ -1489,7 +1495,9 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                 // Armed in a project that was closed since: no tome of
                 // its own shows it, so every tome's header does.
                 if !cloud.unseen.is_empty() {
-                    items.push(Item::Disabled("Armed in a project that is not open:".into()));
+                    items.push(Item::Disabled(
+                        "Armed in a project that is not open:".into(),
+                    ));
                 }
                 items.extend(cloud.unseen.iter().enumerate().map(|(i, (_, name))| {
                     Item::action(UNSEEN + i, format!("Switch off {name}..."))
@@ -1499,13 +1507,9 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                         "Running with no stone here, maybe another Horadric's:".into(),
                     ));
                 }
-                items.extend(
-                    cloud
-                        .strays
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (_, name))| Item::action(STRAY + i, format!("Switch off {name}..."))),
-                );
+                items.extend(cloud.strays.iter().enumerate().map(|(i, (_, name))| {
+                    Item::action(STRAY + i, format!("Switch off {name}..."))
+                }));
                 items.push(Item::action(LOOK, "Ask the cloud again"));
             }
         }

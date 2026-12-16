@@ -33,10 +33,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use horadric_core::bot;
 use horadric_core::bot_clock;
 use horadric_core::node::{self as framing, Decoder, PREAMBLE};
-use horadric_core::serving::{
-    answers, Job, Out, Running, Serve, Server, LOOK_EVERY, NOT_A_BOT,
-};
 use horadric_core::portal::PushSub;
+use horadric_core::serving::{answers, Job, Out, Running, Serve, Server, LOOK_EVERY, NOT_A_BOT};
 use horadric_core::standing::Standing;
 use horadric_core::webpush::{self, Target};
 use horadric_core::worktree::Worktree;
@@ -163,7 +161,10 @@ fn place_sockets() {
         return;
     }
     if let Some(home) = horadric_hooks::home() {
-        std::env::set_var(var, format!("{}/.horadric-sock", home.trim_end_matches('/')));
+        std::env::set_var(
+            var,
+            format!("{}/.horadric-sock", home.trim_end_matches('/')),
+        );
     }
 }
 
@@ -268,13 +269,20 @@ fn push_out(payload: &Value) {
             horadric_core::mesh::phone_controls(&dir, &me, &relay::LinkCrypto, phone, false)
         })
     };
-    push.send(&node_push::what(payload), payload.to_string().into_bytes(), keep);
+    push.send(
+        &node_push::what(payload),
+        payload.to_string().into_bytes(),
+        keep,
+    );
 }
 
 /// The name a session's project goes by in a push: its checkout's
 /// folder, a worktree's main one.
 fn project_of(s: &Session) -> String {
-    let dir = s.worktree.as_ref().map_or(s.cwd.as_str(), |w| w.main.as_str());
+    let dir = s
+        .worktree
+        .as_ref()
+        .map_or(s.cwd.as_str(), |w| w.main.as_str());
     webpush::task_project(dir)
 }
 
@@ -316,7 +324,11 @@ impl Serve for Machine {
 
     fn projects(&self) -> Value {
         let n = lock(&self.node);
-        wire::projects(n.registry.all(), &n.recent, BOT.get().map(node_bot::Bot::home))
+        wire::projects(
+            n.registry.all(),
+            &n.recent,
+            BOT.get().map(node_bot::Bot::home),
+        )
     }
 
     fn changes(&self, id: &str, path: Option<&str>) -> Job {
@@ -588,7 +600,9 @@ impl Serve for Machine {
                 return None;
             }
             let id = msg["id"].as_str().unwrap_or("").to_string();
-            return Some(Box::new(move || horadric_core::handing::refused(&id, NO_HANDOFF)));
+            return Some(Box::new(move || {
+                horadric_core::handing::refused(&id, NO_HANDOFF)
+            }));
         }
         self.serve_handing(who, msg)
     }
@@ -673,7 +687,8 @@ impl Serve for Machine {
         let (Some(push), Some(_)) = (PUSH.get(), BOT.get()) else {
             return;
         };
-        let sealed = self.kin.peers.values().any(|p| p.id == who) && relay::store().get(who).is_some();
+        let sealed =
+            self.kin.peers.values().any(|p| p.id == who) && relay::store().get(who).is_some();
         let controls =
             horadric_hooks::state_dir().is_some_and(|d| Standing::load(&d).controls(who));
         if !sealed || !controls {
@@ -687,7 +702,10 @@ impl Serve for Machine {
             return;
         };
         match push.take_key(&public, &d) {
-            Ok(true) => eprintln!("horadric node: push: {} gave this node its push key", self.shown(who)),
+            Ok(true) => eprintln!(
+                "horadric node: push: {} gave this node its push key",
+                self.shown(who)
+            ),
             Ok(false) => {}
             Err(e) => eprintln!("horadric node: push: {e}"),
         }
@@ -1000,7 +1018,9 @@ fn serve() -> Result<(), String> {
                 }
                 let answer = match BOT.get() {
                     Some(bot) => bot.request(&call.session, &call.body),
-                    None => json!({"ok": false, "text": "The bot is not up yet. Ask again in a minute."}),
+                    None => {
+                        json!({"ok": false, "text": "The bot is not up yet. Ask again in a minute."})
+                    }
                 };
                 call.reply.send(answer);
             });
@@ -1321,7 +1341,11 @@ fn launch(
             // In a scope of its own, so stopping it kills all of it.
             let unit = node_bot::scope_unit(id).ok_or("the session's id is no unit name")?;
             let scoped = node_bot::in_scope(&unit, node_bot::SUDO, &sudo);
-            (PathBuf::from(node_bot::SYSTEMD_RUN), scoped, token.into_iter().collect())
+            (
+                PathBuf::from(node_bot::SYSTEMD_RUN),
+                scoped,
+                token.into_iter().collect(),
+            )
         }
     };
     let spec = Spec {
@@ -1855,8 +1879,7 @@ fn install() -> Result<(), String> {
         &framing::unit_text(exe),
         std::env::var("HORADRIC_PORT").ok().as_deref(),
     );
-    std::fs::write(&unit, text)
-        .map_err(|e| format!("{}: {e}", unit.display()))?;
+    std::fs::write(&unit, text).map_err(|e| format!("{}: {e}", unit.display()))?;
     let settings =
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
     horadric_hooks::install::install(&settings, horadric_hooks::port())
@@ -1956,7 +1979,9 @@ fn bot_command(args: &[String]) -> Result<(), String> {
         node_bot::Said::Task(task) => bot_task(&task),
         node_bot::Said::Schedule(said) => bot_schedule(&dir, said),
         node_bot::Said::Sensor(said) => {
-            let tz = node_bot::switch(&dir, &fallback).map(|s| s.tz).unwrap_or_default();
+            let tz = node_bot::switch(&dir, &fallback)
+                .map(|s| s.tz)
+                .unwrap_or_default();
             bot_sensor(said, &tz)
         }
         said @ (node_bot::Said::Say { .. } | node_bot::Said::Stop { .. }) => bot_follow(&said),
@@ -1974,7 +1999,9 @@ fn bot_command(args: &[String]) -> Result<(), String> {
                 Err(why) => {
                     node_bot::register(&dir, &name, &url)?;
                     println!("{name}\tnone\t{url}\t{work}/{name}");
-                    println!("  The node was not asked ({why}): it copies the remote at the first task.");
+                    println!(
+                        "  The node was not asked ({why}): it copies the remote at the first task."
+                    );
                 }
             }
             println!("Tasks may name {name} or {work}/{name}; its branches go to {url}.");
@@ -1996,7 +2023,14 @@ fn bot_command(args: &[String]) -> Result<(), String> {
                 .collect();
             for owner in bot::trusted_owners(&kept, &had) {
                 let named = kept.iter().any(|k| k.eq_ignore_ascii_case(&owner));
-                println!("{owner}\t{}", if named { "named" } else { "a registered project's" });
+                println!(
+                    "{owner}\t{}",
+                    if named {
+                        "named"
+                    } else {
+                        "a registered project's"
+                    }
+                );
             }
             Ok(())
         }
@@ -2072,9 +2106,11 @@ impl NodeTalk {
             }
         };
         if talk.hello[bot::HELLO].is_null() {
-            return Err("this node is not a bot: `horadric node bot on`, then restart it \
+            return Err(
+                "this node is not a bot: `horadric node bot on`, then restart it \
                  (`systemctl --user restart horadric`)"
-                .into());
+                    .into(),
+            );
         }
         Ok(talk)
     }
@@ -2189,13 +2225,19 @@ fn bot_close(said: &node_bot::Said) -> Result<(), String> {
     let before = talk.tasks()?;
     let intent = msg["intent"].as_str().unwrap_or("");
     let finished = |e: &bot::Entry| {
-        matches!(e.state, bot::State::Done | bot::State::Failed | bot::State::Stopped)
+        matches!(
+            e.state,
+            bot::State::Done | bot::State::Failed | bot::State::Stopped
+        )
     };
     // The answer is the next `tasks`, sent only when the list changed.
-    let changes = before
-        .list
-        .iter()
-        .any(|e| if intent.is_empty() { finished(e) } else { e.intent == intent });
+    let changes = before.list.iter().any(|e| {
+        if intent.is_empty() {
+            finished(e)
+        } else {
+            e.intent == intent
+        }
+    });
     talk.send(msg)?;
     let until = Instant::now() + if changes { TASK_ANSWER } else { CLOSE_QUIET };
     let after = loop {
@@ -2216,7 +2258,12 @@ fn bot_close(said: &node_bot::Said) -> Result<(), String> {
     println!("Closed {closed}. {} left:", after.list.len());
     for e in &after.list {
         let state = serde_json::to_value(e.state).unwrap_or_default();
-        println!("{}\t{}\t{}", e.intent, state.as_str().unwrap_or(""), e.title);
+        println!(
+            "{}\t{}\t{}",
+            e.intent,
+            state.as_str().unwrap_or(""),
+            e.title
+        );
     }
     Ok(())
 }
@@ -2235,7 +2282,9 @@ fn bot_schedule(dir: &std::path::Path, said: node_bot::ScheduleSaid) -> Result<(
     if let ScheduleSaid::Tz(zone) = &said {
         node_bot::load_zone(zone)?;
         node_bot::set_zone(dir, zone)?;
-        println!("The bot's schedules are on {zone} unless one names another, from its next start.");
+        println!(
+            "The bot's schedules are on {zone} unless one names another, from its next start."
+        );
         println!("  systemctl --user restart horadric");
         return Ok(());
     }
@@ -2343,7 +2392,11 @@ fn bot_sensor(said: node_bot::SensorSaid, tz: &str) -> Result<(), String> {
             // A run is seen by its `last`, in seconds: one in the second of
             // the last would not move it.
             let last = find(id).and_then(|v| v["last"].as_u64()).unwrap_or(0);
-            let secs = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let secs = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            };
             while secs() <= last {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -2353,7 +2406,11 @@ fn bot_sensor(said: node_bot::SensorSaid, tz: &str) -> Result<(), String> {
     // A run is over when its `last` moves; any other change moves the list.
     let moved = |after: &[Value]| match &said {
         SensorSaid::Run(id) => {
-            let last = |l: &[Value]| l.iter().find(|v| v["id"] == id.as_str()).map(|v| v["last"].clone());
+            let last = |l: &[Value]| {
+                l.iter()
+                    .find(|v| v["id"] == id.as_str())
+                    .map(|v| v["last"].clone())
+            };
             last(after) != last(&before)
         }
         _ => after != before.as_slice(),

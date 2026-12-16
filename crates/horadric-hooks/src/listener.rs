@@ -26,10 +26,10 @@ use horadric_core::{HookEvent, Limits, Status};
 use serde_json::{json, Value};
 
 use crate::{
-    checkpoint, client, otel, pace, transcript, BROWSER_PATH, COMMAND_HEADER, GLOW_PATH,
-    HEAVY_PATH, HOOK_PATH, KNOW_PATH, NEW_PATH, OWNER_HEADER, RECALL_PATH, RELOAD_PATH,
-    BOT_REQUEST_PATH, SECRET_NAMES_PATH, SECRET_RUN_PATH, SECRET_SET_PATH, SESSION_HEADER,
-    STATE_HEADER, STATUS_PATH, TASKS_PATH,
+    checkpoint, client, otel, pace, transcript, BOT_REQUEST_PATH, BROWSER_PATH, COMMAND_HEADER,
+    GLOW_PATH, HEAVY_PATH, HOOK_PATH, KNOW_PATH, NEW_PATH, OWNER_HEADER, RECALL_PATH, RELOAD_PATH,
+    SECRET_NAMES_PATH, SECRET_RUN_PATH, SECRET_SET_PATH, SESSION_HEADER, STATE_HEADER, STATUS_PATH,
+    TASKS_PATH,
 };
 
 /// A hook event together with the Horadric session id from the header.
@@ -608,7 +608,10 @@ impl Guard {
 
     /// The token a command from the node's own user carries.
     pub fn command_token(&self) -> String {
-        hex(&horadric_core::webpush::hmac_sha256(&self.secret, b"command"))
+        hex(&horadric_core::webpush::hmac_sha256(
+            &self.secret,
+            b"command",
+        ))
     }
 
     /// Whether a request naming session `id` and carrying `token` comes
@@ -1070,14 +1073,25 @@ fn handle(
 /// token. A new session needs the node's: only its user starts one. Any
 /// other command needs the node's or a session's own, and the node's
 /// comes with the state folder it is for, never with none.
-pub fn guarded(guard: &Guard, path: &str, id: &str, token: &str, command: &str, state: &str) -> bool {
+pub fn guarded(
+    guard: &Guard,
+    path: &str,
+    id: &str,
+    token: &str,
+    command: &str,
+    state: &str,
+) -> bool {
     let by_node = || {
         guard.command_ok(token)
             && !state.trim().is_empty()
             && crate::same_state(&crate::state_header(), state)
     };
     match path {
-        HOOK_PATH | STATUS_PATH | KNOW_PATH | BOT_REQUEST_PATH | otel::LOGS_PATH
+        HOOK_PATH
+        | STATUS_PATH
+        | KNOW_PATH
+        | BOT_REQUEST_PATH
+        | otel::LOGS_PATH
         | otel::METRICS_PATH => guard.session_ok(id, token),
         NEW_PATH => command == "new" && by_node(),
         _ => by_node() || guard.session_ok(id, token),
@@ -1944,7 +1958,10 @@ mod tests {
             guard().session_token("s2")
         );
         assert!(post(port, &own, stop).starts_with("HTTP/1.1 200"));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().horadric_id, "s2");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().horadric_id,
+            "s2"
+        );
         let body = r#"{"cwd":"/tmp"}"#;
         let refused = post_new(port, "X-Horadric-Command: new\r\n", body);
         assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
@@ -1988,14 +2005,20 @@ mod tests {
         let cmd = "X-Horadric-Command: bot-request\r\n";
         // No token, another session's, the node's, or no command header.
         assert!(ask(&format!("{cmd}X-Horadric-Session: s1\r\n")).starts_with("HTTP/1.1 403"));
-        let other = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s2"));
+        let other = format!(
+            "{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
+            token("s2")
+        );
         assert!(ask(&other).starts_with("HTTP/1.1 403"));
         let node = format!(
             "{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
             guard().command_token()
         );
         assert!(ask(&node).starts_with("HTTP/1.1 403"));
-        let bare = format!("X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        let bare = format!(
+            "X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
+            token("s1")
+        );
         assert!(ask(&bare).starts_with("HTTP/1.1 403"));
         assert!(req_rx.recv_timeout(Duration::from_millis(200)).is_err());
         let answering = thread::spawn(move || {
@@ -2004,14 +2027,20 @@ mod tests {
             assert_eq!(call.body["kind"], "task");
             call.reply.send(json!({"ok": true, "text": "queued"}));
         });
-        let own = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        let own = format!(
+            "{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
+            token("s1")
+        );
         let got = ask(&own);
         answering.join().unwrap();
         assert!(got.starts_with("HTTP/1.1 200"), "{got}");
         assert!(got.ends_with(r#"{"ok":true,"text":"queued"}"#), "{got}");
         // A port with no guard knows no session's token, so takes none.
         let (port, _req_rx) = free(false);
-        let own = format!("{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n", token("s1"));
+        let own = format!(
+            "{cmd}X-Horadric-Session: s1\r\nX-Horadric-Token: {}\r\n",
+            token("s1")
+        );
         let got = post_to(port, BOT_REQUEST_PATH, &own, body);
         assert!(got.starts_with("HTTP/1.1 403"), "{got}");
     }

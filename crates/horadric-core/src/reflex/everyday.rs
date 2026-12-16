@@ -118,11 +118,18 @@ impl Deed {
 pub enum Command {
     /// A web page. `go` when said as "go to", which navigates a browser
     /// in front rather than opening another page.
-    Site { url: String, fresh: Fresh, go: bool },
+    Site {
+        url: String,
+        fresh: Fresh,
+        go: bool,
+    },
     /// A web search. `web` when the words said the web ("google X",
     /// "search the web for X"); a plain "search for X" is a web search
     /// only with a browser in front, since in Outlook it means the mail.
-    Search { query: String, web: bool },
+    Search {
+        query: String,
+        web: bool,
+    },
     /// A program by what the Start menu calls it, normalised.
     Launch(String),
     /// A key or chord in takeover's notation: "ctrl+s", "enter".
@@ -770,8 +777,16 @@ const FRESH: &[(&[&str], Fresh)] = &[
 
 /// Said after a site's name and saying nothing more of it.
 const SITE_WORDS: &[&str] = &[
-    "website", "site", "homepage", "page", "webpage", "hjemmeside", "hjemmesiden", "side",
-    "siden", "hjemmesides",
+    "website",
+    "site",
+    "homepage",
+    "page",
+    "webpage",
+    "hjemmeside",
+    "hjemmesiden",
+    "side",
+    "siden",
+    "hjemmesides",
 ];
 
 /// Well known sites by the name said for them, spaces left out, so
@@ -829,10 +844,38 @@ const LONGEST_QUERY: usize = 16;
 /// Verbs that start a second act after a join in a search, beside the
 /// click reflexes' own ([`then_more`]): "search for flights and book one".
 const MORE_ACTS: &[&str] = &[
-    "reply", "answer", "forward", "book", "buy", "order", "pay", "sign", "go", "start", "press",
-    "search", "google", "play", "download", "install", "read", "tell", "show", "svar",
-    "videresend", "køb", "bestil", "betal", "gå", "tryk", "søg", "spil", "hent", "installer",
-    "læs", "fortæl",
+    "reply",
+    "answer",
+    "forward",
+    "book",
+    "buy",
+    "order",
+    "pay",
+    "sign",
+    "go",
+    "start",
+    "press",
+    "search",
+    "google",
+    "play",
+    "download",
+    "install",
+    "read",
+    "tell",
+    "show",
+    "svar",
+    "videresend",
+    "køb",
+    "bestil",
+    "betal",
+    "gå",
+    "tryk",
+    "søg",
+    "spil",
+    "hent",
+    "installer",
+    "læs",
+    "fortæl",
 ];
 
 fn more_acts(ws: &[Word]) -> bool {
@@ -946,12 +989,18 @@ fn app_name(text: &str, ws: &[Word]) -> Option<String> {
     if raw.contains(['\\', '/', ':', '%', '"', '<', '>', '|', '*', '?']) {
         return None;
     }
-    let name = ws.iter().map(|w| w.w.as_str()).collect::<Vec<_>>().join(" ");
+    let name = ws
+        .iter()
+        .map(|w| w.w.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     Some(name)
 }
 
 fn articles(mut ws: &[Word]) -> &[Word] {
-    const ARTICLES: &[&str] = &["the", "a", "an", "my", "den", "det", "en", "et", "min", "mit"];
+    const ARTICLES: &[&str] = &[
+        "the", "a", "an", "my", "den", "det", "en", "et", "min", "mit",
+    ];
     while ws.first().is_some_and(|w| ARTICLES.contains(&w.w.as_str())) {
         ws = &ws[1..];
     }
@@ -989,7 +1038,10 @@ fn search(text: &str, ws: &[Word], web: bool) -> Option<Command> {
 fn site(text: &str, ws: &[Word], go: bool) -> Option<Command> {
     let mut ws = ws;
     let mut fresh = Fresh::Usual;
-    if let Some((p, f)) = FRESH.iter().find(|(p, _)| ends(ws, p) && ws.len() > p.len()) {
+    if let Some((p, f)) = FRESH
+        .iter()
+        .find(|(p, _)| ends(ws, p) && ws.len() > p.len())
+    {
         ws = &ws[..ws.len() - p.len()];
         fresh = *f;
     }
@@ -1026,7 +1078,12 @@ fn site_url(text: &str, ws: &[Word]) -> Option<String> {
         return None;
     }
     let key: String = names.concat();
-    let found = |k: &str| SITES.iter().find(|(n, _)| *n == k).map(|(_, u)| u.to_string());
+    let found = |k: &str| {
+        SITES
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, u)| u.to_string())
+    };
     found(&key).or_else(|| {
         // "LinkedIn's website".
         (names.len() < ws.len()).then(|| key.strip_suffix('s').and_then(found))?
@@ -1047,7 +1104,10 @@ fn spelled(tokens: &[&str]) -> Option<String> {
     for t in &low {
         if dot(t) {
             host.push('.');
-        } else if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        } else if t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
             host.push_str(t);
         } else {
             return None;
@@ -1093,7 +1153,8 @@ fn host_ok(host: &str, written: bool) -> bool {
             && l.len() <= 63
             && !l.starts_with('-')
             && !l.ends_with('-')
-            && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && l.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     };
     if !labels.iter().all(label_ok) {
         return false;
@@ -1122,7 +1183,10 @@ pub fn may_open(url: &str) -> bool {
         || url.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '"' | '\'' | '`' | '\\' | '<' | '>' | '^' | '{' | '}' | '|' | '@')
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '\\' | '<' | '>' | '^' | '{' | '}' | '|' | '@'
+                )
                 || !c.is_ascii()
         })
     {
@@ -1139,7 +1203,9 @@ pub fn search_url(query: &str) -> String {
     let mut q = String::new();
     for b in query.trim().bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                q.push(b as char)
+            }
             b' ' => q.push('+'),
             _ => q.push_str(&format!("%{b:02X}")),
         }
@@ -1249,9 +1315,36 @@ pub struct StartApp {
 /// Files a Start menu shortcut may start that are no program, or a
 /// program that runs whatever it is handed.
 const NOT_PROGRAMS: &[&str] = &[
-    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msc", ".reg",
-    ".hta", ".scr", ".url", ".lnk", ".txt", ".pdf", ".chm", ".htm", ".html", ".rtf", ".doc",
-    ".docx", ".ini", ".appref-ms", ".com", ".cpl", ".jar", ".py",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".msi",
+    ".msc",
+    ".reg",
+    ".hta",
+    ".scr",
+    ".url",
+    ".lnk",
+    ".txt",
+    ".pdf",
+    ".chm",
+    ".htm",
+    ".html",
+    ".rtf",
+    ".doc",
+    ".docx",
+    ".ini",
+    ".appref-ms",
+    ".com",
+    ".cpl",
+    ".jar",
+    ".py",
 ];
 
 /// The allow rule for a program a reflex starts: an entry of the Start
@@ -1293,7 +1386,10 @@ const APP_NAMES: &[(&[&str], &[&str])] = &[
         &["calculator", "calc", "lommeregner", "lommeregneren"],
         &["calculator", "lommeregner"],
     ),
-    (&["notepad", "notesblok", "notesblokken"], &["notepad", "notesblok"]),
+    (
+        &["notepad", "notesblok", "notesblokken"],
+        &["notepad", "notesblok"],
+    ),
     (
         &[
             "file explorer",
@@ -1306,7 +1402,12 @@ const APP_NAMES: &[(&[&str], &[&str])] = &[
         &["file explorer", "stifinder"],
     ),
     (
-        &["settings", "windows settings", "indstillinger", "indstillingerne"],
+        &[
+            "settings",
+            "windows settings",
+            "indstillinger",
+            "indstillingerne",
+        ],
         &["settings", "indstillinger"],
     ),
     (
@@ -1327,7 +1428,10 @@ const APP_NAMES: &[(&[&str], &[&str])] = &[
     ),
     (&["camera", "kamera", "kameraet"], &["camera", "kamera"]),
     (&["photos", "fotos", "billeder"], &["photos", "fotos"]),
-    (&["calendar", "kalender", "kalenderen"], &["calendar", "kalender"]),
+    (
+        &["calendar", "kalender", "kalenderen"],
+        &["calendar", "kalender"],
+    ),
     (&["paint"], &["paint"]),
     (
         &["vs code", "vscode", "visual studio code"],
@@ -1335,7 +1439,10 @@ const APP_NAMES: &[(&[&str], &[&str])] = &[
     ),
     (&["word"], &["word", "microsoft word"]),
     (&["excel"], &["excel", "microsoft excel"]),
-    (&["powerpoint", "power point"], &["powerpoint", "microsoft powerpoint"]),
+    (
+        &["powerpoint", "power point"],
+        &["powerpoint", "microsoft powerpoint"],
+    ),
     (&["outlook"], &["outlook", "microsoft outlook"]),
     (&["teams"], &["microsoft teams", "teams"]),
     (&["edge"], &["microsoft edge"]),
@@ -1381,11 +1488,8 @@ pub fn find_app(said: &str, apps: &[StartApp]) -> Result<usize, super::Refused> 
             .iter()
             .find_map(|v| n.strip_prefix(&format!("{v} ")).map(str::to_string))
     };
-    let tiers: [&dyn Fn(&str) -> Option<String>; 3] = [
-        &|n| Some(app_norm(n)),
-        &unvendored,
-        &|n| super::loose(n),
-    ];
+    let tiers: [&dyn Fn(&str) -> Option<String>; 3] =
+        [&|n| Some(app_norm(n)), &unvendored, &|n| super::loose(n)];
     for tier in tiers {
         let mut hits: Vec<usize> = (0..apps.len())
             .filter(|&i| tier(&apps[i].name).is_some_and(|n| wanted.contains(&n)))

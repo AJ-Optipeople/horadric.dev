@@ -46,14 +46,35 @@ const SAID: &[(&str, &str)] = &[
     ("go to linked in", "site:https://www.linkedin.com:go"),
     ("open linkedin", "site:https://www.linkedin.com"),
     ("open LinkedIn.", "site:https://www.linkedin.com"),
-    ("open linkedin in a new window", "site:https://www.linkedin.com:window"),
-    ("open linkedin in a new tab", "site:https://www.linkedin.com:tab"),
-    ("Open LinkedIn in a new browser tab.", "site:https://www.linkedin.com:tab"),
-    ("open linkedin in new tab", "site:https://www.linkedin.com:tab"),
-    ("open linkedin in the browser", "site:https://www.linkedin.com"),
-    ("go to linkedin in a new tab", "site:https://www.linkedin.com:tab"),
+    (
+        "open linkedin in a new window",
+        "site:https://www.linkedin.com:window",
+    ),
+    (
+        "open linkedin in a new tab",
+        "site:https://www.linkedin.com:tab",
+    ),
+    (
+        "Open LinkedIn in a new browser tab.",
+        "site:https://www.linkedin.com:tab",
+    ),
+    (
+        "open linkedin in new tab",
+        "site:https://www.linkedin.com:tab",
+    ),
+    (
+        "open linkedin in the browser",
+        "site:https://www.linkedin.com",
+    ),
+    (
+        "go to linkedin in a new tab",
+        "site:https://www.linkedin.com:tab",
+    ),
     ("open the linkedin website", "site:https://www.linkedin.com"),
-    ("go to linkedin's website", "site:https://www.linkedin.com:go"),
+    (
+        "go to linkedin's website",
+        "site:https://www.linkedin.com:go",
+    ),
     ("open youtube", "site:https://www.youtube.com"),
     ("Open YouTube.", "site:https://www.youtube.com"),
     ("open you tube", "site:https://www.youtube.com"),
@@ -65,45 +86,84 @@ const SAID: &[(&str, &str)] = &[
     ("go to GitHub", "site:https://github.com:go"),
     ("open google", "site:https://www.google.com"),
     ("open google maps", "site:https://maps.google.com"),
-    ("open google drive in a new window", "site:https://drive.google.com:window"),
+    (
+        "open google drive in a new window",
+        "site:https://drive.google.com:window",
+    ),
     ("open reddit", "site:https://www.reddit.com"),
     ("open wikipedia", "site:https://www.wikipedia.org"),
     ("take me to facebook", "site:https://www.facebook.com:go"),
     ("navigate to github.com", "site:https://github.com:go"),
-    ("visit stackoverflow.com", "site:https://stackoverflow.com:go"),
+    (
+        "visit stackoverflow.com",
+        "site:https://stackoverflow.com:go",
+    ),
     ("go to www.dr.dk", "site:https://www.dr.dk:go"),
     ("go to dr.dk", "site:https://dr.dk:go"),
     ("open dr.dk", "site:https://dr.dk"),
-    ("open https://example.com/a?b=1", "site:https://example.com/a?b=1"),
+    (
+        "open https://example.com/a?b=1",
+        "site:https://example.com/a?b=1",
+    ),
     ("go to http://example.org", "site:http://example.org:go"),
-    ("open github.com/anthropics", "site:https://github.com/anthropics"),
+    (
+        "open github.com/anthropics",
+        "site:https://github.com/anthropics",
+    ),
     ("go to linkedin dot com", "site:https://linkedin.com:go"),
-    ("go to example dot co dot uk", "site:https://example.co.uk:go"),
-    ("can you open linkedin.com for me", "site:https://linkedin.com"),
+    (
+        "go to example dot co dot uk",
+        "site:https://example.co.uk:go",
+    ),
+    (
+        "can you open linkedin.com for me",
+        "site:https://linkedin.com",
+    ),
     ("please go to linkedin.com", "site:https://linkedin.com:go"),
     ("okay, go to youtube.com", "site:https://youtube.com:go"),
     ("um go to github.com", "site:https://github.com:go"),
     ("hey hireling, open gmail", "site:https://mail.google.com"),
-    ("could you go to netflix.com please", "site:https://netflix.com:go"),
+    (
+        "could you go to netflix.com please",
+        "site:https://netflix.com:go",
+    ),
     ("I want you to open amazon.com", "site:https://amazon.com"),
-    ("I'd like you to go to reddit.com", "site:https://reddit.com:go"),
-    ("go to linkedin.com right now", "site:https://linkedin.com:go"),
+    (
+        "I'd like you to go to reddit.com",
+        "site:https://reddit.com:go",
+    ),
+    (
+        "go to linkedin.com right now",
+        "site:https://linkedin.com:go",
+    ),
     ("pull up linkedin", "site:https://www.linkedin.com"),
     ("open claude.ai", "site:https://claude.ai"),
     ("open chatgpt", "site:https://chatgpt.com"),
-    ("open linkedin.com in a new window", "site:https://linkedin.com:window"),
+    (
+        "open linkedin.com in a new window",
+        "site:https://linkedin.com:window",
+    ),
     // Sites, Danish.
     ("gå til linkedin", "site:https://www.linkedin.com:go"),
     ("Gå til LinkedIn.com.", "site:https://linkedin.com:go"),
     ("gå ind på dr.dk", "site:https://dr.dk:go"),
     ("gå på dr.dk", "site:https://dr.dk:go"),
     ("åbn linkedin", "site:https://www.linkedin.com"),
-    ("åbn LinkedIn i et nyt vindue", "site:https://www.linkedin.com:window"),
-    ("åbn youtube i en ny fane", "site:https://www.youtube.com:tab"),
+    (
+        "åbn LinkedIn i et nyt vindue",
+        "site:https://www.linkedin.com:window",
+    ),
+    (
+        "åbn youtube i en ny fane",
+        "site:https://www.youtube.com:tab",
+    ),
     ("åben gmail", "site:https://mail.google.com"),
     ("kan du åbne github", "site:https://github.com"),
     ("kan du gå til borger.dk", "site:https://borger.dk:go"),
-    ("vil du åbne dr.dk i et nyt vindue", "site:https://dr.dk:window"),
+    (
+        "vil du åbne dr.dk i et nyt vindue",
+        "site:https://dr.dk:window",
+    ),
     ("åbn e-boks.dk", "site:https://e-boks.dk"),
     ("gå til dr punktum dk", "site:https://dr.dk:go"),
     ("åbn linkedin i browseren", "site:https://www.linkedin.com"),
@@ -112,17 +172,38 @@ const SAID: &[(&str, &str)] = &[
     ("øh åbn facebook", "site:https://www.facebook.com"),
     ("åbn youtube venligst", "site:https://www.youtube.com"),
     // Searches.
-    ("google best pizza in aarhus", "search:best pizza in aarhus:web"),
-    ("Google the weather tomorrow.", "search:the weather tomorrow:web"),
-    ("search google for rust tutorials", "search:rust tutorials:web"),
-    ("search the web for cheap flights", "search:cheap flights:web"),
-    ("search for cheap flights to london", "search:cheap flights to london"),
+    (
+        "google best pizza in aarhus",
+        "search:best pizza in aarhus:web",
+    ),
+    (
+        "Google the weather tomorrow.",
+        "search:the weather tomorrow:web",
+    ),
+    (
+        "search google for rust tutorials",
+        "search:rust tutorials:web",
+    ),
+    (
+        "search the web for cheap flights",
+        "search:cheap flights:web",
+    ),
+    (
+        "search for cheap flights to london",
+        "search:cheap flights to london",
+    ),
     ("search for salt and pepper", "search:salt and pepper"),
     ("look up the capital of peru", "search:the capital of peru"),
     ("can you google tom and jerry", "search:tom and jerry:web"),
     ("søg efter billige fly", "search:billige fly"),
-    ("søg på google efter vejret i morgen", "search:vejret i morgen:web"),
-    ("google efter opskrift på boller", "search:opskrift på boller:web"),
+    (
+        "søg på google efter vejret i morgen",
+        "search:vejret i morgen:web",
+    ),
+    (
+        "google efter opskrift på boller",
+        "search:opskrift på boller:web",
+    ),
     ("søg efter brød og smør", "search:brød og smør"),
     // Programs.
     ("start notepad", "start:notepad"),
@@ -392,7 +473,10 @@ fn an_address_is_http_or_https_and_a_plain_host() {
         url_of("https://Example.com/Path?q=A"),
         Some("https://example.com/Path?q=A".into())
     );
-    assert_eq!(url_of("http://intranet.corp"), Some("http://intranet.corp".into()));
+    assert_eq!(
+        url_of("http://intranet.corp"),
+        Some("http://intranet.corp".into())
+    );
     // A host said without a scheme needs an ending sites have.
     assert_eq!(url_of("intranet.corp"), None);
     for no in [
@@ -488,7 +572,10 @@ fn the_default_browser_is_known_by_its_command() {
     assert_eq!(browser_of("msedge.exe"), Some(Browser::Chromium));
     assert_eq!(browser_of("MSEDGE.EXE"), Some(Browser::Chromium));
     assert_eq!(browser_of("firefox.exe"), Some(Browser::Firefox));
-    assert_eq!(browser_of(r"C:\Opera\launcher.exe"), Some(Browser::Chromium));
+    assert_eq!(
+        browser_of(r"C:\Opera\launcher.exe"),
+        Some(Browser::Chromium)
+    );
     assert_eq!(browser_of(r"C:\Other\launcher.exe"), None);
     assert_eq!(browser_of("OUTLOOK.EXE"), None);
     assert_eq!(browser_of("horadric.exe"), None);
@@ -520,10 +607,19 @@ fn exe(name: &str, path: &str) -> StartApp {
 fn start_menu() -> Vec<StartApp> {
     vec![
         folder("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
-        folder("Notepad++", r"{6D809377-6AF0-444B-8957-A3773F02200E}\Notepad++\notepad++.exe"),
-        folder("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        folder(
+            "Notepad++",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Notepad++\notepad++.exe",
+        ),
+        folder(
+            "Calculator",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        ),
         folder("File Explorer", "Microsoft.Windows.Explorer"),
-        folder("Settings", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+        folder(
+            "Settings",
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+        ),
         folder("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
         folder("Outlook (classic)", "Microsoft.Office.OUTLOOK.EXE.15"),
         folder("Word", "Microsoft.Office.WINWORD.EXE.15"),
@@ -531,14 +627,29 @@ fn start_menu() -> Vec<StartApp> {
         folder("Spotify", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
         folder("Microsoft Edge", "MSEdge"),
         folder("Google Chrome", "Chrome"),
-        folder("Uninstall Spotify", r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Spotify\uninstall.exe"),
-        folder("Readme", r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Tool\readme.txt"),
-        folder("Tool helper", r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Tool\helper.bat"),
+        folder(
+            "Uninstall Spotify",
+            r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Spotify\uninstall.exe",
+        ),
+        folder(
+            "Readme",
+            r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Tool\readme.txt",
+        ),
+        folder(
+            "Tool helper",
+            r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Tool\helper.bat",
+        ),
         folder("Help site", "https://example.com/help"),
-        folder("Horadric", r"C:\Users\x\AppData\Local\Horadric\horadric.exe"),
+        folder(
+            "Horadric",
+            r"C:\Users\x\AppData\Local\Horadric\horadric.exe",
+        ),
         folder("Twin", "A.Twin_x!App"),
         folder("Twin", "B.Twin_y!App"),
-        exe("excel", r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE"),
+        exe(
+            "excel",
+            r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+        ),
         exe("tool", r"C:\Tools\tool.exe"),
     ]
 }
@@ -575,15 +686,24 @@ fn a_program_is_found_by_its_start_menu_name_once() {
 #[test]
 fn the_allow_rule_starts_only_programs_of_the_start_menu() {
     let apps = start_menu();
-    let may = |name: &str| {
-        apps.iter()
-            .filter(|a| a.name == name)
-            .all(may_start)
-    };
-    for yes in ["Notepad", "Notepad++", "Settings", "Outlook (classic)", "Google Chrome", "excel"] {
+    let may = |name: &str| apps.iter().filter(|a| a.name == name).all(may_start);
+    for yes in [
+        "Notepad",
+        "Notepad++",
+        "Settings",
+        "Outlook (classic)",
+        "Google Chrome",
+        "excel",
+    ] {
         assert!(may(yes), "{yes}");
     }
-    for no in ["Uninstall Spotify", "Readme", "Tool helper", "Help site", "Horadric"] {
+    for no in [
+        "Uninstall Spotify",
+        "Readme",
+        "Tool helper",
+        "Help site",
+        "Horadric",
+    ] {
         assert!(!may(no), "{no}");
     }
     assert!(!may_start(&exe("x", "tool.exe")));

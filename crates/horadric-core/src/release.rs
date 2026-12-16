@@ -687,7 +687,10 @@ mod tests {
         let signed = |m: &Manifest| parse(&m.to_json(&[0u8; SIGNATURE_LEN])).unwrap().manifest;
         let old = signed(&manifest());
         assert!(extra_hashes(&old).is_empty());
-        assert_eq!(binary_hashes(&old).unwrap()[0], ("horadric.exe", "a".repeat(64).as_str()));
+        assert_eq!(
+            binary_hashes(&old).unwrap()[0],
+            ("horadric.exe", "a".repeat(64).as_str())
+        );
 
         let mut new = manifest();
         for (i, e) in EXTRAS.iter().enumerate().rev() {
@@ -702,7 +705,10 @@ mod tests {
         let (c, d) = ("c".repeat(64), "d".repeat(64));
         assert_eq!(
             extra_hashes(&new),
-            vec![("DirectML.dll", c.as_str()), ("onnxruntime.dll", d.as_str())]
+            vec![
+                ("DirectML.dll", c.as_str()),
+                ("onnxruntime.dll", d.as_str())
+            ]
         );
         assert_ne!(new.signed_bytes(), old.signed_bytes());
     }

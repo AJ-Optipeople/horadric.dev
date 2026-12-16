@@ -179,7 +179,8 @@ pub fn front_state(seen: &mut Seen, may_read: impl Fn(u32, &str) -> bool) -> Opt
     let n = items.len();
     let (told, lines) = tree_diff::tell(seen, id, items, MOST_LINES, MOST_BYTES);
     let title = watch::title_of(h);
-    let out = format!("{FRAMING}\n\nThe window the human is in: {title:?} id={id} ({program}). {told}");
+    let out =
+        format!("{FRAMING}\n\nThe window the human is in: {title:?} id={id} ({program}). {told}");
     mark_here(
         "ride.front.end",
         Some(out.len() as u64),

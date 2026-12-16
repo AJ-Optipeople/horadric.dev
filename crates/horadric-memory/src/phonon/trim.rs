@@ -32,7 +32,8 @@ impl Trim {
 
     /// Takes more sound, gives what is sure to be kept.
     pub fn push(&mut self, pcm: &[f32]) -> Vec<f32> {
-        self.held.extend(pcm.iter().map(|x| (x * GAIN).clamp(-1.0, 1.0)));
+        self.held
+            .extend(pcm.iter().map(|x| (x * GAIN).clamp(-1.0, 1.0)));
         if !self.started {
             match self.held.iter().position(|x| x.abs() > FLOOR) {
                 Some(i) => {
@@ -98,7 +99,11 @@ mod tests {
         let out = trimmed(&input, 1920);
         // The lead in less a little, the gap whole, the tail down to its
         // pause.
-        assert!(out.len() < input.len() - 3000 - 18_000 + LEAD + PAUSE + 50, "{}", out.len());
+        assert!(
+            out.len() < input.len() - 3000 - 18_000 + LEAD + PAUSE + 50,
+            "{}",
+            out.len()
+        );
         assert!(out.len() >= 4800 * 2 + 2400 + PAUSE - 30, "{}", out.len());
         assert!(out[..LEAD].iter().all(|x| x.abs() <= FLOOR));
         assert!(out[LEAD + 20].abs() > 0.0);

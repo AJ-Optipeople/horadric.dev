@@ -73,7 +73,9 @@ impl App {
             // never hears the human, and the doer's report is no command.
             // Screen text that asks for a session still needs the human to
             // have just said something.
-            _ if !super::talker::is_talker(&call.session) || super::doer::is_doer(&call.session) => {
+            _ if !super::talker::is_talker(&call.session)
+                || super::doer::is_doer(&call.session) =>
+            {
                 Err(TALKER_ONLY.to_string())
             }
             _ if !super::human_turn() => Err(NOT_ASKED.to_string()),
@@ -234,7 +236,12 @@ impl App {
     /// first prompt, in a worktree of its own where the project takes one,
     /// as the cluster's plus starts one. Not shown: the human is talking to
     /// the orb, and the tile says it is there.
-    fn hireling_start_in(&mut self, project: &str, prompt: &str, name: &str) -> Result<String, String> {
+    fn hireling_start_in(
+        &mut self,
+        project: &str,
+        prompt: &str,
+        name: &str,
+    ) -> Result<String, String> {
         if prompt.is_empty() {
             return Err("say the task: prompt".into());
         }
@@ -258,7 +265,12 @@ impl App {
     }
 
     /// `hireling_send`: `text` to the session named, as typed there.
-    fn hireling_send_to(&mut self, session: &str, project: &str, text: &str) -> Result<String, String> {
+    fn hireling_send_to(
+        &mut self,
+        session: &str,
+        project: &str,
+        text: &str,
+    ) -> Result<String, String> {
         if text.is_empty() {
             return Err("say what to tell it: text".into());
         }
@@ -326,7 +338,8 @@ impl App {
         if key.is_empty() || super::is_folder(Path::new(&key)) {
             return None;
         }
-        let dir = (self.project_dir(&key)).map_or(key.clone(), |d| d.to_string_lossy().into_owned());
+        let dir =
+            (self.project_dir(&key)).map_or(key.clone(), |d| d.to_string_lossy().into_owned());
         let session = stage
             .active()
             .filter(|id| !self.hireling_owns(id))

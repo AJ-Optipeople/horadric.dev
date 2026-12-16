@@ -19,11 +19,11 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -120,7 +120,9 @@ pub struct RunAs {
 /// A user name sudo is given: nothing it could read as an option or a
 /// number.
 fn plain_user(name: &str) -> bool {
-    name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
@@ -275,7 +277,9 @@ impl OnArgs {
             return Err(format!("`{user}` is not a user name"));
         }
         if let Some(tz) = self.tz.as_deref().filter(|z| !bot_clock::plain_zone(z)) {
-            return Err(format!("`{tz}` is not a time zone name such as Europe/Copenhagen"));
+            return Err(format!(
+                "`{tz}` is not a time zone name such as Europe/Copenhagen"
+            ));
         }
         let v = json!({
             "home": self.home, "run_as": self.run_as, "launcher": self.launcher,
@@ -296,18 +300,30 @@ pub enum Said {
     Task(TaskArgs),
     /// `project add <name> <url>`: a project tasks may name, see
     /// [`register`].
-    ProjectAdd { name: String, url: String },
+    ProjectAdd {
+        name: String,
+        url: String,
+    },
     ProjectList,
     /// `say <intent> <words>`: more words for a task, as `task_say`.
-    Say { intent: String, text: String },
+    Say {
+        intent: String,
+        text: String,
+    },
     /// `stop <intent>`, as `task_stop`.
-    Stop { intent: String },
+    Stop {
+        intent: String,
+    },
     /// `close <intent>`, or `close --finished` with no intent, as
     /// `task_close`.
-    Close { intent: Option<String> },
+    Close {
+        intent: Option<String>,
+    },
     /// `owners add <owner>`: a GitHub owner whose repositories the bot's
     /// sessions may register themselves, see [`add_owner`].
-    OwnersAdd { owner: String },
+    OwnersAdd {
+        owner: String,
+    },
     OwnersList,
     /// `schedule ...`: the bot's recurring tasks.
     Schedule(ScheduleSaid),
@@ -352,11 +368,23 @@ fn schedule_said(rest: &[String]) -> Result<Said, String> {
             "on" => ScheduleSaid::On(id.clone(), true),
             "off" => ScheduleSaid::On(id.clone(), false),
             "tz" if bot_clock::plain_zone(id) => ScheduleSaid::Tz(id.clone()),
-            "tz" => return Err(format!("`{id}` is not a time zone name such as Europe/Copenhagen")),
+            "tz" => {
+                return Err(format!(
+                    "`{id}` is not a time zone name such as Europe/Copenhagen"
+                ))
+            }
             _ => return Err(BOT_USAGE.to_string()),
         },
         [add, rest @ ..] if add == "add" => {
-            let names = ["--name", "--every", "--at", "--day", "--hours", "--tz", "--project"];
+            let names = [
+                "--name",
+                "--every",
+                "--at",
+                "--day",
+                "--hours",
+                "--tz",
+                "--project",
+            ];
             let (flags, words) = parse_flags(rest, &names)?;
             let of = |name: &str| {
                 flags
@@ -366,7 +394,9 @@ fn schedule_said(rest: &[String]) -> Result<Said, String> {
             };
             let prompt = words.join(" ");
             let (Some(name), Some(every)) = (of("--name"), of("--every")) else {
-                return Err(format!("schedule add needs --name and --every\n{BOT_USAGE}"));
+                return Err(format!(
+                    "schedule add needs --name and --every\n{BOT_USAGE}"
+                ));
             };
             if prompt.trim().is_empty() {
                 return Err(BOT_USAGE.to_string());
@@ -379,7 +409,9 @@ fn schedule_said(rest: &[String]) -> Result<Said, String> {
             )?;
             let tz = of("--tz");
             if let Some(tz) = tz.as_deref().filter(|z| !bot_clock::plain_zone(z)) {
-                return Err(format!("`{tz}` is not a time zone name such as Europe/Copenhagen"));
+                return Err(format!(
+                    "`{tz}` is not a time zone name such as Europe/Copenhagen"
+                ));
             }
             ScheduleSaid::Add(ScheduleAsk {
                 name,
@@ -403,7 +435,9 @@ pub fn load_zone(name: &str) -> Result<Zone, String> {
         return Ok(Zone::utc());
     }
     if !bot_clock::plain_zone(name) {
-        return Err(format!("`{name}` is not a time zone name such as Europe/Copenhagen"));
+        return Err(format!(
+            "`{name}` is not a time zone name such as Europe/Copenhagen"
+        ));
     }
     let dir = std::env::var("TZDIR")
         .ok()
@@ -446,7 +480,11 @@ pub fn schedule_row(s: &Schedule, zone: &Zone) -> String {
     } else {
         bot_clock::shown(zone, s.last)
     };
-    let project = if s.project.is_empty() { "Me" } else { &s.project };
+    let project = if s.project.is_empty() {
+        "Me"
+    } else {
+        &s.project
+    };
     format!(
         "{}\t{}\t{}\t{}\t{}\tnext {next}\tlast {last}\t{project}\t{}",
         s.id,
@@ -514,7 +552,10 @@ pub fn sensor_row(v: &Value, zone: &Zone) -> String {
         Some(r) => format!("{r} at {}", at(n("last"))),
         None => "never run".to_string(),
     };
-    let project = v["project"].as_str().filter(|p| !p.is_empty()).unwrap_or("Me");
+    let project = v["project"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("Me");
     let reason = text("last_reason").replace(['\n', '\t'], " ");
     format!(
         "{}\t{}\t{}\tevery {} min\tcooldown {} min\t{}\tlast {last}\tfired {}\t{project}\t{}\t{reason}",
@@ -658,7 +699,9 @@ pub fn command(args: &[String]) -> Result<Said, String> {
             _ => Err(BOT_USAGE.to_string()),
         },
         Some("say") => match rest {
-            [intent, words @ ..] if !intent.starts_with("--") && !words.join(" ").trim().is_empty() => {
+            [intent, words @ ..]
+                if !intent.starts_with("--") && !words.join(" ").trim().is_empty() =>
+            {
                 Ok(Said::Say {
                     intent: intent.clone(),
                     text: words.join(" "),
@@ -818,9 +861,7 @@ pub fn clone_failed(url: &str, err: &str) -> String {
         "401",
     ];
     if denied.iter().any(|d| lower.contains(d)) {
-        format!(
-            "The bot has no access to {url}: give its GitHub token access to this repository."
-        )
+        format!("The bot has no access to {url}: give its GitHub token access to this repository.")
     } else {
         format!("The bot could not copy {url}: {err}")
     }
@@ -915,7 +956,10 @@ pub fn registered_as<'a>(
     project: &str,
 ) -> Option<&'a Registered> {
     let work = work.trim_end_matches('/');
-    let name = project.trim_end_matches('/').strip_prefix(work)?.strip_prefix('/')?;
+    let name = project
+        .trim_end_matches('/')
+        .strip_prefix(work)?
+        .strip_prefix('/')?;
     projects.iter().find(|r| r.name == name)
 }
 
@@ -1397,7 +1441,10 @@ fn bots_git(dir: &Path, args: &[&str], limit: Duration) -> Result<Ran, String> {
     let verb = args.first().copied().unwrap_or_default();
     let ran = run(cmd, limit).map_err(|e| format!("git could not be run: {e}"))?;
     if ran.stopped {
-        return Err(format!("git {verb} was stopped after {} seconds", limit.as_secs()));
+        return Err(format!(
+            "git {verb} was stopped after {} seconds",
+            limit.as_secs()
+        ));
     }
     if !ran.ok {
         return Err(brief(&ran.err).unwrap_or_else(|| format!("git {verb} failed")));
@@ -1492,9 +1539,18 @@ fn base(project: &Path, head: &str) -> Result<String, String> {
 /// The commit `refname` is at, the head of the remote's branch `name`
 /// a task starts from.
 fn head_at(repo: &Path, refname: &str, name: &str) -> Result<String, String> {
-    git(repo, &["rev-parse", "--verify", "-q", &format!("{refname}^{{commit}}")], LOCAL)
-        .map(|sha| sha.trim().to_string())
-        .map_err(|_| format!("The branch `{name}` is not on the remote."))
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{refname}^{{commit}}"),
+        ],
+        LOCAL,
+    )
+    .map(|sha| sha.trim().to_string())
+    .map_err(|_| format!("The branch `{name}` is not on the remote."))
 }
 
 /// What a repo task's launch is told besides where: its prompt as the
@@ -1644,9 +1700,11 @@ pub fn unit_with_port(text: &str, port: Option<&str>) -> String {
         Some(port) => text.replacen(
             "[Service]
 ",
-            &format!("[Service]
+            &format!(
+                "[Service]
 Environment=HORADRIC_PORT={port}
-"),
+"
+            ),
             1,
         ),
         None => text.to_string(),
@@ -1912,7 +1970,9 @@ impl Bot {
         let (clock, clock_broken) = match load_schedules(&dir) {
             Ok(s) => (s, None),
             Err(why) => {
-                eprintln!("horadric node: bot: {why}. No schedule fires or changes until it reads.");
+                eprintln!(
+                    "horadric node: bot: {why}. No schedule fires or changes until it reads."
+                );
                 (Schedules::default(), Some(why))
             }
         };
@@ -2008,7 +2068,10 @@ impl Bot {
                 let there = mirror_of(&run.mirrors, &project_path(&run.work, &r.name))
                     .join("HEAD")
                     .is_file();
-                (if there { Mirror::Ready } else { Mirror::None }, String::new())
+                (
+                    if there { Mirror::Ready } else { Mirror::None },
+                    String::new(),
+                )
             });
         }
         *lock(&self.0.projects) = all.clone();
@@ -2143,12 +2206,18 @@ impl Bot {
 
     /// [`Bot::request_project`] without its audit: what it is about and
     /// the answer, or why it is refused.
-    fn weigh_project(&self, session: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+    fn weigh_project(
+        &self,
+        session: &str,
+        repo: &str,
+        name: &str,
+    ) -> Result<(String, String), String> {
         self.whole()?;
         let by = bot::asker(&lock(&self.0.ledger), session)?;
-        let run = self.0.switch.run_as.clone().ok_or(
-            "This bot works in the folders its node offers, so it registers no projects.",
-        )?;
+        let run =
+            self.0.switch.run_as.clone().ok_or(
+                "This bot works in the folders its node offers, so it registers no projects.",
+            )?;
         let had: Vec<(String, String)> = self
             .projects_read()
             .into_iter()
@@ -2163,21 +2232,39 @@ impl Bot {
             bot::Plan::New { name, url } => {
                 git(&self.0.dir, &["ls-remote", "--heads", &url], REMOTE)
                     .map_err(|e| clone_failed(&url, &e))?;
-                self.turn(|l| (bot::count_request(l, bot::Took::Project, now()), (), Vec::new()))?;
+                self.turn(|l| {
+                    (
+                        bot::count_request(l, bot::Took::Project, now()),
+                        (),
+                        Vec::new(),
+                    )
+                })?;
                 (name, url, true)
             }
         };
-        let (mirror, why) = lock(&self.0.mirrors).get(&name).cloned().unwrap_or_default();
+        let (mirror, why) = lock(&self.0.mirrors)
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
         let (mirror, why) = if new || matches!(mirror, Mirror::None | Mirror::Failed) {
             // A copy that is missing or failed is made again, as a
             // controller's `bot_project` for the same project makes it.
-            let job = self.register_project(&ProjectAsk { name: name.clone(), url: url.clone() }, &by)?;
+            let job = self.register_project(
+                &ProjectAsk {
+                    name: name.clone(),
+                    url: url.clone(),
+                },
+                &by,
+            )?;
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let _ = tx.send(job());
             });
             let _ = rx.recv_timeout(FIRST_COPY);
-            lock(&self.0.mirrors).get(&name).cloned().unwrap_or_default()
+            lock(&self.0.mirrors)
+                .get(&name)
+                .cloned()
+                .unwrap_or_default()
         } else {
             (mirror, why)
         };
@@ -2226,7 +2313,8 @@ impl Bot {
         } else {
             Vec::new()
         };
-        let tasked = self.turn(|l| bot::request_task(l, session, &path, prompt, &taken, now()))??;
+        let tasked =
+            self.turn(|l| bot::request_task(l, session, &path, prompt, &taken, now()))??;
         let (title, state, by) = {
             let l = lock(&self.0.ledger);
             let t = l.task(&tasked.intent);
@@ -2296,7 +2384,10 @@ impl Bot {
         let zone = self.zone(&tz)?;
         let now = now();
         let id = self.clock(|c| bot_clock::bot_put(c, &ask, &tz, &zone, &by, now))?;
-        let s = lock(&self.0.clock).get(&id).cloned().ok_or("the schedule went")?;
+        let s = lock(&self.0.clock)
+            .get(&id)
+            .cloned()
+            .ok_or("the schedule went")?;
         self.audit_line(&bot_clock::line(now, &by, "schedule set", &id, &s.name, ""));
         let when = s.when.text();
         let first = bot_clock::shown(&zone, s.next);
@@ -2316,11 +2407,21 @@ impl Bot {
         let asked = (|| -> Result<String, String> {
             self.whole()?;
             let by = bot::asker(&lock(&self.0.ledger), session)?;
-            let s = lock(&self.0.clock).get(id).cloned().ok_or("The bot has no such schedule.")?;
+            let s = lock(&self.0.clock)
+                .get(id)
+                .cloned()
+                .ok_or("The bot has no such schedule.")?;
             let zone = self.zone_or_utc(&s.tz);
             let now = now();
             self.clock(|c| bot_clock::set_on(c, id, false, &zone, now).map(|c| (c, ())))?;
-            self.audit_line(&bot_clock::line(now, &by, "schedule off", &s.id, &s.name, ""));
+            self.audit_line(&bot_clock::line(
+                now,
+                &by,
+                "schedule off",
+                &s.id,
+                &s.name,
+                "",
+            ));
             let text = format!(
                 "Turned off \"{}\" ({}). The human can turn it on again; say so in your reply.",
                 s.name, s.id
@@ -2370,7 +2471,10 @@ impl Bot {
 
     /// One change of the schedules: `f` decides, and what it decided is
     /// on the disk before it is told.
-    fn clock<T>(&self, f: impl FnOnce(Schedules) -> Result<(Schedules, T), String>) -> Result<T, String> {
+    fn clock<T>(
+        &self,
+        f: impl FnOnce(Schedules) -> Result<(Schedules, T), String>,
+    ) -> Result<T, String> {
         if let Some(why) = &self.0.clock_broken {
             return Err(format!("The bot's schedules cannot change: {why}"));
         }
@@ -2417,16 +2521,33 @@ impl Bot {
         };
         let now = now();
         let id = self.clock(|c| bot_clock::put(c, &ask, &tz, &zone, by, now))?;
-        self.audit_line(&bot_clock::line(now, by, "schedule set", &id, ask.name.trim(), ""));
+        self.audit_line(&bot_clock::line(
+            now,
+            by,
+            "schedule set",
+            &id,
+            ask.name.trim(),
+            "",
+        ));
         Ok(())
     }
 
     /// A controller's `bot_schedule_remove`.
     pub fn schedule_remove(&self, id: &str, by: &str) -> Result<(), String> {
         self.whole()?;
-        let name = lock(&self.0.clock).get(id).map(|s| s.name.clone()).unwrap_or_default();
+        let name = lock(&self.0.clock)
+            .get(id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
         self.clock(|c| bot_clock::remove(c, id).map(|c| (c, ())))?;
-        self.audit_line(&bot_clock::line(now(), by, "schedule removed", id.trim(), &name, ""));
+        self.audit_line(&bot_clock::line(
+            now(),
+            by,
+            "schedule removed",
+            id.trim(),
+            &name,
+            "",
+        ));
         Ok(())
     }
 
@@ -2438,12 +2559,22 @@ impl Bot {
             let c = lock(&self.0.clock);
             let l = lock(&self.0.ledger);
             let intent = bot_clock::run_now(&c, &l, id, now)?;
-            (c.get(id).cloned().ok_or("The bot has no such schedule.")?, intent)
+            (
+                c.get(id).cloned().ok_or("The bot has no such schedule.")?,
+                intent,
+            )
         };
         self.fire(&s, &intent)?;
         let zone = self.zone_or_utc(&s.tz);
         self.clock(|c| Ok((bot_clock::ran(c, &s.id, &intent, &zone, now, false), ())))?;
-        self.audit_line(&bot_clock::line(now, by, "schedule run", &s.id, &s.name, ""));
+        self.audit_line(&bot_clock::line(
+            now,
+            by,
+            "schedule run",
+            &s.id,
+            &s.name,
+            "",
+        ));
         Ok(())
     }
 
@@ -2489,14 +2620,17 @@ impl Bot {
             };
             let zone = self.zone_or_utc(&s.tz);
             let kept = match &fired {
-                Ok(intent) => self.clock(|c| Ok((bot_clock::ran(c, &id, intent, &zone, now, true), ()))),
+                Ok(intent) => {
+                    self.clock(|c| Ok((bot_clock::ran(c, &id, intent, &zone, now, true), ())))
+                }
                 Err(_) => self.clock(|c| Ok((bot_clock::skipped(c, &id, &zone, now), ()))),
             };
             if let Err(why) = kept {
                 eprintln!("horadric node: bot: {why}");
             }
             if let Err(why) = fired {
-                let line = bot_clock::line(now, &s.runs_by(), "schedule skipped", &id, &s.name, &why);
+                let line =
+                    bot_clock::line(now, &s.runs_by(), "schedule skipped", &id, &s.name, &why);
                 self.audit_line(&line);
             }
         }
@@ -2511,7 +2645,10 @@ impl Bot {
 
     /// One change of the sensors: `f` decides, and what it decided is on
     /// the disk before it is told.
-    fn sensed<T>(&self, f: impl FnOnce(Sensors) -> Result<(Sensors, T), String>) -> Result<T, String> {
+    fn sensed<T>(
+        &self,
+        f: impl FnOnce(Sensors) -> Result<(Sensors, T), String>,
+    ) -> Result<T, String> {
         if let Some(why) = &self.0.sensors_broken {
             return Err(format!("The bot's sensors cannot change: {why}"));
         }
@@ -2577,7 +2714,14 @@ impl Bot {
             let s = self.sensor(id)?;
             let now = now();
             self.sensed(|c| bot_sensor::set_on(c, id, false).map(|c| (c, ())))?;
-            self.audit_line(&bot_sensor::line(now, &by, "sensor off", &s.id, &s.name, ""));
+            self.audit_line(&bot_sensor::line(
+                now,
+                &by,
+                "sensor off",
+                &s.id,
+                &s.name,
+                "",
+            ));
             let text = format!(
                 "Switched off the sensor \"{}\" ({}). The human can switch it on again; say so \
                  in your reply.",
@@ -2608,7 +2752,14 @@ impl Bot {
         self.whole()?;
         let s = self.sensor(id)?;
         self.sensed(|c| bot_sensor::remove(c, id).map(|c| (c, ())))?;
-        self.audit_line(&bot_sensor::line(now(), by, "sensor removed", &s.id, &s.name, ""));
+        self.audit_line(&bot_sensor::line(
+            now(),
+            by,
+            "sensor removed",
+            &s.id,
+            &s.name,
+            "",
+        ));
         Ok(())
     }
 
@@ -2627,7 +2778,14 @@ impl Bot {
             running.insert(s.id.clone());
             s
         };
-        self.audit_line(&bot_sensor::line(now(), by, "sensor run", &s.id, &s.name, ""));
+        self.audit_line(&bot_sensor::line(
+            now(),
+            by,
+            "sensor run",
+            &s.id,
+            &s.name,
+            "",
+        ));
         self.sense_apart(s.id);
         Ok(())
     }
@@ -2685,7 +2843,14 @@ impl Bot {
         match said {
             bot_sensor::Said::Ok => {}
             bot_sensor::Said::Error(why) => {
-                self.audit_line(&bot_sensor::line(now, &by, "sensor error", id, &s.name, &why));
+                self.audit_line(&bot_sensor::line(
+                    now,
+                    &by,
+                    "sensor error",
+                    id,
+                    &s.name,
+                    &why,
+                ));
                 if off {
                     let line = bot_sensor::line(now, &by, "sensor switched off", id, &s.name, &why);
                     self.audit_line(&line);
@@ -2760,7 +2925,13 @@ impl Bot {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
                 let unit = format!("horadric-sensor-{}-{nanos:x}.scope", s.id);
-                let args = ["-n".to_string(), "-u".into(), run.user.clone(), run.sensor_as.clone(), path];
+                let args = [
+                    "-n".to_string(),
+                    "-u".into(),
+                    run.user.clone(),
+                    run.sensor_as.clone(),
+                    path,
+                ];
                 let mut cmd = Command::new(SYSTEMD_RUN);
                 cmd.args(in_scope(&unit, SUDO, &args)).current_dir("/");
                 (cmd, Some(unit))
@@ -3166,7 +3337,9 @@ impl Bot {
                 thread::spawn(move || {
                     bot.feed(match bot.push(&project, &branch) {
                         Ok(remote) => Event::Pushed { intent, remote },
-                        Err(_) if bot.moved_on(&project, &branch, &head) => Event::Behind { intent },
+                        Err(_) if bot.moved_on(&project, &branch, &head) => {
+                            Event::Behind { intent }
+                        }
                         Err(why) => Event::PushFailed { intent, why },
                     });
                 });
@@ -3297,7 +3470,11 @@ impl Bot {
         let base = if brief.base.is_empty() {
             base(&dir, "refs/remotes/origin/HEAD")?
         } else {
-            head_at(&dir, &format!("refs/remotes/origin/{}", brief.base), brief.base)?
+            head_at(
+                &dir,
+                &format!("refs/remotes/origin/{}", brief.base),
+                brief.base,
+            )?
         };
         let free = self.free_branch(intent, branch, brief.human, &heads(&dir));
         let prompt = if free == branch {
@@ -3372,21 +3549,38 @@ impl Bot {
         if !dir.join(".git").exists() {
             bots_git(
                 Path::new(&run.work),
-                &["clone", "--quiet", "--no-hardlinks", "--", &mirror_path, &reg.name],
+                &[
+                    "clone",
+                    "--quiet",
+                    "--no-hardlinks",
+                    "--",
+                    &mirror_path,
+                    &reg.name,
+                ],
                 CLONE,
             )
             .map_err(|e| format!("The project could not be cloned from the node's copy: {e}"))?;
         }
         let mut taken = heads(&mirror);
         // Branches the project has that the remote has not seen.
-        if let Ok(ran) = bots_git(&dir, &["for-each-ref", "--format=%(refname)", "refs/heads"], LOCAL) {
+        if let Ok(ran) = bots_git(
+            &dir,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+            LOCAL,
+        ) {
             taken.extend(ran.out.lines().map(str::to_string));
         }
         let branch = self.free_branch(intent, branch, human, &taken);
         let key = format!("branch.{branch}.{BASE_KEY}");
         let _ = git(&mirror, &["config", &key, &base], LOCAL);
-        let prompt =
-            bot::tree_prompt(human, &branch, &mirror_path, &base, brief.base, brief.context);
+        let prompt = bot::tree_prompt(
+            human,
+            &branch,
+            &mirror_path,
+            &base,
+            brief.base,
+            brief.context,
+        );
         let tree = Path::new(project).join(bot::tree_dir(&branch));
         let id = self.0.host.start(Start {
             name: session_name(&branch, ""),
@@ -3421,15 +3615,29 @@ impl Bot {
             git(&mirror, &["remote", "set-url", "origin", url], LOCAL)?;
             let _ = git(
                 &mirror,
-                &["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/*:refs/heads/*"],
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    "+refs/heads/*:refs/heads/*",
+                ],
                 REMOTE,
             );
             return Ok(mirror);
         }
         fs::create_dir_all(mirrors).map_err(|e| format!("cannot make {}: {e}", run.mirrors))?;
-        git(mirrors, &["clone", "--bare", "--quiet", "--", url, &path], CLONE)?;
+        git(
+            mirrors,
+            &["clone", "--bare", "--quiet", "--", url, &path],
+            CLONE,
+        )?;
         // So the session can fetch the commit its branch starts at.
-        git(&mirror, &["config", "uploadpack.allowAnySHA1InWant", "true"], LOCAL)?;
+        git(
+            &mirror,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+            LOCAL,
+        )?;
         Ok(mirror)
     }
 
@@ -3467,10 +3675,14 @@ impl Bot {
     /// a bundle of that one branch made by that user.
     fn bring(&self, project: &str, mirror: &Path, branch: &str) -> Result<(), String> {
         let refname = format!("refs/heads/{branch}");
-        let base = git(mirror, &["config", "--get", &format!("branch.{branch}.{BASE_KEY}")], LOCAL)
-            .ok()
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty());
+        let base = git(
+            mirror,
+            &["config", "--get", &format!("branch.{branch}.{BASE_KEY}")],
+            LOCAL,
+        )
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
         let not_base = base.as_ref().map(|b| format!("^{b}"));
         let mut args = vec!["bundle", "create", "-q", "-", refname.as_str()];
         args.extend(not_base.as_deref());
@@ -3481,13 +3693,18 @@ impl Bot {
         let file = bundles.join(format!("{}.bundle", branch.replace('/', "-")));
         fs::write(&file, &made.bytes).map_err(|e| e.to_string())?;
         let file_text = file.to_string_lossy().into_owned();
-        let brought = git(mirror, &["bundle", "list-heads", &file_text], LOCAL).and_then(|listed| {
-            if !one_head(&listed, &refname) {
-                return Err(format!("its bundle holds more than {refname}"));
-            }
-            let spec = format!("+{refname}:{refname}");
-            git(mirror, &["fetch", "--quiet", "--no-tags", &file_text, &spec], TREE)
-        });
+        let brought =
+            git(mirror, &["bundle", "list-heads", &file_text], LOCAL).and_then(|listed| {
+                if !one_head(&listed, &refname) {
+                    return Err(format!("its bundle holds more than {refname}"));
+                }
+                let spec = format!("+{refname}:{refname}");
+                git(
+                    mirror,
+                    &["fetch", "--quiet", "--no-tags", &file_text, &spec],
+                    TREE,
+                )
+            });
         let _ = fs::remove_file(&file);
         brought.map(drop)
     }
@@ -3567,13 +3784,23 @@ impl Bot {
             return false;
         };
         if theirs == head
-            || git(&dir, &["fetch", "--quiet", "--no-tags", "origin", &refname], REMOTE).is_err()
+            || git(
+                &dir,
+                &["fetch", "--quiet", "--no-tags", "origin", &refname],
+                REMOTE,
+            )
+            .is_err()
         {
             return false;
         }
         // Not an ancestor of ours: a push of ours would drop their commits.
         git(&dir, &["merge-base", "--is-ancestor", &theirs, head], LOCAL).is_err()
-            && git(&dir, &["cat-file", "-e", &format!("{theirs}^{{commit}}")], LOCAL).is_ok()
+            && git(
+                &dir,
+                &["cat-file", "-e", &format!("{theirs}^{{commit}}")],
+                LOCAL,
+            )
+            .is_ok()
     }
 
     /// Fetches the remote of a repo task's project before words open its
@@ -3711,7 +3938,10 @@ mod tests {
         let read = switch(&dir, "/home/botnode/me").unwrap();
         assert_eq!(read, s);
         assert_eq!(read.home, "/home/bot/me");
-        assert_eq!((read.limit, read.ask, read.idle), (90 * 60, 600 * 60, 15 * 60));
+        assert_eq!(
+            (read.limit, read.ask, read.idle),
+            (90 * 60, 600 * 60, 15 * 60)
+        );
         assert_eq!(
             read.run_as,
             Some(RunAs {
@@ -3770,9 +4000,19 @@ mod tests {
             ("HORADRIC_SESSION".to_string(), "fix-it-12".to_string()),
             ("HORADRIC_OWNER_PORT".to_string(), "43100".to_string()),
         ];
-        let args = ["--permission-mode".to_string(), "auto".to_string(), "Fix it".into()];
-        let line = as_user(&run, "/home/bot/work/widgets", &env, &["HORADRIC_HOOK_TOKEN"], &args)
-            .unwrap();
+        let args = [
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+            "Fix it".into(),
+        ];
+        let line = as_user(
+            &run,
+            "/home/bot/work/widgets",
+            &env,
+            &["HORADRIC_HOOK_TOKEN"],
+            &args,
+        )
+        .unwrap();
         assert_eq!(
             line,
             [
@@ -3799,7 +4039,9 @@ mod tests {
     #[test]
     fn only_a_registered_project_is_worked_on_and_it_names_the_remote() {
         let dir = scratch("projects");
-        let said = command(&words("project add widgets https://example.com/acme/widgets.git"));
+        let said = command(&words(
+            "project add widgets https://example.com/acme/widgets.git",
+        ));
         assert_eq!(
             said,
             Ok(Said::ProjectAdd {
@@ -3823,7 +4065,10 @@ mod tests {
             "/home/bot/work/../work/widgets",
             "/tmp/widgets",
         ] {
-            assert!(registered_as(&all, "/home/bot/work", not).is_none(), "{not}");
+            assert!(
+                registered_as(&all, "/home/bot/work", not).is_none(),
+                "{not}"
+            );
         }
         for bad in [
             "project add ../x https://example.com/x.git",
@@ -3867,7 +4112,11 @@ mod tests {
         assert_eq!(scope_unit("a/b"), None);
         assert_eq!(scope_unit(""), None);
         assert_eq!(
-            in_scope("horadric-bot-x.scope", SUDO, &["-n".into(), "-u".into(), "bot".into()]),
+            in_scope(
+                "horadric-bot-x.scope",
+                SUDO,
+                &["-n".into(), "-u".into(), "bot".into()]
+            ),
             [
                 "--user",
                 "--scope",
@@ -3882,7 +4131,10 @@ mod tests {
             ]
         );
         // Its prompt is typed in later, never on the line.
-        assert_eq!(agent_flags(Some("opus"), true), ["--permission-mode", "auto", "--model", "opus"]);
+        assert_eq!(
+            agent_flags(Some("opus"), true),
+            ["--permission-mode", "auto", "--model", "opus"]
+        );
         assert!(agent_flags(None, false).is_empty());
     }
 
@@ -3911,7 +4163,10 @@ mod tests {
         let m = mirror_of("/srv/m", "/home/bot/work/wid gets");
         assert!(m.starts_with("/srv/m"));
         let name = m.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("widgets-") && name.ends_with(".git"), "{name}");
+        assert!(
+            name.starts_with("widgets-") && name.ends_with(".git"),
+            "{name}"
+        );
         assert_ne!(m, mirror_of("/srv/m", "/home/bot/other/widgets"));
     }
 
@@ -3962,11 +4217,26 @@ mod tests {
 
     #[test]
     fn the_schedule_command_reads_its_words() {
-        assert_eq!(command(&words("sensor list")), Ok(Said::Sensor(SensorSaid::List)));
-        assert_eq!(command(&words("sensor off ab12")), Ok(Said::Sensor(SensorSaid::On("ab12".into(), false))));
-        assert_eq!(command(&words("sensor run ab12")), Ok(Said::Sensor(SensorSaid::Run("ab12".into()))));
-        assert_eq!(command(&words("sensor remove ab12")), Ok(Said::Sensor(SensorSaid::Remove("ab12".into()))));
-        assert_eq!(command(&words("schedule list")), Ok(Said::Schedule(ScheduleSaid::List)));
+        assert_eq!(
+            command(&words("sensor list")),
+            Ok(Said::Sensor(SensorSaid::List))
+        );
+        assert_eq!(
+            command(&words("sensor off ab12")),
+            Ok(Said::Sensor(SensorSaid::On("ab12".into(), false)))
+        );
+        assert_eq!(
+            command(&words("sensor run ab12")),
+            Ok(Said::Sensor(SensorSaid::Run("ab12".into())))
+        );
+        assert_eq!(
+            command(&words("sensor remove ab12")),
+            Ok(Said::Sensor(SensorSaid::Remove("ab12".into())))
+        );
+        assert_eq!(
+            command(&words("schedule list")),
+            Ok(Said::Schedule(ScheduleSaid::List))
+        );
         assert_eq!(
             command(&words("schedule off ab12")),
             Ok(Said::Schedule(ScheduleSaid::On("ab12".into(), false)))
@@ -3981,10 +4251,18 @@ mod tests {
             panic!("not read");
         };
         assert_eq!(
-            (ask.name.as_str(), ask.prompt.as_str(), ask.project.as_str(), ask.tz),
+            (
+                ask.name.as_str(),
+                ask.prompt.as_str(),
+                ask.project.as_str(),
+                ask.tz
+            ),
             ("Brief", "Write it", "widgets", None)
         );
-        assert_eq!(ask.when, json!({"every": "week", "day": "fri", "at": "07:30"}));
+        assert_eq!(
+            ask.when,
+            json!({"every": "week", "day": "fri", "at": "07:30"})
+        );
         for bad in [
             "schedule",
             "schedule tz ../etc",
@@ -4005,11 +4283,18 @@ mod tests {
     fn the_zone_of_schedules_is_kept_in_the_switch() {
         let dir = scratch("zone");
         assert!(set_zone(&dir, "Europe/Copenhagen").is_err());
-        set_switch(&dir, Some(&OnArgs::default().switch("/home/me/me").unwrap())).unwrap();
+        set_switch(
+            &dir,
+            Some(&OnArgs::default().switch("/home/me/me").unwrap()),
+        )
+        .unwrap();
         assert_eq!(switch(&dir, "/x").unwrap().tz, "UTC");
         set_zone(&dir, "Europe/Copenhagen").unwrap();
         let read = switch(&dir, "/x").unwrap();
-        assert_eq!((read.tz.as_str(), read.home.as_str()), ("Europe/Copenhagen", "/home/me/me"));
+        assert_eq!(
+            (read.tz.as_str(), read.home.as_str()),
+            ("Europe/Copenhagen", "/home/me/me")
+        );
         assert_eq!(load_zone("UTC"), Ok(Zone::utc()));
         assert!(load_zone("../../etc/passwd").is_err());
         let s = bot_clock::put(
@@ -4028,8 +4313,14 @@ mod tests {
         .unwrap()
         .0;
         let row = schedule_row(&s.list[0], &Zone::utc());
-        assert!(row.ends_with("	on	Brief	every day at 07:00	UTC	next 1970-01-03 07:00	last never	Me	pc")
-            || row.contains("	on	Brief	every day at 07:00	UTC	next 1970-01-02 07:00	last never	Me	pc"), "{row}");
+        assert!(
+            row.ends_with(
+                "	on	Brief	every day at 07:00	UTC	next 1970-01-03 07:00	last never	Me	pc"
+            ) || row.contains(
+                "	on	Brief	every day at 07:00	UTC	next 1970-01-02 07:00	last never	Me	pc"
+            ),
+            "{row}"
+        );
     }
 
     #[test]
@@ -4047,18 +4338,39 @@ mod tests {
             Some(json!({"t": "task_say", "intent": "i1", "text": "Also fix the logout"}))
         );
         let stop = command(&words("stop i1")).unwrap();
-        assert_eq!(stop, Said::Stop { intent: "i1".into() });
-        assert_eq!(follow_message(&stop), Some(json!({"t": "task_stop", "intent": "i1"})));
+        assert_eq!(
+            stop,
+            Said::Stop {
+                intent: "i1".into()
+            }
+        );
+        assert_eq!(
+            follow_message(&stop),
+            Some(json!({"t": "task_stop", "intent": "i1"}))
+        );
         let close = command(&words("close i1")).unwrap();
-        assert_eq!(follow_message(&close), Some(json!({"t": "task_close", "intent": "i1"})));
+        assert_eq!(
+            follow_message(&close),
+            Some(json!({"t": "task_close", "intent": "i1"}))
+        );
         let all = command(&words("close --finished")).unwrap();
         assert_eq!(all, Said::Close { intent: None });
-        assert_eq!(follow_message(&all), Some(json!({"t": "task_close", "finished": true})));
+        assert_eq!(
+            follow_message(&all),
+            Some(json!({"t": "task_close", "finished": true}))
+        );
         for bad in ["close", "close i1 i2", "close --all", "close --finished i1"] {
             assert!(command(&words(bad)).is_err(), "{bad}");
         }
         assert_eq!(follow_message(&Said::Show), None);
-        for bad in ["say", "say i1", "say --intent i1 go", "stop", "stop i1 now", "stop --x"] {
+        for bad in [
+            "say",
+            "say i1",
+            "say --intent i1 go",
+            "stop",
+            "stop i1 now",
+            "stop --x",
+        ] {
             assert!(command(&words(bad)).is_err(), "{bad}");
         }
     }
@@ -4076,7 +4388,12 @@ mod tests {
         );
         let named = project_named(&all, work, " horadric.dev ").unwrap();
         assert!(registered_as(&all, work, &named).is_some());
-        for not in ["/home/bot/work/horadric.dev", "other", "", "../horadric.dev"] {
+        for not in [
+            "/home/bot/work/horadric.dev",
+            "other",
+            "",
+            "../horadric.dev",
+        ] {
             assert_eq!(project_named(&all, work, not), None, "{not}");
         }
     }
@@ -4129,20 +4446,28 @@ mod tests {
         }
         // A root of the whole disk offers nothing.
         assert!(!offered("/etc", &[], &["/".to_string()]));
-        assert!(offered(
-            r"C:\code\widgets",
-            &[],
-            &[r"C:\code".to_string()]
-        ));
+        assert!(offered(r"C:\code\widgets", &[], &[r"C:\code".to_string()]));
     }
 
     #[test]
     fn a_home_tasks_folder_is_a_plain_one_in_out() {
         assert_eq!(
             out_path("/home/me/me", "out/find-a-dentist"),
-            Some(PathBuf::from("/home/me/me").join("out").join("find-a-dentist"))
+            Some(
+                PathBuf::from("/home/me/me")
+                    .join("out")
+                    .join("find-a-dentist")
+            )
         );
-        for no in ["out/", "out", "out/../x", "out/a/b", "/etc", "outside/x", "out/.x"] {
+        for no in [
+            "out/",
+            "out",
+            "out/../x",
+            "out/a/b",
+            "/etc",
+            "outside/x",
+            "out/.x",
+        ] {
             assert_eq!(out_path("/home/me/me", no), None, "{no}");
         }
         assert_eq!(out_path("", "out/x"), None);
@@ -4173,8 +4498,16 @@ ExecStart=/h node
 "
         );
         assert_eq!(unit_with_port(unit, None), unit);
-        assert_eq!(unit_with_port(unit, Some("x
-ExecStartPre=/bin/sh")), unit);
+        assert_eq!(
+            unit_with_port(
+                unit,
+                Some(
+                    "x
+ExecStartPre=/bin/sh"
+                )
+            ),
+            unit
+        );
     }
 
     #[test]
@@ -4194,10 +4527,7 @@ ExecStartPre=/bin/sh")), unit);
     #[test]
     fn several_lines_are_typed_as_one_paste() {
         assert_eq!(typed("Also fix the logout\n"), b"Also fix the logout");
-        assert_eq!(
-            typed("One\r\nTwo"),
-            b"\x1b[200~One\rTwo\x1b[201~".to_vec()
-        );
+        assert_eq!(typed("One\r\nTwo"), b"\x1b[200~One\rTwo\x1b[201~".to_vec());
         // The text cannot end the paste itself.
         assert_eq!(
             typed("One\x1b[201~\nrm"),
@@ -4232,14 +4562,16 @@ ExecStartPre=/bin/sh")), unit);
             h(&ev("PostToolUse"), &asks, &Phase::Working),
             Some(Heard::Working)
         );
-        assert_eq!(h(&ev("PostToolUse"), &Phase::Working, &Phase::Working), None);
+        assert_eq!(
+            h(&ev("PostToolUse"), &Phase::Working, &Phase::Working),
+            None
+        );
         assert_eq!(
             h(&ev("SessionEnd"), &Phase::Done, &Phase::Ended),
             Some(Heard::Ended)
         );
-        let limit = hook(
-            r#"{"session_id":"c","hook_event_name":"StopFailure","error":"rate_limit"}"#,
-        );
+        let limit =
+            hook(r#"{"session_id":"c","hook_event_name":"StopFailure","error":"rate_limit"}"#);
         let failed = Phase::Waiting(WaitReason::Error("x".into()));
         assert_eq!(
             h(&limit, &Phase::Working, &failed),
@@ -4276,7 +4608,11 @@ ExecStartPre=/bin/sh")), unit);
         );
         // A default the clone no longer has is not started from.
         assert_eq!(
-            base_ref(Some("refs/remotes/origin/gone"), &refs(&["refs/heads/master"])).as_deref(),
+            base_ref(
+                Some("refs/remotes/origin/gone"),
+                &refs(&["refs/heads/master"])
+            )
+            .as_deref(),
             Some("refs/heads/master")
         );
         assert_eq!(base_ref(None, &refs(&["refs/heads/work"])), None);
@@ -4447,14 +4783,21 @@ ExecStartPre=/bin/sh")), unit);
     #[test]
     fn a_repo_task_runs_in_a_worktree_and_is_done_once_its_branch_is_on_the_remote() {
         let root = scratch("repo");
-        let (repo, remote, state) = (root.join("widgets"), root.join("remote.git"), root.join("state"));
+        let (repo, remote, state) = (
+            root.join("widgets"),
+            root.join("remote.git"),
+            root.join("state"),
+        );
         fs::create_dir_all(&repo).unwrap();
         sh(&root, &["init", "--quiet", "--bare", "remote.git"]);
         sh(&repo, &["init", "--quiet", "-b", "main"]);
         fs::write(repo.join("a.txt"), "a").unwrap();
         sh(&repo, &["add", "a.txt"]);
         sh(&repo, &["commit", "--quiet", "-m", "first"]);
-        sh(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        sh(
+            &repo,
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
         sh(&repo, &["push", "--quiet", "origin", "main"]);
         let project = repo.to_string_lossy().into_owned();
         let fake = Arc::new(Fake {
@@ -4473,7 +4816,10 @@ ExecStartPre=/bin/sh")), unit);
         assert!(bot.tasks().list.is_empty());
 
         let tasked = bot.task(&ask("i1", &project, "Fix it"), "pc").unwrap();
-        assert_eq!((tasked.id.as_str(), tasked.branch.as_str()), ("", "bot/fix-it"));
+        assert_eq!(
+            (tasked.id.as_str(), tasked.branch.as_str()),
+            ("", "bot/fix-it")
+        );
         let task = until(&bot, "i1", |t| t.state == State::Working);
         assert_eq!(task.session, "s1");
         {
@@ -4482,14 +4828,20 @@ ExecStartPre=/bin/sh")), unit);
             // Written down as starting before the session was.
             assert!(on_disk.contains("\"starting\""), "{on_disk}");
             assert_eq!(start.name, "fix-it");
-            assert_eq!(start.cwd, PathBuf::from(tree_folder(&project, "bot/fix-it")));
+            assert_eq!(
+                start.cwd,
+                PathBuf::from(tree_folder(&project, "bot/fix-it"))
+            );
             assert_eq!(start.tree.as_ref().unwrap().branch, "bot/fix-it");
             assert_eq!(start.args[..2], ["--permission-mode", "auto"]);
             assert!(start.args[2].contains("Fix it"));
         }
         // The same press again: the same answer, and no second session.
         let again = bot.task(&ask("i1", &project, "Fix it"), "phone").unwrap();
-        assert_eq!((again.id.as_str(), again.branch.as_str()), ("s1", "bot/fix-it"));
+        assert_eq!(
+            (again.id.as_str(), again.branch.as_str()),
+            ("s1", "bot/fix-it")
+        );
         thread::sleep(Duration::from_millis(200));
         assert_eq!(lock(&fake.started).len(), 1);
         // The same words under another intent get a branch of their own.
@@ -4500,7 +4852,10 @@ ExecStartPre=/bin/sh")), unit);
         // A turn with no commits is done and pushes nothing.
         bot.hear("s2", Heard::Stopped);
         let idle = until(&bot, "i2", |t| t.state == State::Done);
-        assert_eq!((idle.head, idle.pushed, idle.reply.as_str()), (None, false, "I did it."));
+        assert_eq!(
+            (idle.head, idle.pushed, idle.reply.as_str()),
+            (None, false, "I did it.")
+        );
 
         // A turn with a commit is done once the remote shows it.
         let tree = PathBuf::from(tree_folder(&project, "bot/fix-it"));
@@ -4510,12 +4865,26 @@ ExecStartPre=/bin/sh")), unit);
         let head = sh(&tree, &["rev-parse", "HEAD"]).trim().to_string();
         bot.hear("s1", Heard::Stopped);
         let done = until(&bot, "i1", |t| t.state == State::Done);
-        assert_eq!((done.head.as_deref(), done.pushed), (Some(head.as_str()), true));
-        let there = sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/bot/fix-it"]);
+        assert_eq!(
+            (done.head.as_deref(), done.pushed),
+            (Some(head.as_str()), true)
+        );
+        let there = sh(
+            &root,
+            &[
+                "--git-dir",
+                "remote.git",
+                "rev-parse",
+                "refs/heads/bot/fix-it",
+            ],
+        );
         assert_eq!(there.trim(), head);
         // The default branch was not touched.
         assert_eq!(
-            sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/main"]),
+            sh(
+                &root,
+                &["--git-dir", "remote.git", "rev-parse", "refs/heads/main"]
+            ),
             sh(&repo, &["rev-parse", "refs/heads/main"])
         );
 
@@ -4541,7 +4910,13 @@ ExecStartPre=/bin/sh")), unit);
         assert_eq!(until(&bot, "i1", |_| true).state, State::Working);
 
         // Stopped by a controller: its session is ended and it is over.
-        bot.stop(&StopAsk { intent: "i1".into() }, "phone").unwrap();
+        bot.stop(
+            &StopAsk {
+                intent: "i1".into(),
+            },
+            "phone",
+        )
+        .unwrap();
         let stopped = until(&bot, "i1", |t| t.over());
         assert_eq!(stopped.state, State::Stopped);
         assert_eq!(*lock(&fake.ended), ["s1"]);
@@ -4554,7 +4929,10 @@ ExecStartPre=/bin/sh")), unit);
             lines = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap_or_default();
         }
         for outcome in ["taken", "done", "said", "stop asked", "stopped"] {
-            assert!(lines.contains(&format!("\"outcome\":\"{outcome}\"")), "{outcome}");
+            assert!(
+                lines.contains(&format!("\"outcome\":\"{outcome}\"")),
+                "{outcome}"
+            );
         }
         // What the disk holds is what the bot holds.
         assert_eq!(load(&state).unwrap(), *lock(&bot.0.ledger));
@@ -4563,7 +4941,11 @@ ExecStartPre=/bin/sh")), unit);
     #[test]
     fn a_task_from_a_base_shares_its_branch_and_a_push_the_human_got_ahead_of_is_behind() {
         let root = scratch("cowork");
-        let (repo, remote, state) = (root.join("widgets"), root.join("remote.git"), root.join("state"));
+        let (repo, remote, state) = (
+            root.join("widgets"),
+            root.join("remote.git"),
+            root.join("state"),
+        );
         let human = root.join("human");
         fs::create_dir_all(&repo).unwrap();
         sh(&root, &["init", "--quiet", "--bare", "remote.git"]);
@@ -4571,10 +4953,16 @@ ExecStartPre=/bin/sh")), unit);
         fs::write(repo.join("a.txt"), "a").unwrap();
         sh(&repo, &["add", "a.txt"]);
         sh(&repo, &["commit", "--quiet", "-m", "first"]);
-        sh(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        sh(
+            &repo,
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
         sh(&repo, &["push", "--quiet", "origin", "main"]);
         // The human's work in progress, on a branch only the remote has.
-        sh(&root, &["clone", "--quiet", &remote.to_string_lossy(), "human"]);
+        sh(
+            &root,
+            &["clone", "--quiet", &remote.to_string_lossy(), "human"],
+        );
         sh(&human, &["checkout", "--quiet", "-b", "feature/export"]);
         fs::write(human.join("export.txt"), "csv").unwrap();
         sh(&human, &["add", "export.txt"]);
@@ -4594,7 +4982,10 @@ ExecStartPre=/bin/sh")), unit);
         a.context = "Goal: export to CSV and PDF.".into();
         bot.task(&a, "pc").unwrap();
         let task = until(&bot, "i1", |t| t.state == State::Working);
-        assert_eq!((task.branch.as_str(), task.base.as_str()), ("bot/finish-the-export", "feature/export"));
+        assert_eq!(
+            (task.branch.as_str(), task.base.as_str()),
+            ("bot/finish-the-export", "feature/export")
+        );
         let tree = PathBuf::from(tree_folder(&project, "bot/finish-the-export"));
         assert_eq!(sh(&tree, &["rev-parse", "HEAD"]).trim(), feature);
         {
@@ -4607,11 +4998,17 @@ ExecStartPre=/bin/sh")), unit);
         // The bot's turn ends with a commit while the human pushed one of
         // their own to the same branch: the push is refused, the task is
         // done and behind, and the human's commit is on the remote still.
-        sh(&human, &["checkout", "--quiet", "-b", "bot/finish-the-export"]);
+        sh(
+            &human,
+            &["checkout", "--quiet", "-b", "bot/finish-the-export"],
+        );
         fs::write(human.join("human.txt"), "h").unwrap();
         sh(&human, &["add", "human.txt"]);
         sh(&human, &["commit", "--quiet", "-m", "human"]);
-        sh(&human, &["push", "--quiet", "origin", "bot/finish-the-export"]);
+        sh(
+            &human,
+            &["push", "--quiet", "origin", "bot/finish-the-export"],
+        );
         let theirs = sh(&human, &["rev-parse", "HEAD"]).trim().to_string();
         fs::write(tree.join("pdf.txt"), "pdf").unwrap();
         sh(&tree, &["add", "pdf.txt"]);
@@ -4620,13 +5017,28 @@ ExecStartPre=/bin/sh")), unit);
         let behind = until(&bot, "i1", |t| t.state == State::Done);
         assert!(behind.behind, "{}", behind.reply);
         assert!(behind.reply.starts_with(bot::BEHIND));
-        let there = sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/bot/finish-the-export"]);
+        let there = sh(
+            &root,
+            &[
+                "--git-dir",
+                "remote.git",
+                "rev-parse",
+                "refs/heads/bot/finish-the-export",
+            ],
+        );
         assert_eq!(there.trim(), theirs);
         assert!(bot.tasks().list[0].behind);
 
         // More words: the session rebases onto the human's commit, as its
         // words tell it to, and that turn's push lands.
-        bot.say(&SayAsk { intent: "i1".into(), text: "Go on".into() }, "phone").unwrap();
+        bot.say(
+            &SayAsk {
+                intent: "i1".into(),
+                text: "Go on".into(),
+            },
+            "phone",
+        )
+        .unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         while lock(&fake.typed).len() < 2 && Instant::now() < end {
             thread::sleep(Duration::from_millis(20));
@@ -4634,22 +5046,47 @@ ExecStartPre=/bin/sh")), unit);
         let words = String::from_utf8_lossy(&lock(&fake.typed)[0].1).into_owned();
         assert!(words.contains("Your last push was refused"), "{words}");
         sh(&tree, &["fetch", "--quiet", "origin"]);
-        sh(&tree, &["rebase", "--quiet", "origin/bot/finish-the-export"]);
+        sh(
+            &tree,
+            &["rebase", "--quiet", "origin/bot/finish-the-export"],
+        );
         let head = sh(&tree, &["rev-parse", "HEAD"]).trim().to_string();
         bot.hear("s1", Heard::Stopped);
         let done = until(&bot, "i1", |t| t.state == State::Done && t.turn == 2);
         assert_eq!((done.behind, done.pushed), (false, true), "{}", done.reply);
-        let there = sh(&root, &["--git-dir", "remote.git", "rev-parse", "refs/heads/bot/finish-the-export"]);
+        let there = sh(
+            &root,
+            &[
+                "--git-dir",
+                "remote.git",
+                "rev-parse",
+                "refs/heads/bot/finish-the-export",
+            ],
+        );
         assert_eq!(there.trim(), head);
         // The human's commit is in what was pushed.
-        sh(&root, &["--git-dir", "remote.git", "merge-base", "--is-ancestor", &theirs, &head]);
+        sh(
+            &root,
+            &[
+                "--git-dir",
+                "remote.git",
+                "merge-base",
+                "--is-ancestor",
+                &theirs,
+                &head,
+            ],
+        );
 
         // A base the remote has not is a launch that fails, saying so.
         let mut gone = ask("i2", &project, "Fix it");
         gone.base = "no/such".into();
         bot.task(&gone, "pc").unwrap();
         let failed = until(&bot, "i2", |t| t.state == State::Failed);
-        assert!(failed.reply.contains("`no/such` is not on the remote"), "{}", failed.reply);
+        assert!(
+            failed.reply.contains("`no/such` is not on the remote"),
+            "{}",
+            failed.reply
+        );
     }
 
     #[test]
@@ -4667,7 +5104,10 @@ ExecStartPre=/bin/sh")), unit);
             );
         }
         assert!(clone_failed(url, "git clone was stopped after 600 seconds").contains("stopped"));
-        assert_eq!(project_path("/home/bot/work/", "widgets"), "/home/bot/work/widgets");
+        assert_eq!(
+            project_path("/home/bot/work/", "widgets"),
+            "/home/bot/work/widgets"
+        );
     }
 
     #[test]
@@ -4678,7 +5118,11 @@ ExecStartPre=/bin/sh")), unit);
             state: state.clone(),
             ..Fake::default()
         });
-        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let bot = Bot::start(
+            Box::new(Arc::clone(&fake)),
+            state.clone(),
+            home.to_string_lossy().into_owned(),
+        );
         let ask = ScheduleAsk {
             name: "Brief".into(),
             when: json!({"every": "hours", "hours": 3}),
@@ -4699,7 +5143,10 @@ ExecStartPre=/bin/sh")), unit);
         // Nobody asked just now, so its session never waits on the human.
         let unattended = |session: &str| {
             let started = lock(&fake.started);
-            let at = session.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).unwrap();
+            let at = session
+                .strip_prefix('s')
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap();
             started[at - 1].0.unattended
         };
         assert!(unattended(&t.session));
@@ -4748,10 +5195,17 @@ ExecStartPre=/bin/sh")), unit);
         let word = lock(&fake.words)[0].clone();
         assert_eq!(word.kind, bot::Note::Done);
         assert_eq!(
-            (word.intent.as_str(), word.session.as_str(), word.project.as_str()),
+            (
+                word.intent.as_str(),
+                word.session.as_str(),
+                word.project.as_str()
+            ),
             ("h1", "s1", "")
         );
-        assert_eq!((word.title.as_str(), word.reply.as_str()), ("Find a dentist", "I did it."));
+        assert_eq!(
+            (word.title.as_str(), word.reply.as_str()),
+            ("Find a dentist", "I did it.")
+        );
         // The session ending leaves it done, and over.
         bot.gone("s1", false);
         assert!(until(&bot, "h1", |t| t.over()).state == State::Done);
@@ -4767,9 +5221,15 @@ ExecStartPre=/bin/sh")), unit);
         let dir = home.join(bot_sensor::DIR);
         fs::create_dir_all(&dir).unwrap();
         #[cfg(windows)]
-        let (file, text) = (format!("{name}.cmd"), format!("@echo {say}\r\n@exit /b {code}\r\n"));
+        let (file, text) = (
+            format!("{name}.cmd"),
+            format!("@echo {say}\r\n@exit /b {code}\r\n"),
+        );
         #[cfg(not(windows))]
-        let (file, text) = (name.to_string(), format!("#!/bin/sh\necho '{say}'\nexit {code}\n"));
+        let (file, text) = (
+            name.to_string(),
+            format!("#!/bin/sh\necho '{say}'\nexit {code}\n"),
+        );
         let path = dir.join(&file);
         fs::write(&path, text).unwrap();
         #[cfg(unix)]
@@ -4801,31 +5261,55 @@ ExecStartPre=/bin/sh")), unit);
             state: state.clone(),
             ..Fake::default()
         });
-        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let bot = Bot::start(
+            Box::new(Arc::clone(&fake)),
+            state.clone(),
+            home.to_string_lossy().into_owned(),
+        );
         bot.task(&ask("h1", "", "Watch the site"), "phone").unwrap();
         until(&bot, "h1", |t| t.state == State::Working);
         // The human's own task may wait on them.
         assert!(!lock(&fake.started)[0].0.unattended);
         let path = a_sensor(&home, "errors", 1, "errors at 12 percent");
-        let asked = bot.request("s1", &json!({"kind": "sensor", "name": "Errors", "every": 5,
-            "path": path, "prompt": "Find out why"}));
+        let asked = bot.request(
+            "s1",
+            &json!({"kind": "sensor", "name": "Errors", "every": 5,
+            "path": path, "prompt": "Find out why"}),
+        );
         assert_eq!(asked["ok"], json!(true), "{asked}");
         let s = bot.sensors()[0].clone();
         let id = s["id"].as_str().unwrap().to_string();
-        assert_eq!((&s["by"], &s["every"], &s["cooldown"]), (&json!("bot:h1"), &json!(5), &json!(120)));
+        assert_eq!(
+            (&s["by"], &s["every"], &s["cooldown"]),
+            (&json!("bot:h1"), &json!(5), &json!(120))
+        );
         let words = lock(&fake.words).clone();
-        assert!(words.iter().any(|w| w.title == "The bot added a sensor: Errors, every 5 min"), "{words:?}");
+        assert!(
+            words
+                .iter()
+                .any(|w| w.title == "The bot added a sensor: Errors, every 5 min"),
+            "{words:?}"
+        );
         // Nothing outside the sensors' folder, and only a task's session.
-        let outside = bot.request("s1", &json!({"kind": "sensor", "name": "X", "every": 5,
-            "path": "/usr/bin/true", "prompt": "Go"}));
+        let outside = bot.request(
+            "s1",
+            &json!({"kind": "sensor", "name": "X", "every": 5,
+            "path": "/usr/bin/true", "prompt": "Go"}),
+        );
         assert_eq!(outside["ok"], json!(false));
-        let stranger = bot.request("s9", &json!({"kind": "sensor", "name": "X", "every": 5,
-            "path": path, "prompt": "Go"}));
+        let stranger = bot.request(
+            "s9",
+            &json!({"kind": "sensor", "name": "X", "every": 5,
+            "path": path, "prompt": "Go"}),
+        );
         assert_eq!(stranger["ok"], json!(false));
         // It says look: one task, by the sensor, with what it printed.
         bot.sensor_run(&id, "phone").unwrap();
         let s = ran(&bot, &id);
-        assert_eq!((s.last_result, s.last_reason.as_str()), (Some(bot_sensor::Outcome::Fired), "errors at 12 percent"));
+        assert_eq!(
+            (s.last_result, s.last_reason.as_str()),
+            (Some(bot_sensor::Outcome::Fired), "errors at 12 percent")
+        );
         let t = until(&bot, &s.last_intent, |t| t.state == State::Working);
         assert_eq!(t.by, format!("sensor:{id}"));
         assert!(lock(&fake.started).last().unwrap().0.unattended);
@@ -4835,7 +5319,12 @@ ExecStartPre=/bin/sh")), unit);
         bot.sensor_run(&id, "phone").unwrap();
         let again = ran(&bot, &id);
         assert_eq!(again.fired_at, fired_at);
-        let by_it = |l: &Ledger| l.tasks.iter().filter(|t| t.by == format!("sensor:{id}")).count();
+        let by_it = |l: &Ledger| {
+            l.tasks
+                .iter()
+                .filter(|t| t.by == format!("sensor:{id}"))
+                .count()
+        };
         assert_eq!(by_it(&lock(&bot.0.ledger)), 1);
         // The session switches it off, and the human removes it.
         let off = bot.request("s1", &json!({"kind": "sensor_off", "id": id}));
@@ -4845,8 +5334,18 @@ ExecStartPre=/bin/sh")), unit);
         assert!(bot.sensors().is_empty());
         assert!(load_sensors(&state).unwrap().list.is_empty());
         let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap();
-        for outcome in ["sensor set", "sensor run", "sensor fired", "sensor skipped", "sensor off", "sensor removed"] {
-            assert!(audit.contains(&format!("\"outcome\":\"{outcome}\"")), "{outcome}: {audit}");
+        for outcome in [
+            "sensor set",
+            "sensor run",
+            "sensor fired",
+            "sensor skipped",
+            "sensor off",
+            "sensor removed",
+        ] {
+            assert!(
+                audit.contains(&format!("\"outcome\":\"{outcome}\"")),
+                "{outcome}: {audit}"
+            );
         }
     }
 
@@ -4858,7 +5357,11 @@ ExecStartPre=/bin/sh")), unit);
             state: state.clone(),
             ..Fake::default()
         });
-        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let bot = Bot::start(
+            Box::new(Arc::clone(&fake)),
+            state.clone(),
+            home.to_string_lossy().into_owned(),
+        );
         let path = a_sensor(&home, "broken", 3, "no");
         let ask = SensorAsk {
             name: "Broken".into(),
@@ -4868,16 +5371,27 @@ ExecStartPre=/bin/sh")), unit);
             ..SensorAsk::default()
         };
         let home_text = home.to_string_lossy().into_owned();
-        let id = bot.sensed(|s| bot_sensor::add(s, &ask, &home_text, "phone", 1)).unwrap().id;
+        let id = bot
+            .sensed(|s| bot_sensor::add(s, &ask, &home_text, "phone", 1))
+            .unwrap()
+            .id;
         for n in 1..=3 {
             bot.sensor_run(&id, "phone").unwrap();
             let s = ran(&bot, &id);
-            assert_eq!((s.last_result, s.errors), (Some(bot_sensor::Outcome::Error), n));
+            assert_eq!(
+                (s.last_result, s.errors),
+                (Some(bot_sensor::Outcome::Error), n)
+            );
             assert!(s.last_reason.contains("exited 3"), "{}", s.last_reason);
         }
         assert!(!bot.sensor(&id).unwrap().on);
         let words = lock(&fake.words).clone();
-        assert!(words.iter().any(|w| w.title == "A sensor was switched off: Broken"), "{words:?}");
+        assert!(
+            words
+                .iter()
+                .any(|w| w.title == "A sensor was switched off: Broken"),
+            "{words:?}"
+        );
         let audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap();
         assert_eq!(audit.matches("sensor error").count(), 3, "{audit}");
         assert!(audit.contains("sensor switched off"), "{audit}");
@@ -4891,10 +5405,17 @@ ExecStartPre=/bin/sh")), unit);
             state: state.clone(),
             ..Fake::default()
         });
-        let bot = Bot::start(Box::new(Arc::clone(&fake)), state.clone(), home.to_string_lossy().into_owned());
+        let bot = Bot::start(
+            Box::new(Arc::clone(&fake)),
+            state.clone(),
+            home.to_string_lossy().into_owned(),
+        );
         bot.task(&ask("h1", "", "Find a dentist"), "phone").unwrap();
         until(&bot, "h1", |t| t.state == State::Working);
-        let asked = bot.request("s1", &json!({"kind": "task", "prompt": "Book the best one"}));
+        let asked = bot.request(
+            "s1",
+            &json!({"kind": "task", "prompt": "Book the best one"}),
+        );
         assert_eq!(asked["ok"], json!(true), "{asked}");
         let text = asked["text"].as_str().unwrap();
         assert!(text.contains("Book the best one"), "{text}");
@@ -4906,14 +5427,25 @@ ExecStartPre=/bin/sh")), unit);
             .expect("queued by its task");
         assert_eq!(queued.depth, 1);
         let words = lock(&fake.words).clone();
-        assert!(words.iter().any(|w| w.title == "The bot queued: Book the best one"), "{words:?}");
+        assert!(
+            words
+                .iter()
+                .any(|w| w.title == "The bot queued: Book the best one"),
+            "{words:?}"
+        );
         // A project only on a bot whose sessions are another user's, a
         // task only in a registered project, and nobody but a task's
         // session.
         let refused = bot.request("s1", &json!({"kind": "project", "repo": "acme/widgets"}));
         assert_eq!(refused["ok"], json!(false));
-        let refused = bot.request("s1", &json!({"kind": "task", "project": "widgets", "prompt": "Go"}));
-        assert!(refused["text"].as_str().unwrap().contains("not a registered project"));
+        let refused = bot.request(
+            "s1",
+            &json!({"kind": "task", "project": "widgets", "prompt": "Go"}),
+        );
+        assert!(refused["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a registered project"));
         let refused = bot.request("s9", &json!({"kind": "task", "prompt": "Go"}));
         assert_eq!(refused["ok"], json!(false));
         let refused = bot.request("s1", &json!({"kind": "merge"}));
@@ -4926,7 +5458,11 @@ ExecStartPre=/bin/sh")), unit);
             audit = fs::read_to_string(state.join(bot::AUDIT_FILE)).unwrap_or_default();
         }
         assert!(audit.contains("\"outcome\":\"requested task\""), "{audit}");
-        assert_eq!(audit.matches("\"outcome\":\"request refused\"").count(), 4, "{audit}");
+        assert_eq!(
+            audit.matches("\"outcome\":\"request refused\"").count(),
+            4,
+            "{audit}"
+        );
         assert!(audit.contains("session:s9"), "{audit}");
     }
 
@@ -4942,7 +5478,9 @@ ExecStartPre=/bin/sh")), unit);
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             command(&words(&["owners", "add", "acme"])),
-            Ok(Said::OwnersAdd { owner: "acme".into() })
+            Ok(Said::OwnersAdd {
+                owner: "acme".into()
+            })
         );
         assert_eq!(command(&words(&["owners", "list"])), Ok(Said::OwnersList));
         assert!(command(&words(&["owners", "add", "../x"])).is_err());
@@ -4969,7 +5507,11 @@ ExecStartPre=/bin/sh")), unit);
         }
         let typed = lock(&fake.typed).clone();
         let to = |s: &str| -> Vec<Vec<u8>> {
-            typed.iter().filter(|t| t.0 == s).map(|t| t.1.clone()).collect()
+            typed
+                .iter()
+                .filter(|t| t.0 == s)
+                .map(|t| t.1.clone())
+                .collect()
         };
         assert_eq!(to("s1"), [b"Hello".to_vec(), b"\r".to_vec()]);
         assert_eq!(to("s2"), [b"There".to_vec(), b"\r".to_vec()]);
@@ -4983,7 +5525,10 @@ ExecStartPre=/bin/sh")), unit);
         let (repo, state) = (root.join("widgets"), root.join("state"));
         fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "--quiet", "-b", "main"]);
-        sh(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        sh(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "first"],
+        );
         sh(&repo, &["branch", "bot/fix-it"]);
         let project = repo.to_string_lossy().into_owned();
         let fake = Arc::new(Fake {
@@ -4999,7 +5544,10 @@ ExecStartPre=/bin/sh")), unit);
         let task = until(&bot, "i1", |t| t.state == State::Working);
         assert_eq!(task.branch, "bot/fix-it-2");
         let tree = PathBuf::from(tree_folder(&project, "bot/fix-it-2"));
-        assert_eq!(sh(&tree, &["branch", "--show-current"]).trim(), "bot/fix-it-2");
+        assert_eq!(
+            sh(&tree, &["branch", "--show-current"]).trim(),
+            "bot/fix-it-2"
+        );
         let started = lock(&fake.started);
         assert!(started[0].0.args[2].contains("`bot/fix-it-2`"));
     }
@@ -5037,18 +5585,29 @@ ExecStartPre=/bin/sh")), unit);
         bot.task(&ask("h1", "", "Find a dentist"), "pc").unwrap();
         let task = until(&bot, "h1", |t| t.state != State::Starting);
         assert_eq!(task.state, State::Failed);
-        assert!(task.reply.contains("stopped before it said"), "{}", task.reply);
+        assert!(
+            task.reply.contains("stopped before it said"),
+            "{}",
+            task.reply
+        );
     }
 
     #[test]
     fn a_ledger_that_does_not_read_takes_no_task() {
         let state = scratch("broken");
         fs::write(state.join(bot::FILE), "{\"tasks\":").unwrap();
-        let bot = Bot::start(Box::new(Arc::new(Fake::default())), state.clone(), String::new());
+        let bot = Bot::start(
+            Box::new(Arc::new(Fake::default())),
+            state.clone(),
+            String::new(),
+        );
         let refused = bot.task(&ask("i1", "", "Do it"), "pc").unwrap_err();
         assert!(refused.contains("does not read"), "{refused}");
         assert!(bot.hold(true, "pc").is_err());
         // The file is left for a person to mend.
-        assert_eq!(fs::read_to_string(state.join(bot::FILE)).unwrap(), "{\"tasks\":");
+        assert_eq!(
+            fs::read_to_string(state.join(bot::FILE)).unwrap(),
+            "{\"tasks\":"
+        );
     }
 }

@@ -278,7 +278,10 @@ fn fetch_into(
             .and_then(|url| get(&url))
             .and_then(|body| match sha256(&body) {
                 Ok(h) if hex(&h) == want => Ok(body),
-                Ok(h) => Err(format!("{name} does not match the signed release ({}, not {want})", hex(&h))),
+                Ok(h) => Err(format!(
+                    "{name} does not match the signed release ({}, not {want})",
+                    hex(&h)
+                )),
                 Err(e) => Err(e),
             });
         match got {
@@ -497,7 +500,10 @@ mod tests {
         };
         fetch_into(&scratch.0, &installed, URL, &with_runtime(), get).unwrap();
         let dir = scratch.0.join("0.2.0");
-        assert!(!asked.borrow().iter().any(|u| u.ends_with("/onnxruntime.dll")));
+        assert!(!asked
+            .borrow()
+            .iter()
+            .any(|u| u.ends_with("/onnxruntime.dll")));
         assert!(!dir.join("onnxruntime.dll").exists());
         assert!(dir.join("DirectML.dll").exists());
     }
@@ -538,7 +544,14 @@ mod tests {
     #[test]
     fn a_matching_download_lands_in_its_version_folder() {
         let scratch = Scratch::new("good");
-        let exe = fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), serve).unwrap();
+        let exe = fetch_into(
+            &scratch.0,
+            &nothing_installed(&scratch),
+            URL,
+            &manifest(),
+            serve,
+        )
+        .unwrap();
         assert_eq!(exe, scratch.0.join("0.2.0").join("horadric.exe"));
         assert_eq!(fs::read(&exe).unwrap(), b"one");
         assert_eq!(
@@ -557,7 +570,14 @@ mod tests {
                 serve(url)
             }
         };
-        let e = fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), evil).unwrap_err();
+        let e = fetch_into(
+            &scratch.0,
+            &nothing_installed(&scratch),
+            URL,
+            &manifest(),
+            evil,
+        )
+        .unwrap_err();
         assert!(e.contains("horadricw.exe does not match"), "{e}");
         assert!(!scratch.0.join("0.2.0").exists());
     }
@@ -566,7 +586,14 @@ mod tests {
     fn a_failed_fetch_writes_nothing() {
         let scratch = Scratch::new("gone");
         let other = "http://127.0.0.1:8123/x/latest.json";
-        let e = fetch_into(&scratch.0, &nothing_installed(&scratch), other, &manifest(), serve).unwrap_err();
+        let e = fetch_into(
+            &scratch.0,
+            &nothing_installed(&scratch),
+            other,
+            &manifest(),
+            serve,
+        )
+        .unwrap_err();
         assert!(e.starts_with("404"), "{e}");
         assert!(!scratch.0.exists());
     }
@@ -578,7 +605,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("horadric.exe"), b"half").unwrap();
         fs::write(dir.join("stray.exe"), b"x").unwrap();
-        fetch_into(&scratch.0, &nothing_installed(&scratch), URL, &manifest(), serve).unwrap();
+        fetch_into(
+            &scratch.0,
+            &nothing_installed(&scratch),
+            URL,
+            &manifest(),
+            serve,
+        )
+        .unwrap();
         assert_eq!(fs::read(dir.join("horadric.exe")).unwrap(), b"one");
         assert!(!dir.join("stray.exe").exists());
     }

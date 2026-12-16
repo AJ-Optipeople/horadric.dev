@@ -191,13 +191,7 @@ const FIELDS: &[&str] = &["Edit", "Document", "ComboBox"];
 /// Control types that hold a list of items, where Ctrl+D deletes the
 /// selected ones in Explorer and in Outlook.
 const LISTS: &[&str] = &[
-    "List",
-    "ListItem",
-    "DataGrid",
-    "DataItem",
-    "Table",
-    "Tree",
-    "TreeItem",
+    "List", "ListItem", "DataGrid", "DataItem", "Table", "Tree", "TreeItem",
 ];
 
 /// What a title shows when its document has changes not saved: a mark
@@ -221,7 +215,10 @@ const VK_W: u16 = b'W' as u16;
 pub enum Deed<'a> {
     Click,
     /// `text` is typed, then Enter when `submit`.
-    Type { text: &'a str, submit: bool },
+    Type {
+        text: &'a str,
+        submit: bool,
+    },
     Press(&'a Chord),
 }
 
@@ -300,9 +297,13 @@ fn click_risk(at: &Around) -> Option<String> {
     if control.is_empty() {
         return Some("a click at a bare point: what it lands on is not known".into());
     }
-    if PRESSABLE.contains(&control) && at.name.trim().is_empty() && at.automation_id.trim().is_empty()
+    if PRESSABLE.contains(&control)
+        && at.name.trim().is_empty()
+        && at.automation_id.trim().is_empty()
     {
-        return Some(format!("a {control} with no name: what it does is not known"));
+        return Some(format!(
+            "a {control} with no name: what it does is not known"
+        ));
     }
     if FIELDS.contains(&control) {
         return None;
@@ -354,8 +355,19 @@ fn enter_risk(at: &Around, shift: bool) -> Option<String> {
 /// goes to a page or searches: what the human asks for most ("go to
 /// linkedin.com"), and nothing is sent to anyone.
 const GO_FIELD_WORDS: &[&str] = &[
-    "address", "addressbar", "url", "urlbar", "omnibox", "location", "adresse", "adresselinje",
-    "search", "searchbar", "soeg", "soegning", "soegefelt",
+    "address",
+    "addressbar",
+    "url",
+    "urlbar",
+    "omnibox",
+    "location",
+    "adresse",
+    "adresselinje",
+    "search",
+    "searchbar",
+    "soeg",
+    "soegning",
+    "soegefelt",
 ];
 
 /// Whether Enter in the field only goes to a page or searches: an edit
@@ -408,8 +420,8 @@ fn key_risk(chord: &Chord, at: &Around) -> Option<String> {
         Key::Vk(VK_F4) if alt => return Some("Alt+F4 closes the window".into()),
         _ => {}
     }
-    let closes = matches!(chord.key, Key::Vk(VK_W) if ctrl)
-        || matches!(chord.key, Key::Vk(VK_F4) if ctrl);
+    let closes =
+        matches!(chord.key, Key::Vk(VK_W) if ctrl) || matches!(chord.key, Key::Vk(VK_F4) if ctrl);
     if closes && unsaved(at.title) {
         return Some("it closes a document whose changes are not saved".into());
     }
@@ -443,7 +455,9 @@ pub fn unsaved(title: &str) -> bool {
     let marked = t
         .split_whitespace()
         .any(|w| w.len() <= 3 && w.chars().all(|c| UNSAVED_MARKS.contains(&c)))
-        || t.split(" - ").next().is_some_and(|n| n.trim_end().ends_with(UNSAVED_MARKS));
+        || t.split(" - ")
+            .next()
+            .is_some_and(|n| n.trim_end().ends_with(UNSAVED_MARKS));
     let folded = words(t, false).join(" ");
     marked
         || UNSAVED_WORDS
@@ -575,11 +589,19 @@ impl Ask {
 
 /// Short answers that say yes, and that say no, in both languages.
 const YES_SAID: &[&str] = &[
-    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "do it", "go ahead", "go on", "ja",
-    "jep", "jo", "gør det", "fint",
+    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "do it", "go ahead", "go on", "ja", "jep",
+    "jo", "gør det", "fint",
 ];
 const NO_SAID: &[&str] = &[
-    "no", "nope", "don't", "do not", "cancel", "nej", "nix", "lad være", "annuller",
+    "no",
+    "nope",
+    "don't",
+    "do not",
+    "cancel",
+    "nej",
+    "nix",
+    "lad være",
+    "annuller",
 ];
 
 /// The answer `text` gives to a question on the orb: yes, no, or None for
@@ -655,8 +677,8 @@ const SEND_SAID: &[&str] = &[
 ];
 /// What a human says for Enter in a field: a search, an address, a form.
 const ENTER_SAID: &[&str] = &[
-    "enter", "return", "submit", "search", "find", "look up", "google", "go", "open", "søg",
-    "gå", "åbn", "slå op",
+    "enter", "return", "submit", "search", "find", "look up", "google", "go", "open", "søg", "gå",
+    "åbn", "slå op",
 ];
 /// Words that may stand before a command's verb, left off before its
 /// first word is read as a lead ("please post it").
@@ -773,9 +795,8 @@ fn clauses(sentence: &str) -> Vec<String> {
 
 /// Whether the human's sentence commands what `d` names.
 fn commands(sentence: &str, ws: &[String], d: Does) -> bool {
-    let commits = || {
-        clauses(sentence).iter().any(|c| commit_word(c).is_some()) || holds_any(ws, SEND_SAID)
-    };
+    let commits =
+        || clauses(sentence).iter().any(|c| commit_word(c).is_some()) || holds_any(ws, SEND_SAID);
     match d {
         Does::Commit => commits(),
         Does::Save => holds_any(ws, SAVE_SAID),
@@ -1173,13 +1194,36 @@ mod tests {
 
     #[test]
     fn a_spoken_yes_or_no_is_read_as_the_answer() {
-        for yes in ["Yes", "yes.", "Yeah, do it", "ok", "Go ahead", "ja", "Ja tak", "gør det"] {
+        for yes in [
+            "Yes",
+            "yes.",
+            "Yeah, do it",
+            "ok",
+            "Go ahead",
+            "ja",
+            "Ja tak",
+            "gør det",
+        ] {
             assert_eq!(yes_no(yes), Some(true), "{yes:?}");
         }
-        for no in ["No", "no!", "Nope", "don't", "nej", "Nej tak", "lad være", "cancel"] {
+        for no in [
+            "No",
+            "no!",
+            "Nope",
+            "don't",
+            "nej",
+            "Nej tak",
+            "lad være",
+            "cancel",
+        ] {
             assert_eq!(yes_no(no), Some(false), "{no:?}");
         }
-        for neither in ["yes send it to Ann and then open Teams", "open linkedin", "", "know"] {
+        for neither in [
+            "yes send it to Ann and then open Teams",
+            "open linkedin",
+            "",
+            "know",
+        ] {
             assert_eq!(yes_no(neither), None, "{neither:?}");
         }
     }
@@ -1214,7 +1258,11 @@ mod tests {
         assert_eq!(press("Ctrl+D", "Document", ""), None);
         assert!(press("Alt+F4", "Document", "").is_some());
         assert!(press("Alt+S", "Document", "Message body").is_some());
-        assert_eq!(press("Ctrl+S", "Document", ""), None, "takeover's own risk asks it");
+        assert_eq!(
+            press("Ctrl+S", "Document", ""),
+            None,
+            "takeover's own risk asks it"
+        );
     }
 
     #[test]
@@ -1286,7 +1334,16 @@ mod tests {
 
     #[test]
     fn harmless_keys_do_not_ask() {
-        for key in ["a", "Tab", "Down", "Ctrl+C", "Ctrl+V", "Ctrl+Z", "Backspace", "Escape"] {
+        for key in [
+            "a",
+            "Tab",
+            "Down",
+            "Ctrl+C",
+            "Ctrl+V",
+            "Ctrl+Z",
+            "Backspace",
+            "Escape",
+        ] {
             assert_eq!(press(key, "Edit", "Subject"), None, "{key}");
         }
         assert_eq!(press("Ctrl+W", "Document", ""), None);

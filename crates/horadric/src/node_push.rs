@@ -272,7 +272,9 @@ impl Push {
                 Some(request) => push::send(&request).map(|a| (a.status, a.reason)),
                 None => Err("the request could not be built".into()),
             };
-            let answer = sent.as_ref().map(|(status, reason)| (*status, reason.as_str()));
+            let answer = sent
+                .as_ref()
+                .map(|(status, reason)| (*status, reason.as_str()));
             lines.push(line(what, &sub.phone, answer.map_err(String::as_str)));
             if matches!(sent, Ok((status, _)) if push::gone(status)) {
                 self.unsubscribe(&sub.endpoint);
@@ -301,7 +303,9 @@ impl Push {
 /// Why a push went to no phone, of `all` subscriptions held.
 fn nobody(all: usize) -> String {
     match all {
-        0 => "no phone has handed this node a subscription; open the portal on the phone once".into(),
+        0 => {
+            "no phone has handed this node a subscription; open the portal on the phone once".into()
+        }
         n => format!("none of the {n} phones subscribed is let in here any more"),
     }
 }
@@ -320,7 +324,9 @@ pub fn line(what: &str, phone: &str, sent: Result<(u32, &str), &str>) -> String 
     };
     match status {
         200..=299 => format!("{what} to {phone}: {status}, accepted"),
-        404 | 410 => format!("{what} to {phone}: {status}, the subscription is gone and is dropped"),
+        404 | 410 => {
+            format!("{what} to {phone}: {status}, the subscription is gone and is dropped")
+        }
         400 | 403 => format!(
             "{what} to {phone}: {status}, refused, the VAPID token or the payload is bad: {said}"
         ),
@@ -530,14 +536,20 @@ mod tests {
     fn every_send_says_what_the_service_answered() {
         let what = what(&json!({"kind": "done", "title": "Fix the login"}));
         assert_eq!(what, "done \"Fix the login\"");
-        assert_eq!(super::what(&json!({"title": "Allow Bash?"})), "wait \"Allow Bash?\"");
+        assert_eq!(
+            super::what(&json!({"title": "Allow Bash?"})),
+            "wait \"Allow Bash?\""
+        );
         let long = super::what(&json!({"title": "é".repeat(80)}));
         assert!(long.ends_with("…\""), "{long}");
 
         let ok = line(&what, "phone:1", Ok((201, "")));
         assert_eq!(ok, "done \"Fix the login\" to phone:1: 201, accepted");
         let bad = line(&what, "phone:1", Ok((403, "{\"reason\":\"BadJwtToken\"}")));
-        assert!(bad.contains("403, refused") && bad.ends_with("BadJwtToken\"}"), "{bad}");
+        assert!(
+            bad.contains("403, refused") && bad.ends_with("BadJwtToken\"}"),
+            "{bad}"
+        );
         assert!(line(&what, "phone:1", Ok((400, ""))).ends_with("no reason given"));
         assert!(line(&what, "phone:1", Ok((410, ""))).contains("gone and is dropped"));
         assert!(line(&what, "phone:1", Ok((413, "too big"))).ends_with("413, refused: too big"));
@@ -586,13 +598,19 @@ mod tests {
         assert_eq!(failed["body"], "Failed: Fix the login.");
 
         // A wait is a waiting session's push, about the task's session.
-        assert_eq!(payload(&word(Note::Waiting, ""), "bbbb", "Beta", None, 1), None);
+        assert_eq!(
+            payload(&word(Note::Waiting, ""), "bbbb", "Beta", None, 1),
+            None
+        );
         let mut s = Session::new("fix-it", "fix-it", "/home/me/widgets.bot-fix-it");
         s.phase = Phase::Waiting(WaitReason::Permission);
         s.waits_on = Some("Bash".into());
         let wait = payload(&word(Note::Waiting, ""), "bbbb", "Beta", Some(&s), 2).unwrap();
         assert_eq!(wait["title"], "Allow Bash?");
-        assert_eq!((wait["pc"].as_str(), wait["id"].as_str()), (Some("bbbb"), Some("fix-it")));
+        assert_eq!(
+            (wait["pc"].as_str(), wait["id"].as_str()),
+            (Some("bbbb"), Some("fix-it"))
+        );
         assert_eq!(wait["waiting"], 2);
         assert!(wait.get("kind").is_none());
         assert!(wait["body"].as_str().unwrap().ends_with(" · Beta"));

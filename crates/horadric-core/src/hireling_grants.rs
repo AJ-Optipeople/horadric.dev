@@ -215,7 +215,10 @@ pub fn doer_prompt(task: &str, lent: &[Program]) -> String {
         true => String::new(),
         false => {
             let names: Vec<String> = lent.iter().map(Program::name).collect();
-            format!(" The talker leaves {} to you until you are done.", names.join(", "))
+            format!(
+                " The talker leaves {} to you until you are done.",
+                names.join(", ")
+            )
         }
     };
     format!(
@@ -471,7 +474,10 @@ mod tests {
         let mut waiting = handed(vec![]);
         waiting.last = t0;
         let later = t0 + QUIET;
-        assert_eq!(waiting.end(later, Doer::Working, false, false), Some(End::Quiet));
+        assert_eq!(
+            waiting.end(later, Doer::Working, false, false),
+            Some(End::Quiet)
+        );
         assert_eq!(
             waiting.end(later - Duration::from_secs(1), Doer::Working, false, false),
             None

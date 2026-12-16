@@ -797,11 +797,21 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (fog, fc) = switch(h.fog);
             let (simple, sc) = switch(h.simple);
             vec![
-                line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
+                line(
+                    Field::HirelingTalker,
+                    "Talker's model",
+                    &h.talker,
+                    Control::List,
+                ),
                 line(Field::HirelingDoer, "Doer's model", &h.doer, Control::List),
                 line(Field::Voice, "Voice", voice, vc),
                 line(Field::VoiceEngine, "Engine", &h.engine, Control::List),
-                line(Field::VoiceName, "Speaks with", &h.voice_name, Control::List),
+                line(
+                    Field::VoiceName,
+                    "Speaks with",
+                    &h.voice_name,
+                    Control::List,
+                ),
                 line(Field::VoiceSpeed, "Speed", &h.speed, Control::List),
                 line(
                     Field::HirelingElevated,
@@ -812,8 +822,18 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::HirelingFog, "Fog round the cube", fog, fc),
                 line(Field::HirelingSimpleCube, "Simple cube", simple, sc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
-                line(Field::HirelingAsk, "Ask before risky actions", &h.ask, Control::List),
-                line(Field::HirelingPause, "Wait before answering", &h.pause, Control::List),
+                line(
+                    Field::HirelingAsk,
+                    "Ask before risky actions",
+                    &h.ask,
+                    Control::List,
+                ),
+                line(
+                    Field::HirelingPause,
+                    "Wait before answering",
+                    &h.pause,
+                    Control::List,
+                ),
             ]
         }
         Section::Memory => {

@@ -317,11 +317,9 @@ mod tests {
             &unb64url(sig).unwrap()
         ));
         let (header, claims) = input.split_once('.').unwrap();
-        let header: serde_json::Value =
-            serde_json::from_slice(&unb64url(header).unwrap()).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&unb64url(header).unwrap()).unwrap();
         assert_eq!(header, serde_json::json!({"typ": "JWT", "alg": "ES256"}));
-        let claims: serde_json::Value =
-            serde_json::from_slice(&unb64url(claims).unwrap()).unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&unb64url(claims).unwrap()).unwrap();
         assert_eq!(
             claims,
             serde_json::json!({
@@ -330,7 +328,10 @@ mod tests {
                 "sub": "mailto:portal@horadric.dev",
             })
         );
-        assert_eq!(authorization(&vapid, "http://push.example/abc", 1_000), None);
+        assert_eq!(
+            authorization(&vapid, "http://push.example/abc", 1_000),
+            None
+        );
     }
 
     #[test]
@@ -370,20 +371,12 @@ mod tests {
         assert_eq!(header(&r, "TTL"), Some("3600"));
         assert_eq!(header(&r, "Urgency"), Some("high"));
         assert_eq!(header(&r, "Content-Encoding"), Some("aes128gcm"));
-        assert_eq!(
-            header(&r, "Content-Type"),
-            Some("application/octet-stream")
-        );
-        assert!(header(&r, "Authorization")
-            .unwrap()
-            .starts_with("vapid t="));
+        assert_eq!(header(&r, "Content-Type"), Some("application/octet-stream"));
+        assert!(header(&r, "Authorization").unwrap().starts_with("vapid t="));
         assert_eq!(header(&r, "Content-Length"), None);
 
         let fresh = request(&sub(), &vapid, TEST_PAYLOAD.as_bytes(), 60).unwrap();
-        assert_eq!(
-            open_as_phone(&fresh.body).unwrap(),
-            TEST_PAYLOAD.as_bytes()
-        );
+        assert_eq!(open_as_phone(&fresh.body).unwrap(), TEST_PAYLOAD.as_bytes());
         assert_eq!(header(&fresh, "TTL"), Some("60"));
     }
 

@@ -282,7 +282,10 @@ pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
         .args(["--system-prompt", SYSTEM])
         // Nobody is there to say yes, so the review decides, as it does in
         // the human's own sessions. Never a mode that skips the question.
-        .args(["--permission-mode", if reads(input) { "default" } else { "auto" }])
+        .args([
+            "--permission-mode",
+            if reads(input) { "default" } else { "auto" },
+        ])
         .current_dir(project);
     for k in cli.unset {
         c.env_remove(k);
@@ -672,7 +675,10 @@ mod tests {
             trigger("trig_3", "https://github.com/acme/widgets", Some("env_3")),
         ];
         let of = |repo| environment(&all, repo);
-        assert_eq!(of("https://github.com/acme/widgets").as_deref(), Some("env_3"));
+        assert_eq!(
+            of("https://github.com/acme/widgets").as_deref(),
+            Some("env_3")
+        );
         assert_eq!(of("https://github.com/acme/new").as_deref(), Some("env_1"));
         assert_eq!(environment(&[], "https://github.com/acme/new"), None);
     }
@@ -691,7 +697,11 @@ mod tests {
         // Ping is started by cmd and holds its pipes: were cmd alone
         // stopped, the output would not end for a minute.
         let began = Instant::now();
-        let ran = ran(cmd("echo first& ping -n 60 127.0.0.1"), Duration::from_secs(1)).unwrap();
+        let ran = ran(
+            cmd("echo first& ping -n 60 127.0.0.1"),
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert!(matches!(ran.end, End::Stopped));
         assert!(ran.out.contains("first"));
         assert!(ran.whole, "something still holds the output");

@@ -584,7 +584,11 @@ pub enum Tick {
 /// stone is none of this clock's: the cloud casts it.
 pub fn tick(errands: &[Clocked], now: u64, offset: i64, full: Option<Full>) -> Vec<Tick> {
     let errands: Vec<&Clocked> = errands.iter().filter(|e| !e.errand.cloud()).collect();
-    let running: Vec<&Clocked> = errands.iter().copied().filter(|e| e.armed.running).collect();
+    let running: Vec<&Clocked> = errands
+        .iter()
+        .copied()
+        .filter(|e| e.armed.running)
+        .collect();
     if !running.is_empty() {
         return running
             .into_iter()
@@ -1034,7 +1038,9 @@ mod tests {
     fn a_stone_reads_cloud_and_a_cloud_stone_wants_a_clock_alone() {
         let steps = [Rune::Say("Look".into())];
         let of = |v: &str| errand_of(&serde_json::from_str(v).unwrap(), &steps);
-        let e = of(r#"{"every":"day 09:00","cloud":true}"#).unwrap().unwrap();
+        let e = of(r#"{"every":"day 09:00","cloud":true}"#)
+            .unwrap()
+            .unwrap();
         assert!(e.cloud());
         // Not a mark in another field: it reads as any errand's does.
         assert_eq!(e.most, FOR_DEFAULT);
@@ -1042,7 +1048,9 @@ mod tests {
         assert!(!e.bypass);
         // Left out or false, it is cast here as it always was.
         assert!(!of(r#"{"every":"day 09:00"}"#).unwrap().unwrap().cloud());
-        let here = of(r#"{"every":"1h","cloud":false,"for":"5m"}"#).unwrap().unwrap();
+        let here = of(r#"{"every":"1h","cloud":false,"for":"5m"}"#)
+            .unwrap()
+            .unwrap();
         assert!(!here.cloud());
         assert_eq!(here.most, 300);
         assert_eq!(of(r#"{"cloud":false}"#), Ok(None));
@@ -1068,7 +1076,10 @@ mod tests {
         let mut cloud = clocked("Cloud", Every::Span(3600), 500);
         cloud.errand.cloud = true;
         let here = clocked("Here", Every::Span(3600), 1000);
-        assert_eq!(tick(std::slice::from_ref(&cloud), u64::MAX - 1, 0, None), []);
+        assert_eq!(
+            tick(std::slice::from_ref(&cloud), u64::MAX - 1, 0, None),
+            []
+        );
         assert_eq!(
             tick(std::slice::from_ref(&cloud), 9000, 0, Some(Full::Skip)),
             []
@@ -1217,7 +1228,11 @@ mod tests {
         // quest, not the human's own schedule.
         assert_eq!(Armed::unclaimed(&armed, &triggers, WIDGETS), ["trig_6"]);
         assert_eq!(
-            Armed::unclaimed(&BTreeMap::new(), &triggers, "git@github.com:Acme/Widgets.git"),
+            Armed::unclaimed(
+                &BTreeMap::new(),
+                &triggers,
+                "git@github.com:Acme/Widgets.git"
+            ),
             ["trig_1", "trig_6"]
         );
     }

@@ -112,7 +112,11 @@ impl Mel {
     /// Band `m`'s share of a frame's power spectrum.
     fn energy(&self, m: usize, power: &[f32; BINS]) -> f32 {
         let (first, weights) = &self.bands[m];
-        weights.iter().zip(&power[*first..]).map(|(w, p)| w * p).sum()
+        weights
+            .iter()
+            .zip(&power[*first..])
+            .map(|(w, p)| w * p)
+            .sum()
     }
 }
 
@@ -257,7 +261,9 @@ mod tests {
             *p = (x[k] * x[k] + im[k] * im[k]) as f32;
         }
         let energy = |m: usize| mel.energy(m, &power);
-        let loudest = (0..MELS).max_by(|&a, &b| energy(a).total_cmp(&energy(b))).unwrap();
+        let loudest = (0..MELS)
+            .max_by(|&a, &b| energy(a).total_cmp(&energy(b)))
+            .unwrap();
         // 1 kHz is 15 on the Slaney scale, whose top at 8 kHz is about
         // 45.25: band 15 / 45.25 * 129 - 1, about 42.
         assert!((41..=43).contains(&loudest), "{loudest}");

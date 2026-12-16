@@ -78,12 +78,12 @@ use std::time::{Instant, SystemTime};
 
 use std::time::Duration;
 
-use horadric_core::takeover_programs::{
-    self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
-};
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
 use horadric_core::hireling_risk::{Ask, Asked, AND_ENTER};
 use horadric_core::hireling_trace as trace;
+use horadric_core::takeover_programs::{
+    self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
+};
 use horadric_hooks::listener::{BrowserCall, Reply};
 use serde_json::{json, Value};
 use windows::core::GUID;
@@ -1536,7 +1536,11 @@ impl App {
     /// What the human answered for this session and program, or for the
     /// Hireling what its first call was granted.
     fn grant_of(&self, p: &Pending) -> Grant {
-        self.takeover.grants.get(&p.key()).copied().unwrap_or_default()
+        self.takeover
+            .grants
+            .get(&p.key())
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Grants the Hireling's session operate in the program of `p`, logged
@@ -1673,7 +1677,11 @@ impl App {
         // Only the cube takes clicks, so one landing on it would be
         // refused as covered: it moves to another corner before the yes
         // leaves.
-        if let Some(at) = p.request.point.filter(|_| p.request.action == Action::Operate) {
+        if let Some(at) = p
+            .request
+            .point
+            .filter(|_| p.request.action == Action::Operate)
+        {
             crate::orb::clear_of(at);
         }
         if unasked {
@@ -1939,7 +1947,11 @@ impl App {
         let Some(ask) = self.takeover.orb.take_if(|a| a.id == id) else {
             return;
         };
-        crate::orb::set_state(if yes { OrbState::Acting } else { OrbState::Idle });
+        crate::orb::set_state(if yes {
+            OrbState::Acting
+        } else {
+            OrbState::Idle
+        });
         if !yes {
             return self.orb_answered(ask.question, Answer::Pressed(RISKY_DEFAULT));
         }

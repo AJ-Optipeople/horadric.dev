@@ -179,9 +179,11 @@ pub fn quest_args(project: &str, title: &str, notes: &str) -> Result<Vec<String>
     }
     let flagged = |t: &str| t.split_whitespace().any(|w| QUEST_FLAGS.contains(&w));
     if flagged(&title) || flagged(notes) || project.starts_with("--") {
-        return Err("a quest's words may not hold a flag of quest add (--notes, --after, \
+        return Err(
+            "a quest's words may not hold a flag of quest add (--notes, --after, \
                     --below, --cloud, --project); say it in other words"
-            .into());
+                .into(),
+        );
     }
     let mut args = vec![
         "quest".to_string(),
@@ -241,7 +243,10 @@ mod tests {
         let two = pick_session("fix", None, &list).unwrap_err();
         assert!(two.contains("a-1") && two.contains("c-3"));
         // A project narrows it.
-        assert_eq!(pick_session("fix", Some("Website"), &list).unwrap().id, "c-3");
+        assert_eq!(
+            pick_session("fix", Some("Website"), &list).unwrap().id,
+            "c-3"
+        );
         assert!(pick_session("tests", Some("website"), &list).is_err());
         assert!(pick_session(" ", None, &list).is_err());
     }
@@ -249,15 +254,26 @@ mod tests {
     #[test]
     fn a_project_is_picked_by_folder_name_or_the_one_name_holding_it() {
         let known = [
-            ("horadric.dev".to_string(), "C:/dev/horadric.dev".to_string()),
-            ("horadric.dev.website".to_string(), "C:/dev/horadric.dev.website".to_string()),
-            ("Tristram".to_string(), "C:/Users/a/Horadric/tristram".to_string()),
+            (
+                "horadric.dev".to_string(),
+                "C:/dev/horadric.dev".to_string(),
+            ),
+            (
+                "horadric.dev.website".to_string(),
+                "C:/dev/horadric.dev.website".to_string(),
+            ),
+            (
+                "Tristram".to_string(),
+                "C:/Users/a/Horadric/tristram".to_string(),
+            ),
         ];
         assert_eq!(pick_project("C:\\dev\\horadric.dev\\", &known), Ok(0));
         assert_eq!(pick_project("Horadric.dev", &known), Ok(0));
         assert_eq!(pick_project("website", &known), Ok(1));
         assert_eq!(pick_project("tristram", &known), Ok(2));
-        assert!(pick_project("horadric", &known).unwrap_err().contains("more than one"));
+        assert!(pick_project("horadric", &known)
+            .unwrap_err()
+            .contains("more than one"));
         assert!(pick_project("acme", &known).is_err());
         assert!(pick_project(" ", &known).is_err());
     }

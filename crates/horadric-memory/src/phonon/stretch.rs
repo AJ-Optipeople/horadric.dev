@@ -30,7 +30,11 @@ pub struct Stretch {
 impl Stretch {
     /// `rate` 1.25 says it a quarter quicker. Near 1 nothing is changed.
     pub fn new(rate: f32) -> Stretch {
-        let rate = if rate.is_finite() { rate.clamp(0.5, 2.5) as f64 } else { 1.0 };
+        let rate = if rate.is_finite() {
+            rate.clamp(0.5, 2.5) as f64
+        } else {
+            1.0
+        };
         // Periodic Hann: windows half a window apart add up to one.
         let window = (0..WINDOW)
             .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos())
@@ -121,7 +125,9 @@ impl Stretch {
         let hi = ideal + SLACK;
         let len = HOP;
         let at = |p: usize| &self.input[p - self.dropped..p - self.dropped + len];
-        let Some(target) = self.input.get(follow.saturating_sub(self.dropped)..follow.saturating_sub(self.dropped) + len)
+        let Some(target) = self
+            .input
+            .get(follow.saturating_sub(self.dropped)..follow.saturating_sub(self.dropped) + len)
         else {
             return ideal;
         };
@@ -185,7 +191,11 @@ mod tests {
             let out = stretched(rate, &input, 1920);
             let want = input.len() as f32 / rate;
             let off = (out.len() as f32 - want).abs();
-            assert!(off < 3.0 * WINDOW as f32, "rate {rate}: {} against {want}", out.len());
+            assert!(
+                off < 3.0 * WINDOW as f32,
+                "rate {rate}: {} against {want}",
+                out.len()
+            );
         }
     }
 
@@ -208,7 +218,10 @@ mod tests {
         let rms = (middle.iter().map(|x| x * x).sum::<f32>() / middle.len() as f32).sqrt();
         assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.03, "{rms}");
         // A sine of this pitch never steps more than 0.025 a sample.
-        let jump = middle.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        let jump = middle
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max);
         assert!(jump < 0.04, "{jump}");
     }
 }

@@ -201,7 +201,12 @@ fn sets(dir: &Path) -> [(&'static Pinned, PathBuf); 2] {
 }
 
 pub fn download_size() -> usize {
-    GRAPHS.files.iter().chain(TOKENIZER.files).map(|f| f.size).sum()
+    GRAPHS
+        .files
+        .iter()
+        .chain(TOKENIZER.files)
+        .map(|f| f.size)
+        .sum()
 }
 
 /// How much of [`download_size`] is on disk already.
@@ -314,17 +319,29 @@ impl Speaker {
         };
         let flow = session("onnx/flow_lm.onnx")?;
         let mimi = session("onnx/mimi_decoder.onnx")?;
-        let mut flow_in = vec!["text_ids", "voice_latents", "latent", "noise", "num_speakers", "duration_delta"];
+        let mut flow_in = vec![
+            "text_ids",
+            "voice_latents",
+            "latent",
+            "noise",
+            "num_speakers",
+            "duration_delta",
+        ];
         let pasts = past_names("past_key_values", LAYERS);
         flow_in.extend(pasts.iter().map(String::as_str));
-        parakeet::check(&flow, &flow_in, &["latent_out", "eos_logit", "present.0.key"])?;
+        parakeet::check(
+            &flow,
+            &flow_in,
+            &["latent_out", "eos_logit", "present.0.key"],
+        )?;
         let mut mimi_in = vec!["latent", "past_offset"];
         let mimi_pasts = past_names("past_key_values", MIMI_LAYERS);
         mimi_in.extend(mimi_pasts.iter().map(String::as_str));
         mimi_in.extend(CONV.iter().map(|(n, _)| *n));
         parakeet::check(&mimi, &mimi_in, &["audio", "present_offset"])?;
         let path = dir.join(TOKENIZER_FOLDER).join(TOKENIZER.files[0].name);
-        let tokenizer = Tokenizer::from_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let tokenizer =
+            Tokenizer::from_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Speaker {
             flow,
             mimi,
@@ -356,7 +373,11 @@ impl Speaker {
         let mut inputs = Inputs::new();
         inputs.tensor("text_ids", [1, 0], Vec::<i64>::new())?;
         // The voice file is `[1, 512, frames]`, as the graph takes it.
-        inputs.tensor("voice_latents", [1, VOICE_DIM, length], frames[..length * VOICE_DIM].to_vec())?;
+        inputs.tensor(
+            "voice_latents",
+            [1, VOICE_DIM, length],
+            frames[..length * VOICE_DIM].to_vec(),
+        )?;
         inputs.tensor("latent", [1, 0, LATENT], Vec::<f32>::new())?;
         inputs.tensor("noise", [1, LATENT], vec![0f32; LATENT])?;
         inputs.conditions()?;
@@ -370,9 +391,12 @@ impl Speaker {
     /// first real one does not pay for it.
     pub fn warm(&mut self) -> Result<(), String> {
         let frames = std::cell::Cell::new(0);
-        self.say("Ready.", &Options::default(), &|| frames.get() >= 2, &mut |_| {
-            frames.set(frames.get() + 1)
-        })
+        self.say(
+            "Ready.",
+            &Options::default(),
+            &|| frames.get() >= 2,
+            &mut |_| frames.set(frames.get() + 1),
+        )
         .map(|_| ())
     }
 
@@ -407,13 +431,20 @@ impl Speaker {
             if said.stopped {
                 break;
             }
-            self.say_chunk(&chunk, options, &mut noise, stop, &mut |pcm, said| {
-                let s = stretch.push(pcm);
-                match trim.as_mut() {
-                    Some(t) => give(&t.push(&s), said),
-                    None => give(&s, said),
-                }
-            }, &mut said)?;
+            self.say_chunk(
+                &chunk,
+                options,
+                &mut noise,
+                stop,
+                &mut |pcm, said| {
+                    let s = stretch.push(pcm);
+                    match trim.as_mut() {
+                        Some(t) => give(&t.push(&s), said),
+                        None => give(&s, said),
+                    }
+                },
+                &mut said,
+            )?;
         }
         let mut rest = stretch.finish();
         if let Some(t) = trim.as_mut() {
@@ -427,7 +458,10 @@ impl Speaker {
 
     /// The ids of `text`, as the tokenizer readies and cuts it.
     pub fn ids(&self, text: &str) -> Result<Vec<u32>, String> {
-        let e = self.tokenizer.encode(text, false).map_err(|e| e.to_string())?;
+        let e = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| e.to_string())?;
         Ok(e.get_ids().to_vec())
     }
 
@@ -435,7 +469,10 @@ impl Speaker {
     /// end, else after a word: what Phonon is trained to say at once.
     fn chunks(&self, text: &str) -> Result<Vec<String>, String> {
         let text = text.trim();
-        let e = self.tokenizer.encode(text, false).map_err(|e| e.to_string())?;
+        let e = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| e.to_string())?;
         if e.get_ids().len() <= MOST_TOKENS {
             return Ok(vec![text.to_string()]);
         }
@@ -449,10 +486,13 @@ impl Speaker {
             let cut = if last == tokens.len() {
                 last
             } else {
-                let clause = (first + 1..last)
+                let clause = (first + 1..last).rev().find(|&i| {
+                    tokens[i - 1].ends_with(['.', ',', ';', ':', '!', '?'])
+                        && tokens[i].starts_with('▁')
+                });
+                let word = (first + 1..last)
                     .rev()
-                    .find(|&i| tokens[i - 1].ends_with(['.', ',', ';', ':', '!', '?']) && tokens[i].starts_with('▁'));
-                let word = (first + 1..last).rev().find(|&i| tokens[i].starts_with('▁'));
+                    .find(|&i| tokens[i].starts_with('▁'));
                 clause.or(word).unwrap_or(last)
             };
             let to = if cut == tokens.len() {
@@ -487,7 +527,11 @@ impl Speaker {
             return Err("no voice".into());
         };
         let longest = ((ids.len() as f64 / 3.0 + 2.0) * FRAME_RATE).ceil() as usize;
-        let after_end = if text.split_whitespace().count() <= SHORT_WORDS { 3 } else { 1 };
+        let after_end = if text.split_whitespace().count() <= SHORT_WORDS {
+            3
+        } else {
+            1
+        };
 
         let mut inputs = Inputs::new();
         inputs.tensor("text_ids", [1, ids.len()], ids)?;
@@ -496,7 +540,9 @@ impl Speaker {
         inputs.tensor("noise", [1, LATENT], vec![0f32; LATENT])?;
         inputs.conditions()?;
         for (name, value) in voice {
-            inputs.list.push((Cow::Owned(name.clone()), SessionInputValue::from(value)));
+            inputs
+                .list
+                .push((Cow::Owned(name.clone()), SessionInputValue::from(value)));
         }
         let mut state = run(&mut self.flow, inputs.list, |_| Ok(()))?;
 
@@ -505,7 +551,10 @@ impl Speaker {
             codec.push((name, tensor([1, HEADS, 0, HEAD_DIM], Vec::<f32>::new())?));
         }
         for (name, shape) in CONV {
-            codec.push((name.to_string(), tensor(shape, vec![0f32; shape.iter().product()])?));
+            codec.push((
+                name.to_string(),
+                tensor(shape, vec![0f32; shape.iter().product()])?,
+            ));
         }
 
         // NaN is the graph's sign for the first frame, which has no latent
@@ -526,7 +575,10 @@ impl Speaker {
                 (Cow::Borrowed("text_ids"), (&none_text).into()),
                 (Cow::Borrowed("voice_latents"), (&none_voice).into()),
                 (Cow::Borrowed("latent"), latent.into()),
-                (Cow::Borrowed("noise"), tensor([1, LATENT], noise.take(LATENT, scale))?.into()),
+                (
+                    Cow::Borrowed("noise"),
+                    tensor([1, LATENT], noise.take(LATENT, scale))?.into(),
+                ),
                 (Cow::Borrowed("num_speakers"), (&speakers).into()),
                 (Cow::Borrowed("duration_delta"), (&delta).into()),
             ];
@@ -534,7 +586,9 @@ impl Speaker {
             let mut eos = 0f32;
             let mut next = None;
             state = run(&mut self.flow, inputs, |o| {
-                let (_, e) = o["eos_logit"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+                let (_, e) = o["eos_logit"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| e.to_string())?;
                 eos = e.first().copied().unwrap_or(0.0);
                 next = o.remove("latent_out");
                 Ok(())
@@ -546,7 +600,9 @@ impl Speaker {
             inputs.extend(codec.into_iter().map(|(n, v)| (Cow::Owned(n), v.into())));
             let mut pcm = Vec::new();
             codec = run(&mut self.mimi, inputs, |o| {
-                let (_, a) = o["audio"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+                let (_, a) = o["audio"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| e.to_string())?;
                 pcm.extend_from_slice(a);
                 Ok(())
             })?;
@@ -577,11 +633,17 @@ impl<'v> Inputs<'v> {
         Inputs { list: Vec::new() }
     }
 
-    fn tensor<T, const N: usize>(&mut self, name: &'static str, shape: [usize; N], data: Vec<T>) -> Result<(), String>
+    fn tensor<T, const N: usize>(
+        &mut self,
+        name: &'static str,
+        shape: [usize; N],
+        data: Vec<T>,
+    ) -> Result<(), String>
     where
         T: ort::value::PrimitiveTensorElementType + std::fmt::Debug + Clone + 'static,
     {
-        self.list.push((Cow::Borrowed(name), tensor(shape, data)?.into()));
+        self.list
+            .push((Cow::Borrowed(name), tensor(shape, data)?.into()));
         Ok(())
     }
 
@@ -624,7 +686,9 @@ fn fed_back(output: &str) -> Option<String> {
     if let Some(rest) = output.strip_prefix("present.") {
         Some(format!("past_key_values.{rest}"))
     } else {
-        output.strip_prefix("present_").map(|rest| format!("past_{rest}"))
+        output
+            .strip_prefix("present_")
+            .map(|rest| format!("past_{rest}"))
     }
 }
 
@@ -655,8 +719,14 @@ mod tests {
 
     #[test]
     fn outputs_go_back_in_under_their_input_names() {
-        assert_eq!(fed_back("present.3.value").as_deref(), Some("past_key_values.3.value"));
-        assert_eq!(fed_back("present_conv.up0.res0.conv1").as_deref(), Some("past_conv.up0.res0.conv1"));
+        assert_eq!(
+            fed_back("present.3.value").as_deref(),
+            Some("past_key_values.3.value")
+        );
+        assert_eq!(
+            fed_back("present_conv.up0.res0.conv1").as_deref(),
+            Some("past_conv.up0.res0.conv1")
+        );
         assert_eq!(fed_back("present_offset").as_deref(), Some("past_offset"));
         assert_eq!(fed_back("audio"), None);
         assert_eq!(fed_back("latent_out"), None);
@@ -670,7 +740,10 @@ mod tests {
         }
         for v in VOICES {
             assert!(
-                GRAPHS.files.iter().any(|f| f.name == format!("voices/{}.bin", v.id)),
+                GRAPHS
+                    .files
+                    .iter()
+                    .any(|f| f.name == format!("voices/{}.bin", v.id)),
                 "{} is offered but not fetched",
                 v.name
             );
@@ -713,13 +786,22 @@ mod tests {
         );
         assert_eq!(
             s.ids("Your balance is $1,234.56 as of 3 PM.").unwrap(),
-            [2081, 959, 3149, 677, 1403, 748, 661, 769, 873, 924, 663, 856, 978, 736, 672, 660, 873, 949, 1283, 663]
+            [
+                2081, 959, 3149, 677, 1403, 748, 661, 769, 873, 924, 663, 856, 978, 736, 672, 660,
+                873, 949, 1283, 663
+            ]
         );
         // A capital first and a full stop last, as the normalizer adds.
         assert_eq!(s.ids("on it").unwrap(), [1839, 675, 663]);
         assert_eq!(
-            s.ids("I opened linkedin dot com \u{2014} and \u{201c}quoted\u{201d} words\u{2026} done").unwrap(),
-            [666, 1145, 678, 1959, 678, 765, 699, 674, 865, 670, 660, 3915, 2182, 1537, 678, 3915, 1678, 663, 1004, 663]
+            s.ids(
+                "I opened linkedin dot com \u{2014} and \u{201c}quoted\u{201d} words\u{2026} done"
+            )
+            .unwrap(),
+            [
+                666, 1145, 678, 1959, 678, 765, 699, 674, 865, 670, 660, 3915, 2182, 1537, 678,
+                3915, 1678, 663, 1004, 663
+            ]
         );
         assert_eq!(s.ids("Okay.").unwrap(), [1039, 663]);
     }
@@ -739,17 +821,32 @@ mod tests {
             ..Options::default()
         };
         let said = s
-            .say("Hello! How can I help you today?", &options, &|| false, &mut |p| pcm.extend_from_slice(p))
+            .say(
+                "Hello! How can I help you today?",
+                &options,
+                &|| false,
+                &mut |p| pcm.extend_from_slice(p),
+            )
             .unwrap();
         assert_eq!(said.frames, 38);
         assert_eq!(pcm.len(), 38 * 1920);
         let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32).sqrt();
         assert!((rms - 0.055_992).abs() < 0.001, "{rms}");
-        let reference = [-9.3678e-05f32, -9.3128e-05, -9.3546e-05, -9.3274e-05, -9.1175e-05];
+        let reference = [
+            -9.3678e-05f32,
+            -9.3128e-05,
+            -9.3546e-05,
+            -9.3274e-05,
+            -9.1175e-05,
+        ];
         for (a, b) in pcm[1920..1925].iter().zip(reference) {
             assert!((a - b).abs() < 1e-6, "{a} against {b}");
         }
-        eprintln!("first audio {:?}, {:.1} times real time", said.first, said.speed());
+        eprintln!(
+            "first audio {:?}, {:.1} times real time",
+            said.first,
+            said.speed()
+        );
     }
 
     #[test]
@@ -764,17 +861,25 @@ mod tests {
         };
         let take = |s: &mut Speaker| {
             let mut pcm = Vec::new();
-            s.say("The same seed, the same take.", &options, &|| false, &mut |p| pcm.extend_from_slice(p))
-                .unwrap();
+            s.say(
+                "The same seed, the same take.",
+                &options,
+                &|| false,
+                &mut |p| pcm.extend_from_slice(p),
+            )
+            .unwrap();
             pcm
         };
         let (a, b) = (take(&mut s), take(&mut s));
         assert_eq!(a, b);
         let frames = std::cell::Cell::new(0);
         let said = s
-            .say("This is cut off after three frames.", &options, &|| frames.get() >= 3, &mut |_| {
-                frames.set(frames.get() + 1)
-            })
+            .say(
+                "This is cut off after three frames.",
+                &options,
+                &|| frames.get() >= 3,
+                &mut |_| frames.set(frames.get() + 1),
+            )
             .unwrap();
         assert!(said.stopped);
         assert_eq!(said.frames, 3);

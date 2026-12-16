@@ -344,9 +344,7 @@ fn adopt_refusal(
     repo: &str,
     sending: u64,
 ) -> Option<String> {
-    let force = format!(
-        "To adopt it all the same: horadric cloud adopt \"{title}\" {id} --force"
-    );
+    let force = format!("To adopt it all the same: horadric cloud adopt \"{title}\" {id} --force");
     let Some(t) = listed.triggers.iter().find(|t| t.id == id) else {
         return Some(match listed.whole {
             true => format!("The cloud lists no trigger {id}.\n{force}"),
@@ -439,9 +437,7 @@ fn list(ask: &Ask, project: &Path, all: bool) -> Result<(), String> {
     }
     if !listed.whole {
         println!();
-        println!(
-            "The cloud has more triggers than it listed here. All of them: {ROUTINES}"
-        );
+        println!("The cloud has more triggers than it listed here. All of them: {ROUTINES}");
     }
     // The list is what settles a quest left as being sent, so it says so.
     let now = unix_now();
@@ -680,9 +676,7 @@ fn send(ask: &Ask, project: &Path, title: &str, env: Option<String>) -> Result<(
 /// quest back would turn that trigger off. Without `ask` it is taken on
 /// the human's word.
 fn adopt(ask: Option<&Ask>, project: &Path, title: &str, id: &str) -> Result<(), String> {
-    let plain = id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let plain = id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !plain {
         return Err(format!("`{id}` is no trigger id"));
     }
@@ -771,7 +765,10 @@ fn look(project: &Path) -> Result<(), String> {
             }
             let hours = now.saturating_sub(sent.at) / 3600;
             let quiet = match now.saturating_sub(sent.at) > cloud::QUIET {
-                true => format!(", {hours} hours now: horadric cloud runs \"{}\"", task.title),
+                true => format!(
+                    ", {hours} hours now: horadric cloud runs \"{}\"",
+                    task.title
+                ),
                 false => String::new(),
             };
             println!("Out: \"{}\" has no {} yet{quiet}", task.title, sent.branch);
@@ -868,9 +865,7 @@ fn stop(ask: &Ask, project: &Path, named: &str) -> Result<(), String> {
 /// for this repository at all.
 fn probe(ask: &Ask, project: &Path, env: Option<String>) -> Result<(), String> {
     let facts = helper::facts(Some(&ask.exe), project);
-    let repo = facts
-        .repo
-        .ok_or_else(|| cloud::Unready::NoGitHub.why())?;
+    let repo = facts.repo.ok_or_else(|| cloud::Unready::NoGitHub.why())?;
     let spec = Spec {
         name: format!("{NAME}probe"),
         // The helper sets the time itself, right before it asks.
@@ -881,7 +876,11 @@ fn probe(ask: &Ask, project: &Path, env: Option<String>) -> Result<(), String> {
         model: helper::model(None).to_string(),
     };
     let (trigger, at) = ask.told("create", helper::create_soon(ask.cli(), project, &spec))?;
-    println!("The probe is {} and fires at {}.", trigger.id, tasks::utc(at));
+    println!(
+        "The probe is {} and fires at {}.",
+        trigger.id,
+        tasks::utc(at)
+    );
     println!("Then: horadric cloud runs {} --log", trigger.id);
     println!("{}", cloud::link(&trigger.id));
     Ok(())
@@ -956,9 +955,8 @@ mod tests {
 
     #[test]
     fn a_stuck_quest_is_said_to_be_unmade_only_by_a_whole_list() {
-        let advice = |l: &Listed| {
-            stuck_advice(cloud::adoptable(l, TITLE, HERE, AT), TITLE).join("\n")
-        };
+        let advice =
+            |l: &Listed| stuck_advice(cloud::adoptable(l, TITLE, HERE, AT), TITLE).join("\n");
         let theirs = trigger("trig_0GEXAMPLE", "https://github.com/acme/gears");
         let whole = advice(&listed(vec![theirs.clone()], true));
         assert!(whole.contains("trig_0GEXAMPLE has its name, but it clones"));
@@ -988,7 +986,10 @@ mod tests {
         let out = cloud::made_line(&text, TITLE, &sent).unwrap();
         let log = tasks::parse(&out);
         assert_eq!(kept_trigger(&log, TITLE).as_deref(), Some("trig_0WEXAMPLE"));
-        assert_eq!(kept_trigger(&log, "daily CHECK").as_deref(), Some("trig_0WEXAMPLE"));
+        assert_eq!(
+            kept_trigger(&log, "daily CHECK").as_deref(),
+            Some("trig_0WEXAMPLE")
+        );
     }
 
     #[test]

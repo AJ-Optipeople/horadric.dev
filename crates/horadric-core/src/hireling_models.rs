@@ -225,21 +225,34 @@ mod tests {
     }
 
     fn settings_of(args: &[String]) -> Value {
-        let all: Vec<&String> = args.iter().filter(|a| a.starts_with("--settings")).collect();
-        assert_eq!(all.len(), 1, "one --settings, or the CLI keeps only the last");
+        let all: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("--settings"))
+            .collect();
+        assert_eq!(
+            all.len(),
+            1,
+            "one --settings, or the CLI keeps only the last"
+        );
         serde_json::from_str(all[0].strip_prefix("--settings=").unwrap()).unwrap()
     }
 
     #[test]
     fn every_plugin_is_off_and_no_claude_md_is_read() {
         let plugins = ["vercel@market".to_string(), "github@market".to_string()];
-        for args in [talker_args(TALKER_MODEL, &plugins), doer_args(DOER_MODEL, &plugins)] {
+        for args in [
+            talker_args(TALKER_MODEL, &plugins),
+            doer_args(DOER_MODEL, &plugins),
+        ] {
             let s = settings_of(&args);
             assert_eq!(s["enabledPlugins"]["vercel@market"], false);
             assert_eq!(s["enabledPlugins"]["github@market"], false);
             assert_eq!(s["syncClaudeAiPlugins"], false);
             assert_eq!(s["autoMemoryEnabled"], false);
-            assert!(s["claudeMdExcludes"][0].as_str().unwrap().ends_with("CLAUDE.md"));
+            assert!(s["claudeMdExcludes"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("CLAUDE.md"));
             // What the talker's own settings said still holds.
             assert_eq!(s["disableClaudeAiConnectors"], true);
         }

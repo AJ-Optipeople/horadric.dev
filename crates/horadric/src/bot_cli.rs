@@ -67,7 +67,11 @@ fn typed(args: &[String]) -> Result<Typed, String> {
                 continue;
             }
         };
-        *slot = Some(args.next().ok_or(format!("{a} needs a value\n{USAGE}"))?.clone());
+        *slot = Some(
+            args.next()
+                .ok_or(format!("{a} needs a value\n{USAGE}"))?
+                .clone(),
+        );
     }
     Ok(t)
 }
@@ -80,7 +84,13 @@ enum Listed {
 }
 
 fn listed(t: &Typed) -> Option<Listed> {
-    match t.words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    match t
+        .words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["list"] => Some(Listed::Tasks),
         ["schedule", "list"] => Some(Listed::Schedules),
         _ => None,
@@ -193,7 +203,9 @@ fn ask(dir: &Path, wish: &Wish) -> Result<(), String> {
         let Ok(text) = std::fs::read_to_string(&answer) else {
             // An app that never took it is not waited on for the human.
             if start.elapsed() > WAIT && std::fs::remove_file(&path).is_ok() {
-                return Err("Horadric did not take the wish. Is it a build that knows the bot?".into());
+                return Err(
+                    "Horadric did not take the wish. Is it a build that knows the bot?".into(),
+                );
             }
             continue;
         };
@@ -240,7 +252,10 @@ fn list(dir: &Path, on: Option<&str>, schedules: bool) -> Result<(), String> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let offset = utc_offset(now);
-    for b in bots.iter().filter(|b| only.as_ref().is_none_or(|k| k == &b.key)) {
+    for b in bots
+        .iter()
+        .filter(|b| only.as_ref().is_none_or(|k| k == &b.key))
+    {
         if schedules {
             print!("{}", board_schedules(b, now, offset));
         } else {
@@ -340,7 +355,14 @@ mod tests {
     #[test]
     fn a_task_is_typed_with_where_it_goes() {
         assert_eq!(
-            line(&["task", "Fix the login", "--project", "widgets", "--on", "vps"]),
+            line(&[
+                "task",
+                "Fix the login",
+                "--project",
+                "widgets",
+                "--on",
+                "vps"
+            ]),
             Ok(Some(Wish::Task {
                 on: Some("vps".into()),
                 project: Some("widgets".into()),
@@ -359,7 +381,9 @@ mod tests {
             }))
         );
         assert!(line(&["task"]).is_err());
-        assert!(line(&["task", "x", "--on"]).unwrap_err().contains("--on needs"));
+        assert!(line(&["task", "x", "--on"])
+            .unwrap_err()
+            .contains("--on needs"));
     }
 
     #[test]
@@ -460,7 +484,15 @@ mod tests {
     #[test]
     fn a_schedule_is_typed_and_listed() {
         assert_eq!(
-            line(&["schedule", "add", "Morning brief", "--when", "weekdays 07:30", "Brief", "me"]),
+            line(&[
+                "schedule",
+                "add",
+                "Morning brief",
+                "--when",
+                "weekdays 07:30",
+                "Brief",
+                "me"
+            ]),
             Ok(Some(Wish::ScheduleAdd {
                 on: None,
                 name: "Morning brief".into(),
@@ -469,7 +501,9 @@ mod tests {
                 project: None,
             }))
         );
-        assert!(line(&["schedule", "add", "x", "Brief me"]).unwrap_err().contains("--when"));
+        assert!(line(&["schedule", "add", "x", "Brief me"])
+            .unwrap_err()
+            .contains("--when"));
         assert!(line(&["schedule", "add", "x", "--when", "soon", "y"]).is_err());
         assert_eq!(
             line(&["schedule", "off", "Morning", "brief", "--on", "vps"]),

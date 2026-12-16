@@ -74,8 +74,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Matrix3x2;
@@ -278,7 +278,16 @@ impl Gfx {
         let real: Option<ID2D1Bitmap> = real.map(|b| b.into());
         let mut at = POINT::default();
         let dxgi: IDXGISurface = self.surface.BeginDraw(None, &mut at)?;
-        let drawn = paint_on(&self.dc, &self.pen, &dxgi, at, scale, frame, scene, real.as_ref());
+        let drawn = paint_on(
+            &self.dc,
+            &self.pen,
+            &dxgi,
+            at,
+            scale,
+            frame,
+            scene,
+            real.as_ref(),
+        );
         self.surface.EndDraw()?;
         drawn?;
         self.comp.Commit()
@@ -606,7 +615,10 @@ impl Float {
     /// where a host places it from.
     pub fn middle(&self) -> (i32, i32) {
         let s = self.scale.get();
-        ((CROP_W / 2.0 * s).round() as i32, (CUBE_Y * s).round() as i32)
+        (
+            (CROP_W / 2.0 * s).round() as i32,
+            (CUBE_Y * s).round() as i32,
+        )
     }
 
     pub fn set_mood(&self, mood: Mood) {
@@ -692,7 +704,12 @@ impl Float {
 
     /// The look to draw now.
     fn look_now(&self, hardware: bool) -> Look {
-        Look::choose(self.simple.get(), self.saver.get(), hardware, stone::shader())
+        Look::choose(
+            self.simple.get(),
+            self.saver.get(),
+            hardware,
+            stone::shader(),
+        )
     }
 
     // The cage and the shards are kept as a choice the human is not
@@ -738,7 +755,9 @@ impl Float {
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                    SWP_NOACTIVATE
+                        | SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
                 );
             }
         }
@@ -1219,7 +1238,11 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
         let (d3d, comp, dc) = devices(gpu).map_err(err)?;
         let rt: ID2D1RenderTarget = dc.cast().map_err(err)?;
         let pen = Pen::new(&rt, &gpu.dw).map_err(err)?;
-        if let Ok(adapter) = d3d.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()) {
+        if let Ok(adapter) = d3d
+            .cast::<IDXGIDevice>()
+            .and_then(|d| d.GetAdapter())
+            .and_then(|a| a.GetDesc())
+        {
             let name = String::from_utf16_lossy(&adapter.Description);
             println!("on {}", name.trim_end_matches(char::from(0)));
         }
@@ -1228,7 +1251,11 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
             Ok(c) if stone::on_hardware(&d3d) => {
                 println!(
                     "the real stone's shader: {} in {:.0} ms",
-                    if c.cached { "read from its cache" } else { "compiled" },
+                    if c.cached {
+                        "read from its cache"
+                    } else {
+                        "compiled"
+                    },
                     c.took.as_secs_f64() * 1000.0
                 );
                 Some(Stone::new(&d3d, c).map_err(err)?)
@@ -1250,7 +1277,12 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
             for scale in [1.0f32, 1.5, 2.0] {
                 let px = Float::px(scale);
                 let surface = comp
-                    .CreateSurface(px.0, px.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
+                    .CreateSurface(
+                        px.0,
+                        px.1,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )
                     .map_err(err)?;
                 let mut bitmap: Option<ID2D1Bitmap> = None;
                 for (name, mood, fog) in [
@@ -1307,7 +1339,8 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
                                 drawn += 1;
                             }
                             if bitmap.is_none() {
-                                let tex: IDXGISurface = s.texture().ok_or("no texture")?.cast().map_err(err)?;
+                                let tex: IDXGISurface =
+                                    s.texture().ok_or("no texture")?.cast().map_err(err)?;
                                 let b = dc
                                     .CreateBitmapFromDxgiSurface(
                                         &tex,
@@ -1325,7 +1358,11 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
                         }
                         let mut at = POINT::default();
                         let dxgi: IDXGISurface = surface.BeginDraw(None, &mut at).map_err(err)?;
-                        let stone = if look == Look::Real { bitmap.as_ref() } else { None };
+                        let stone = if look == Look::Real {
+                            bitmap.as_ref()
+                        } else {
+                            None
+                        };
                         let drawn = paint_on(&dc, &pen, &dxgi, at, scale, &frame, &scene, stone);
                         surface.EndDraw().map_err(err)?;
                         drawn.map_err(err)?;

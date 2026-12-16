@@ -198,14 +198,14 @@ pub fn table(turns: &[Turn]) -> String {
 pub fn kept(text: &str, now: u64) -> Option<String> {
     let cutoff = now.saturating_sub(KEEP);
     let young = |l: &&str| parse(l).is_some_and(|m| m.at >= cutoff);
-    if text.lines().filter(|l| !l.trim().is_empty()).all(|l| young(&l)) {
+    if text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| young(&l))
+    {
         return None;
     }
-    let mut out: String = text
-        .lines()
-        .filter(young)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut out: String = text.lines().filter(young).collect::<Vec<_>>().join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
@@ -283,9 +283,8 @@ impl Stream {
 /// Whether a line sent to claude's stdin is a prompt, not an answer to a
 /// question or an interrupt.
 pub fn is_prompt(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|v| {
-        v["type"] == "user" && v["message"]["content"].is_string()
-    })
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|v| v["type"] == "user" && v["message"]["content"].is_string())
 }
 
 /// A new turn's id, from the time it began and who began it.
@@ -489,7 +488,10 @@ mod tests {
             see(&mut s, json!({"type": "system", "subtype": "init"})),
             [("claude.init", String::new())]
         );
-        see(&mut s, json!({"type": "stream_event", "event": {"type": "message_start"}}));
+        see(
+            &mut s,
+            json!({"type": "stream_event", "event": {"type": "message_start"}}),
+        );
         let delta = json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta"}}});
         assert_eq!(
             see(&mut s, delta.clone()),
@@ -502,11 +504,16 @@ mod tests {
         ]}});
         assert_eq!(
             see(&mut s, tool),
-            [("tool_use.emitted", "mcp__horadric__takeover_click".to_string())]
+            [(
+                "tool_use.emitted",
+                "mcp__horadric__takeover_click".to_string()
+            )]
         );
         let result = json!({"type": "user", "message": {"content": [{"type": "tool_result"}]}});
         assert_eq!(see(&mut s, result)[0].0, "tool_result");
-        assert!(is_prompt(r#"{"type":"user","message":{"role":"user","content":"hi"}}"#));
+        assert!(is_prompt(
+            r#"{"type":"user","message":{"role":"user","content":"hi"}}"#
+        ));
         assert!(!is_prompt(r#"{"type":"control_response"}"#));
     }
 

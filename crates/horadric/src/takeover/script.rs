@@ -127,9 +127,11 @@ impl Takeover {
             // most then, so it goes in the error.
             if ride::is_hireling() {
                 if let Some(screen) = self.after_action_told(app) {
-                    said.push_str("
+                    said.push_str(
+                        "
 
-");
+",
+                    );
                     said.push_str(&screen);
                 }
             }
@@ -262,7 +264,10 @@ impl Takeover {
     }
 
     fn titles_seen(&self, acted: &Window) -> Vec<String> {
-        self.windows_seen(acted).into_iter().map(|w| w.title).collect()
+        self.windows_seen(acted)
+            .into_iter()
+            .map(|w| w.title)
+            .collect()
     }
 
     /// The element of `w` named like `wanted`, found as an action finds

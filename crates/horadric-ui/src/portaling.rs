@@ -524,7 +524,11 @@ impl App {
     /// on, with the sessions, so a phone sees a switch made anywhere.
     fn portal_claude(&self, message: &mut Value) {
         let switching = (self.login.switch.as_ref()).map(|s| (s.to.as_str(), s.running.len()));
-        let account = horadric_core::portal::account_entry(&self.accounts, self.login.account.as_deref(), switching);
+        let account = horadric_core::portal::account_entry(
+            &self.accounts,
+            self.login.account.as_deref(),
+            switching,
+        );
         if !account.is_null() {
             message["account"] = account;
         }

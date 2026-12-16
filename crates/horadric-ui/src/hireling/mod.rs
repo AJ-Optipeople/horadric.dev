@@ -35,8 +35,8 @@
 pub(crate) mod doer;
 mod guard;
 mod home;
-pub(crate) mod reflex;
 mod reach;
+pub(crate) mod reflex;
 mod talker;
 
 pub(crate) use talker::{env_for, forget_saved, is_folder};
@@ -322,14 +322,15 @@ pub(super) fn say(app: &mut App, text: String) {
         app.takeover_orb_answer(id, yes);
         // "No, stop" is the answer and a stop as well: the run the
         // question held must not carry on past it.
-        if !yes && horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop) {
+        if !yes && horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop)
+        {
             crate::hireling_touch::stop_now();
             interrupt();
         }
         return;
     }
-    let turn = with(|s| s.chord_turn.take())
-        .unwrap_or_else(|| trace::new_turn("app", trace::now()));
+    let turn =
+        with(|s| s.chord_turn.take()).unwrap_or_else(|| trace::new_turn("app", trace::now()));
     if let Some(file) = talker::turn_file() {
         let _ = trace::roll(&file, &turn);
     }
@@ -430,7 +431,11 @@ fn stop_speaking() {
 /// orb: plain words, never a wall of text.
 fn why_failed(v: &serde_json::Value) -> String {
     let said = v["result"].as_str().unwrap_or_default().trim();
-    let first = said.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let first = said
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
     let short: String = first.chars().take(160).collect();
     match short.is_empty() {
         true => "That did not finish.".to_string(),
@@ -506,7 +511,11 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
                 crate::voice::feed_end();
                 let turn = with(|st| {
                     if let Some(command) = st.current.take() {
-                        let outcome = if ok { said.as_str() } else { "it did not finish" };
+                        let outcome = if ok {
+                            said.as_str()
+                        } else {
+                            "it did not finish"
+                        };
                         st.memory.remember(&command, outcome);
                     }
                     st.turn_out = false;
@@ -777,8 +786,12 @@ impl App {
         if let Some(draft) = crate::dictate::open::take_draft() {
             orb::set_heard(&draft);
         }
-        let (resumed, released) =
-            inbox(|i| (std::mem::take(&mut i.resumed), std::mem::take(&mut i.released)));
+        let (resumed, released) = inbox(|i| {
+            (
+                std::mem::take(&mut i.resumed),
+                std::mem::take(&mut i.released),
+            )
+        });
         // The ear tells a drop only after its resume, so both in one wake
         // mean the speech has come and gone.
         if resumed {
@@ -788,9 +801,7 @@ impl App {
             with(|s| s.held = None);
         }
         // A yes or no to the orb's question is its answer, never a stop.
-        let barge = inbox(|i| {
-            (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none())
-        });
+        let barge = inbox(|i| (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none()));
         if barge {
             // A sentence heard while the Hireling acts is a barge in, as
             // the talk chord was: the run stops first (its interrupt is in
@@ -828,7 +839,11 @@ impl App {
                 s.front = None;
                 s.held = None;
             });
-            orb::set_state(if interrupt { OrbState::Idle } else { OrbState::Paused });
+            orb::set_state(if interrupt {
+                OrbState::Idle
+            } else {
+                OrbState::Paused
+            });
             orb::set_line(if interrupt {
                 "Stopped. Nothing more is done until you say."
             } else {
@@ -868,11 +883,8 @@ impl App {
             return;
         }
         let (waiting, unanswered) = with(|s| {
-            let unanswered = s.turn_out
-                && s.human_turn
-                && !s.answered
-                && !s.superseded
-                && s.current.is_some();
+            let unanswered =
+                s.turn_out && s.human_turn && !s.answered && !s.superseded && s.current.is_some();
             (!s.waiting.is_empty(), unanswered)
         });
         if unanswered {
@@ -1048,9 +1060,8 @@ impl App {
     /// app, and a second one would answer beside it.
     fn hireling_find_talker(&self) -> Option<String> {
         let ids: Vec<String> = self.folios.keys().cloned().collect();
-        ids.into_iter().find(|id| {
-            self.hireling_owns(id) && talker::is_talker(id) && crate::folio::running(id)
-        })
+        ids.into_iter()
+            .find(|id| self.hireling_owns(id) && talker::is_talker(id) && crate::folio::running(id))
     }
 }
 

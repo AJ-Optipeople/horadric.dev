@@ -331,7 +331,9 @@ fn ask(dir: &Path, id: &str) -> Result<Vec<(Run, Option<String>)>, String> {
     let mut out: Vec<(Run, Option<String>)> = runs.into_iter().map(|r| (r, None)).collect();
     if let Some((run, log)) = out.first_mut() {
         // A run with no log yet is still worth its line.
-        *log = helper::run_log(cli, dir, &run.id).ok().map(|(said, _)| said);
+        *log = helper::run_log(cli, dir, &run.id)
+            .ok()
+            .map(|(said, _)| said);
     }
     Ok(out)
 }
@@ -496,11 +498,7 @@ pub(crate) fn local(list: &[Task]) -> Vec<Task> {
 /// an `After:` line holds a send as it holds a start. A quest for a
 /// session here does not, and neither do the sessions in hand: the cloud
 /// takes no place among them.
-pub(crate) fn to_send(
-    list: &[Task],
-    mode: Mode,
-    holder: impl Fn(&str) -> Holder,
-) -> Option<usize> {
+pub(crate) fn to_send(list: &[Task], mode: Mode, holder: impl Fn(&str) -> Holder) -> Option<usize> {
     if !sends(mode) {
         return None;
     }
@@ -657,7 +655,10 @@ pub(crate) fn claimed_text(
         return Err(Refused::Branch);
     }
     let new = cloud::sending_line(text, line, title, branch, now).ok_or(Refused::Gone)?;
-    let task = log.into_iter().find(|t| t.line == line).ok_or(Refused::Gone)?;
+    let task = log
+        .into_iter()
+        .find(|t| t.line == line)
+        .ok_or(Refused::Gone)?;
     Ok((new, task))
 }
 
@@ -772,8 +773,9 @@ fn create_for(dir: &Path, task: &Task, branch: &str, envs: &Envs) -> Result<Trig
         return Err(Trouble::Wait);
     };
     // A branch that is there already would read as this quest's work.
-    let heads = helper::heads(dir)
-        .map_err(|e| Trouble::Unready(format!("GitHub could not be asked for its branches: {e}")))?;
+    let heads = helper::heads(dir).map_err(|e| {
+        Trouble::Unready(format!("GitHub could not be asked for its branches: {e}"))
+    })?;
     let known = Sent {
         id: String::new(),
         at: 0,
@@ -1125,17 +1127,15 @@ pub(crate) trait Cloud: Runner {
                         Err(trouble) => self.cloud_not_sent(&key, &title, by_hand, trouble),
                     }
                 }
-                Back::Looked { key, dir, result } => {
-                    match result {
-                        Ok((heads, landed)) => {
-                            for l in landed {
-                                self.cloud_landed(&key, &dir, l);
-                            }
-                            self.cloud_quiet(&key, &heads);
+                Back::Looked { key, dir, result } => match result {
+                    Ok((heads, landed)) => {
+                        for l in landed {
+                            self.cloud_landed(&key, &dir, l);
                         }
-                        Err(e) => eprintln!("horadric: cannot look for cloud branches: {e}"),
+                        self.cloud_quiet(&key, &heads);
                     }
-                }
+                    Err(e) => eprintln!("horadric: cannot look for cloud branches: {e}"),
+                },
                 Back::Asked { key, title, result } => {
                     self.cloud_answered(&key, &title, result);
                 }
@@ -1415,9 +1415,9 @@ pub(crate) trait Cloud: Runner {
         });
         // Read now: the change above says what it meant to write, not
         // that the file took it.
-        let open = self.project_dir(key).is_some_and(|dir| {
-            cloud::line_of(&file::read(&dir), title, cloud::wanted).is_some()
-        });
+        let open = self
+            .project_dir(key)
+            .is_some_and(|dir| cloud::line_of(&file::read(&dir), title, cloud::wanted).is_some());
         let short = tasks::one_line(title);
         match written && open {
             true => self.toast(
@@ -1735,11 +1735,20 @@ mod tests {
         // it, in the modes that start sessions.
         let view = local(&list);
         let met = |t: &Task| t.wait.as_ref().and_then(|w| w.met(0)).unwrap_or(true);
-        assert_eq!(tasks::next(&view, Mode::Auto, 4, false, live, met), Next::Start(0));
+        assert_eq!(
+            tasks::next(&view, Mode::Auto, 4, false, live, met),
+            Next::Start(0)
+        );
         let done = LOG.replace("- [ ] Tidy", "- [x] Tidy");
         let view = local(&tasks::parse(&done));
-        assert_eq!(tasks::next(&view, Mode::Auto, 4, false, live, met), Next::Wait);
-        assert_eq!(tasks::next(&view, Mode::Review, 4, false, live, met), Next::Wait);
+        assert_eq!(
+            tasks::next(&view, Mode::Auto, 4, false, live, met),
+            Next::Wait
+        );
+        assert_eq!(
+            tasks::next(&view, Mode::Review, 4, false, live, met),
+            Next::Wait
+        );
     }
 
     #[test]
@@ -1755,7 +1764,10 @@ mod tests {
     fn the_first_ready_quest_of_the_clouds_is_sent_whatever_is_in_hand() {
         // A session at work here takes no place the cloud needs.
         let working = tasks::take(LOG, 0, "Tidy the footer", "tidy-1").unwrap();
-        assert_eq!(next_in(&tasks::parse(&working), Mode::Review, live), Some(1));
+        assert_eq!(
+            next_in(&tasks::parse(&working), Mode::Review, live),
+            Some(1)
+        );
         // One that is out is never the next, and what waits for it waits.
         let out = tasks::parse(&out_log());
         assert_eq!(next_in(&out, Mode::Auto, live), None);
@@ -1798,7 +1810,10 @@ mod tests {
         let list = tasks::parse(&text);
         // Not by a second send, a second later or a day later.
         for now in [sent().at + 1, sent().at + 86_400] {
-            assert_eq!(claimed_text(&text, TITLE, BRANCH, now).unwrap_err(), Refused::Gone);
+            assert_eq!(
+                claimed_text(&text, TITLE, BRANCH, now).unwrap_err(),
+                Refused::Gone
+            );
         }
         // Not by the runner, were it allowed to send, nor does what waits
         // for it go in its place.
@@ -1932,7 +1947,10 @@ mod tests {
             ..trigger("trig_8", TITLE, HERE)
         };
         let all = whole(vec![other.clone(), mine.clone(), bare.clone()]);
-        assert_eq!(adoptable(&all, TITLE, HERE, at).as_deref(), Ok("trig_01EXAMPLE"));
+        assert_eq!(
+            adoptable(&all, TITLE, HERE, at).as_deref(),
+            Ok("trig_01EXAMPLE")
+        );
         let none = adoptable(&whole(vec![other.clone(), bare]), TITLE, HERE, at).unwrap_err();
         assert!(none.starts_with("No cloud task of this project"));
         assert!(none.contains("It was not sent") && none.contains("horadric cloud adopt"));
@@ -1980,7 +1998,10 @@ mod tests {
         // With its own among them, that one alone is taken.
         let mine = trigger("trig_01EXAMPLE", TITLE, "git@github.com:acme/widgets.git");
         let mixed = whole(vec![theirs, old, mine]);
-        assert_eq!(adoptable(&mixed, TITLE, HERE, at).as_deref(), Ok("trig_01EXAMPLE"));
+        assert_eq!(
+            adoptable(&mixed, TITLE, HERE, at).as_deref(),
+            Ok("trig_01EXAMPLE")
+        );
     }
 
     #[test]
@@ -2255,7 +2276,10 @@ mod tests {
     fn the_menu_offers_what_the_quests_state_allows() {
         let none = None;
         let bare = Some(("cse_1".to_string(), None));
-        let full = Some(("cse_1".to_string(), Some("https://example.com/s".to_string())));
+        let full = Some((
+            "cse_1".to_string(),
+            Some("https://example.com/s".to_string()),
+        ));
         let out = CloudRow::Out(0);
         assert_eq!(picks(out, none.as_ref()), [Pick::Ask, Pick::TakeBack]);
         assert_eq!(
@@ -2273,7 +2297,10 @@ mod tests {
         );
         assert!(picks(CloudRow::Sending(0), full.as_ref()).is_empty());
         assert_eq!(trigger_of(&tasks::parse(&sending_log())[1]), None);
-        assert_eq!(picks(CloudRow::Landed, none.as_ref()), [Pick::Merge, Pick::Ask]);
+        assert_eq!(
+            picks(CloudRow::Landed, none.as_ref()),
+            [Pick::Merge, Pick::Ask]
+        );
         assert_eq!(
             picks(CloudRow::Landed, full.as_ref()),
             [Pick::Merge, Pick::Browser, Pick::Ask, Pick::Teleport]

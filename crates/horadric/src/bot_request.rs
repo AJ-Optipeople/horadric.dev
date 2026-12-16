@@ -11,9 +11,11 @@
 
 use std::time::Duration;
 
-use horadric_hooks::listener::{BOT_REQUEST_WAIT, TOKEN_ENV, TOKEN_HEADER};
-use horadric_hooks::{client, BOT_REQUEST_PATH, COMMAND_HEADER, OWNER_ENV, SESSION_ENV, SESSION_HEADER};
 use horadric_core::bot_clock;
+use horadric_hooks::listener::{BOT_REQUEST_WAIT, TOKEN_ENV, TOKEN_HEADER};
+use horadric_hooks::{
+    client, BOT_REQUEST_PATH, COMMAND_HEADER, OWNER_ENV, SESSION_ENV, SESSION_HEADER,
+};
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
@@ -48,7 +50,9 @@ fn body(args: &[String]) -> Result<Value, String> {
     };
     while let Some(a) = it.next() {
         if a == known {
-            let v = it.next().ok_or_else(|| format!("{a} needs a value\n{USAGE}"))?;
+            let v = it
+                .next()
+                .ok_or_else(|| format!("{a} needs a value\n{USAGE}"))?;
             flag = Some((known, v.clone()));
         } else if a.starts_with("--") {
             return Err(format!("unknown `{a}`\n{USAGE}"));
@@ -85,20 +89,28 @@ fn schedule(args: &[String]) -> Result<Value, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if let Some(k) = known.iter().find(|k| **k == a) {
-            let v = it.next().ok_or_else(|| format!("{a} needs a value
-{USAGE}"))?;
+            let v = it.next().ok_or_else(|| {
+                format!(
+                    "{a} needs a value
+{USAGE}"
+                )
+            })?;
             flags.push((k, v));
         } else if a.starts_with("--") {
-            return Err(format!("unknown `{a}`
-{USAGE}"));
+            return Err(format!(
+                "unknown `{a}`
+{USAGE}"
+            ));
         } else {
             words.push(a.as_str());
         }
     }
     let of = |k: &str| flags.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
     let (Some(name), Some(every)) = (of("--name"), of("--every")) else {
-        return Err(format!("a schedule needs --name and --every
-{USAGE}"));
+        return Err(format!(
+            "a schedule needs --name and --every
+{USAGE}"
+        ));
     };
     let prompt = words.join(" ");
     if prompt.trim().is_empty() {
@@ -126,7 +138,9 @@ fn sensor(args: &[String], here: &std::path::Path) -> Result<Value, String> {
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         if let Some(k) = known.iter().find(|k| **k == a) {
-            let v = it.next().ok_or_else(|| format!("{a} needs a value\n{USAGE}"))?;
+            let v = it
+                .next()
+                .ok_or_else(|| format!("{a} needs a value\n{USAGE}"))?;
             flags.push((k, v));
         } else if a.starts_with("--") {
             return Err(format!("unknown `{a}`\n{USAGE}"));
@@ -136,7 +150,11 @@ fn sensor(args: &[String], here: &std::path::Path) -> Result<Value, String> {
     }
     let of = |k: &str| flags.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
     let minutes = |k: &str| -> Result<Option<u32>, String> {
-        of(k).map(|v| v.parse::<u32>().map_err(|_| format!("{k} takes minutes, not `{v}`")))
+        of(k)
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| format!("{k} takes minutes, not `{v}`"))
+            })
             .transpose()
     };
     let (Some(name), Some(every)) = (of("--name"), minutes("--every")?) else {
@@ -171,9 +189,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let session = std::env::var(SESSION_ENV).unwrap_or_default();
     let token = std::env::var(TOKEN_ENV).unwrap_or_default();
     if session.trim().is_empty() || token.trim().is_empty() {
-        return Err("Only a session of a bot's task can ask its node: this one has no \
+        return Err(
+            "Only a session of a bot's task can ask its node: this one has no \
                     session or no token."
-            .into());
+                .into(),
+        );
     }
     let headers = [
         (COMMAND_HEADER, "bot-request"),
@@ -187,9 +207,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         200 => {}
         403 => return Err("The node refused: only a session of one of its tasks may ask.".into()),
         504 => {
-            return Err("The node took too long to answer. Look at `horadric node bot \
+            return Err(
+                "The node took too long to answer. Look at `horadric node bot \
                         project list` or the tasks before asking again."
-                .into())
+                    .into(),
+            )
         }
         s => return Err(format!("The node answered {s}.")),
     }
@@ -218,11 +240,25 @@ mod tests {
             json!({"kind": "project", "repo": "acme/widgets", "name": ""})
         );
         assert_eq!(
-            body(&words(&["project", "https://github.com/acme/widgets", "--name", "w"])).unwrap(),
+            body(&words(&[
+                "project",
+                "https://github.com/acme/widgets",
+                "--name",
+                "w"
+            ]))
+            .unwrap(),
             json!({"kind": "project", "repo": "https://github.com/acme/widgets", "name": "w"})
         );
         assert_eq!(
-            body(&words(&["task", "--project", "widgets", "Now", "the", "same"])).unwrap(),
+            body(&words(&[
+                "task",
+                "--project",
+                "widgets",
+                "Now",
+                "the",
+                "same"
+            ]))
+            .unwrap(),
             json!({"kind": "task", "project": "widgets", "prompt": "Now the same"})
         );
         assert_eq!(
@@ -248,20 +284,54 @@ mod tests {
         let here = std::path::Path::new("/home/bot/me");
         let read = |w: &[&str]| sensor(&words(w), here);
         assert_eq!(
-            read(&["add", "--name", "Errors", "--every", "5", "/home/bot/me/sensors/e.sh", "Find", "out"]).unwrap(),
+            read(&[
+                "add",
+                "--name",
+                "Errors",
+                "--every",
+                "5",
+                "/home/bot/me/sensors/e.sh",
+                "Find",
+                "out"
+            ])
+            .unwrap(),
             json!({"kind": "sensor", "name": "Errors", "every": 5, "project": "",
                 "path": "/home/bot/me/sensors/e.sh", "prompt": "Find out"})
         );
-        let b = read(&["add", "--every", "10", "--cooldown", "60", "--project", "site", "--name", "Signups",
-            "sensors/s.py", "Look"]).unwrap();
-        assert_eq!((&b["cooldown"], &b["project"], &b["path"]), (&json!(60), &json!("site"), &json!("/home/bot/me/sensors/s.py")));
-        assert_eq!(read(&["off", "ab12cd34"]).unwrap(), json!({"kind": "sensor_off", "id": "ab12cd34"}));
+        let b = read(&[
+            "add",
+            "--every",
+            "10",
+            "--cooldown",
+            "60",
+            "--project",
+            "site",
+            "--name",
+            "Signups",
+            "sensors/s.py",
+            "Look",
+        ])
+        .unwrap();
+        assert_eq!(
+            (&b["cooldown"], &b["project"], &b["path"]),
+            (
+                &json!(60),
+                &json!("site"),
+                &json!("/home/bot/me/sensors/s.py")
+            )
+        );
+        assert_eq!(
+            read(&["off", "ab12cd34"]).unwrap(),
+            json!({"kind": "sensor_off", "id": "ab12cd34"})
+        );
         for bad in [
             &["add"][..],
             &["add", "--name", "E", "/x.sh", "go"],
             &["add", "--name", "E", "--every", "soon", "/x.sh", "go"],
             &["add", "--name", "E", "--every", "5", "/x.sh"],
-            &["add", "--name", "E", "--every", "5", "--hours", "2", "/x.sh", "go"],
+            &[
+                "add", "--name", "E", "--every", "5", "--hours", "2", "/x.sh", "go",
+            ],
             &["remove", "ab12"],
             &["off"],
             &[],
@@ -273,14 +343,28 @@ mod tests {
     #[test]
     fn a_schedule_is_read_from_its_words() {
         assert_eq!(
-            body(&words(&["schedule", "--name", "Brief", "--every", "weekdays", "--at", "07:30",
-                "Write", "my", "brief"])).unwrap(),
+            body(&words(&[
+                "schedule", "--name", "Brief", "--every", "weekdays", "--at", "07:30", "Write",
+                "my", "brief"
+            ]))
+            .unwrap(),
             json!({"kind": "schedule", "name": "Brief", "when": {"every": "weekdays", "at": "07:30"},
                 "project": "", "prompt": "Write my brief"})
         );
         assert_eq!(
-            body(&words(&["schedule", "--name", "Check", "--every", "hours", "--hours", "4",
-                "--project", "widgets", "Check the build"])).unwrap()["when"],
+            body(&words(&[
+                "schedule",
+                "--name",
+                "Check",
+                "--every",
+                "hours",
+                "--hours",
+                "4",
+                "--project",
+                "widgets",
+                "Check the build"
+            ]))
+            .unwrap()["when"],
             json!({"every": "hours", "hours": 4})
         );
         assert_eq!(
@@ -291,7 +375,9 @@ mod tests {
             &["schedule"][..],
             &["schedule", "--name", "B", "go"],
             &["schedule", "--name", "B", "--every", "day", "go"],
-            &["schedule", "--name", "B", "--every", "month", "--at", "07:00", "go"],
+            &[
+                "schedule", "--name", "B", "--every", "month", "--at", "07:00", "go",
+            ],
             &["schedule", "--name", "B", "--every", "day", "--at", "07:00"],
             &["schedule", "--every", "day", "--at", "07:00", "go"],
         ] {

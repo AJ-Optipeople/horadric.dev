@@ -62,7 +62,10 @@ pub fn projects<'a>(
 /// under `/home/a/me`.
 fn within(dir: &str, root: &str) -> bool {
     let (dir, root) = (dir.trim_end_matches('/'), root.trim_end_matches('/'));
-    !root.is_empty() && dir.strip_prefix(root).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    !root.is_empty()
+        && dir
+            .strip_prefix(root)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// The folders a new session may be started in or a project made in: the
@@ -317,9 +320,13 @@ mod tests {
         let recent = vec!["/home/b/me/".to_string()];
         let paths = |m: Value| -> Vec<String> {
             let list = m["list"].as_array().unwrap().iter();
-            list.map(|p| p["path"].as_str().unwrap().to_string()).collect()
+            list.map(|p| p["path"].as_str().unwrap().to_string())
+                .collect()
         };
-        assert_eq!(paths(projects(all(), &recent, Some("/home/b/me"))), vec!["/home/b/meadow"]);
+        assert_eq!(
+            paths(projects(all(), &recent, Some("/home/b/me"))),
+            vec!["/home/b/meadow"]
+        );
         assert_eq!(paths(projects(all(), &recent, None)).len(), 4);
     }
 

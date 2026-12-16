@@ -57,7 +57,10 @@ struct Word<'a> {
 }
 
 fn peel(raw: &str) -> Word<'_> {
-    let lead_len = raw.len() - raw.trim_start_matches(['(', '[', '"', '\'', '“', '‘', '¿', '¡']).len();
+    let lead_len = raw.len()
+        - raw
+            .trim_start_matches(['(', '[', '"', '\'', '“', '‘', '¿', '¡'])
+            .len();
     let rest = &raw[lead_len..];
     let core = rest.trim_end_matches([
         ')', ']', '"', '\'', '”', '’', ',', ';', ':', '!', '?', '.', '…',
@@ -81,7 +84,11 @@ fn say(words: &[&str], i: usize, out: &mut Vec<String>) -> usize {
     let w = peel(raw);
     let next = words.get(i + 1).map(|n| peel(n));
     let tail = spoken_tail(w.tail);
-    let lead = if w.lead.contains(['"', '“']) { "\"" } else { "" };
+    let lead = if w.lead.contains(['"', '“']) {
+        "\""
+    } else {
+        ""
+    };
     if let Some(s) = symbol(w.core) {
         out.push(format!("{s}{tail}"));
         return 1;
@@ -96,7 +103,9 @@ fn say(words: &[&str], i: usize, out: &mut Vec<String>) -> usize {
         }
         return 1;
     }
-    let prev = out.last().map(|p| p.trim_end_matches([',', '.']).to_lowercase());
+    let prev = out
+        .last()
+        .map(|p| p.trim_end_matches([',', '.']).to_lowercase());
     let after = words.get(i + 2).map(|n| peel(n));
     let (said, used) = core(w.core, next.as_ref(), after.as_ref(), prev.as_deref());
     // A word taken with the next one closes with that one's punctuation,
@@ -186,7 +195,12 @@ fn symbol(raw: &str) -> Option<&'static str> {
 }
 
 /// A word's core as said, and how many words it took.
-fn core(core: &str, next: Option<&Word>, after: Option<&Word>, prev: Option<&str>) -> (String, usize) {
+fn core(
+    core: &str,
+    next: Option<&Word>,
+    after: Option<&Word>,
+    prev: Option<&str>,
+) -> (String, usize) {
     let one = |s: String| (s, 1);
     if let Some(s) = money(core) {
         return one(s);
@@ -254,7 +268,9 @@ fn core(core: &str, next: Option<&Word>, after: Option<&Word>, prev: Option<&str
                 return (format!("{} {c}", amount(core).unwrap_or(n)), 2);
             }
         }
-        if let Some(y) = year_of(core).filter(|_| prev.is_some_and(|p| YEAR_CUES.contains(&p) || month(p).is_some())) {
+        if let Some(y) = year_of(core)
+            .filter(|_| prev.is_some_and(|p| YEAR_CUES.contains(&p) || month(p).is_some()))
+        {
             return one(y);
         }
         return one(n);
@@ -267,7 +283,10 @@ fn core(core: &str, next: Option<&Word>, after: Option<&Word>, prev: Option<&str
             return one(s);
         }
     }
-    if let Some(rest) = core.strip_prefix("https://").or_else(|| core.strip_prefix("http://")) {
+    if let Some(rest) = core
+        .strip_prefix("https://")
+        .or_else(|| core.strip_prefix("http://"))
+    {
         let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
         return one(dotted(host.strip_prefix("www.").unwrap_or(host)));
     }
@@ -311,7 +330,9 @@ fn glued_meridiem(core: &str) -> Option<String> {
     let (n, rest) = core.split_at(digits);
     let m = meridiem(rest)?;
     let h: u64 = n.parse().ok()?;
-    (1..=12).contains(&h).then(|| format!("{} {m}", cardinal(h)))
+    (1..=12)
+        .contains(&h)
+        .then(|| format!("{} {m}", cardinal(h)))
 }
 
 fn is_digits(s: &str) -> bool {
@@ -325,9 +346,15 @@ fn is_one(core: &str) -> bool {
 /// "10:30", "9:05", "14:00", "10:30:15", with "am" or "pm" glued on.
 fn clock(core: &str) -> Option<String> {
     let lower = core.to_lowercase();
-    let (body, m) = match lower.strip_suffix("am").or_else(|| lower.strip_suffix("a.m")) {
+    let (body, m) = match lower
+        .strip_suffix("am")
+        .or_else(|| lower.strip_suffix("a.m"))
+    {
         Some(b) => (b.to_string(), Some("A M")),
-        None => match lower.strip_suffix("pm").or_else(|| lower.strip_suffix("p.m")) {
+        None => match lower
+            .strip_suffix("pm")
+            .or_else(|| lower.strip_suffix("p.m"))
+        {
             Some(b) => (b.to_string(), Some("P M")),
             None => (lower.clone(), None),
         },
@@ -349,7 +376,11 @@ fn clock(core: &str) -> Option<String> {
         if m.is_none() {
             // The 24 hour clock says "fourteen hundred", the 12 hour one
             // "two o'clock".
-            s.push_str(if h > 12 || h == 0 { " hundred" } else { " o'clock" });
+            s.push_str(if h > 12 || h == 0 {
+                " hundred"
+            } else {
+                " o'clock"
+            });
         }
     } else if min < 10 {
         s.push_str(&format!(" oh {}", cardinal(min)));
@@ -366,8 +397,18 @@ fn clock(core: &str) -> Option<String> {
 }
 
 const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 /// A month's name from its name or its short form.
@@ -434,7 +475,12 @@ fn iso_date(core: &str) -> Option<String> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(format!("{} {}, {}", MONTHS[m - 1], ordinal(d), year_of(parts[0])?))
+    Some(format!(
+        "{} {}, {}",
+        MONTHS[m - 1],
+        ordinal(d),
+        year_of(parts[0])?
+    ))
 }
 
 /// "1st", "22nd", "3rd", "11th".
@@ -468,7 +514,11 @@ fn range(core: &str) -> Option<String> {
     if !is_digits(a) || !is_digits(b) {
         return None;
     }
-    let say = |s: &str| year_of(s).filter(|_| a.len() == 4 && b.len() == 4).unwrap_or_else(|| cardinal_str(s));
+    let say = |s: &str| {
+        year_of(s)
+            .filter(|_| a.len() == 4 && b.len() == 4)
+            .unwrap_or_else(|| cardinal_str(s))
+    };
     Some(format!("{} to {}", say(a), say(b)))
 }
 
@@ -599,9 +649,17 @@ fn money(core: &str) -> Option<String> {
         return Some(format!("{minus}{} {big} {many}", number(n)?));
     }
     let (whole, frac) = split_amount(n)?;
-    let mut s = format!("{minus}{} {}", cardinal(whole), if whole == 1 { one } else { many });
+    let mut s = format!(
+        "{minus}{} {}",
+        cardinal(whole),
+        if whole == 1 { one } else { many }
+    );
     if let Some(f) = frac.filter(|f| *f > 0 && !cent.is_empty()) {
-        s.push_str(&format!(" and {} {}", cardinal(f), if f == 1 { cent } else { cents }));
+        s.push_str(&format!(
+            " and {} {}",
+            cardinal(f),
+            if f == 1 { cent } else { cents }
+        ));
     }
     Some(s)
 }
@@ -700,8 +758,25 @@ fn cardinal_str(s: &str) -> String {
 }
 
 const ONES: [&str; 20] = [
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
     "nineteen",
 ];
 const TENS: [&str; 10] = [
@@ -786,20 +861,30 @@ fn email(core: &str) -> Option<String> {
     if user.is_empty() || !host.contains('.') {
         return None;
     }
-    Some(format!("{} at {}", name(&user.replace(['.', '_'], " ")), dotted(host)))
+    Some(format!(
+        "{} at {}",
+        name(&user.replace(['.', '_'], " ")),
+        dotted(host)
+    ))
 }
 
 /// A path's last part, or words on either side of a slash: "and/or".
 fn slashed(core: &str) -> String {
     let parts: Vec<&str> = core.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    let is_path = parts.len() >= 3 || core.starts_with(['/', '\\', '.', '~']) || parts.last().is_some_and(|p| p.contains('.'));
+    let is_path = parts.len() >= 3
+        || core.starts_with(['/', '\\', '.', '~'])
+        || parts.last().is_some_and(|p| p.contains('.'));
     if is_path {
         return parts.last().map(|p| dotted(p)).unwrap_or_default();
     }
     if core.eq_ignore_ascii_case("and/or") {
         return "and or".to_string();
     }
-    parts.iter().map(|p| name(p)).collect::<Vec<_>>().join(" or ")
+    parts
+        .iter()
+        .map(|p| name(p))
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 /// Endings of names read as letters, or as people say them.
@@ -974,7 +1059,10 @@ fn name(word: &str) -> String {
             .collect();
         return parts.join(" ");
     }
-    if word.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '-' || c == '’') {
+    if word
+        .chars()
+        .all(|c| c.is_alphabetic() || c == '\'' || c == '-' || c == '’')
+    {
         return camel(word);
     }
     if word.chars().all(|c| c.is_alphanumeric()) {
@@ -984,7 +1072,13 @@ fn name(word: &str) -> String {
     // What is left of other symbols is not said.
     let kept: String = word
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '\'' || c == '-' { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' || c == '-' {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let parts: Vec<String> = kept.split_whitespace().map(name).collect();
     parts.join(" ")
@@ -1123,14 +1217,20 @@ mod tests {
         assert_eq!(ordinal(30), "thirtieth");
         assert_eq!(ordinal(100), "one hundredth");
         says("It is the 1st time.", "It is the first time.");
-        says("On the 22nd and the 3rd.", "On the twenty second and the third.");
+        says(
+            "On the 22nd and the 3rd.",
+            "On the twenty second and the third.",
+        );
         says("The 11th try.", "The eleventh try.");
     }
 
     #[test]
     fn numbers_in_sentences() {
         says("I found 3 files.", "I found three files.");
-        says("There are 1,234 rows.", "There are one thousand two hundred thirty four rows.");
+        says(
+            "There are 1,234 rows.",
+            "There are one thousand two hundred thirty four rows.",
+        );
         says("Version 3.5 is out.", "Version three point five is out.");
         says("It went -5 today.", "It went minus five today.");
         says("Code 007.", "Code zero zero seven.");
@@ -1163,15 +1263,33 @@ mod tests {
 
     #[test]
     fn dates_read_as_dates() {
-        says("Due 2026-12-15.", "Due December fifteenth, twenty twenty six.");
+        says(
+            "Due 2026-12-15.",
+            "Due December fifteenth, twenty twenty six.",
+        );
         says("On Dec 15 we ship.", "On December fifteenth we ship.");
-        says("On December 3, 2026 we ship.", "On December third, twenty twenty six we ship.");
-        says("On 15 December it ends.", "On the fifteenth of December it ends.");
-        says("Since 1999 it has run.", "Since nineteen ninety nine it has run.");
-        says("In 2005 and in 2026.", "In two thousand five and in twenty twenty six.");
+        says(
+            "On December 3, 2026 we ship.",
+            "On December third, twenty twenty six we ship.",
+        );
+        says(
+            "On 15 December it ends.",
+            "On the fifteenth of December it ends.",
+        );
+        says(
+            "Since 1999 it has run.",
+            "Since nineteen ninety nine it has run.",
+        );
+        says(
+            "In 2005 and in 2026.",
+            "In two thousand five and in twenty twenty six.",
+        );
         says("In 1900.", "In nineteen hundred.");
         says("In 1905.", "In nineteen oh five.");
-        says("It holds 2048 tokens.", "It holds two thousand forty eight tokens.");
+        says(
+            "It holds 2048 tokens.",
+            "It holds two thousand forty eight tokens.",
+        );
         says("May I send it?", "May I send it?");
     }
 
@@ -1186,7 +1304,10 @@ mod tests {
         says("Only €5.50 now.", "Only five euros and fifty cents now.");
         says("About £3 each.", "About three pounds each.");
         says("A $5k budget.", "A five thousand dollars budget.");
-        says("Raised $2.5M so far.", "Raised two point five million dollars so far.");
+        says(
+            "Raised $2.5M so far.",
+            "Raised two point five million dollars so far.",
+        );
         says("It is 200 DKK.", "It is two hundred kroner.");
         says("It is 1 EUR.", "It is one euro.");
         says("It is 5.50 USD.", "It is five fifty dollars.");
@@ -1198,7 +1319,10 @@ mod tests {
     fn percent_and_symbols() {
         says("Up 45% today.", "Up forty five percent today.");
         says("Down 4.5% today.", "Down four point five percent today.");
-        says("Gained +12% overall.", "Gained plus twelve percent overall.");
+        says(
+            "Gained +12% overall.",
+            "Gained plus twelve percent overall.",
+        );
         says("Tom & Jerry.", "Tom and Jerry.");
         says("A = B.", "A equals B.");
         says("Go A -> B.", "Go A to B.");
@@ -1219,9 +1343,15 @@ mod tests {
         says("At 60 fps.", "At sixty frames per second.");
         says("It is 21°C out.", "It is twenty one degrees Celsius out.");
         says("Some 10k rows.", "Some ten thousand rows.");
-        says("A 1920x1080 screen.", "A one thousand nine hundred twenty by one thousand eighty screen.");
+        says(
+            "A 1920x1080 screen.",
+            "A one thousand nine hundred twenty by one thousand eighty screen.",
+        );
         says("Weeks 10-20.", "Weeks ten to twenty.");
-        says("From 2020-2024.", "From twenty twenty to twenty twenty four.");
+        says(
+            "From 2020-2024.",
+            "From twenty twenty to twenty twenty four.",
+        );
         says("3/5 passed.", "three out of five passed.");
         says("Open 24/7.", "Open twenty four seven.");
         says("About 1/2 of it.", "About one half of it.");
@@ -1234,7 +1364,10 @@ mod tests {
         says("Try api.github.com.", "Try api dot github dot com.");
         says("It is on horadric.dev.", "It is on horadric dot dev.");
         says("Go to example.io!", "Go to example dot I O!");
-        says("Mail anna@acme.com today.", "Mail anna at acme dot com today.");
+        says(
+            "Mail anna@acme.com today.",
+            "Mail anna at acme dot com today.",
+        );
         says("Open https://www.example.com/a/b.", "Open example dot com.");
         says("Check dr.dk.", "Check dr dot D K.");
     }
@@ -1246,10 +1379,16 @@ mod tests {
         says("Open package.json.", "Open package dot Jason.");
         says("Read README.md first.", "Read readme dot markdown first.");
         says("Run main.py.", "Run main dot pie.");
-        says("It calls SpeechSynthesizer.", "It calls Speech Synthesizer.");
+        says(
+            "It calls SpeechSynthesizer.",
+            "It calls Speech Synthesizer.",
+        );
         says("It uses useState.", "It uses use State.");
         says("Set max_tokens now.", "Set max tokens now.");
-        says("In crates/horadric-ui/src/voice.rs it is.", "In voice dot R S it is.");
+        says(
+            "In crates/horadric-ui/src/voice.rs it is.",
+            "In voice dot R S it is.",
+        );
         says("It is on GitHub.", "It is on Git Hub.");
         says("Open the iPhone app.", "Open the iPhone app.");
     }
@@ -1283,9 +1422,15 @@ mod tests {
     fn hashes_versions_and_leftover_marks() {
         says("Committed 6380a148 to main.", "Committed to main.");
         says("Committed a3f9c2e.", "Committed.");
-        says("Now on v1.2.3 here.", "Now on version one point two point three here.");
+        says(
+            "Now on v1.2.3 here.",
+            "Now on version one point two point three here.",
+        );
         says("Running v2.", "Running version two.");
-        says("Release 1.24.4 is in.", "Release one point twenty four point four is in.");
+        says(
+            "Release 1.24.4 is in.",
+            "Release one point twenty four point four is in.",
+        );
         says("It said \"hi\" twice.", "It said \"hi\" twice.");
         says("All (most) done.", "All most done.");
     }

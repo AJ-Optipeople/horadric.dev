@@ -164,12 +164,20 @@ pub fn wait_text(s: &Session, project: &str, machine: Option<&str>) -> (String, 
     let (title, line) = match (&s.phase, tool) {
         (Phase::Waiting(_), _) if question => (
             "A question waits".to_string(),
-            if asked.is_empty() { s.last_line.as_str() } else { asked },
+            if asked.is_empty() {
+                s.last_line.as_str()
+            } else {
+                asked
+            },
         ),
         (Phase::Waiting(WaitReason::Permission), Some(t)) => (format!("Allow {t}?"), asked),
         (Phase::Waiting(WaitReason::Permission), None) => (
             "Allow a tool?".to_string(),
-            if asked.is_empty() { s.last_line.as_str() } else { asked },
+            if asked.is_empty() {
+                s.last_line.as_str()
+            } else {
+                asked
+            },
         ),
         (Phase::Waiting(WaitReason::Error(_)), _) => {
             ("The turn failed".to_string(), s.last_line.as_str())
@@ -179,7 +187,11 @@ pub fn wait_text(s: &Session, project: &str, machine: Option<&str>) -> (String, 
         }
         _ => (
             "Waiting for you".to_string(),
-            if asked.is_empty() { s.last_line.as_str() } else { asked },
+            if asked.is_empty() {
+                s.last_line.as_str()
+            } else {
+                asked
+            },
         ),
     };
     let body = if line.is_empty() || line.starts_with("waiting on ") {
@@ -501,7 +513,8 @@ mod tests {
             (
                 "A question waits".into(),
                 "horadric · fix the tiles
-Which database should the export use?".into()
+Which database should the export use?"
+                    .into()
             )
         );
         let p = payload(&here(), &s, "horadric", 1);
@@ -517,12 +530,19 @@ Which database should the export use?".into()
         s.ask = Some(a);
         assert_eq!(
             wait_text(&s, "horadric", None),
-            ("Allow Bash?".into(), "horadric · fix the tiles
-git push origin main".into())
+            (
+                "Allow Bash?".into(),
+                "horadric · fix the tiles
+git push origin main"
+                    .into()
+            )
         );
         // An ask left over from a wait that is over says nothing.
         s.phase = Phase::Working;
-        assert_eq!(wait_text(&s, "horadric", None).1, "horadric · fix the tiles");
+        assert_eq!(
+            wait_text(&s, "horadric", None).1,
+            "horadric · fix the tiles"
+        );
     }
 
     fn here() -> Target<'static> {
@@ -653,7 +673,10 @@ git push origin main".into())
         );
         let long = "ö".repeat(5000);
         let p = ended_payload(Ended::Failed, &word(&long, ""), 2);
-        assert_eq!((p["kind"].as_str(), p["title"].as_str()), (Some("failed"), Some("A task")));
+        assert_eq!(
+            (p["kind"].as_str(), p["title"].as_str()),
+            (Some("failed"), Some("A task"))
+        );
         assert!(p["body"].as_str().unwrap().len() <= 600);
         assert!(p.to_string().len() <= MAX_PLAIN);
         assert_eq!(task_project("/home/me/widgets/"), "widgets");
@@ -673,13 +696,22 @@ git push origin main".into())
         assert!(!gives_key(&plain, true, true));
         let msg = push_key_message("PUB", "D");
         assert_eq!(read_push_key(&msg), Some(("PUB".into(), "D".into())));
-        assert_eq!(read_push_key(&json!({"t": "push_key", "vapid_pub": "PUB"})), None);
-        assert_eq!(read_push_key(&json!({"t": "hello", "vapid_pub": "P", "vapid_d": "D"})), None);
+        assert_eq!(
+            read_push_key(&json!({"t": "push_key", "vapid_pub": "PUB"})),
+            None
+        );
+        assert_eq!(
+            read_push_key(&json!({"t": "hello", "vapid_pub": "P", "vapid_d": "D"})),
+            None
+        );
     }
 
     #[test]
     fn a_brother_that_pushes_itself_is_not_pushed_for_here() {
-        assert_eq!(heard_pushes(&json!({"t": "hello", "pushes": 1})), Some(true));
+        assert_eq!(
+            heard_pushes(&json!({"t": "hello", "pushes": 1})),
+            Some(true)
+        );
         assert_eq!(heard_pushes(&json!({"t": "hello"})), Some(false));
         assert_eq!(heard_pushes(&pushes_message(true)), Some(true));
         assert_eq!(heard_pushes(&pushes_message(false)), Some(false));

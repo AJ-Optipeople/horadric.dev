@@ -410,7 +410,10 @@ pub fn sent_as_asked(asked: &Value, echoed: &Value) -> bool {
 /// The input of every call of the tool the helper made, in order. Loading
 /// the tool with ToolSearch is no call of it.
 pub fn tool_inputs(stream: &str) -> Vec<Value> {
-    calls_in(stream).into_iter().map(|(_, input)| input).collect()
+    calls_in(stream)
+        .into_iter()
+        .map(|(_, input)| input)
+        .collect()
 }
 
 /// A call in a few words, for an error a person reads: the action and
@@ -585,7 +588,9 @@ pub fn made(stream: &str, name: &str) -> Made {
                 if (400..500).contains(&status) && status != 408 && status != 409 => {}
             Answer::Came(Some(status), _) if !(200..300).contains(&status) => made.unknown = true,
             Answer::Came(_, body) => {
-                let found = leading_json(&body).map(|v| triggers(&v)).unwrap_or_default();
+                let found = leading_json(&body)
+                    .map(|v| triggers(&v))
+                    .unwrap_or_default();
                 made.unknown |= found.is_empty();
                 for t in found {
                     match t.name == name {
@@ -794,7 +799,10 @@ pub fn misfits(t: &Trigger, title: &str, repo: &str, sending: u64) -> Vec<String
     let mut out = Vec::new();
     let name = format!("{PREFIX}{title}");
     if t.name != name {
-        out.push(format!("it is named \"{}\", not \"{name}\"", brief(&t.name)));
+        out.push(format!(
+            "it is named \"{}\", not \"{name}\"",
+            brief(&t.name)
+        ));
     }
     match t.repo.as_deref() {
         None => out.push("it names no repository".to_string()),
@@ -1040,7 +1048,15 @@ pub fn prompt(task: &Task, branch: &str) -> String {
 /// `id` or on [`SENDING`].
 fn out_line(title: &str, id: &str, at: u64) -> String {
     let wait = Wait::Outside(format!("{OUTSIDE} {id}"));
-    tasks::blocked_line(Mark::Blocked, title, None, None, Some(&wait), Some(at), None)
+    tasks::blocked_line(
+        Mark::Blocked,
+        title,
+        None,
+        None,
+        Some(&wait),
+        Some(at),
+        None,
+    )
 }
 
 /// Marks the quest on `line` titled `title` as being sent, which is done
@@ -1269,8 +1285,10 @@ pub fn schedulable(stone: &Stone, offset: i64) -> Result<(String, String), Strin
         .iter()
         .map(|r| match r {
             Rune::Say(text) => Ok(text.as_str()),
-            _ => Err("The cloud can only be told what to do: a step that is a command, \
-                      keystrokes, test, review or merge needs this machine."),
+            _ => Err(
+                "The cloud can only be told what to do: a step that is a command, \
+                      keystrokes, test, review or merge needs this machine.",
+            ),
         })
         .collect::<Result<_, _>>()?;
     if said.is_empty() {
@@ -1464,7 +1482,10 @@ mod tests {
         // Another project's trigger of the same name.
         let other = listed_one("trig_1", name, Some("https://github.com/acme/gears"));
         assert!(!ours(&other, here));
-        assert!(!ours(&listed_one("trig_1", "Daily check", Some(here)), here));
+        assert!(!ours(
+            &listed_one("trig_1", "Daily check", Some(here)),
+            here
+        ));
         assert!(!ours(&listed_one("trig_1", name, None), here));
     }
 
@@ -1480,7 +1501,10 @@ mod tests {
 
     #[test]
     fn a_stuck_quest_never_adopts_another_projects_trigger() {
-        let (widgets, gears) = ("https://github.com/acme/widgets", "https://github.com/acme/gears");
+        let (widgets, gears) = (
+            "https://github.com/acme/widgets",
+            "https://github.com/acme/gears",
+        );
         let at = sent().at;
         // Project gears has an armed schedule "Daily check". Project
         // widgets has a quest of that title whose create never happened.
@@ -1489,19 +1513,29 @@ mod tests {
             created: Some(at + 60),
             ..listed_one("trig_0GEXAMPLE", "horadric: Daily check", Some(gears))
         };
-        let list = |triggers: Vec<Trigger>| Listed { triggers, whole: true };
+        let list = |triggers: Vec<Trigger>| Listed {
+            triggers,
+            whole: true,
+        };
         let all = list(vec![schedule.clone()]);
         let none = adoptable(&all, "Daily check", widgets, at).unwrap_err();
         assert!(none.whole && none.several.is_empty());
         assert_eq!(none.near.len(), 1);
         assert_eq!(none.near[0].0, "trig_0GEXAMPLE");
-        assert!(none.near[0].1.contains("it clones https://github.com/acme/gears"));
+        assert!(none.near[0]
+            .1
+            .contains("it clones https://github.com/acme/gears"));
         assert!(none.near[0].1.contains("it is a schedule"));
         // Nor that project's one off of the same name and minute.
         let theirs = one_off("trig_0HEXAMPLE", "Daily check", gears, at + 60);
         assert!(adoptable(&list(vec![theirs.clone()]), "Daily check", widgets, at).is_err());
         // Its own one off of that minute is the one, whatever else is there.
-        let mine = one_off("trig_0WEXAMPLE", "Daily check", "git@github.com:acme/widgets.git", at + 60);
+        let mine = one_off(
+            "trig_0WEXAMPLE",
+            "Daily check",
+            "git@github.com:acme/widgets.git",
+            at + 60,
+        );
         let both = list(vec![schedule, theirs, mine.clone()]);
         assert_eq!(adoptable(&both, "Daily check", widgets, at), Ok(&mine));
         // And gears, asked the same, would find only its own.
@@ -1517,11 +1551,21 @@ mod tests {
         let at = sent().at;
         let fits = |t: &Trigger| misfits(t, TITLE, here, at).is_empty();
         assert!(fits(&one_off("trig_1", TITLE, here, at)));
-        assert!(fits(&one_off("trig_1", TITLE, here, at + ADOPT_WITHIN - 300)));
+        assert!(fits(&one_off(
+            "trig_1",
+            TITLE,
+            here,
+            at + ADOPT_WITHIN - 300
+        )));
         // An earlier send of the same title, taken back since.
         let old = one_off("trig_1", TITLE, here, at - 3600);
         assert!(misfits(&old, TITLE, here, at)[0].contains("neither made nor set to run"));
-        assert!(!fits(&one_off("trig_1", TITLE, here, at + ADOPT_WITHIN + 1)));
+        assert!(!fits(&one_off(
+            "trig_1",
+            TITLE,
+            here,
+            at + ADOPT_WITHIN + 1
+        )));
         // Either time is enough: the cloud's clock is not this machine's.
         let mut early = one_off("trig_1", TITLE, here, at);
         early.created = Some(at - 5);
@@ -1537,7 +1581,10 @@ mod tests {
 
         let list = |triggers: Vec<Trigger>, whole| Listed { triggers, whole };
         let two = list(
-            vec![one_off("trig_1", TITLE, here, at), one_off("trig_2", TITLE, here, at + 90)],
+            vec![
+                one_off("trig_1", TITLE, here, at),
+                one_off("trig_2", TITLE, here, at + 90),
+            ],
             true,
         );
         let several = adoptable(&two, TITLE, here, at).unwrap_err();
@@ -1545,7 +1592,11 @@ mod tests {
         // A list that is not whole never says that nothing was made.
         let part = adoptable(&list(Vec::new(), false), TITLE, here, at).unwrap_err();
         assert!(!part.whole && part.several.is_empty() && part.near.is_empty());
-        assert!(adoptable(&list(Vec::new(), true), TITLE, here, at).unwrap_err().whole);
+        assert!(
+            adoptable(&list(Vec::new(), true), TITLE, here, at)
+                .unwrap_err()
+                .whole
+        );
     }
 
     #[test]
@@ -1627,8 +1678,10 @@ mod tests {
 
     #[test]
     fn a_call_of_an_agent_the_helper_started_is_not_its_own() {
-        let s = stream(&json!({"action": "list"}), "HTTP 200\n{}", false)
-            .replace("\"parent_tool_use_id\":null", "\"parent_tool_use_id\":\"t9\"");
+        let s = stream(&json!({"action": "list"}), "HTTP 200\n{}", false).replace(
+            "\"parent_tool_use_id\":null",
+            "\"parent_tool_use_id\":\"t9\"",
+        );
         assert_eq!(calls(&s), 0);
     }
 
@@ -1645,7 +1698,10 @@ mod tests {
             "https://github.com/acme/widgets"
         );
         let event = &ccr["events"][0]["data"];
-        assert_eq!(event["message"], json!({"content": "Fix it.", "role": "user"}));
+        assert_eq!(
+            event["message"],
+            json!({"content": "Fix it.", "role": "user"})
+        );
         assert!(event["parent_tool_use_id"].is_null());
 
         let mut daily = spec();
@@ -1654,8 +1710,10 @@ mod tests {
         assert_eq!(body["cron_expression"], "0 7 * * *");
         assert!(body.get("run_once_at").is_none());
         // What comes back is read as what was sent.
-        let back = triggers(&json!({"id": "trig_1", "name": daily.name, "cron_expression":
-            body["cron_expression"], "job_config": body["job_config"]}));
+        let back = triggers(
+            &json!({"id": "trig_1", "name": daily.name, "cron_expression":
+            body["cron_expression"], "job_config": body["job_config"]}),
+        );
         assert_eq!(back[0].when, Some(daily.when));
         assert_eq!(back[0].prompt.as_deref(), Some("Fix it."));
     }
@@ -1691,9 +1749,11 @@ mod tests {
         let s = stream(&asked, "HTTP 200\n{}", false);
         assert!(sent_as_asked(&asked, &tool_input(&s).unwrap()));
         // Field order is not a change: the echo is read from its text.
-        let turned: Value =
-            serde_json::from_str(&format!("{{\"body\":{},\"action\":\"create\"}}", asked["body"]))
-                .unwrap();
+        let turned: Value = serde_json::from_str(&format!(
+            "{{\"body\":{},\"action\":\"create\"}}",
+            asked["body"]
+        ))
+        .unwrap();
         assert!(sent_as_asked(&asked, &turned));
 
         let mut changed = asked.clone();
@@ -1804,7 +1864,11 @@ mod tests {
         let of = |content: &str, error: bool| {
             made(&format!("{}{done}", stream(&input, content, error)), "x")
         };
-        assert!(of("HTTP 400\n{\"error\":{\"message\":\"cron too often\"}}", false).nothing());
+        assert!(of(
+            "HTTP 400\n{\"error\":{\"message\":\"cron too often\"}}",
+            false
+        )
+        .nothing());
         assert!(of("Permission to use RemoteTrigger has been denied.", true).nothing());
         assert!(made(done, "x").nothing());
         // The request may have arrived in each of these.
@@ -1819,7 +1883,10 @@ mod tests {
         assert!(made("", "x").unknown);
         let cut = stream(&input, "HTTP 400\n{}", false);
         assert!(made(&cut, "x").unknown);
-        let ok = of("HTTP 200\n{\"trigger\":{\"id\":\"trig_9\",\"name\":\"x\"}}", false);
+        let ok = of(
+            "HTTP 200\n{\"trigger\":{\"id\":\"trig_9\",\"name\":\"x\"}}",
+            false,
+        );
         assert_eq!(ok.ours.len(), 1);
         assert!(!ok.unknown);
     }
@@ -1874,7 +1941,11 @@ mod tests {
         assert_eq!(found[0].status.as_deref(), Some("active"));
         assert_eq!(found[0].worker.as_deref(), Some("idle"));
         assert_eq!(found[0].at, tasks::parse_utc("2026-12-09T19:43:08Z"));
-        assert!(found[0].title.as_deref().unwrap().ends_with("horadric: probe"));
+        assert!(found[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .ends_with("horadric: probe"));
         assert_eq!(
             found[0].url.as_deref(),
             Some("https://claude.ai/code/session_01EXAMPLE")
@@ -1883,10 +1954,7 @@ mod tests {
 
     #[test]
     fn a_run_log_is_text_beside_a_count() {
-        assert_eq!(
-            tool_input(RUN_LOG),
-            Some(run_log("cse_01EXAMPLE"))
-        );
+        assert_eq!(tool_input(RUN_LOG), Some(run_log("cse_01EXAMPLE")));
         let result = tool_result(RUN_LOG).unwrap();
         assert_eq!(result["session_id"], "cse_01EXAMPLE");
         assert!(result["next_cursor"].is_null());
@@ -1952,7 +2020,10 @@ mod tests {
         assert_eq!(quest.title, "Fix the login redirect");
         assert_eq!(quest.mark, Mark::Blocked);
         assert_eq!(quest.holder, None);
-        assert_eq!(quest.wait, Some(Wait::Outside("cloud trig_01EXAMPLE".into())));
+        assert_eq!(
+            quest.wait,
+            Some(Wait::Outside("cloud trig_01EXAMPLE".into()))
+        );
         assert_eq!(quest.since, Some(sent().at));
         assert_eq!(quest.waits(), Some(tasks::Waits::Outside));
         assert_eq!(sent_of(quest), Some(sent()));
@@ -1960,7 +2031,10 @@ mod tests {
         assert_eq!(out(&quests), 1);
         assert_eq!(claimed(&quests), ["claude/fix-the-login-redirect"]);
         // Not twice, and not a line that holds another quest now.
-        assert_eq!(send_line(&out_text, 2, "Fix the login redirect", &sent()), None);
+        assert_eq!(
+            send_line(&out_text, 2, "Fix the login redirect", &sent()),
+            None
+        );
         assert_eq!(send_line(LOG, 6, "Fix the login redirect", &sent()), None);
     }
 
@@ -1989,7 +2063,10 @@ mod tests {
         assert_eq!(quest.since, Some(s.at));
         // Out in every way that keeps a second create from being made.
         assert!(sending(quest) && marked(quest) && !wanted(quest));
-        let kept = Sent { id: SENDING.into(), ..s.clone() };
+        let kept = Sent {
+            id: SENDING.into(),
+            ..s.clone()
+        };
         assert_eq!(sent_of(quest), Some(kept));
         assert_eq!(out(&quests), 1);
         assert_eq!(claimed(&quests), ["claude/fix-the-login-redirect"]);
@@ -2016,14 +2093,20 @@ mod tests {
         let text = sending_line(LOG, 2, TITLE, &s.branch, s.at).unwrap();
         // The same file as one sent in a single step: one note, no trace.
         assert_eq!(send_line(&text, 2, TITLE, &s), send_line(LOG, 2, TITLE, &s));
-        let later = Sent { at: s.at + 75, ..s.clone() };
+        let later = Sent {
+            at: s.at + 75,
+            ..s.clone()
+        };
         let after = send_line(&text, 2, TITLE, &later).unwrap();
         let quests = tasks::parse(&after);
         assert_eq!(sent_of(&quests[0]), Some(later));
         assert_eq!(out(&quests), 1);
         assert_eq!(claimed(&quests).len(), 1);
         // The word that stands for no trigger is no trigger's id.
-        let none = Sent { id: SENDING.into(), ..s };
+        let none = Sent {
+            id: SENDING.into(),
+            ..s
+        };
         assert_eq!(send_line(&text, 2, TITLE, &none), None);
         assert_eq!(send_line(LOG, 2, TITLE, &none), None);
     }
@@ -2083,8 +2166,14 @@ mod tests {
         assert!(!wanted(&quests[0]));
         assert_eq!(claimed(&quests), ["claude/fix-the-login-redirect"]);
         // Only a quest that is out lands.
-        assert_eq!(landed_line(LOG, 2, "Fix the login redirect", Mark::Review), None);
-        assert_eq!(landed_line(&back, 2, "Fix the login redirect", Mark::Done), None);
+        assert_eq!(
+            landed_line(LOG, 2, "Fix the login redirect", Mark::Review),
+            None
+        );
+        assert_eq!(
+            landed_line(&back, 2, "Fix the login redirect", Mark::Done),
+            None
+        );
     }
 
     #[test]
@@ -2156,7 +2245,10 @@ mod tests {
             "refs/heads/claude/fix-the-login-redirect".to_string(),
         ];
         assert!(landed(&sent(), &heads));
-        assert!(landed(&sent(), &["origin/claude/fix-the-login-redirect".into()]));
+        assert!(landed(
+            &sent(),
+            &["origin/claude/fix-the-login-redirect".into()]
+        ));
         assert!(landed(&sent(), &["claude/fix-the-login-redirect".into()]));
         assert!(!landed(&sent(), &heads[..1]));
         // A longer name is another branch.
@@ -2224,7 +2316,10 @@ mod tests {
         let hour = 3600;
         assert_eq!(cron(Every::Day(9 * 60), hour).unwrap(), "0 8 * * *");
         assert_eq!(cron(Every::Day(9 * 60 + 5), 0).unwrap(), "5 9 * * *");
-        assert_eq!(cron(Every::Weekday(8 * 60 + 30), hour).unwrap(), "30 7 * * 1-5");
+        assert_eq!(
+            cron(Every::Weekday(8 * 60 + 30), hour).unwrap(),
+            "30 7 * * 1-5"
+        );
         // Monday 00:30 an hour east of UTC is Sunday 23:30 there.
         assert_eq!(cron(Every::Weekday(30), hour).unwrap(), "30 23 * * 0-4");
         // Friday 23:30 five hours west is Saturday 04:30, past the week's end.
@@ -2240,7 +2335,10 @@ mod tests {
             "30 4 * * 0"
         );
         // A half hour zone.
-        assert_eq!(cron(Every::Day(6 * 60), 5 * hour + 1800).unwrap(), "30 0 * * *");
+        assert_eq!(
+            cron(Every::Day(6 * 60), 5 * hour + 1800).unwrap(),
+            "30 0 * * *"
+        );
     }
 
     #[test]

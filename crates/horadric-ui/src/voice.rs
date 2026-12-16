@@ -54,7 +54,14 @@ const PHONON_PCM: Pcm = Pcm {
 /// Short sentences a reply often begins with, made ahead in [`warm`] in
 /// Phonon's voice so they sound at once and in the same voice as what
 /// follows.
-const CUES: [&str; 6] = ["On it.", "Done.", "Okay.", "Got it.", "Sure.", "One moment."];
+const CUES: [&str; 6] = [
+    "On it.",
+    "Done.",
+    "Okay.",
+    "Got it.",
+    "Sure.",
+    "One moment.",
+];
 
 /// How long after the last sample the voice still counts as speaking:
 /// the room's echo and the microphone's own buffering.
@@ -350,10 +357,15 @@ pub fn engine_label() -> String {
     }
     match fetch::state() {
         fetch::State::Fetching(got) => {
-            return format!("{name}, Windows until Phonon is here, {} of {mb} MB", got / 1_000_000);
+            return format!(
+                "{name}, Windows until Phonon is here, {} of {mb} MB",
+                got / 1_000_000
+            );
         }
         fetch::State::Failed(_) => {
-            return format!("{name}, Windows; Phonon's fetch failed and tries again at the next start");
+            return format!(
+                "{name}, Windows; Phonon's fetch failed and tries again at the next start"
+            );
         }
         _ => {}
     }
@@ -414,7 +426,11 @@ pub fn pick_voice(i: usize) {
         return;
     }
     let (voices, _) = voices();
-    set_voice(i.checked_sub(1).and_then(|i| voices.get(i)).map(|v| v.id.clone()));
+    set_voice(
+        i.checked_sub(1)
+            .and_then(|i| voices.get(i))
+            .map(|v| v.id.clone()),
+    );
 }
 
 /// The name of the voice it speaks with, as the Settings row shows it.
@@ -571,7 +587,9 @@ pub fn render(text: &str, engine: Engine) -> Result<Render, String> {
         ..Default::default()
     };
     let mut pcm = Vec::new();
-    let made = speaker.say(&said, &options, &|| false, &mut |p| pcm.extend_from_slice(p))?;
+    let made = speaker.say(&said, &options, &|| false, &mut |p| {
+        pcm.extend_from_slice(p)
+    })?;
     Ok(Render {
         pcm: PHONON_PCM,
         data: sixteen_bit(&pcm),
@@ -677,11 +695,7 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
         let setting = SETTING.lock().map(|s| s.clone()).unwrap_or_default();
         let wants_phonon = setting.engine != Engine::Windows;
         let (text, round, asked, warm) = match job {
-            Job::Say {
-                text,
-                round,
-                asked,
-            } => (text, round, asked, false),
+            Job::Say { text, round, asked } => (text, round, asked, false),
             // A word is made so the voice's data is loaded, never played.
             Job::Warm => {
                 if wants_phonon {
@@ -728,7 +742,9 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
             data.clear();
             // The device opens for what will speak, so the first sentence
             // does not wait on opening it again.
-            if natural.speaker.is_some() && speak_split::natural(setting.engine, Lang::English, true, speed()) {
+            if natural.speaker.is_some()
+                && speak_split::natural(setting.engine, Lang::English, true, speed())
+            {
                 pcm = PHONON_PCM;
             }
         }
@@ -859,7 +875,10 @@ impl Natural {
         let voice = phonon::voice(setting.natural.as_deref()).id;
         let rate = setting.rate() as f32;
         if self.cues_for == Some((voice, rate.to_bits())) {
-            let cue = self.cues.iter().find(|(c, _)| c.eq_ignore_ascii_case(text.trim()));
+            let cue = self
+                .cues
+                .iter()
+                .find(|(c, _)| c.eq_ignore_ascii_case(text.trim()));
             if let Some((_, data)) = cue {
                 send(data.clone(), false, true);
                 return Ok(());

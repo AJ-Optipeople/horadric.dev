@@ -296,9 +296,7 @@ fn main() -> ExitCode {
         Some("cloud") => cloud::run(&args[1..]),
         // A bot task's session asking its own node, on any machine a bot
         // runs on; the rest of `bot` is the PC's.
-        Some("bot") if args.get(1).is_some_and(|a| a == "request") => {
-            bot_request::run(&args[2..])
-        }
+        Some("bot") if args.get(1).is_some_and(|a| a == "request") => bot_request::run(&args[2..]),
         #[cfg(windows)]
         Some("bot") => bot_cli::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
@@ -436,7 +434,8 @@ fn hireling(args: &[String]) -> Result<(), String> {
         [c, rest @ ..] if c == "cube-shot" => return cube_shot(rest),
         _ => return Err(usage.into()),
     };
-    let path = trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
+    let path =
+        trace::path(horadric_hooks::state_dir().as_deref()).ok_or("there is no state folder")?;
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -477,7 +476,11 @@ fn hireling_say(args: &[String]) -> Result<(), String> {
         let models = voice::fetch::models().ok_or("there is no state folder")?;
         let total = horadric_memory::phonon::download_size();
         if !horadric_memory::phonon::is_fetched(&models) {
-            eprintln!("fetching Phonon ({} MB) into {}", total / 1_000_000, models.display());
+            eprintln!(
+                "fetching Phonon ({} MB) into {}",
+                total / 1_000_000,
+                models.display()
+            );
             let shown = std::sync::atomic::AtomicUsize::new(0);
             voice::fetch::fetch(&models, &|got| {
                 let mb = got / 10_000_000;
@@ -497,7 +500,11 @@ fn hireling_say(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     };
-    let engine = if engine == Engine::Auto { Engine::Phonon } else { engine };
+    let engine = if engine == Engine::Auto {
+        Engine::Phonon
+    } else {
+        engine
+    };
     let r = voice::render(&text, engine)?;
     let length = r.length();
     let wav = horadric_core::speak_split::riff(r.pcm, &r.data);

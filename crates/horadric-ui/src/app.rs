@@ -3958,9 +3958,9 @@ fn confirm_end(key: Option<&str>, closing: bool) -> Option<bool> {
     let (live, working) = with_app(|app| app.running_in(key)).unwrap_or((0, 0));
     let project = key.map(project_name);
     let question = end_question(project.as_deref(), live, working);
-    let cloud = key.filter(|_| closing).and_then(|k| {
-        with_app(|app| app.cloud_close_question(k, question.as_deref())).flatten()
-    });
+    let cloud = key
+        .filter(|_| closing)
+        .and_then(|k| with_app(|app| app.cloud_close_question(k, question.as_deref())).flatten());
     if let Some(c) = cloud {
         let buttons: Vec<&str> = c.buttons.iter().map(String::as_str).collect();
         let pressed = ask(&Dialog {
@@ -4738,7 +4738,10 @@ impl App {
     fn live_counts(&self) -> (usize, usize) {
         let live = self.consoles.values().filter(|c| c.exit_code().is_none());
         let shells = live.clone().filter(|c| c.shell).count();
-        let chats = self.running_folios().filter(|id| !self.unlisted(id)).count();
+        let chats = self
+            .running_folios()
+            .filter(|id| !self.unlisted(id))
+            .count();
         (live.count() - shells + chats, shells)
     }
 
@@ -7290,7 +7293,11 @@ impl App {
                     _ => (talker, TALKER_MODEL),
                 };
                 let (labels, current) = hireling::doer::model_list(saved.as_deref(), default);
-                list("A fast one answers sooner, a strong one gets more right", labels, current)
+                list(
+                    "A fast one answers sooner, a strong one gets more right",
+                    labels,
+                    current,
+                )
             }
             Field::VoiceEngine => {
                 use horadric_core::speak_split::Engine;
@@ -7325,7 +7332,10 @@ impl App {
             }
             Field::VoiceSpeed => list(
                 "From the next sentence",
-                crate::voice::SPEEDS.iter().map(|(n, _)| n.to_string()).collect(),
+                crate::voice::SPEEDS
+                    .iter()
+                    .map(|(n, _)| n.to_string())
+                    .collect(),
                 crate::voice::speed_at(crate::voice::setting().rate),
             ),
             Field::Discord => list(

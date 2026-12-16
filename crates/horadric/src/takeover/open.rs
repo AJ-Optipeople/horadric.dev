@@ -309,7 +309,9 @@ pub fn elevated_text(label: &str) -> String {
 
 /// Runs `f` on a thread of its own in a single threaded apartment, which
 /// the shell's objects want, apart from this thread's UI Automation.
-pub(super) fn in_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub(super) fn in_sta<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
     thread::spawn(move || {
         // SAFETY: paired with the CoUninitialize below on this thread.
         let joined =

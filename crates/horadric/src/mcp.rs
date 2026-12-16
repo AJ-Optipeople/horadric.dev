@@ -380,7 +380,11 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 };
                 if trace::current().is_some() {
                     let bytes = answer["content"].to_string().len() as u64;
-                    let how = if answer["isError"] == true { "error" } else { "" };
+                    let how = if answer["isError"] == true {
+                        "error"
+                    } else {
+                        ""
+                    };
                     trace::mark_here("mcp.result", Some(bytes), how);
                     trace::set_current(None);
                 }
@@ -1246,7 +1250,11 @@ fn traced_ask<A: FnMut(Value) -> Result<Value, String>>(
     }
     trace::mark(&turn, "app.ask", None, &op);
     let answer = app(body);
-    let how = if answer.is_ok() { op.as_str() } else { "refused" };
+    let how = if answer.is_ok() {
+        op.as_str()
+    } else {
+        "refused"
+    };
     trace::mark(&turn, "app.answer", None, how);
     answer
 }
@@ -1655,7 +1663,9 @@ fn served_instructions(browser: bool, hireling: bool) -> String {
 /// said anything, so only the environment can tell.
 fn serves_hireling() -> bool {
     horadric_core::hireling_stops::is_hireling(
-        std::env::var(horadric_core::hireling_stops::HIRELING_ENV).ok().as_deref(),
+        std::env::var(horadric_core::hireling_stops::HIRELING_ENV)
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -1728,17 +1738,28 @@ mod tests {
     fn the_hireling_is_given_the_takeover_tools_with_no_reason() {
         let ordinary = for_hireling(takeover_tools(), false);
         let click = |tools: &[Value]| {
-            tools.iter().find(|t| t["name"] == "takeover_click").cloned().unwrap()
+            tools
+                .iter()
+                .find(|t| t["name"] == "takeover_click")
+                .cloned()
+                .unwrap()
         };
         assert!(!click(&ordinary)["inputSchema"]["properties"]["reason"].is_null());
         let hireling = for_hireling(takeover_tools(), true);
         for t in &hireling {
-            assert!(t["inputSchema"]["properties"]["reason"].is_null(), "{}", t["name"]);
+            assert!(
+                t["inputSchema"]["properties"]["reason"].is_null(),
+                "{}",
+                t["name"]
+            );
             let required = t["inputSchema"]["required"].as_array().unwrap();
             assert!(!required.iter().any(|r| r == "reason"), "{}", t["name"]);
         }
         let risky = &click(&hireling)["inputSchema"]["properties"]["risky"]["description"];
-        assert!(risky.as_str().unwrap().contains("only if they set the Hireling to ask"));
+        assert!(risky
+            .as_str()
+            .unwrap()
+            .contains("only if they set the Hireling to ask"));
     }
 
     /// The Hireling's sessions run in `dontAsk`, which denies without a
@@ -1762,7 +1783,11 @@ mod tests {
         let given: Vec<String> = (for_hireling(takeover_tools(), true).iter())
             .map(|t| t["name"].as_str().unwrap_or_default().to_string())
             .chain(["trail_recall".to_string()])
-            .chain(horadric_core::hireling_reach::TOOLS.iter().map(|t| t.to_string()))
+            .chain(
+                horadric_core::hireling_reach::TOOLS
+                    .iter()
+                    .map(|t| t.to_string()),
+            )
             .collect();
         for name in &given {
             assert!(talker.contains(&mcp_tool(name)), "talker lacks {name}");

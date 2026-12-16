@@ -69,7 +69,9 @@ impl Registry {
 
     /// The hidden sessions there are now.
     pub fn hidden(&self) -> impl Iterator<Item = &Session> {
-        self.sessions.values().filter(|s| self.hidden.contains(&s.id))
+        self.sessions
+            .values()
+            .filter(|s| self.hidden.contains(&s.id))
     }
 
     /// Takes a session off the tiles for good, as the human or Horadric

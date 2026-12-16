@@ -64,7 +64,9 @@ fn place(
             continue;
         };
         if !hash_is(&bytes, extra.sha256) {
-            said.push(format!("{name} beside the build is not the pinned one, left out"));
+            said.push(format!(
+                "{name} beside the build is not the pinned one, left out"
+            ));
             continue;
         }
         if fs::read(&dst).is_ok_and(|b| hash_is(&b, extra.sha256)) {
@@ -75,7 +77,9 @@ fn place(
         if aside {
             let _ = fs::remove_file(&old);
             if let Err(e) = fs::rename(&dst, &old) {
-                said.push(format!("{name} not replaced, moving the old one aside: {e}"));
+                said.push(format!(
+                    "{name} not replaced, moving the old one aside: {e}"
+                ));
                 continue;
             }
         }
@@ -368,7 +372,8 @@ mod tests {
 
     #[test]
     fn a_new_runtime_moves_the_old_aside_and_a_same_one_stays() {
-        let root = std::env::temp_dir().join(format!("horadric-runtime-new-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("horadric-runtime-new-{}", std::process::id()));
         let (from, dir) = (root.join("build"), root.join("installed"));
         fs::create_dir_all(&from).unwrap();
         fs::create_dir_all(&dir).unwrap();
@@ -376,8 +381,14 @@ mod tests {
             Box::leak(release::hex(&horadric_ui::update::sha256(bytes).unwrap()).into_boxed_str())
         };
         let extras = [
-            release::Extra { name: "a.dll", sha256: pin(b"new a") },
-            release::Extra { name: "b.dll", sha256: pin(b"b") },
+            release::Extra {
+                name: "a.dll",
+                sha256: pin(b"new a"),
+            },
+            release::Extra {
+                name: "b.dll",
+                sha256: pin(b"b"),
+            },
         ];
         fs::write(from.join("a.dll"), b"new a").unwrap();
         fs::write(dir.join("a.dll"), b"old a").unwrap();

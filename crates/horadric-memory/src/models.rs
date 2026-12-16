@@ -99,7 +99,8 @@ pub(crate) fn fill(
         }
         // A name may sit in a folder of the repository ("onnx/x.onnx").
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
         }
         let body = fetch(&url(pinned, file), file.size)?;
         let got = hex(&sha256(&body));

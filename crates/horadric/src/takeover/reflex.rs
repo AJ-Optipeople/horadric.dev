@@ -44,11 +44,7 @@ thread_local! {
 
 /// Hands the reflexes' calls to the app.
 pub fn register() {
-    horadric_ui::reflex_engine::set_engine(horadric_ui::reflex_engine::Engine {
-        read,
-        act,
-        apps,
-    });
+    horadric_ui::reflex_engine::set_engine(horadric_ui::reflex_engine::Engine { read, act, apps });
 }
 
 fn read(hwnd: isize) -> Result<Vec<Item>, String> {
@@ -104,7 +100,8 @@ fn app_paths() -> Vec<StartApp> {
     ] {
         let mut key = HKEY::default();
         // SAFETY: the name outlives the call; the key is closed below.
-        if unsafe { RegOpenKeyExW(hive, &HSTRING::from(KEY), None, view, &mut key) } != ERROR_SUCCESS
+        if unsafe { RegOpenKeyExW(hive, &HSTRING::from(KEY), None, view, &mut key) }
+            != ERROR_SUCCESS
         {
             continue;
         }

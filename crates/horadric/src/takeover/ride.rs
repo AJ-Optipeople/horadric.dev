@@ -240,7 +240,13 @@ fn is_menu(class: &str) -> bool {
 /// now and not in `before`, of that program or owned by its windows (a
 /// popup another top level window owns), tooltips and shadows left out.
 /// Menus come first, since a menu open is what the next action picks from.
-pub fn opened_by(open: &[Shown], before: &[isize], acted: isize, pid: u32, root: isize) -> Vec<isize> {
+pub fn opened_by(
+    open: &[Shown],
+    before: &[isize],
+    acted: isize,
+    pid: u32,
+    root: isize,
+) -> Vec<isize> {
     let mut new: Vec<&Shown> = open
         .iter()
         .filter(|s| s.hwnd != acted && !before.contains(&s.hwnd) && !passing(&s.class))
@@ -318,7 +324,13 @@ impl Takeover {
         // for again, since the quiet wait may have ended before it came.
         for round in 0..2 {
             let open = shown_now();
-            let new = opened_by(&open, &acted.before, acted.window.hwnd, acted.window.pid, acted.main);
+            let new = opened_by(
+                &open,
+                &acted.before,
+                acted.window.hwnd,
+                acted.window.pid,
+                acted.main,
+            );
             let new: Vec<isize> = new.into_iter().filter(|h| !done.contains(h)).collect();
             for h in new.into_iter().take(OPENED_MOST) {
                 done.push(h);
@@ -329,7 +341,11 @@ impl Takeover {
                 let most = (RIDE_BYTES * 2 / 3).saturating_sub(used).max(800);
                 let w = info(h);
                 let menu = is_menu(&w.class);
-                let what = if menu { "a menu the action opened" } else { "opened by the action" };
+                let what = if menu {
+                    "a menu the action opened"
+                } else {
+                    "opened by the action"
+                };
                 // A window shown anew is told whole, even one Windows
                 // reuses, like a menu's.
                 self.snap.seen.forget(h);
@@ -457,10 +473,20 @@ mod tests {
 
     #[test]
     fn only_actions_ride_along() {
-        for name in ["takeover_click", "takeover_type", "takeover_press", "takeover_do"] {
+        for name in [
+            "takeover_click",
+            "takeover_type",
+            "takeover_press",
+            "takeover_do",
+        ] {
             assert!(acts(name), "{name}");
         }
-        for name in ["takeover_snapshot", "takeover_changes", "takeover_windows", "lore_recall"] {
+        for name in [
+            "takeover_snapshot",
+            "takeover_changes",
+            "takeover_windows",
+            "lore_recall",
+        ] {
             assert!(!acts(name), "{name}");
         }
         assert!(acts("desktop_click"));
@@ -468,7 +494,12 @@ mod tests {
 
     #[test]
     fn screen_text_is_known_by_the_tool() {
-        for name in ["takeover_snapshot", "takeover_text", "takeover_wait", "takeover_do"] {
+        for name in [
+            "takeover_snapshot",
+            "takeover_text",
+            "takeover_wait",
+            "takeover_do",
+        ] {
             assert!(reads_screen(name), "{name}");
         }
         for name in ["takeover_windows", "takeover_open", "takeover_screenshot"] {

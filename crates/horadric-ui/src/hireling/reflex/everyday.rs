@@ -42,8 +42,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ShowWindow, ASFW_ANY, SHOW_WINDOW_CMD,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, ShowWindow, ASFW_ANY, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_SHOWNORMAL,
 };
 
 use super::{
@@ -97,11 +97,15 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
     {
         hwnd = 0;
     }
-    let talker = with(|s| s.talker.clone())
-        .and_then(|t| crate::vault::run::key_of(&t).map(|k| (t, k)));
+    let talker =
+        with(|s| s.talker.clone()).and_then(|t| crate::vault::run::key_of(&t).map(|k| (t, k)));
     if into_front(&command) && (hwnd == 0 || talker.is_none() || reflex_engine::engine().is_none())
     {
-        return miss(if hwnd == 0 { "no window to act in" } else { "no talker" });
+        return miss(if hwnd == 0 {
+            "no window to act in"
+        } else {
+            "no talker"
+        });
     }
     let what = ev::said_as(&command);
     let job = Job {
@@ -110,8 +114,16 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
         turn: turn.to_string(),
         talker,
         hwnd,
-        program: if hwnd == 0 { String::new() } else { program_of(hwnd) },
-        title: if hwnd == 0 { String::new() } else { title_of(hwnd) },
+        program: if hwnd == 0 {
+            String::new()
+        } else {
+            program_of(hwnd)
+        },
+        title: if hwnd == 0 {
+            String::new()
+        } else {
+            title_of(hwnd)
+        },
         stops: super::super::stops_now(),
     };
     if !send(Work::Everyday(job)) {
@@ -197,7 +209,12 @@ pub(super) fn run(job: Job) {
             }
             trace::mark(&turn, "reflex.match", None, "search");
             let url = ev::search_url(&query);
-            open_page(&job, &url, Fresh::Usual, &format!("a web search for {query:?}"));
+            open_page(
+                &job,
+                &url,
+                Fresh::Usual,
+                &format!("a web search for {query:?}"),
+            );
         }
         Command::Launch(name) => start_program(&job.text, &turn, &name, job.stops),
         Command::Press(keys) => press(&job, &keys, &format!("pressed {keys}")),
@@ -281,7 +298,10 @@ fn navigate(job: &Job, url: &str) {
         "reason": reason,
     });
     match (engine.act)(talker, key, "takeover_type", &typed) {
-        Ok(_) => done(turn, format!("went to {shown} in {browser}, the browser in front")),
+        Ok(_) => done(
+            turn,
+            format!("went to {shown} in {browser}, the browser in front"),
+        ),
         Err(e) if e.contains(WOULD_ASK) => {
             trace::mark(turn, "reflex.done", None, "would ask");
             give_back(&job.text);
@@ -302,18 +322,28 @@ fn open_page(job: &Job, url: &str, fresh: Fresh, shown: &str) {
     }
     let browser = default_browser();
     let named = browser.as_deref().map(ev::browser_name);
-    let in_browser = named.map_or("the default browser".to_string(), |n| format!("{n}, the default browser"));
+    let in_browser = named.map_or("the default browser".to_string(), |n| {
+        format!("{n}, the default browser")
+    });
     if fresh == Fresh::Window {
-        if let Some((exe, kind)) = browser.as_deref().and_then(|e| ev::browser_of(e).map(|k| (e, k))) {
+        if let Some((exe, kind)) = browser
+            .as_deref()
+            .and_then(|e| ev::browser_of(e).map(|k| (e, k)))
+        {
             let args = horadric_core::desk_apps::arguments(&ev::new_window_args(kind, url));
             return match shell_open(exe, Some(&args)) {
-                Ok(()) => done(turn, format!("opened {shown} in a new window of {in_browser}")),
+                Ok(()) => done(
+                    turn,
+                    format!("opened {shown} in a new window of {in_browser}"),
+                ),
                 Err(e) => failed(turn, &format!("open {shown}"), &e),
             };
         }
     }
     let how = match fresh {
-        Fresh::Window => " (a new window was not possible by its command line, so as it opens links)",
+        Fresh::Window => {
+            " (a new window was not possible by its command line, so as it opens links)"
+        }
         Fresh::Tab => " (as it opens links, a new tab)",
         Fresh::Usual => "",
     };
@@ -330,7 +360,11 @@ fn default_browser() -> Option<String> {
         r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
         Some("ProgId"),
     )?;
-    let command = reg_text(HKEY_CLASSES_ROOT, &format!(r"{progid}\shell\open\command"), None)?;
+    let command = reg_text(
+        HKEY_CLASSES_ROOT,
+        &format!(r"{progid}\shell\open\command"),
+        None,
+    )?;
     ev::exe_of_command(&command)
 }
 
@@ -345,7 +379,9 @@ fn reg_text(hive: HKEY, key: &str, value: Option<&str>) -> Option<String> {
         RegGetValueW(
             hive,
             &key,
-            value.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            value
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr().cast()),
@@ -378,7 +414,9 @@ fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
                 None,
                 w!("open"),
                 &HSTRING::from(file.as_str()),
-                params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+                params
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             )
@@ -391,7 +429,10 @@ fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
         if code.0 as isize > 32 {
             Ok(())
         } else {
-            Err(format!("Windows would not open it (code {})", code.0 as isize))
+            Err(format!(
+                "Windows would not open it (code {})",
+                code.0 as isize
+            ))
         }
     })
     .join()
@@ -475,7 +516,10 @@ fn bring(turn: &str, id: isize, w: &Win, stops: u64) {
     match switch_to(id) {
         Ok(()) => done(
             turn,
-            format!("brought {program} ({:?}) to the front, as it runs already", w.title),
+            format!(
+                "brought {program} ({:?}) to the front, as it runs already",
+                w.title
+            ),
         ),
         Err(e) => failed(turn, &format!("bring {program} to the front"), &e),
     }
@@ -506,7 +550,11 @@ fn on_windows(job: &Job, d: Deed) {
             if job.hwnd == 0 {
                 return missed(job, "no window to act in");
             }
-            shown(if d == Deed::Minimize { SW_MINIMIZE } else { SW_MAXIMIZE });
+            shown(if d == Deed::Minimize {
+                SW_MINIMIZE
+            } else {
+                SW_MAXIMIZE
+            });
             return done(turn, format!("{} ({:?})", d.said(), job.title));
         }
         Deed::ShowDesktop => keys(&[WIN, b'D' as u16]),
@@ -535,7 +583,11 @@ fn keys(vks: &[u16]) {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk),
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
