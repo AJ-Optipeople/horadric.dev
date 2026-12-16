@@ -33,9 +33,11 @@ use crate::parakeet;
 
 pub mod noise;
 pub mod stretch;
+pub mod trim;
 
 use noise::Noise;
 use stretch::Stretch;
+use trim::Trim;
 
 /// Its folder under `models`.
 pub const FOLDER: &str = "phonon-31m-en";
@@ -237,6 +239,9 @@ pub struct Options {
     pub rate: f32,
     /// Gradium's is [`TEMPERATURE`]; 0 makes the one take without noise.
     pub temperature: f32,
+    /// The silence before and after cut and the level lifted
+    /// ([`trim`]); off, the model's own output, as a test compares.
+    pub tidy: bool,
 }
 
 impl Default for Options {
@@ -245,6 +250,7 @@ impl Default for Options {
             seed: None,
             rate: 1.0,
             temperature: TEMPERATURE,
+            tidy: true,
         }
     }
 }
@@ -388,6 +394,7 @@ impl Speaker {
         let mut said = Said::default();
         let mut noise = Noise::new(options.seed);
         let mut stretch = Stretch::new(options.rate);
+        let mut trim = options.tidy.then(Trim::new);
         let mut give = |pcm: &[f32], said: &mut Said| {
             if pcm.is_empty() {
                 return;
@@ -402,10 +409,17 @@ impl Speaker {
             }
             self.say_chunk(&chunk, options, &mut noise, stop, &mut |pcm, said| {
                 let s = stretch.push(pcm);
-                give(&s, said)
+                match trim.as_mut() {
+                    Some(t) => give(&t.push(&s), said),
+                    None => give(&s, said),
+                }
             }, &mut said)?;
         }
-        let rest = stretch.finish();
+        let mut rest = stretch.finish();
+        if let Some(t) = trim.as_mut() {
+            rest = t.push(&rest);
+            rest.extend(t.finish());
+        }
         give(&rest, &mut said);
         said.took = began.elapsed();
         Ok(said)
@@ -721,6 +735,7 @@ mod tests {
         let mut pcm = Vec::new();
         let options = Options {
             temperature: 0.0,
+            tidy: false,
             ..Options::default()
         };
         let said = s
@@ -744,6 +759,7 @@ mod tests {
         let mut s = Speaker::load_with(&env, &dir).unwrap();
         let options = Options {
             seed: Some(7),
+            tidy: false,
             ..Options::default()
         };
         let take = |s: &mut Speaker| {

@@ -1068,6 +1068,18 @@ sentence of a reply is spoken as soon as it has arrived, the rest as it
 comes. Speech stops at the human's touch, at Esc and at the talk key.
 Off from the orb's menu and in Settings.
 
+**A natural voice, decided 2026-12-15.** The human approved Phonon 31M
+(Gradium, Apache 2.0, on Kyutai's Pocket TTS) in place of Windows' voice,
+which sounds computerized. It runs on Parakeet's ONNX Runtime on the
+CPU, one call of a flow model and one of the Mimi decoder per 80 ms
+frame, so the first sound is out after one frame and a stop lands
+within one. Its model (162 MB) is fetched on first use; Windows speaks
+until then, for Danish (Phonon is English only), and whenever Phonon
+fails. Settings, Hireling, Engine: Automatic (Phonon once here and
+faster than 1.5 times real time), Phonon, Windows. Six of its voices are
+offered, Hadley by default. Measured on this PC: see Built below. The
+model and its licence are in [dependencies](../dependencies.md).
+
 **Speech in.** A faster speech model than today's Whisper path, to cut
 the tail after release toward 0.1 s. Decided 2026-12-15: a new
 dependency for it is approved, chosen below. It is entered in
@@ -1168,6 +1180,15 @@ before. Speech that goes on throws the early words away.
 Drafts reach the orb while the human speaks (every 200 ms with
 Parakeet, 500 ms with Whisper, never two at once), traced as
 `orb.shown`; `speech.end` notes the quiet it ended after.
+
+**Built** (2026-12-16): Phonon as the voice
+(`horadric_memory::phonon`, `voice.rs`, `voice/fetch.rs`), with the text
+spelled out for it (`horadric_core::speak_text`). Measured on this PC's
+CPU with `horadric hireling say --engine phonon`, debug build: the first
+sound 15 to 22 ms after the text, the audible onset about 0.1 s later
+(the model's breath in), 5 to 6.6 times real time for a sentence and 3
+for "On it." alone. Played through WASAPI, first audio 21 ms. The trace
+mark `voice.first_audio` says which engine spoke.
 
 ### 10. Reflexes
 

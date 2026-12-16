@@ -193,6 +193,10 @@ Usage:
                                The Hireling's cube drawn offscreen, every state at
                                several moments over dark and light, fog on and off;
                                --bench prints what a frame costs
+  horadric hireling say TEXT [--engine phonon|windows] [--out FILE]
+                               Speaks TEXT and prints the ms to its first audio and how
+                               many times real time it was made; with --out, writes a
+                               WAV and plays nothing. Phonon's model is fetched first
   horadric open-url URL          Open URL in the browser pane of this terminal's project
                                (what BROWSER runs in Horadric's terminals), else in the
                                system browser
@@ -428,7 +432,7 @@ fn hireling(args: &[String]) -> Result<(), String> {
         [t] if t == "trace" => 5,
         [t, n] if t == "trace" => n.parse().map_err(|_| usage.to_string())?,
         [b, rest @ ..] if b == "bench" => return hireling_bench::run(rest),
-        [s, text] if s == "say" => return hireling_say(text),
+        [s, rest @ ..] if s == "say" => return hireling_say(rest),
         [c, rest @ ..] if c == "cube-shot" => return cube_shot(rest),
         _ => return Err(usage.into()),
     };
@@ -444,21 +448,73 @@ fn hireling(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `horadric hireling say "<text>"`: speaks `text` and says how long it
-/// took to be heard, for the voice's latency in docs/plan/skydive.md step 9.
+/// `horadric hireling say "<text>" [--engine phonon|windows] [--out
+/// FILE]`: speaks `text` and says how long it took to be heard, for the
+/// voice's latency in docs/plan/skydive.md step 9; or, with `--out`,
+/// makes it into a WAV without playing it and says how fast.
 #[cfg(windows)]
-fn hireling_say(text: &str) -> Result<(), String> {
-    let t = horadric_ui::voice::measure(text)?;
+fn hireling_say(args: &[String]) -> Result<(), String> {
+    use horadric_core::speak_split::Engine;
+    use horadric_ui::voice;
+    let usage = "usage: horadric hireling say TEXT [--engine phonon|windows] [--out FILE]";
+    let mut text = None;
+    let mut engine = Engine::Auto;
+    let mut out = None;
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--engine" => {
+                let name = rest.next().ok_or(usage)?;
+                engine = Engine::from_name(name).ok_or(usage)?;
+            }
+            "--out" => out = Some(rest.next().ok_or(usage)?.clone()),
+            t if text.is_none() => text = Some(t.to_string()),
+            _ => return Err(usage.into()),
+        }
+    }
+    let text = text.ok_or(usage)?;
+    if engine != Engine::Windows {
+        let models = voice::fetch::models().ok_or("there is no state folder")?;
+        let total = horadric_memory::phonon::download_size();
+        if !horadric_memory::phonon::is_fetched(&models) {
+            eprintln!("fetching Phonon ({} MB) into {}", total / 1_000_000, models.display());
+            let shown = std::sync::atomic::AtomicUsize::new(0);
+            voice::fetch::fetch(&models, &|got| {
+                let mb = got / 10_000_000;
+                if shown.swap(mb, std::sync::atomic::Ordering::Relaxed) != mb {
+                    eprintln!("  {} of {} MB", got / 1_000_000, total / 1_000_000);
+                }
+            })?;
+        }
+    }
+    let Some(out) = out else {
+        let t = voice::measure(&text, engine)?;
+        println!(
+            "{}: made in {} ms, first audio {} ms after the text",
+            t.engine,
+            t.made.as_millis(),
+            t.heard.as_millis()
+        );
+        return Ok(());
+    };
+    let engine = if engine == Engine::Auto { Engine::Phonon } else { engine };
+    let r = voice::render(&text, engine)?;
+    let length = r.length();
+    let wav = horadric_core::speak_split::riff(r.pcm, &r.data);
+    std::fs::write(&out, wav).map_err(|e| format!("{out}: {e}"))?;
+    println!("{}: said \"{}\"", r.engine, r.said);
     println!(
-        "made in {} ms, first audio {} ms after the text",
-        t.made.as_millis(),
-        t.heard.as_millis()
+        "first audio {} ms, {:.2} s of speech in {} ms, {:.1} times real time, written to {out}",
+        r.first.as_millis(),
+        length.as_secs_f64(),
+        r.took.as_millis(),
+        length.as_secs_f64() / r.took.as_secs_f64().max(1e-6)
     );
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn hireling_say(_: &str) -> Result<(), String> {
+fn hireling_say(_: &[String]) -> Result<(), String> {
     Err("the voice is Windows only".into())
 }
 

@@ -6685,6 +6685,7 @@ impl App {
             talker: hireling::doer::model_shown(talker.as_deref(), TALKER_MODEL),
             doer: hireling::doer::model_shown(doer.as_deref(), DOER_MODEL),
             voice: crate::voice::is_on(),
+            engine: crate::voice::engine_label(),
             voice_name: crate::voice::voice_label(),
             speed: crate::voice::SPEEDS[crate::voice::speed_at(crate::voice::setting().rate)]
                 .0
@@ -7291,19 +7292,18 @@ impl App {
                 let (labels, current) = hireling::doer::model_list(saved.as_deref(), default);
                 list("A fast one answers sooner, a strong one gets more right", labels, current)
             }
-            Field::VoiceName => {
-                let (voices, _) = crate::voice::voices();
-                let now = crate::voice::setting().voice;
-                let current = now
-                    .and_then(|id| voices.iter().position(|v| v.id == id))
-                    .map_or(0, |i| i + 1);
+            Field::VoiceEngine => {
+                use horadric_core::speak_split::Engine;
+                let now = crate::voice::setting().engine;
                 list(
-                    "Each sentence in another language takes a voice of its own",
-                    std::iter::once("Windows default".to_string())
-                        .chain(voices.into_iter().map(|v| v.name))
-                        .collect(),
-                    current,
+                    "Automatic: Phonon once it is here and keeps up, Windows until then",
+                    Engine::ALL.iter().map(|e| e.label().to_string()).collect(),
+                    Engine::ALL.iter().position(|e| *e == now).unwrap_or(0),
                 )
+            }
+            Field::VoiceName => {
+                let (labels, current) = crate::voice::voice_choices();
+                list("Danish is always said by a Windows voice", labels, current)
             }
             Field::HirelingAsk => {
                 use horadric_core::hireling_risk::Ask;
@@ -7404,6 +7404,7 @@ impl App {
             | Field::HirelingDoer
             | Field::HirelingAsk
             | Field::HirelingPause
+            | Field::VoiceEngine
             | Field::VoiceName
             | Field::VoiceSpeed => {
                 self.settings_list_for = Some((field, row));
@@ -7597,10 +7598,14 @@ impl App {
                     self.save();
                 }
             }
+            Field::VoiceEngine => {
+                if let Some(e) = horadric_core::speak_split::Engine::ALL.get(i) {
+                    crate::voice::set_engine(*e);
+                    self.save();
+                }
+            }
             Field::VoiceName => {
-                let (voices, _) = crate::voice::voices();
-                let picked = i.checked_sub(1).and_then(|i| voices.get(i)).map(|v| v.id.clone());
-                crate::voice::set_voice(picked);
+                crate::voice::pick_voice(i);
                 self.save();
             }
             Field::VoiceSpeed => {

@@ -661,6 +661,26 @@ pub fn wav(bytes: &[u8]) -> Option<(Pcm, &[u8])> {
     None
 }
 
+/// `data` in `pcm`'s format as a WAV file, as [`wav`] reads it.
+pub fn riff(pcm: Pcm, data: &[u8]) -> Vec<u8> {
+    let frame = pcm.frame() as u32;
+    let mut b = Vec::with_capacity(44 + data.len());
+    b.extend(b"RIFF");
+    b.extend((36 + data.len() as u32).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(pcm.channels.to_le_bytes());
+    b.extend(pcm.rate.to_le_bytes());
+    b.extend((pcm.rate * frame).to_le_bytes());
+    b.extend((frame as u16).to_le_bytes());
+    b.extend(pcm.bits.to_le_bytes());
+    b.extend(b"data");
+    b.extend((data.len() as u32).to_le_bytes());
+    b.extend(data);
+    b
+}
+
 /// The frame where the voice starts in 16 bit `samples`, less a little
 /// lead in, so the synthesizer's own silence before a sentence is not
 /// waited through.
@@ -884,5 +904,7 @@ mod tests {
         assert_eq!(data.len(), 2200);
         assert_eq!(onset(&samples, 1, 16000), 1000 - 160);
         assert!(wav(b"RIFF....WAVX").is_none());
+        let written = super::riff(pcm, data);
+        assert_eq!(written, bytes);
     }
 }

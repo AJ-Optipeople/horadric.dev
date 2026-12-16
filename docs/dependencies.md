@@ -107,6 +107,37 @@ like Whisper's.
   Parakeet at the next recording after it is verified. Settings shows
   how far it is on the Engine row.
 
+## Phonon, the Hireling's voice
+
+No crate: Phonon runs on the same `ort` and the same two DLLs as
+Parakeet, and its tokenizer is read by `tokenizers`, already here for
+the embedding model (decided 2026-12-15, see step 9 of
+[skydive](plan/skydive.md)). The noise it samples, the stretch for its
+speed and the text written out for it are written here
+(`crates/horadric-memory/src/phonon/`, `horadric_core::speak_text`).
+
+Not a crate but a model: Gradium's Phonon 31M, English, built on
+Kyutai's Pocket TTS and the Mimi codec. Apache 2.0, the weights, the
+tokenizer and the voices alike: the model card says so of all three, the
+LICENSE file is Apache 2.0's text, and the Mimi decoder
+(gradium/phonon-mimi) and the voice catalogue (gradium/phonon-voices)
+carry Apache 2.0 too. Its larger siblings (phonon-40m) are CC BY-NC and
+are not used. Fetched on first use, about 162 MB, every file pinned by
+SHA-256 like Parakeet's (`phonon::GRAPHS`, `phonon::TOKENIZER`):
+
+- `onnx/flow_lm.onnx` and `onnx/mimi_decoder.onnx` from
+  onnx-community/phonon-31m-en-ONNX at commit `4f0cda7c`, the export
+  whose decoder keeps its state between frames. Later commits there,
+  and rasa/phonon-31m-en-onnx, decode without state and ran under four
+  times real time on this desktop's CPU.
+- `voices/<id>.bin` from the same commit for the six voices offered,
+  the gradium/phonon-voices voices as raw floats.
+- `tokenizer.5.0.0.json` from gradium/phonon-31m-en at `0a160415`.
+
+The release carries nothing new: the DLLs already ship for Parakeet,
+and without them, or until the model is here, the Hireling speaks with
+Windows' voice.
+
 ## The Forge's artefact runtime
 
 Not crates: JavaScript bundled into `crates/horadric-ui/assets/forge/runtime/`

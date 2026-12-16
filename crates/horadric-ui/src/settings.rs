@@ -156,7 +156,9 @@ pub enum Field {
     HirelingDoer,
     /// Whether the Hireling speaks its answers.
     Voice,
-    /// Which of Windows' voices it speaks with.
+    /// What makes the voice: Phonon or Windows.
+    VoiceEngine,
+    /// Which of Phonon's or Windows' voices it speaks with.
     VoiceName,
     /// How fast it speaks.
     VoiceSpeed,
@@ -254,7 +256,8 @@ impl Field {
             Field::HirelingTalker => "Answers you and does the quick things; from its next start",
             Field::HirelingDoer => "Takes the tasks of many steps; from the next task",
             Field::Voice => "Says its answers aloud; the orb has the same switch",
-            Field::VoiceName => "Windows' own voices; add one in Windows' speech settings",
+            Field::VoiceEngine => "Phonon sounds natural and speaks English; Danish is Windows'",
+            Field::VoiceName => "Phonon's voices, or Windows' own when Windows speaks",
             Field::VoiceSpeed => "How fast it speaks",
             Field::HirelingElevated => {
                 "Through Horadric's helper, whose own watch stops it; Windows' own question stays yours"
@@ -529,7 +532,9 @@ pub struct Hireling {
     pub talker: String,
     pub doer: String,
     pub voice: bool,
-    /// The voice it speaks with, and how fast, by their labels.
+    /// What makes the voice, the voice it speaks with, and how fast, by
+    /// their labels.
+    pub engine: String,
     pub voice_name: String,
     pub speed: String,
     pub elevated: bool,
@@ -795,6 +800,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::HirelingTalker, "Talker's model", &h.talker, Control::List),
                 line(Field::HirelingDoer, "Doer's model", &h.doer, Control::List),
                 line(Field::Voice, "Voice", voice, vc),
+                line(Field::VoiceEngine, "Engine", &h.engine, Control::List),
                 line(Field::VoiceName, "Speaks with", &h.voice_name, Control::List),
                 line(Field::VoiceSpeed, "Speed", &h.speed, Control::List),
                 line(
@@ -2482,6 +2488,7 @@ mod tests {
                 Field::HirelingTalker,
                 Field::HirelingDoer,
                 Field::Voice,
+                Field::VoiceEngine,
                 Field::VoiceName,
                 Field::VoiceSpeed,
                 Field::HirelingElevated,

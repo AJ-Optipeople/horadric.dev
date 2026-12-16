@@ -1,9 +1,13 @@
-//! The Hireling's voice (docs/plan/skydive.md step 9): Windows' own
-//! speech synthesis, the OneCore voices, through
-//! `Windows.Media.SpeechSynthesis`. Each sentence is made into a WAV on
-//! one thread and played on another, so the next is made while this one
-//! is heard. What is said and how it is cut into sentences is the pure
-//! `horadric_core::speak_split`.
+//! The Hireling's voice (docs/plan/skydive.md step 9): Phonon, a neural
+//! voice run here ([`horadric_memory::phonon`]), for English once its
+//! model is fetched ([`fetch`]), and Windows' own speech synthesis, the
+//! OneCore voices through `Windows.Media.SpeechSynthesis`, for Danish,
+//! until then, and whenever Phonon fails. Each sentence is made on one
+//! thread and played on another, so the next is made while this one is
+//! heard; Phonon's comes in 80 ms pieces, played as they are made. What
+//! is said and how it is cut into sentences is the pure
+//! `horadric_core::speak_split`, and how Phonon is told to say it
+//! `horadric_core::speak_text`.
 //!
 //! Played through WASAPI, not `PlaySound` as the loot sounds and the
 //! microphone's ticks are. `PlaySound` has one sound per process, so a
@@ -20,7 +24,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace::mark_here;
-use horadric_core::speak_split::{self, Feed, Pcm, VoiceInfo, VoiceSetting};
+use horadric_core::speak_split::{self, Engine, Feed, Lang, Pcm, VoiceInfo, VoiceSetting};
+use horadric_core::speak_text;
+use horadric_memory::phonon::{self, Speaker};
 use windows::core::HSTRING;
 use windows::Media::SpeechSynthesis::{
     SpeechAppendedSilence, SpeechPunctuationSilence, SpeechSynthesizer, VoiceInformation,
@@ -34,6 +40,21 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+
+pub mod fetch;
+
+/// Phonon's sound as it is played: 16 bit mono at 24 kHz, which Windows
+/// converts to the device's rate as it does the synthesizer's.
+const PHONON_PCM: Pcm = Pcm {
+    channels: 1,
+    rate: phonon::RATE,
+    bits: 16,
+};
+
+/// Short sentences a reply often begins with, made ahead in [`warm`] in
+/// Phonon's voice so they sound at once and in the same voice as what
+/// follows.
+const CUES: [&str; 6] = ["On it.", "Done.", "Okay.", "Got it.", "Sure.", "One moment."];
 
 /// How long after the last sample the voice still counts as speaking:
 /// the room's echo and the microphone's own buffering.
@@ -83,13 +104,20 @@ static FAULT: Mutex<Option<String>> = Mutex::new(None);
 
 static WORK: OnceLock<Sender<Job>> = OnceLock::new();
 
+/// How fast Phonon renders here, as `f64` bits, 0 until measured.
+static SPEED: AtomicU64 = AtomicU64::new(0);
+
+/// Why Phonon would not load or run this time, if it would not.
+static BROKEN: Mutex<Option<String>> = Mutex::new(None);
+
 /// How long a sentence took, from the call that asked for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// Until its WAV was made.
+    /// Until its WAV, or Phonon's first piece, was made.
     pub made: Duration,
     /// Until its first sample was handed to the sound device.
     pub heard: Duration,
+    pub engine: &'static str,
 }
 
 enum Job {
@@ -103,6 +131,8 @@ enum Job {
     Warm,
 }
 
+/// Sound to play: a whole sentence from Windows, a piece of one from
+/// Phonon.
 struct Clip {
     pcm: Pcm,
     data: Vec<u8>,
@@ -110,6 +140,12 @@ struct Clip {
     asked: Instant,
     made: Duration,
     warm: bool,
+    /// More of the same sentence follows, so the device plays on rather
+    /// than drain and stop. Each sentence ends with one clip without.
+    more: bool,
+    /// The sentence's first sound, whose going out is its first audio.
+    first: bool,
+    engine: &'static str,
 }
 
 /// Speaks `text` as one sentence, after any queued before it.
@@ -284,8 +320,109 @@ pub fn speed_at(rate: f64) -> usize {
 /// Windows at every redraw.
 static KNOWN: Mutex<Option<Vec<Voice>>> = Mutex::new(None);
 
+/// What makes the voice from the next sentence on. Phonon is fetched if
+/// it is wanted and not here.
+pub fn set_engine(engine: Engine) {
+    if let Ok(mut s) = SETTING.lock() {
+        s.engine = engine;
+    }
+    if engine != Engine::Windows && is_on() {
+        fetch::consider();
+    }
+}
+
+/// Whether the voice list in Settings is Phonon's: Phonon is wanted and
+/// can run here, fetched or not yet.
+fn lists_phonon() -> bool {
+    setting().engine != Engine::Windows && horadric_memory::parakeet::has_runtime()
+}
+
+/// The Engine row in Settings: the choice, and for Phonon how it stands.
+pub fn engine_label() -> String {
+    let s = setting();
+    let mb = phonon::download_size() / 1_000_000;
+    let name = s.engine.label();
+    if s.engine == Engine::Windows {
+        return "Windows' own voices".into();
+    }
+    if !horadric_memory::parakeet::has_runtime() {
+        return format!("{name}, Windows, ONNX Runtime is not beside Horadric");
+    }
+    match fetch::state() {
+        fetch::State::Fetching(got) => {
+            return format!("{name}, Windows until Phonon is here, {} of {mb} MB", got / 1_000_000);
+        }
+        fetch::State::Failed(_) => {
+            return format!("{name}, Windows; Phonon's fetch failed and tries again at the next start");
+        }
+        _ => {}
+    }
+    if !fetch::present() {
+        return format!("{name}, Phonon is fetched when the voice first speaks, {mb} MB");
+    }
+    if BROKEN.lock().ok().and_then(|b| b.clone()).is_some() {
+        return format!("{name}, Windows; Phonon would not run this time");
+    }
+    match speed() {
+        Some(x) if s.engine == Engine::Auto && x < speak_split::KEEPS_UP => {
+            format!("Automatic, Windows; Phonon renders only {x:.1} times real time here")
+        }
+        Some(x) => format!("{name}, Phonon, {x:.0} times real time here; Danish with Windows"),
+        None => format!("{name}, Phonon; Danish with Windows"),
+    }
+}
+
+/// How fast Phonon renders here, once measured.
+fn speed() -> Option<f64> {
+    let x = f64::from_bits(SPEED.load(Ordering::Relaxed));
+    (x > 0.0).then_some(x)
+}
+
+/// The voices the Settings row lists, and the one picked: Phonon's while
+/// it is the engine, else Windows' own.
+pub fn voice_choices() -> (Vec<String>, usize) {
+    if lists_phonon() {
+        let now = phonon::voice(setting().natural.as_deref()).id;
+        let labels = phonon::VOICES
+            .iter()
+            .map(|v| format!("{}, {}", v.name, v.about))
+            .collect();
+        let at = phonon::VOICES.iter().position(|v| v.id == now).unwrap_or(0);
+        return (labels, at);
+    }
+    let (voices, _) = voices();
+    let now = setting().voice;
+    let at = now
+        .and_then(|id| voices.iter().position(|v| v.id == id))
+        .map_or(0, |i| i + 1);
+    let labels = std::iter::once("Windows default".to_string())
+        .chain(voices.into_iter().map(|v| v.name))
+        .collect();
+    (labels, at)
+}
+
+/// The voice at `i` in [`voice_choices`].
+pub fn pick_voice(i: usize) {
+    if lists_phonon() {
+        if let Some(v) = phonon::VOICES.get(i) {
+            if let Ok(mut s) = SETTING.lock() {
+                s.natural = Some(v.id.to_string());
+            }
+            // Its voice prompt and cues are made now, not at its first word.
+            warm();
+        }
+        return;
+    }
+    let (voices, _) = voices();
+    set_voice(i.checked_sub(1).and_then(|i| voices.get(i)).map(|v| v.id.clone()));
+}
+
 /// The name of the voice it speaks with, as the Settings row shows it.
 pub fn voice_label() -> String {
+    if lists_phonon() {
+        let v = phonon::voice(setting().natural.as_deref());
+        return format!("{}, {}", v.name, v.about);
+    }
     let Some(id) = setting().voice else {
         return "Windows default".into();
     };
@@ -349,8 +486,12 @@ fn done(warm: bool) {
 }
 
 /// Speaks `text` after warming up and waits for it to end: how long it
-/// took to be made and to be heard. For `horadric hireling say`.
-pub fn measure(text: &str) -> Result<Timing, String> {
+/// took to be made and to be heard. For `horadric hireling say`, with
+/// `engine` in place of the saved one.
+pub fn measure(text: &str, engine: Engine) -> Result<Timing, String> {
+    if let Ok(mut s) = SETTING.lock() {
+        s.engine = engine;
+    }
     warm();
     settle(Duration::from_secs(20))?;
     if let Ok(mut h) = HEARD.lock() {
@@ -365,6 +506,87 @@ pub fn measure(text: &str) -> Result<Timing, String> {
             .and_then(|f| f.clone())
             .unwrap_or_else(|| "nothing was heard".into())
     })
+}
+
+/// A sentence made without being played, for `horadric hireling say
+/// --out`.
+pub struct Render {
+    pub pcm: Pcm,
+    pub data: Vec<u8>,
+    /// What the engine was given.
+    pub said: String,
+    /// Until the first sound was made.
+    pub first: Duration,
+    /// Until all of it was.
+    pub took: Duration,
+    pub engine: &'static str,
+}
+
+impl Render {
+    /// How long it sounds.
+    pub fn length(&self) -> Duration {
+        let frames = self.data.len() / self.pcm.frame().max(1);
+        Duration::from_secs_f64(frames as f64 / self.pcm.rate as f64)
+    }
+}
+
+/// Makes `text` with `engine` (Phonon or Windows) without playing it, the
+/// model loaded and warmed first so the timing is a sentence's own.
+pub fn render(text: &str, engine: Engine) -> Result<Render, String> {
+    let cleaned = speak_split::clean(text).ok_or("there is nothing to say")?;
+    let setting = setting();
+    if engine == Engine::Windows {
+        let said = cleaned.clone();
+        return thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut maker = Maker::new().map_err(|e| e.to_string())?;
+            maker.make("Ready.").map_err(|e| e.to_string())?;
+            let began = Instant::now();
+            let (pcm, data) = maker.make(&said).map_err(|e| e.to_string())?;
+            let took = began.elapsed();
+            Ok(Render {
+                pcm,
+                data,
+                said,
+                first: took,
+                took,
+                engine: "windows",
+            })
+        })
+        .join()
+        .map_err(|_| "the synthesizer's thread failed".to_string())?;
+    }
+    let models = fetch::models().ok_or("there is no state folder")?;
+    if !phonon::is_fetched(&models) {
+        return Err("Phonon's model is not fetched".into());
+    }
+    let mut speaker = Speaker::load(&models.join(phonon::FOLDER))?;
+    speaker.use_voice(phonon::voice(setting.natural.as_deref()).id)?;
+    speaker.warm()?;
+    let said = speak_text::english(&cleaned);
+    let options = phonon::Options {
+        rate: setting.rate() as f32,
+        ..Default::default()
+    };
+    let mut pcm = Vec::new();
+    let made = speaker.say(&said, &options, &|| false, &mut |p| pcm.extend_from_slice(p))?;
+    Ok(Render {
+        pcm: PHONON_PCM,
+        data: sixteen_bit(&pcm),
+        said,
+        first: made.first.unwrap_or(made.took),
+        took: made.took,
+        engine: "phonon",
+    })
+}
+
+/// Samples from -1 to 1 as 16 bit little endian PCM.
+fn sixteen_bit(pcm: &[f32]) -> Vec<u8> {
+    pcm.iter()
+        .flat_map(|x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+        .collect()
 }
 
 /// Waits until nothing is queued or sounding.
@@ -442,6 +664,7 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut maker = None;
+    let mut natural = Natural::default();
     loop {
         let job = match jobs.recv_timeout(Duration::from_millis(50)) {
             Ok(job) => job,
@@ -451,11 +674,8 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if maker.is_none() {
-            maker = Maker::new()
-                .map_err(|e| fault(format!("no speech synthesis: {e}")))
-                .ok();
-        }
+        let setting = SETTING.lock().map(|s| s.clone()).unwrap_or_default();
+        let wants_phonon = setting.engine != Engine::Windows;
         let (text, round, asked, warm) = match job {
             Job::Say {
                 text,
@@ -463,14 +683,36 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
                 asked,
             } => (text, round, asked, false),
             // A word is made so the voice's data is loaded, never played.
-            Job::Warm => (
-                "Ready.".to_string(),
-                ROUND.load(Ordering::Acquire),
-                Instant::now(),
-                true,
-            ),
+            Job::Warm => {
+                if wants_phonon {
+                    fetch::consider();
+                    natural.warm(&setting);
+                }
+                (
+                    "Ready.".to_string(),
+                    ROUND.load(Ordering::Acquire),
+                    Instant::now(),
+                    true,
+                )
+            }
         };
         let stale = round != ROUND.load(Ordering::Acquire);
+        let lang = speak_split::language(&text);
+        if !warm && !stale && wants_phonon && lang == Lang::English {
+            fetch::consider();
+            natural.load();
+            if speak_split::natural(setting.engine, lang, natural.speaker.is_some(), speed()) {
+                match natural.say(&text, &setting, round, asked, &clips) {
+                    Ok(()) => continue,
+                    Err(e) => fault(format!("Phonon could not speak, so Windows does: {e}")),
+                }
+            }
+        }
+        if maker.is_none() {
+            maker = Maker::new()
+                .map_err(|e| fault(format!("no speech synthesis: {e}")))
+                .ok();
+        }
         let made = match maker.as_mut() {
             Some(m) if !stale => m
                 .make(&text)
@@ -478,12 +720,17 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
                 .ok(),
             _ => None,
         };
-        let Some((pcm, mut data)) = made else {
+        let Some((mut pcm, mut data)) = made else {
             done(warm);
             continue;
         };
         if warm {
             data.clear();
+            // The device opens for what will speak, so the first sentence
+            // does not wait on opening it again.
+            if natural.speaker.is_some() && speak_split::natural(setting.engine, Lang::English, true, speed()) {
+                pcm = PHONON_PCM;
+            }
         }
         let clip = Clip {
             pcm,
@@ -492,10 +739,157 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
             asked,
             made: asked.elapsed(),
             warm,
+            more: false,
+            first: true,
+            engine: "windows",
         };
         if clips.send(clip).is_err() {
             done(warm);
         }
+    }
+}
+
+/// Phonon as the making thread holds it.
+#[derive(Default)]
+struct Natural {
+    speaker: Option<Speaker>,
+    /// The cues made ahead, for the voice and rate they were made with.
+    cues: Vec<(&'static str, Vec<u8>)>,
+    cues_for: Option<(&'static str, u32)>,
+}
+
+impl Natural {
+    /// Loads Phonon if it is here and has not failed this run.
+    fn load(&mut self) {
+        if self.speaker.is_some() || BROKEN.lock().map_or(true, |b| b.is_some()) {
+            return;
+        }
+        let Some(models) = fetch::models().filter(|_| fetch::present()) else {
+            return;
+        };
+        let loaded = Speaker::load(&models.join(phonon::FOLDER)).and_then(|mut s| {
+            s.warm()?;
+            Ok(s)
+        });
+        match loaded {
+            Ok(s) => self.speaker = Some(s),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Phonon will not do this run: Windows speaks instead.
+    fn fail(&mut self, why: String) {
+        fault(format!("Phonon: {why}"));
+        self.speaker = None;
+        if let Ok(mut b) = BROKEN.lock() {
+            *b = Some(why);
+        }
+    }
+
+    /// Loads, prompts the voice and makes the cues, so the first
+    /// sentence pays for none of it; and measures how fast it renders.
+    fn warm(&mut self, setting: &VoiceSetting) {
+        self.load();
+        let Some(speaker) = self.speaker.as_mut() else {
+            return;
+        };
+        let voice = phonon::voice(setting.natural.as_deref()).id;
+        let rate = setting.rate() as f32;
+        if self.cues_for == Some((voice, rate.to_bits())) {
+            return;
+        }
+        let began = Instant::now();
+        let mut samples = 0;
+        let mut cues = Vec::new();
+        let made = speaker.use_voice(voice).and_then(|()| {
+            for (i, cue) in CUES.iter().enumerate() {
+                let options = phonon::Options {
+                    // A fixed take, the same each time.
+                    seed: Some(i as u64 + 1),
+                    rate,
+                    ..Default::default()
+                };
+                let mut pcm = Vec::new();
+                speaker.say(&speak_text::english(cue), &options, &|| false, &mut |p| {
+                    pcm.extend_from_slice(p)
+                })?;
+                samples += pcm.len();
+                cues.push((*cue, sixteen_bit(&pcm)));
+            }
+            Ok(())
+        });
+        if let Err(e) = made {
+            return self.fail(e);
+        }
+        let speed = samples as f64 / phonon::RATE as f64 / began.elapsed().as_secs_f64().max(1e-6);
+        SPEED.store(speed.to_bits(), Ordering::Relaxed);
+        self.cues = cues;
+        self.cues_for = Some((voice, rate.to_bits()));
+    }
+
+    /// Speaks `text` in pieces as they are made. Err when nothing was
+    /// heard of it, so Windows can say it instead.
+    fn say(
+        &mut self,
+        text: &str,
+        setting: &VoiceSetting,
+        round: u64,
+        asked: Instant,
+        clips: &Sender<Clip>,
+    ) -> Result<(), String> {
+        let Some(speaker) = self.speaker.as_mut() else {
+            return Err("it is not loaded".into());
+        };
+        let send = |data: Vec<u8>, more: bool, first: bool| {
+            let clip = Clip {
+                pcm: PHONON_PCM,
+                data,
+                round,
+                asked,
+                made: asked.elapsed(),
+                warm: false,
+                more,
+                first,
+                engine: "phonon",
+            };
+            if clips.send(clip).is_err() && !more {
+                done(false);
+            }
+        };
+        let voice = phonon::voice(setting.natural.as_deref()).id;
+        let rate = setting.rate() as f32;
+        if self.cues_for == Some((voice, rate.to_bits())) {
+            let cue = self.cues.iter().find(|(c, _)| c.eq_ignore_ascii_case(text.trim()));
+            if let Some((_, data)) = cue {
+                send(data.clone(), false, true);
+                return Ok(());
+            }
+        }
+        if let Err(e) = speaker.use_voice(voice) {
+            self.fail(e.clone());
+            return Err(e);
+        }
+        let spoken = speak_text::english(text);
+        let mut sent = false;
+        let options = phonon::Options {
+            rate,
+            ..Default::default()
+        };
+        let stopped = || ROUND.load(Ordering::Acquire) != round;
+        let made = speaker.say(&spoken, &options, &stopped, &mut |pcm| {
+            send(sixteen_bit(pcm), true, !sent);
+            sent = true;
+        });
+        if let Err(e) = made {
+            self.fail(e.clone());
+            if !sent {
+                return Err(e);
+            }
+        }
+        // Every sentence ends with one clip that is not `more`: the play
+        // thread drains the device on it and lets the sentence go.
+        send(Vec::new(), false, !sent);
+        Ok(())
     }
 }
 
@@ -600,38 +994,57 @@ fn play_loop(clips: Receiver<Clip>) {
     let devices: Option<IMMDeviceEnumerator> =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
     let mut out: Option<Out> = None;
+    // The device is running mid sentence, between Phonon's pieces.
+    let mut live = false;
     for clip in clips {
         if clip.round == ROUND.load(Ordering::Acquire) {
             if let Some(devices) = &devices {
                 // Once more on a fresh device when it fails: one unplugged
                 // or switched since the last sentence.
-                let played = unsafe { play(devices, &mut out, &clip) }.or_else(|_| {
+                let played = unsafe { play(devices, &mut out, &clip, &mut live) }.or_else(|_| {
                     out = None;
-                    unsafe { play(devices, &mut out, &clip) }
+                    unsafe { play(devices, &mut out, &clip, &mut live) }
                 });
                 if let Err(e) = played {
                     out = None;
+                    live = false;
                     fault(format!("could not play: {e}"));
                 }
             } else {
                 fault("no sound devices".into());
             }
-            if !clip.data.is_empty() {
+            if !clip.more && !clip.warm {
                 if let Ok(mut q) = QUIET_SINCE.lock() {
                     *q = Some(Instant::now());
                 }
             }
+        } else if live {
+            // Stopped between two pieces: what is still in the device's
+            // buffer goes too.
+            if let Some(o) = out.as_ref() {
+                unsafe {
+                    let _ = o.client.Stop();
+                    let _ = o.client.Reset();
+                }
+            }
+            live = false;
+            LEVEL.store(0, Ordering::Relaxed);
         }
-        done(clip.warm);
+        if !clip.more {
+            done(clip.warm);
+        }
     }
 }
 
 /// Plays `clip` on the default speakers, opening them for its format
-/// when `out` is not already. An empty clip only opens them.
+/// when `out` is not already. An empty clip only opens them. A clip with
+/// `more` after it returns once written, the device still `live`;
+/// otherwise once it has been heard, the device stopped.
 unsafe fn play(
     devices: &IMMDeviceEnumerator,
     out: &mut Option<Out>,
     clip: &Clip,
+    live: &mut bool,
 ) -> windows::core::Result<()> {
     let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let raw = device.GetId()?;
@@ -642,6 +1055,7 @@ unsafe fn play(
         .is_some_and(|o| o.device == id && o.pcm == clip.pcm);
     if !fits {
         *out = None;
+        *live = false;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let frame = clip.pcm.frame() as u16;
         let format = WAVEFORMATEX {
@@ -677,20 +1091,24 @@ unsafe fn play(
     let frame = clip.pcm.frame();
     let frames = clip.data.len() / frame;
     let mut at = 0;
-    let mut started = false;
+    let mut started = *live;
     let mut last_write = Instant::now();
     let budget = Duration::from_micros(BUFFER as u64 / 10) + Duration::from_millis(200);
+    // Ok(true): written, more to come, keep the device running.
     let played = loop {
         if ROUND.load(Ordering::Acquire) != clip.round {
-            break Ok(());
+            break Ok(false);
         }
         let padding = match o.client.GetCurrentPadding() {
             Ok(p) => p,
             Err(e) => break Err(e),
         };
         if at == frames {
+            if clip.more {
+                break Ok(true);
+            }
             if padding == 0 || last_write.elapsed() > budget {
-                break Ok(());
+                break Ok(false);
             }
         } else {
             let n = (o.size - padding).min((frames - at) as u32);
@@ -707,6 +1125,9 @@ unsafe fn play(
                 if let Err(e) = o.render.ReleaseBuffer(n, 0) {
                     break Err(e);
                 }
+                if at == 0 && clip.first {
+                    heard(clip);
+                }
                 at += n as usize;
                 last_write = Instant::now();
                 if !started {
@@ -714,7 +1135,6 @@ unsafe fn play(
                         break Err(e);
                     }
                     started = true;
-                    heard(clip);
                 }
             }
         }
@@ -722,10 +1142,15 @@ unsafe fn play(
         LEVEL.store(loudness(clip, playing).to_bits(), Ordering::Relaxed);
         thread::sleep(Duration::from_millis(5));
     };
+    if let Ok(true) = played {
+        *live = started;
+        return Ok(());
+    }
+    *live = false;
     LEVEL.store(0, Ordering::Relaxed);
     let _ = o.client.Stop();
     let _ = o.client.Reset();
-    played
+    played.map(|_| ())
 }
 
 /// The first sample of `clip` went out.
@@ -734,13 +1159,14 @@ fn heard(clip: &Clip) {
     mark_here(
         "voice.first_audio",
         Some(heard.as_millis() as u64),
-        "ms after its text",
+        &format!("ms after its text, {}", clip.engine),
     );
     if let Ok(mut h) = HEARD.lock() {
         if h.is_none() {
             *h = Some(Timing {
                 made: clip.made,
                 heard,
+                engine: clip.engine,
             });
         }
     }
