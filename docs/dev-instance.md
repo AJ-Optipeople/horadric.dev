@@ -46,6 +46,14 @@ Tests cannot tell you a window looks right. The loop that works:
    read the image. For a window that is behind another, `PrintWindow` with
    flag 2 captures it anyway.
 7. `HORADRIC_DEBUG=1` makes the app log cluster positions, sizes and paints.
+8. The crash watcher (`horadric watch`, run from a copy in
+   `%LOCALAPPDATA%\Horadric-dev\watch`) restarts a dev app killed with
+   `Stop-Process`, at most three times in ten minutes, and logs to
+   `restart.log`. Stop it with the dev app when a test is done. To try a
+   reload's rollback, start the dev app from a folder of its own with
+   `HORADRIC_DEV_SWAP_INTO` set to that folder and
+   `HORADRIC_DEV_FAIL_RELOAD=1`, then `reload` from `target`: the first
+   `app --reload` panics, and `swap` puts the old build back.
 
 Two bugs found this way that tests would never have caught: a window born
 with its final layout never resized past 10 pixels, and a window created off

@@ -339,6 +339,7 @@ fn main() -> ExitCode {
             if !running() {
                 watch::start();
             }
+            fail_once_for_a_test(args.get(1).is_some_and(|a| a == "--reload"));
             horadric_core::hireling_trace::init("app", horadric_hooks::state_dir().as_deref());
             horadric_ui::sanctuary::set_source(lore::graph_at);
             horadric_ui::memory::set_code_source(lore::code_files);
@@ -514,6 +515,27 @@ fn name_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `HORADRIC_DEV_FAIL_RELOAD` on a dev instance: the first `app --reload`
+/// after it is set panics as it starts, as a broken build would, and the
+/// one the rollback starts runs. It is how a reload's rollback is tried.
+#[cfg(windows)]
+fn fail_once_for_a_test(reload: bool) {
+    let asked = std::env::var_os("HORADRIC_DEV_FAIL_RELOAD").is_some();
+    if !(reload && asked && horadric_hooks::dev()) {
+        return;
+    }
+    let Some(mark) = horadric_hooks::state_dir().map(|d| d.join("failed-reload")) else {
+        return;
+    };
+    let first = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(mark);
+    if first.is_ok() {
+        panic!("HORADRIC_DEV_FAIL_RELOAD: this build fails to start, once");
+    }
+}
+
 /// Commands that write to the registry, the user's files or Claude Code's
 /// settings. A dev instance must leave all of those to the installed one.
 fn changes_machine(args: &[String]) -> bool {
@@ -627,6 +649,7 @@ pub(crate) fn detach(cmd: &mut Command) -> &mut Command {
 
 #[cfg(windows)]
 fn install_command() -> Result<(), String> {
+    let changing = watch::Changing::hold();
     let dir = install::install(running())?;
     let settings =
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;
@@ -642,11 +665,13 @@ fn install_command() -> Result<(), String> {
     println!("  Explorer:   right click a folder, Show more options, Open in Horadric");
     println!("  Starts with Windows (switch it off from the tray menu)");
     println!("  Claude Code hooks in {}", settings.display());
+    drop(changing);
     launch(&dir.join("horadric.exe"))
 }
 
 #[cfg(windows)]
 fn uninstall_command() -> Result<(), String> {
+    let _changing = watch::Changing::hold();
     install::uninstall(running())?;
     let settings =
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;

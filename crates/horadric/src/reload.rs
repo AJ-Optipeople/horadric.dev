@@ -27,6 +27,9 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 use crate::install::{self, old_name, BINARIES};
 use crate::running;
 
+/// On a dev instance, the folder `swap` installs into instead of running
+/// the build where it is.
+const DEV_SWAP_INTO: &str = "HORADRIC_DEV_SWAP_INTO";
 /// How long the new app gets to listen before it counts as broken.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long it must then stay up. It listens before it builds its windows,
@@ -110,6 +113,10 @@ pub fn swap(args: &[String]) -> Result<(), String> {
         [flag, pid] if flag == "--pid" => pid.parse::<u32>().map_err(|e| e.to_string())?,
         _ => return Err("usage: horadric swap --pid N".into()),
     };
+    // Held until the new build runs or the old one is back, so the
+    // watcher of either never starts a build being moved.
+    #[cfg(windows)]
+    let _changing = crate::watch::Changing::hold();
     let mut log = Log::open();
     let result = swap_inner(pid, &mut log);
     if let Err(e) = &result {
@@ -126,7 +133,9 @@ fn swap_inner(pid: u32, log: &mut Log) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let from = exe.parent().ok_or("cannot find this binary's folder")?;
     let dir = if horadric_hooks::dev() {
-        from.to_path_buf()
+        // A folder of its own to install into, so the install and its
+        // rollback can be tried on a dev instance.
+        std::env::var_os(DEV_SWAP_INTO).map_or_else(|| from.to_path_buf(), PathBuf::from)
     } else {
         install::dir().ok_or("cannot find the install folder")?
     };
@@ -153,7 +162,10 @@ fn swap_inner(pid: u32, log: &mut Log) -> Result<(), String> {
         for line in install::place_runtime(from, &dir, &mut moved) {
             log.line(&line);
         }
-        hooks(log);
+        // A dev instance leaves Claude Code's hooks to the installed one.
+        if !horadric_hooks::dev() {
+            hooks(log);
+        }
     }
 
     if start_and_check(&dir, log)? {
