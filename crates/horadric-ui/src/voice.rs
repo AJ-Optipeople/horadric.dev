@@ -547,8 +547,13 @@ impl Render {
 }
 
 /// Makes `text` with `engine` (Phonon or Windows) without playing it, the
-/// model loaded and warmed first so the timing is a sentence's own.
-pub fn render(text: &str, engine: Engine) -> Result<Render, String> {
+/// model loaded and warmed first so the timing is a sentence's own. A
+/// `voice` file is Phonon's voice in place of the one set.
+pub fn render(
+    text: &str,
+    engine: Engine,
+    voice: Option<&std::path::Path>,
+) -> Result<Render, String> {
     let cleaned = speak_split::clean(text).ok_or("there is nothing to say")?;
     let setting = setting();
     if engine == Engine::Windows {
@@ -579,7 +584,10 @@ pub fn render(text: &str, engine: Engine) -> Result<Render, String> {
         return Err("Phonon's model is not fetched".into());
     }
     let mut speaker = Speaker::load(&models.join(phonon::FOLDER))?;
-    speaker.use_voice(phonon::voice(setting.natural.as_deref()).id)?;
+    match voice {
+        Some(path) => speaker.use_voice_file(&path.display().to_string(), path)?,
+        None => speaker.use_voice(phonon::voice(setting.natural.as_deref()).id)?,
+    }
     speaker.warm()?;
     let said = speak_text::english(&cleaned);
     let options = phonon::Options {

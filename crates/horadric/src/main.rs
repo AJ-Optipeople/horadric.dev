@@ -448,17 +448,21 @@ fn hireling(args: &[String]) -> Result<(), String> {
 }
 
 /// `horadric hireling say "<text>" [--engine phonon|windows] [--out
-/// FILE]`: speaks `text` and says how long it took to be heard, for the
-/// voice's latency in docs/plan/skydive.md step 9; or, with `--out`,
-/// makes it into a WAV without playing it and says how fast.
+/// FILE] [--voice NAME|FILE]`: speaks `text` and says how long it took to
+/// be heard, for the voice's latency in docs/plan/skydive.md step 9; or,
+/// with `--out`, makes it into a WAV without playing it and says how fast.
+/// `--voice` is one offered in Settings by name, or a Phonon voice file
+/// (`[1, 512, frames]` float32) for hearing a catalogue voice before it is
+/// offered.
 #[cfg(windows)]
 fn hireling_say(args: &[String]) -> Result<(), String> {
     use horadric_core::speak_split::Engine;
     use horadric_ui::voice;
-    let usage = "usage: horadric hireling say TEXT [--engine phonon|windows] [--out FILE]";
+    let usage = "usage: horadric hireling say TEXT [--engine phonon|windows] [--out FILE] [--voice NAME|FILE]";
     let mut text = None;
     let mut engine = Engine::Auto;
     let mut out = None;
+    let mut chosen = None;
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         match a.as_str() {
@@ -467,6 +471,7 @@ fn hireling_say(args: &[String]) -> Result<(), String> {
                 engine = Engine::from_name(name).ok_or(usage)?;
             }
             "--out" => out = Some(rest.next().ok_or(usage)?.clone()),
+            "--voice" => chosen = Some(rest.next().ok_or(usage)?.clone()),
             t if text.is_none() => text = Some(t.to_string()),
             _ => return Err(usage.into()),
         }
@@ -505,7 +510,18 @@ fn hireling_say(args: &[String]) -> Result<(), String> {
     } else {
         engine
     };
-    let r = voice::render(&text, engine)?;
+    let file = chosen.map(|v| {
+        let offered = horadric_memory::phonon::VOICES
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(&v) || o.id == v);
+        match (offered, voice::fetch::models()) {
+            (Some(o), Some(models)) => models
+                .join(horadric_memory::phonon::FOLDER)
+                .join(format!("voices/{}.bin", o.id)),
+            _ => std::path::PathBuf::from(v),
+        }
+    });
+    let r = voice::render(&text, engine, file.as_deref())?;
     let length = r.length();
     let wav = horadric_core::speak_split::riff(r.pcm, &r.data);
     std::fs::write(&out, wav).map_err(|e| format!("{out}: {e}"))?;
