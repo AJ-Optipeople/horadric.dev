@@ -4630,8 +4630,10 @@ impl App {
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
                 Some(Action::Hireling) => {
-                    // While it acts, the chord is a stop before anything else.
-                    let stopped = crate::hireling_touch::chord_down();
+                    // While it is seen at work, the chord is a stop before
+                    // anything else, thinking or speaking as much as acting.
+                    let stopped =
+                        crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
                     self.hireling_chord(stopped);
                 }
                 Some(Action::HirelingMute) => crate::orb::toggle_mic(),

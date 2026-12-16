@@ -32,9 +32,10 @@ from the bench, and every run is on a dev instance, with you watching.
 
 Before any timed section, see that the pieces work together. Since
 2026-12-15 nothing asks: your command is the approval. The orb's chord
-on a dev instance is Ctrl+Alt+Shift+U (Ctrl+Alt+U on the installed
-one): tapped, the orb comes up listening until it is put away. Only one
-instance's orb should be up while you talk: each hears you. Use Notepad,
+on a dev instance is Ctrl+Alt+Shift+U (Ctrl+Shift+Space on the
+installed one): tapped, the orb comes up listening until it is put
+away. Only one instance's orb should be up while you talk: each hears
+you. Use Notepad,
 a browser, Calculator and a scratch project, never real work.
 
 1. **Set up.** Section A without `HORADRIC_AGENT`. For Parakeet, run

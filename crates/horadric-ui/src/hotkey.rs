@@ -136,15 +136,29 @@ impl Action {
     /// terminal; it is no global, so dev and installed share it.
     /// The companion's letters, G, J and B, type nothing with AltGr on
     /// the Danish, German and Polish layouts, and Word has no shortcut
-    /// of its own on Ctrl+Alt with any of them. The Hireling's U is the
-    /// same, and so is its mute's Y: M would read better, but AltGr+M
-    /// types µ on the Danish and German layouts and Word puts a comment
-    /// on Ctrl+Alt+M.
+    /// of its own on Ctrl+Alt with any of them. The Hireling's mute, Y,
+    /// is the same: M would read better, but AltGr+M types µ on the
+    /// Danish and German layouts and Word puts a comment on Ctrl+Alt+M.
+    /// The Hireling is called often, so its chord is one hand, thumb and
+    /// pinky: Ctrl+Shift+Space, which types nothing. Ctrl+Shift+C was
+    /// nearer to hand but is Copy in terminals and DevTools. Shift is
+    /// held already, so a dev instance keeps the Hireling's old dev
+    /// chord, Ctrl+Alt+Shift+U.
     pub fn default_chord(self, dev: bool) -> Chord {
         if self == Action::Dictate {
             return Chord {
                 mods: Mods {
                     ctrl: true,
+                    ..Mods::default()
+                },
+                key: VK_SPACE,
+            };
+        }
+        if self == Action::Hireling && !dev {
+            return Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
                     ..Mods::default()
                 },
                 key: VK_SPACE,
@@ -391,13 +405,17 @@ mod tests {
                 "Ctrl+Alt+G",
                 "Ctrl+Alt+J",
                 "Ctrl+Alt+B",
-                "Ctrl+Alt+U",
+                "Ctrl+Shift+Space",
                 "Ctrl+Alt+Y"
             ]
         );
         assert_eq!(
             Action::Next.default_chord(true).name(),
             "Ctrl+Alt+Shift+Space"
+        );
+        assert_eq!(
+            Action::Hireling.default_chord(true).name(),
+            "Ctrl+Alt+Shift+U"
         );
     }
 

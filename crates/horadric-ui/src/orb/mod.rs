@@ -39,7 +39,8 @@
 //! # What the human does on it
 //!
 //! A click on the cube mutes or unmutes the microphone; while it asks, a
-//! click takes the keyboard for the answer instead. A drag moves it. A
+//! click takes the keyboard for the answer instead, and while it thinks,
+//! acts or speaks, a click stops it. A drag moves it. A
 //! right click opens a small menu with the rest. The chord again while it
 //! is up takes the keyboard for typing to it: a bare line with a caret
 //! under the cube, Enter sends, Esc leaves; the chord once more hides it.
@@ -110,6 +111,9 @@ pub enum Event {
     Fog(bool),
     /// Show the session at work on the stage.
     Show,
+    /// Stop what it does now, by a click on the cube while it works or
+    /// its menu.
+    Stop,
     /// It went away, by the chord or its menu.
     Hidden,
 }
@@ -652,11 +656,15 @@ fn on_float(e: float::Event) {
     }
 }
 
-/// A click on the cube: the answer's keyboard while it asks, else the
-/// mic switch.
+/// A click on the cube: the answer's keyboard while it asks, a stop while
+/// it works, else the mic switch.
 fn click() {
     if with_model(|m| m.question.is_some()) {
         take_keys();
+        return;
+    }
+    if working() {
+        send(Event::Stop);
         return;
     }
     toggle_mic();
@@ -786,6 +794,16 @@ fn edit(f: impl FnOnce(&mut String)) {
     refresh();
 }
 
+/// Whether the cube shows it at work or its voice is heard: what a click
+/// stops, since what the human sees working they must be able to cut.
+fn working() -> bool {
+    let state = with_model(|m| m.state);
+    matches!(
+        state,
+        OrbState::Thinking | OrbState::Acting | OrbState::Speaking
+    ) || crate::voice::speaking()
+}
+
 /// The menu's lines, by id.
 const MIC: usize = 1;
 const VOICE: usize = 2;
@@ -794,6 +812,7 @@ const TYPE: usize = 4;
 const FOG: usize = 5;
 const SETTINGS: usize = 6;
 const HIDE: usize = 7;
+const STOP: usize = 8;
 
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
@@ -812,7 +831,12 @@ fn open_menu() {
         checked: on,
         bold: false,
     };
-    let items = [
+    let mut items = vec![];
+    if working() {
+        items.push(Item::action(STOP, "Stop"));
+        items.push(Item::Separator);
+    }
+    items.extend([
         Item::action(
             MIC,
             match mute_key {
@@ -827,8 +851,9 @@ fn open_menu() {
         Item::Separator,
         Item::action(SETTINGS, "Settings"),
         Item::action(HIDE, "Hide"),
-    ];
+    ]);
     match menu::popup(&items) {
+        Some(STOP) => send(Event::Stop),
         Some(MIC) => toggle_mic(),
         Some(VOICE) => {
             let on = with_model(|m| {

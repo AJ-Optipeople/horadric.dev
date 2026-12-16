@@ -3221,7 +3221,9 @@ mod tests {
         );
         assert_eq!(removable(&log, "lone"), Ok(3));
         assert!(removable(&log, "Base").unwrap_err().contains("\"Next\""));
-        assert!(removable(&log, "Busy").unwrap_err().contains("session holds"));
+        assert!(removable(&log, "Busy")
+            .unwrap_err()
+            .contains("session holds"));
         assert_eq!(removable(&log, "Old"), Ok(4));
         assert!(removable(&log, "Nothing").is_err());
         assert!(removable(&log, "L").is_err());

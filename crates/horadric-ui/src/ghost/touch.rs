@@ -3,8 +3,11 @@
 //!
 //! While the Hireling has a run in flight, from its first allowed action
 //! of a turn until the turn ends or pauses, a low level keyboard hook and
-//! a low level mouse hook are in. They are out otherwise: a mouse hook is
-//! called for every move of the mouse on the machine. What counts is the
+//! a low level mouse hook are in. While the Hireling is only seen at work
+//! (thinking, speaking, a task handed over) they are in too, [`watch`], but
+//! only Esc twice counts then: a touch would cut its voice at every move of
+//! the mouse. They are out otherwise: a mouse hook is called for every move
+//! of the mouse on the machine. What counts is the
 //! human's input, never one a program sent (the engine's own included): any
 //! key down, any button down, the wheel, and movement past a few pixels
 //! (`hireling_stops`), but not movement in the second after a Yes on the
@@ -71,6 +74,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// A run is in flight: a touch pauses it and Esc is swallowed.
 static ACTING: AtomicBool = AtomicBool::new(false);
+/// The Hireling is seen at work with no run in flight ([`watch`]): Esc
+/// twice stops it, nothing is swallowed and no touch counts.
+static WATCHING: AtomicBool = AtomicBool::new(false);
 /// What the hooks heard and the Hireling has not been told: [`TOUCHED`]
 /// and [`STOPPED`] bits.
 static HEARD: AtomicU8 = AtomicU8::new(0);
@@ -129,6 +135,7 @@ const REST: u32 = WM_USER + 2;
 /// The hooks heard something; posted by the hook thread to itself, so the
 /// callback returns at once.
 const HEARD_MSG: u32 = WM_USER + 3;
+const WATCH: u32 = WM_USER + 4;
 
 /// How long [`act`] waits for the hooks to go in.
 const READY_WAIT: Duration = Duration::from_millis(500);
@@ -200,6 +207,24 @@ pub(crate) fn rest() {
     if let Some(pump) = pump_id() {
         unsafe {
             let _ = PostThreadMessageW(pump, REST, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Whether the Hireling is seen at work (`busy`), from the thread that
+/// draws: while it is, the keyboard hook is in so Esc twice stops it even
+/// when it only thinks or speaks.
+pub(crate) fn watch(busy: bool) {
+    if WATCHING.swap(busy, Ordering::AcqRel) == busy {
+        return;
+    }
+    let pump = match busy {
+        true => pump(),
+        false => pump_id(),
+    };
+    if let Some(pump) = pump {
+        unsafe {
+            let _ = PostThreadMessageW(pump, if busy { WATCH } else { REST }, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -494,6 +519,9 @@ thread_local! {
     static HOOKS: Cell<Option<(HHOOK, HHOOK)>> = const { Cell::new(None) };
     static MOVES: RefCell<Movement> = RefCell::new(Movement::default());
     static TAPS: RefCell<EscTaps> = RefCell::new(EscTaps::default());
+    /// Esc taps while only [`WATCHING`]: kept apart from [`TAPS`], whose
+    /// swallowing would eat the human's Esc in their own program.
+    static WATCH_TAPS: RefCell<EscTaps> = RefCell::new(EscTaps::default());
     static BEAT_TIMER: Cell<usize> = const { Cell::new(0) };
     static LINGER_TIMER: Cell<usize> = const { Cell::new(0) };
     static LAST_BEAT: Cell<u64> = const { Cell::new(0) };
@@ -519,6 +547,12 @@ fn run(ready: Sender<u32>) {
                     }
                     if let Some(tx) = READY.lock().ok().and_then(|mut r| r.take()) {
                         let _ = tx.send(ok);
+                    }
+                }
+                WATCH => {
+                    end_timer(&LINGER_TIMER);
+                    if HOOKS.get().is_none() && hooks_in() {
+                        MOVES.with(|m| m.borrow_mut().reset());
                     }
                 }
                 REST => maybe_out(),
@@ -587,7 +621,7 @@ fn hooks_out() {
 /// Out unless a run is in flight or a first Esc tap waits for its second,
 /// which then has the rest of its time.
 fn maybe_out() {
-    if ACTING.load(Ordering::Acquire) {
+    if ACTING.load(Ordering::Acquire) || WATCHING.load(Ordering::Acquire) {
         return;
     }
     let left = TAPS.with(|t| t.borrow().left(clock()));
@@ -673,7 +707,24 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             let now = clock();
             // Answering the helper's own question: Esc there is its no.
             let acting = ACTING.load(Ordering::Acquire) && !helper_spares(Input::Key, now);
-            if k.vkCode == u32::from(VK_ESCAPE.0) {
+            let watched = !ACTING.load(Ordering::Acquire)
+                && WATCHING.load(Ordering::Acquire)
+                && !TAPS.with(|t| t.borrow().pending(now));
+            if k.vkCode == u32::from(VK_ESCAPE.0) && watched {
+                WATCH_TAPS.with(|t| {
+                    let mut t = t.borrow_mut();
+                    if !down {
+                        t.up();
+                    } else if t.down(now, true).0 == Tap::Second {
+                        stop(now);
+                    }
+                });
+                // An up whose down went to the run's taps is theirs to
+                // swallow.
+                if !down && TAPS.with(|t| t.borrow_mut().up()) {
+                    return LRESULT(1);
+                }
+            } else if k.vkCode == u32::from(VK_ESCAPE.0) {
                 let swallow = TAPS.with(|t| {
                     let mut t = t.borrow_mut();
                     if !down {
