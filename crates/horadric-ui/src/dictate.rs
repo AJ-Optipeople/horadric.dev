@@ -1569,11 +1569,36 @@ unsafe fn capture(
     let mut chunk = Vec::with_capacity(RATE as usize / 10);
     let mut done = false;
     let mut empty_reopens = 0u32;
+    let mut name = "the microphone".to_string();
+    let mut first = true;
     loop {
-        let mic = microphone(&devices)?;
+        // The first open fails at once, as before. A reopen can land while
+        // a Bluetooth headset is still switching profiles and its endpoint
+        // is being rebuilt, so a failed reopen is tried again like a dead
+        // stream rather than ending the dictation.
+        let opened = microphone(&devices).and_then(|mic| {
+            let stream = open_stream(&mic)?;
+            Ok((mic, stream))
+        });
+        let (mic, (client, capture)) = match opened {
+            Ok(o) => o,
+            Err(e) if first => return Err(e),
+            Err(e) => {
+                empty_reopens += 1;
+                if empty_reopens > MOST_REOPENS {
+                    return Err(e);
+                }
+                reopened(&format!("opening failed: {e}"), &name);
+                thread::sleep(Duration::from_millis(200));
+                if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+                    return Ok(name);
+                }
+                continue;
+            }
+        };
+        first = false;
         let id = device_id(&mic);
-        let name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
-        let (client, capture) = open_stream(&mic)?;
+        name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
         let mut pulse = Pulse::default();
         let mut checked = Instant::now();
         let mut last = Instant::now();
@@ -1581,7 +1606,13 @@ unsafe fn capture(
         while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
             thread::sleep(Duration::from_millis(20));
             chunk.clear();
-            if let Err(e) = drain(&capture, &mut chunk) {
+            let read = drain(&capture, &mut chunk);
+            // What came is heard before the stream is given up on: when
+            // the default moves mid word, this chunk is real speech.
+            if !chunk.is_empty() {
+                done = heard(&chunk);
+            }
+            if let Err(e) = read {
                 why = Some(format!("reading failed: {e}"));
                 break;
             }
@@ -1595,12 +1626,9 @@ unsafe fn capture(
                 why = Some(w.to_string());
                 break;
             }
-            if !chunk.is_empty() {
-                done = heard(&chunk);
-            }
         }
         let _ = client.Stop();
-        let Some(why) = why else {
+        let Some(why) = why.filter(|_| !done) else {
             return Ok(name);
         };
         reopened(&why, &name);
@@ -1612,6 +1640,9 @@ unsafe fn capture(
             ));
         }
         thread::sleep(Duration::from_millis(200));
+        if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+            return Ok(name);
+        }
     }
 }
 
