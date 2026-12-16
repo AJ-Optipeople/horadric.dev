@@ -9,8 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::ask::Ask;
 use crate::accounts::Accounts;
+use crate::ask::Ask;
 use crate::usage::{Limit, Setting, Status};
 use crate::{Phase, Session};
 
@@ -768,7 +768,8 @@ pub fn account_entry(
         .list
         .iter()
         .map(|a| {
-            let mut row = json!({"id": a.id, "email": a.email, "live": live == Some(a.id.as_str())});
+            let mut row =
+                json!({"id": a.id, "email": a.email, "live": live == Some(a.id.as_str())});
             if let Some(plan) = a.plan() {
                 row["plan"] = json!(plan);
             }
@@ -1443,7 +1444,10 @@ mod tests {
             ("Spend".to_string(), row(12.0, None)),
         ];
         let e = limits_entry(&rows, 500);
-        assert_eq!(e[0], json!({"name": "Session", "used": 62, "resets_at": 1_000}));
+        assert_eq!(
+            e[0],
+            json!({"name": "Session", "used": 62, "resets_at": 1_000})
+        );
         assert_eq!(e[1], json!({"name": "Week", "used": 0}));
         assert_eq!(e[2], json!({"name": "Spend", "used": 12}));
     }
@@ -1569,10 +1573,19 @@ mod tests {
             effective_model(Some("claude-opus-5-5"), Some("x"), Some("y")),
             (Some("claude-opus-5-5"), ModelFrom::Horadric)
         );
-        assert_eq!(effective_model(None, Some("x"), Some("y")), (Some("x"), ModelFrom::Env));
-        assert_eq!(effective_model(None, Some(" "), Some("y")), (Some("y"), ModelFrom::Settings));
+        assert_eq!(
+            effective_model(None, Some("x"), Some("y")),
+            (Some("x"), ModelFrom::Env)
+        );
+        assert_eq!(
+            effective_model(None, Some(" "), Some("y")),
+            (Some("y"), ModelFrom::Settings)
+        );
         assert_eq!(effective_model(None, None, None), (None, ModelFrom::Claude));
-        assert_eq!(settings_model(&json!({"model": "opus", "hooks": {}})), Some("opus"));
+        assert_eq!(
+            settings_model(&json!({"model": "opus", "hooks": {}})),
+            Some("opus")
+        );
         let entry = model_entry(None, None, Some("claude-opus-5-5"));
         assert_eq!(entry["name"], "Opus 5.5");
         assert_eq!(entry["from"], "settings");

@@ -769,9 +769,18 @@ impl Server {
             }
             // One with a field missing reads as nothing and is dropped,
             // as any message this machine does not know.
-            "task" | "task_say" | "task_stop" | "task_close" | "bot_hold" | "bot_project"
-            | "bot_schedule" | "bot_schedule_remove" | "bot_schedule_run" | "bot_sensor"
-            | "bot_sensor_remove" | "bot_sensor_run" => {
+            "task"
+            | "task_say"
+            | "task_stop"
+            | "task_close"
+            | "bot_hold"
+            | "bot_project"
+            | "bot_schedule"
+            | "bot_schedule_remove"
+            | "bot_schedule_run"
+            | "bot_sensor"
+            | "bot_sensor_remove"
+            | "bot_sensor_run" => {
                 if let Some(heard) = bot::Heard::read(msg) {
                     asked.bot.push((ch, c.who.clone(), heard));
                 }
@@ -871,7 +880,10 @@ impl Server {
         }
         for (ch, id) in asked.account_switches {
             if let Err(e) = serve.account_switch(&id) {
-                out.send(ch, json!({"t": "error", "for": "account_switch", "text": e}));
+                out.send(
+                    ch,
+                    json!({"t": "error", "for": "account_switch", "text": e}),
+                );
             }
         }
         for (ch, pick) in asked.model_sets {
@@ -1030,7 +1042,11 @@ impl Server {
             };
             let Some(max) = max.filter(|_| offered) else {
                 c.display = None;
-                let why = if offered { "no size to draw at" } else { "switched off" };
+                let why = if offered {
+                    "no size to draw at"
+                } else {
+                    "switched off"
+                };
                 out.send(ch, crate::display::off(why));
                 continue;
             };
@@ -1543,7 +1559,9 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
         },
         // Answered by its job, see `Server::answer`.
         bot::Heard::BotProject(_) => return None,
-        bot::Heard::BotSchedule(ask) => return schedule_answer(heard, &ask.id, serve.bot_schedule(ask, who)),
+        bot::Heard::BotSchedule(ask) => {
+            return schedule_answer(heard, &ask.id, serve.bot_schedule(ask, who))
+        }
         bot::Heard::BotScheduleRemove(ask) => {
             return schedule_answer(heard, &ask.id, serve.bot_schedule_remove(&ask.id, who))
         }
@@ -1570,7 +1588,9 @@ fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<V
 /// the `tasks` that follows shows it; one refused is an `error` naming
 /// the schedule or the sensor.
 fn schedule_answer(heard: &bot::Heard, id: &str, result: Result<(), String>) -> Option<Value> {
-    result.err().map(|why| bot_clock::refused(heard.word(), id, &why))
+    result
+        .err()
+        .map(|why| bot_clock::refused(heard.word(), id, &why))
 }
 
 /// The `tasks` message of a bot, with its schedules and sensors where it
@@ -1693,7 +1713,8 @@ mod tests {
             self.display
         }
         fn display_watch(&mut self, ch: u32, max: (u32, u32)) {
-            self.displayed.push(format!("watch {ch} {}x{}", max.0, max.1));
+            self.displayed
+                .push(format!("watch {ch} {}x{}", max.0, max.1));
         }
         fn display_key(&mut self) {
             self.displayed.push("key".into());
@@ -1889,7 +1910,9 @@ mod tests {
                 project: format!("/work/{}", ask.name),
                 ok: true,
             };
-            Ok(Box::new(move || bot::Told::BotProjected(projected).message()))
+            Ok(Box::new(move || {
+                bot::Told::BotProjected(projected).message()
+            }))
         }
         fn schedules(&self) -> Option<Vec<bot_clock::Schedule>> {
             self.clock.as_ref().map(|c| c.list.clone())
@@ -1907,11 +1930,27 @@ mod tests {
             Ok(())
         }
         fn bot_schedule_run(&mut self, id: &str, _by: &str) -> Result<(), String> {
-            let (clock, ledger) = (self.clock.clone().ok_or(NOT_A_BOT)?, self.bot.clone().ok_or(NOT_A_BOT)?);
+            let (clock, ledger) = (
+                self.clock.clone().ok_or(NOT_A_BOT)?,
+                self.bot.clone().ok_or(NOT_A_BOT)?,
+            );
             let intent = bot_clock::run_now(&clock, &ledger, id, 7)?;
             let s = clock.get(id).cloned().ok_or(NOT_A_BOT)?;
-            self.kept(bot::take_scheduled(ledger, &s.ask(&intent), &s.runs_by(), &[], 7))?;
-            self.clock = Some(bot_clock::ran(clock, id, &intent, &bot_clock::Zone::utc(), 7, false));
+            self.kept(bot::take_scheduled(
+                ledger,
+                &s.ask(&intent),
+                &s.runs_by(),
+                &[],
+                7,
+            ))?;
+            self.clock = Some(bot_clock::ran(
+                clock,
+                id,
+                &intent,
+                &bot_clock::Zone::utc(),
+                7,
+                false,
+            ));
             Ok(())
         }
         fn sensors(&self) -> Option<Vec<Value>> {
@@ -1983,13 +2022,23 @@ mod tests {
         let mut serve = Fake::default();
         let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
         assert!(msgs[0].get("display").is_none());
-        let said = say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        let said = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "display_watch", "w": 800, "h": 600}),
+            0,
+        );
         assert_eq!(of(&said, "display")[0]["state"], "off");
         assert!(serve.displayed.is_empty());
         serve.display = true;
         let (_, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
         assert_eq!(msgs[0]["display"], true);
-        let (_, msgs) = greeted(&mut serve, "b", json!({"t": "hello", "v": 3, "kind": "brother"}));
+        let (_, msgs) = greeted(
+            &mut serve,
+            "b",
+            json!({"t": "hello", "v": 3, "kind": "brother"}),
+        );
         assert!(msgs[0].get("display").is_none());
     }
 
@@ -2000,22 +2049,46 @@ mod tests {
             ..Fake::default()
         };
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        let said = say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        let said = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "display_watch", "w": 800, "h": 600}),
+            0,
+        );
         assert!(of(&said, "display").is_empty());
         say(&mut server, &mut serve, 2, json!({"t": "display_key"}), 0);
-        say(&mut server, &mut serve, 3, json!({"t": "display_unwatch"}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            3,
+            json!({"t": "display_unwatch"}),
+            0,
+        );
         assert_eq!(serve.displayed, ["watch 1 800x600", "key", "stop"]);
         // A key with nothing watched asks nothing.
         say(&mut server, &mut serve, 4, json!({"t": "display_key"}), 0);
         assert_eq!(serve.displayed.len(), 3);
 
-        say(&mut server, &mut serve, 5, json!({"t": "display_watch", "w": 400, "h": 300}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            5,
+            json!({"t": "display_watch", "w": 400, "h": 300}),
+            0,
+        );
         server.close(1);
         server.answer(&mut serve, 0);
         assert_eq!(serve.displayed[3..], ["watch 1 400x300", "stop"]);
 
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 400, "h": 300}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "display_watch", "w": 400, "h": 300}),
+            0,
+        );
         server.heard(1, "phone", &json!({"t": "hello", "v": 3}), 0, || "S".into());
         server.answer(&mut serve, 0);
         assert_eq!(serve.displayed.last().unwrap(), "stop");
@@ -2028,7 +2101,13 @@ mod tests {
             ..Fake::default()
         };
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        say(&mut server, &mut serve, 1, json!({"t": "display_watch", "w": 800, "h": 600}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "display_watch", "w": 800, "h": 600}),
+            0,
+        );
         serve.display = false;
         let told = sent(server.tick(&mut serve));
         assert_eq!(of(&told, "display")[0]["why"], "switched off");
@@ -2047,7 +2126,9 @@ mod tests {
         let mut server = Server::default();
         for ch in [1, 2] {
             server.open(ch);
-            server.heard(ch, "phone", &json!({"t": "hello", "v": 3}), 0, || "S".into());
+            server.heard(ch, "phone", &json!({"t": "hello", "v": 3}), 0, || {
+                "S".into()
+            });
         }
         server.answer(&mut serve, 0);
         let watch = |n| json!({"t": "display_watch", "w": 800, "h": 600, "s": "S", "n": n});
@@ -2055,7 +2136,11 @@ mod tests {
         server.answer(&mut serve, 0);
         server.heard(2, "phone", &watch(1), 0, || unreachable!());
         let out = server.answer(&mut serve, 0);
-        let told: Vec<_> = out.msgs.iter().filter(|(_, m)| m["t"] == "display").collect();
+        let told: Vec<_> = out
+            .msgs
+            .iter()
+            .filter(|(_, m)| m["t"] == "display")
+            .collect();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, 1);
         assert_eq!(told[0].1["why"], "watched from another phone");
@@ -2927,7 +3012,10 @@ mod tests {
             msg["s"] = json!("S");
             msg["n"] = json!(n + 1);
             let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
-            assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": t})]);
+            assert_eq!(
+                now,
+                vec![json!({"t": "error", "text": "view only", "for": t})]
+            );
             assert!(sent(server.answer(&mut serve, 0)).is_empty(), "{t}");
         }
         assert!(serve.launched.is_empty());
@@ -2965,7 +3053,11 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 2, more, 0);
         assert_eq!(
             of(&msgs, "error"),
-            [&bot::refused_message("task_say", "i1", &bot::Refused::AtWork.why())]
+            [&bot::refused_message(
+                "task_say",
+                "i1",
+                &bot::Refused::AtWork.why()
+            )]
         );
         let msgs = say(&mut server, &mut serve, 3, stop, 0);
         assert_eq!(of(&msgs, "tasked")[0]["intent"], "i1");
@@ -2973,7 +3065,10 @@ mod tests {
         // A hold has no answer of its own: the tasks that follow say it.
         let msgs = say(&mut server, &mut serve, 4, hold, 0);
         assert_eq!(msgs.len(), 1);
-        assert_eq!((&msgs[0]["t"], &msgs[0]["hold"]), (&json!("tasks"), &json!(true)));
+        assert_eq!(
+            (&msgs[0]["t"], &msgs[0]["hold"]),
+            (&json!("tasks"), &json!(true))
+        );
     }
 
     #[test]
@@ -2993,7 +3088,11 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 4, unknown, 0);
         assert_eq!(
             msgs,
-            [bot::refused_message("task_close", "nope", &bot::Refused::Unknown.why())]
+            [bot::refused_message(
+                "task_close",
+                "nope",
+                &bot::Refused::Unknown.why()
+            )]
         );
     }
 
@@ -3008,30 +3107,65 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 1, make, 0);
         assert_eq!(msgs.len(), 1);
         let s = &of(&msgs, "tasks")[0]["schedules"][0];
-        assert_eq!((&s["name"], &s["by"], &s["on"], &s["tz"]), (&json!("Brief"), &json!("phone"), &json!(true), &json!("UTC")));
-        assert_eq!((&s["next"], &s["last"], &s["when"]), (&json!(7 + 3 * 3600), &json!(0), &json!({"every": "hours", "hours": 3})));
+        assert_eq!(
+            (&s["name"], &s["by"], &s["on"], &s["tz"]),
+            (
+                &json!("Brief"),
+                &json!("phone"),
+                &json!(true),
+                &json!("UTC")
+            )
+        );
+        assert_eq!(
+            (&s["next"], &s["last"], &s["when"]),
+            (
+                &json!(7 + 3 * 3600),
+                &json!(0),
+                &json!({"every": "hours", "hours": 3})
+            )
+        );
         let id = s["id"].as_str().unwrap().to_string();
         // Run once now: an ordinary task by the schedule, its time kept.
         let run = json!({"t": "bot_schedule_run", "id": id});
         let msgs = say(&mut server, &mut serve, 2, run.clone(), 0);
         let tasks = of(&msgs, "tasks")[0];
         assert_eq!(tasks["list"][0]["by"], format!("schedule:{id}"));
-        assert_eq!((&tasks["schedules"][0]["last"], &tasks["schedules"][0]["next"]), (&json!(7), &json!(7 + 3 * 3600)));
+        assert_eq!(
+            (
+                &tasks["schedules"][0]["last"],
+                &tasks["schedules"][0]["next"]
+            ),
+            (&json!(7), &json!(7 + 3 * 3600))
+        );
         assert_eq!(serve.launched.len(), 1);
         // Never two runs at once.
         let msgs = say(&mut server, &mut serve, 3, run, 0);
-        assert_eq!((&msgs[0]["t"], &msgs[0]["for"], &msgs[0]["id"]), (&json!("error"), &json!("bot_schedule_run"), &json!(id)));
+        assert_eq!(
+            (&msgs[0]["t"], &msgs[0]["for"], &msgs[0]["id"]),
+            (&json!("error"), &json!("bot_schedule_run"), &json!(id))
+        );
         assert_eq!(serve.launched.len(), 1);
         // A `when` that is wrong is answered, not dropped.
-        let bad = json!({"t": "bot_schedule", "name": "B", "prompt": "p", "when": {"every": "month"}});
+        let bad =
+            json!({"t": "bot_schedule", "name": "B", "prompt": "p", "when": {"every": "month"}});
         let msgs = say(&mut server, &mut serve, 4, bad, 0);
-        assert_eq!((&msgs[0]["t"], &msgs[0]["for"]), (&json!("error"), &json!("bot_schedule")));
+        assert_eq!(
+            (&msgs[0]["t"], &msgs[0]["for"]),
+            (&json!("error"), &json!("bot_schedule"))
+        );
         assert!(msgs[0].get("id").is_none());
         let remove = json!({"t": "bot_schedule_remove", "id": id});
         let msgs = say(&mut server, &mut serve, 5, remove.clone(), 0);
         assert_eq!(of(&msgs, "tasks")[0]["schedules"], json!([]));
         let msgs = say(&mut server, &mut serve, 6, remove, 0);
-        assert_eq!(msgs, [bot_clock::refused("bot_schedule_remove", &id, "The bot has no such schedule.")]);
+        assert_eq!(
+            msgs,
+            [bot_clock::refused(
+                "bot_schedule_remove",
+                &id,
+                "The bot has no such schedule."
+            )]
+        );
     }
 
     #[test]
@@ -3044,7 +3178,14 @@ mod tests {
             prompt: "Find out why".into(),
             ..bot_sensor::SensorAsk::default()
         };
-        let (sensors, added) = bot_sensor::add(bot_sensor::Sensors::default(), &ask, "/home/bot", "bot:t1", 7).unwrap();
+        let (sensors, added) = bot_sensor::add(
+            bot_sensor::Sensors::default(),
+            &ask,
+            "/home/bot",
+            "bot:t1",
+            7,
+        )
+        .unwrap();
         let id = added.id;
         let mut serve = Fake {
             sensors: Some(sensors),
@@ -3053,7 +3194,15 @@ mod tests {
         let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
         assert_eq!(msgs[0]["sensors"], 1);
         let shown = &of(&msgs, "tasks")[0]["sensors"][0];
-        assert_eq!((&shown["id"], &shown["every"], &shown["cooldown"], &shown["on"]), (&json!(id), &json!(5), &json!(120), &json!(true)));
+        assert_eq!(
+            (
+                &shown["id"],
+                &shown["every"],
+                &shown["cooldown"],
+                &shown["on"]
+            ),
+            (&json!(id), &json!(5), &json!(120), &json!(true))
+        );
         let off = json!({"t": "bot_sensor", "id": id, "on": false});
         let msgs = say(&mut server, &mut serve, 1, off, 0);
         assert_eq!(of(&msgs, "tasks")[0]["sensors"][0]["on"], false);
@@ -3064,23 +3213,37 @@ mod tests {
         let msgs = say(&mut server, &mut serve, 3, remove.clone(), 0);
         assert_eq!(of(&msgs, "tasks")[0]["sensors"], json!([]));
         let msgs = say(&mut server, &mut serve, 4, remove, 0);
-        assert_eq!(msgs, [json!({"t": "error", "for": "bot_sensor_remove", "id": id, "text": "The bot has no such sensor."})]);
+        assert_eq!(
+            msgs,
+            [
+                json!({"t": "error", "for": "bot_sensor_remove", "id": id, "text": "The bot has no such sensor."})
+            ]
+        );
         // A view only link changes none.
         let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
         let msg = json!({"t": "bot_sensor_run", "id": "x", "s": "S", "n": 1});
         let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
-        assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": "bot_sensor_run"})]);
+        assert_eq!(
+            now,
+            vec![json!({"t": "error", "text": "view only", "for": "bot_sensor_run"})]
+        );
     }
 
     #[test]
     fn a_view_only_link_changes_no_schedule() {
         let mut serve = Fake::clocked();
         let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
-        for (n, t) in ["bot_schedule", "bot_schedule_remove", "bot_schedule_run"].into_iter().enumerate() {
+        for (n, t) in ["bot_schedule", "bot_schedule_remove", "bot_schedule_run"]
+            .into_iter()
+            .enumerate()
+        {
             let msg = json!({"t": t, "id": "x", "name": "B", "prompt": "p",
                 "when": {"every": "day", "at": "08:00"}, "s": "S", "n": n + 1});
             let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
-            assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": t})]);
+            assert_eq!(
+                now,
+                vec![json!({"t": "error", "text": "view only", "for": t})]
+            );
         }
         assert_eq!(serve.clock, Some(bot_clock::Schedules::default()));
     }
@@ -3101,12 +3264,18 @@ mod tests {
         let local = json!({"t": "bot_project", "name": "w", "url": "/srv/w.git"});
         let msgs = say(&mut server, &mut serve, 2, local, 0);
         let refused = of(&msgs, "error");
-        assert_eq!((&refused[0]["for"], &refused[0]["name"]), (&json!("bot_project"), &json!("w")));
+        assert_eq!(
+            (&refused[0]["for"], &refused[0]["name"]),
+            (&json!("bot_project"), &json!("w"))
+        );
         // A link that may only watch registers nothing.
         let (mut server, _) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
         let msg = json!({"t": "bot_project", "name": "widgets", "url": url, "s": "S", "n": 1});
         let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
-        assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": "bot_project"})]);
+        assert_eq!(
+            now,
+            vec![json!({"t": "error", "text": "view only", "for": "bot_project"})]
+        );
         assert!(sent(server.answer(&mut serve, 0)).is_empty());
     }
 
@@ -3114,7 +3283,8 @@ mod tests {
     fn tasks_go_out_after_hello_and_only_when_they_change() {
         let mut serve = Fake::bot();
         let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
-        let empty = json!({"t": "tasks", "hold": false, "usage": false, "list": [], "projects": []});
+        let empty =
+            json!({"t": "tasks", "hold": false, "usage": false, "list": [], "projects": []});
         assert_eq!(of(&msgs, "tasks"), [&empty]);
         for _ in 0..3 {
             assert!(of(&sent(server.answer(&mut serve, 0)), "tasks").is_empty());
@@ -3129,7 +3299,9 @@ mod tests {
         assert!(of(&sent(server.answer(&mut serve, 0)), "tasks").is_empty());
         // A second viewer hears them at its hello, the first not again.
         server.open(2);
-        server.heard(2, "viewer", &json!({"t": "hello", "v": 3}), 0, || "V".into());
+        server.heard(2, "viewer", &json!({"t": "hello", "v": 3}), 0, || {
+            "V".into()
+        });
         let out = server.answer(&mut serve, 0);
         let to: Vec<u32> = out
             .msgs
