@@ -284,6 +284,8 @@ mod watch;
 #[cfg(windows)]
 mod web;
 #[cfg(windows)]
+mod web_orphans;
+#[cfg(windows)]
 mod web_window;
 #[cfg(windows)]
 mod window;

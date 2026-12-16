@@ -406,6 +406,8 @@ thread_local! {
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
     /// When the browser process was last started again after it died.
     static REBUILT: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+    /// Whether the browser `ENV` waits for was asked of WebView2 yet.
+    static ASKED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` on the history, saving it when `f` says it changed it.
@@ -612,6 +614,10 @@ unsafe extern "system" fn park_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_WEB_START {
+        started();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -2335,6 +2341,7 @@ fn make(key: &str, id: u64) {
             Env::None => {
                 *e = Env::Starting(vec![(key.to_string(), id)]);
                 drop(e);
+                ASKED.with(|a| a.set(false));
                 app::push(Input::WebStart);
                 None
             }
@@ -2345,11 +2352,41 @@ fn make(key: &str, id: u64) {
     }
 }
 
-/// Starts the browser for the tabs waiting on it, from the app's queue.
-/// Nothing when nothing waits any more: the app shut the browser down
-/// meanwhile.
+/// Starts the browser for the tabs waiting on it, from the app's queue:
+/// first, on a thread of its own, the browsers a killed Horadric left on
+/// the profile are ended (see [`crate::web_orphans`]), since the new one
+/// would join such a browser rather than start its own. The park window
+/// hears when that is done.
 pub fn start() {
-    if ENV.with(|e| matches!(*e.borrow(), Env::Starting(_))) {
+    if !ENV.with(|e| matches!(*e.borrow(), Env::Starting(_))) {
+        return;
+    }
+    let park = park_hwnd().0 as isize;
+    let folder = profile();
+    let swept = std::thread::Builder::new()
+        .name("browser sweep".into())
+        .spawn(move || {
+            if let Some(folder) = folder {
+                crate::web_orphans::end(&folder);
+            }
+            let park = HWND(park as *mut _);
+            let _ = unsafe { PostMessageW(Some(park), WM_WEB_START, WPARAM(0), LPARAM(0)) };
+        });
+    if swept.is_err() {
+        started();
+    }
+}
+
+/// Posted to the park window once the browsers left behind are ended.
+const WM_WEB_START: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 7;
+
+/// The sweep is done: the browser starts, unless nothing waits for it
+/// any more because the app shut it down meanwhile, or another sweep's
+/// message already started it.
+fn started() {
+    let start =
+        ENV.with(|e| matches!(*e.borrow(), Env::Starting(_))) && !ASKED.with(|a| a.replace(true));
+    if start {
         start_env();
     }
 }
