@@ -47,9 +47,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Profile8,
-    ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_28, ICoreWebView2_3, ICoreWebView2_9,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Environment5,
+    ICoreWebView2Profile8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_28, ICoreWebView2_3,
+    ICoreWebView2_9, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -61,10 +62,10 @@ use webview2_com::{
     WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use webview2_com::{
-    FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
-    ProcessFailedEventHandler, TrySuspendCompletedHandler,
+    BrowserProcessExitedEventHandler, FaviconChangedEventHandler, FindStartCompletedHandler,
+    GetFaviconCompletedHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::core::{IUnknown, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -408,6 +409,8 @@ thread_local! {
     static REBUILT: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
     /// Whether the browser `ENV` waits for was asked of WebView2 yet.
     static ASKED: Cell<bool> = const { Cell::new(false) };
+    /// The pages of a browser that exited, until [`rebuild`] lets them go.
+    static DEAD: RefCell<Vec<IUnknown>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the history, saving it when `f` says it changed it.
@@ -1630,19 +1633,20 @@ fn reopen(key: &str, saved: Option<SavedPages>) {
 
 /// The browser process went, and every page and the environment with it:
 /// each project's tabs are made again at their addresses in a new one, in
-/// the panes they were in. `ENV` was let go when the first page said so.
-/// A browser that keeps dying is not started for ever: its pages close,
-/// as when it cannot start at all (`env_failed`), so the agents waiting on
-/// them hear at once and the next page opened tries again.
+/// the panes they were in, each made once it is shown or driven again.
+/// `ENV` and the dead pages were let go when it was first heard of (see
+/// [`browser_gone`]). A browser that keeps dying is not started for ever:
+/// its pages close, as when it cannot start at all (`env_failed`), so the
+/// agents waiting on them hear at once and the next page opened tries
+/// again.
 pub fn rebuild() {
-    // The cookie helpers were pages of that browser too.
+    DEAD.with(|d| d.borrow_mut().clear());
+    // The cookie helpers were pages of that browser too. The made ones
+    // went with the rest; those still being made never will be.
     let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
     for helper in helpers.into_values() {
-        match helper {
-            Helper::Making(waiting) => waiting.into_iter().for_each(|f| f(None)),
-            Helper::Ready(c) => {
-                let _ = unsafe { c.Close() };
-            }
+        if let Helper::Making(waiting) = helper {
+            waiting.into_iter().for_each(|f| f(None));
         }
     }
     let again = REBUILT.with(|r| may_rebuild(&mut r.borrow_mut(), Instant::now()));
@@ -1659,6 +1663,59 @@ pub fn rebuild() {
             reopen(&key, saved);
         }
     }
+}
+
+/// The browser process exited, as the environment `env` says, or as a
+/// page says with None. The first to say so for the running browser lets
+/// it go and takes every page of it out of its tab at once, so nothing
+/// calls into a browser that is gone, which crashed inside WebView2.
+/// When pages went with it, they are made again from the app's queue
+/// (see [`rebuild`]), not from inside the call that told of it.
+fn browser_gone(env: Option<&ICoreWebView2Environment>) {
+    let same = |a: &ICoreWebView2Environment, b: &ICoreWebView2Environment| {
+        a.cast::<IUnknown>().ok() == b.cast::<IUnknown>().ok()
+    };
+    let current = ENV.with(|e| {
+        let mut e = e.borrow_mut();
+        let current = match (&*e, env) {
+            (Env::Ready(ready), Some(env)) => same(ready, env),
+            (Env::Ready(_), None) => true,
+            _ => false,
+        };
+        if current {
+            *e = Env::None;
+        }
+        current
+    });
+    if !current {
+        return;
+    }
+    // Kept, not released, until the queue gets to them: one of them may
+    // be the page whose own call this is.
+    let mut dead = Vec::new();
+    WEBS.with(|w| {
+        for tab in w.borrow_mut().values_mut().flat_map(|web| &mut web.tabs) {
+            dead.extend(tab.controller.take().map(IUnknown::from));
+            dead.extend(tab.webview.take().map(IUnknown::from));
+            tab.asked = false;
+            tab.place_at(0, false);
+        }
+    });
+    HELPERS.with(|h| {
+        h.borrow_mut().retain(|_, helper| match helper {
+            Helper::Ready(c) => {
+                dead.push(c.clone().into());
+                false
+            }
+            Helper::Making(_) => true,
+        })
+    });
+    if dead.is_empty() {
+        return;
+    }
+    DEAD.with(|d| d.borrow_mut().extend(dead));
+    eprintln!("horadric: the browser process went, opening its pages again");
+    app::push(Input::WebCrashed(None));
 }
 
 /// Whether a browser process that died at `now` is started again, given
@@ -2442,6 +2499,19 @@ fn start_env() {
                     _ => Vec::new(),
                 },
             );
+        // A browser that went with no page left to tell of it (only
+        // cookie helpers, or every tab closed) is heard of here, so the
+        // next page starts a new one rather than ask a dead one.
+        if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
+            let exited = BrowserProcessExitedEventHandler::create(Box::new(|env, _| {
+                if let Some(env) = env {
+                    browser_gone(Some(&env));
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            let _ = unsafe { env5.add_BrowserProcessExited(&exited, &mut token) };
+        }
         for (key, id) in waiting {
             make_controller(&env, &key, id);
         }
@@ -2817,20 +2887,9 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
         if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
             app::push(Input::WebCrashed(Some((owned.clone(), id))));
         } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-            // Every page says so: the first lets the environment go, which
-            // is how the rest know it was heard.
-            let first = ENV.with(|e| {
-                let mut e = e.borrow_mut();
-                let ready = matches!(*e, Env::Ready(_));
-                if ready {
-                    *e = Env::None;
-                }
-                ready
-            });
-            if first {
-                eprintln!("horadric: the browser process went, opening its pages again");
-                app::push(Input::WebCrashed(None));
-            }
+            // Every page says so, and so does the environment: the first
+            // to be heard lets it go, which is how the rest know.
+            browser_gone(None);
         }
         Ok(())
     }));
