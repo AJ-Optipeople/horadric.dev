@@ -1040,6 +1040,9 @@ fn name(word: &str) -> String {
     let letters = word.chars().filter(|c| c.is_alphabetic()).count();
     let caps = word.chars().filter(|c| c.is_uppercase()).count();
     if word.chars().count() == 1 {
+        if is_digits(word) {
+            return cardinal_str(word);
+        }
         return word.to_string();
     }
     if letters > 0 && caps == letters && word.chars().all(|c| c.is_alphanumeric()) {
@@ -1065,22 +1068,42 @@ fn name(word: &str) -> String {
     {
         return camel(word);
     }
-    if word.chars().all(|c| c.is_alphanumeric()) {
+    if word.chars().all(|c| c.is_alphanumeric()) && word.chars().any(|c| c.is_ascii_digit()) {
         // "mp3", "h264", "3D": letters and numbers each as said.
         return runs(word);
     }
-    // What is left of other symbols is not said.
+    // "24-hour", "COVID-19", "mp3's": each piece between the marks as
+    // said, other symbols not said. Every piece is shorter than the word,
+    // or this would call itself on the same word until the stack ran out
+    // (it did, on the voice thread, in 0.46.0).
+    let shorter = |piece: &str| {
+        if piece.len() < word.len() {
+            name(piece)
+        } else {
+            piece.to_string()
+        }
+    };
     let kept: String = word
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '\'' || c == '-' {
+            if c.is_alphabetic() || c.is_ascii_digit() || c == '\'' {
                 c
             } else {
                 ' '
             }
         })
         .collect();
-    let parts: Vec<String> = kept.split_whitespace().map(name).collect();
+    let parts: Vec<String> = kept
+        .split_whitespace()
+        .map(|piece| {
+            if piece.contains('\'') && piece.chars().any(|c| c.is_ascii_digit()) {
+                piece.split('\'').map(shorter).collect::<Vec<_>>().join("'")
+            } else {
+                shorter(piece)
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
     parts.join(" ")
 }
 
@@ -1433,6 +1456,30 @@ mod tests {
         );
         says("It said \"hi\" twice.", "It said \"hi\" twice.");
         says("All (most) done.", "All most done.");
+    }
+
+    #[test]
+    fn digits_beside_hyphens_and_apostrophes_are_said() {
+        says("A 24-hour day.", "A twenty four hour day.");
+        says("After COVID-19 it changed.", "After covid nineteen it changed.");
+        says("Set x-2 now.", "Set x two now.");
+        says("The mp3's tags.", "The M P three's tags.");
+        says("See a-b-c-1 here.", "See a b c one here.");
+    }
+
+    #[test]
+    fn odd_marks_always_end() {
+        let odd = [
+            "-", "'", "--", "''", "-'-", "'-'", "a-", "-1", "1-", "1'", "'1", "1''2", "x-'-2",
+            "a²b", "²", "x٣y", "٣-٣", "ab²-3", "Ⅻ-4", "3'-'4", "mp3's-x", "A-1'B", "_-_",
+            "a::1-b", "1-a.b-2", "1-2-3-4-5-a", "COVID-19's", "24-hour's", "x-2/y-3",
+        ];
+        for w in odd {
+            let said = english(w);
+            assert!(said.len() < 200, "{w:?} as {said:?}");
+            let said = english(&format!("Say {w} now."));
+            assert!(said.starts_with("Say") && said.ends_with("now."), "{w:?} as {said:?}");
+        }
     }
 
     #[test]
