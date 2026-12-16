@@ -2,7 +2,7 @@
 //! (docs/plan/skydive.md, decided 2026-12-15): it lists the projects and
 //! their sessions, shows one on the stage, starts a session in a project,
 //! tells a session something, adds a quest to a project's log or removes
-//! one, and clears the Hireling's own session once its turn ends. Each is
+//! one, learns or forgets a word dictation mishears, and clears the Hireling's own session once its turn ends. Each is
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
 
@@ -28,6 +28,8 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_send" => "hireling.send",
         "hireling_quest_add" => "hireling.quest_add",
         "hireling_quest_remove" => "hireling.quest_remove",
+        "hireling_word_learn" => "hireling.word_learn",
+        "hireling_word_forget" => "hireling.word_forget",
         "hireling_clear" => "hireling.clear",
         _ => return None,
     })
@@ -109,6 +111,24 @@ fn tools_for(hireling: bool) -> Vec<Value> {
             &["project", "title"],
         ),
         tool(
+            "hireling_word_learn",
+            "Teaches the human's dictation a word it gets wrong, so it is written right from \
+             the next dictation on: when the human says you misheard or misspelled a word, or \
+             spells one for you.",
+            json!({
+                "heard": s("What dictation wrote instead, such as Horetric; left out, only \
+                 the spelling of meant is kept whatever case it hears"),
+                "meant": s("The word as it should be written, such as Horadric"),
+            }),
+            &["meant"],
+        ),
+        tool(
+            "hireling_word_forget",
+            "Takes a word hireling_word_learn taught back out of the human's dictation words.",
+            json!({ "heard": s("The word as learned: what dictation wrote, or the spelling kept") }),
+            &["heard"],
+        ),
+        tool(
             "hireling_clear",
             "Clears your own session, as /clear would: once this turn ends, your next sentence \
              goes to a fresh session that remembers nothing of this conversation. Only when \
@@ -143,7 +163,7 @@ fn answer(
         let mut body = Map::new();
         body.insert("op".into(), json!(op));
         for key in [
-            "project", "session", "prompt", "name", "text", "title", "notes",
+            "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));

@@ -35,6 +35,7 @@ pub mod desk_apps;
 pub mod diff;
 pub mod discord;
 pub mod display;
+pub mod drag;
 pub mod escalate;
 pub mod event;
 pub mod experience;

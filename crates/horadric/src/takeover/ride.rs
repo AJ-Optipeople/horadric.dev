@@ -149,7 +149,7 @@ pub const NEVER_READ_TITLE: &str = "(a window Horadric never reads)";
 /// what the action changed.
 fn acts(name: &str) -> bool {
     let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
-    matches!(verb, "click" | "type" | "press" | "do")
+    matches!(verb, "click" | "type" | "press" | "drag" | "do")
 }
 
 /// Reads window `hwnd`'s actionable elements with a takeover of its own,

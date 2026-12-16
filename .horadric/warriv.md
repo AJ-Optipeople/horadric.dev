@@ -15,6 +15,11 @@
 - A [/] quest whose session a dev instance started (state in %APPDATA%\Horadric-dev) died with it: no tell reaches it, hand it to the human with "restart it" at once (lore #51).
 
 ## Lately
+- 2026-12-16 "improve the words it speaks" reported unmerged (workspace check not approved), but 72451ded and merge 30558dcf were already in main: noted, nothing to land.
+- 2026-12-16 "Bug: voice input cut off mid-sentence" reported unmerged (workspace check not approved), but 29fd4c15, ad001ca9 and merge 42d44607 were already in main: noted, nothing to land.
+- 2026-12-16 "improve the words it speaks" stopped a third time, tools worker done, word list worker still builds: no tell, noted it.
+- 2026-12-16 "Add a hotkey to mute the Hireling" reported unmerged (workspace check not approved), but 3792d883 was already in main: noted, nothing to land.
+- 2026-12-16 "translate what the user says" reported unmerged (workspace check not approved), but 691f4a22 and merge 6abb4dfe were already in main: noted, nothing to land.
 - 2026-12-16 "improve the words it speaks" stopped again, still waiting on its tools and word list workers: no tell, noted it.
 - 2026-12-16 "translate what the user says" stopped while its language-detection worker still runs: own work, no tell, noted it.
 - 2026-12-16 "Change the hotkey that spawns the Hireling" reported unmerged (workspace check not approved), but 707c03c1 was already in main: noted, nothing to land.
