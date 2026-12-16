@@ -113,6 +113,12 @@ struct Tab {
     /// for every saved tab at once kept the browser starting while the
     /// stage waited on it, and left the stage white.
     asked: bool,
+    /// The window its page was last put in, 0 before it has one, and
+    /// whether it was last made visible. Each change is a call into the
+    /// browser's process that waits on it, so a tab already where it goes
+    /// is not told again.
+    parent: isize,
+    visible: bool,
     webview: Option<ICoreWebView2>,
     /// The zoom factor it was last given, so a zoom the user made with
     /// Ctrl and the wheel in a fitted page is not undone by every resize.
@@ -235,6 +241,8 @@ impl Tab {
             id,
             controller: None,
             asked: false,
+            parent: 0,
+            visible: false,
             webview: None,
             zoom: 1.0,
             own: None,
@@ -260,6 +268,40 @@ impl Tab {
             called: None,
             from: None,
         }
+    }
+
+    /// Where its page is now: its window and whether it is visible.
+    fn placed(&self) -> (isize, bool) {
+        (self.parent, self.visible)
+    }
+
+    /// Notes where its page was just put.
+    fn place_at(&mut self, parent: isize, visible: bool) {
+        self.parent = parent;
+        self.visible = visible;
+    }
+}
+
+/// The calls that take a page from where it `was` (its window and whether
+/// it is visible) to the window `parent`, made visible or hidden when
+/// `visible` says, or left as it is with None.
+#[derive(Debug, PartialEq, Eq)]
+struct Moves {
+    /// The window to put it in, when it is in another.
+    parent: Option<isize>,
+    /// What to make it, when it is not that already.
+    visible: Option<bool>,
+    /// Whether to put it to sleep: only a page just hidden. One that was
+    /// hidden already sleeps, or never woke.
+    sleep: bool,
+}
+
+fn moves(was: (isize, bool), parent: isize, visible: Option<bool>) -> Moves {
+    let visible = visible.filter(|v| *v != was.1);
+    Moves {
+        parent: (parent != was.0).then_some(parent),
+        visible,
+        sleep: visible == Some(false),
     }
 }
 
@@ -1140,6 +1182,7 @@ pub fn devtools(
 /// the stage draws, at the size it had there or a laptop's, until the
 /// calls are answered. Says which tab, for `rest`.
 fn wake(key: &str, view: &ICoreWebView2) -> Option<u64> {
+    let park = park_hwnd();
     let (id, parked) = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
@@ -1154,30 +1197,38 @@ fn wake(key: &str, view: &ICoreWebView2) -> Option<u64> {
         // A tab behind the shown one is off the stage too.
         let parked = match pane {
             Some(_) if at == active => None,
-            _ => tab.controller.clone().map(|c| (c, bounds)),
+            _ => tab.controller.clone().map(|c| {
+                let to = moves(tab.placed(), park.0 as isize, Some(true));
+                tab.place_at(park.0 as isize, true);
+                (c, bounds, to)
+            }),
         };
         Some((tab.id, parked))
     })?;
     rouse(view);
-    if let Some((c, bounds)) = parked {
+    if let Some((c, bounds, to)) = parked {
+        let bounds = if bounds.right > bounds.left {
+            bounds
+        } else {
+            let scale = unsafe { GetDpiForWindow(park) }.max(96) as f64 / 96.0;
+            let (w, h) = PARKED;
+            let size = |v: i32| (v as f64 * scale).round() as i32;
+            RECT {
+                left: 0,
+                top: 0,
+                right: size(w),
+                bottom: size(h),
+            }
+        };
         unsafe {
-            let bounds = if bounds.right > bounds.left {
-                bounds
-            } else {
-                let scale = GetDpiForWindow(park_hwnd()).max(96) as f64 / 96.0;
-                let (w, h) = PARKED;
-                let size = |v: i32| (v as f64 * scale).round() as i32;
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: size(w),
-                    bottom: size(h),
-                }
-            };
-            let _ = c.SetParentWindow(park_hwnd());
+            if to.parent.is_some() {
+                let _ = c.SetParentWindow(park);
+            }
             let _ = c.SetBounds(bounds);
             let _ = c.NotifyParentWindowPositionChanged();
-            let _ = c.SetIsVisible(true);
+            if to.visible.is_some() {
+                let _ = c.SetIsVisible(true);
+            }
         }
     }
     Some(id)
@@ -1193,11 +1244,21 @@ fn rest(key: &str, id: u64) {
         let off_stage = web.pane.is_none() || at != web.active;
         let tab = &mut web.tabs[at];
         tab.driven = tab.driven.saturating_sub(1);
-        (tab.driven == 0 && off_stage).then(|| tab.controller.clone())?
+        if tab.driven > 0 || !off_stage {
+            return None;
+        }
+        let c = tab.controller.clone()?;
+        let to = moves(tab.placed(), tab.parent, Some(false));
+        tab.visible = false;
+        Some((c, to))
     });
-    if let Some(c) = idle {
-        let _ = unsafe { c.SetIsVisible(false) };
-        sleep(&c);
+    if let Some((c, to)) = idle {
+        if to.visible.is_some() {
+            let _ = unsafe { c.SetIsVisible(false) };
+        }
+        if to.sleep {
+            sleep(&c);
+        }
     }
 }
 
@@ -1771,37 +1832,61 @@ pub fn moved(key: &str) {
 }
 
 /// Puts every tab of the project's browser in its pane, only the chosen
-/// one visible and at the pane's bounds, or all of them hidden on the app
+/// one visible and at the pane's bounds, or all of them hidden on the park
 /// window while no pane shows it. The header is drawn again, since the
 /// tabs or the one shown changed.
 fn show(key: &str) {
+    place_tabs(key, None);
+}
+
+/// [`show`] for the tabs of the project's browser, or for the tab `only`.
+/// A tab already in its window, and as visible as it should be, is not
+/// told again: every call waits on the browser's process, and a dozen
+/// tabs each placed again whenever one more became ready kept the stage
+/// waiting on a browser still starting.
+fn place_tabs(key: &str, only: Option<u64>) {
     struct Placed {
         controller: ICoreWebView2Controller,
         shown: bool,
-        driven: bool,
-        /// Shown, but with no page: the pane draws the start page over
-        /// where it is, so it stays out of sight until it has one.
-        start: bool,
+        moves: Moves,
+        /// Shown and not visible before: it may have been put to sleep.
+        woken: bool,
         zoom: Option<f64>,
     }
+    let park = park_hwnd().0 as isize;
     let state = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
         let (active, want) = (web.active, web.zoom);
         let pane = web.pane;
+        let home = pane.map_or(park, |p| p.0 as isize);
         let fitted = size(key).is_none();
         let placed: Vec<Placed> = web
             .tabs
             .iter_mut()
             .enumerate()
+            .filter(|(_, t)| only.is_none_or(|id| t.id == id))
             .filter_map(|(i, t)| {
+                let controller = t.controller.clone()?;
                 let shown = pane.is_some() && i == active;
                 let zoom = if shown { place(t, want, fitted) } else { None };
+                let was = t.placed();
+                // An agent's call in flight still needs a page off the
+                // stage drawn, on the park window, not over the shown
+                // one. A shown page with no page of its own stays out of
+                // sight: the pane draws the start page over where it is.
+                let (parent, visible) = match (shown, t.driven > 0) {
+                    (true, _) => (home, Some(!starts(t))),
+                    (false, true) => (park, None),
+                    (false, false) => (home, Some(false)),
+                };
+                let moves = moves(was, parent, visible);
+                t.place_at(parent, visible.unwrap_or(was.1));
                 Some(Placed {
-                    controller: t.controller.clone()?,
+                    controller,
                     shown,
-                    driven: t.driven > 0,
-                    start: starts(t),
+                    moves,
+                    woken: shown && !was.1,
                     zoom,
                 })
             })
@@ -1823,28 +1908,31 @@ fn show(key: &str) {
     let fitted = size(key).is_none();
     // Hidden first, so two pages are never seen over each other.
     for p in placed.iter().filter(|p| !p.shown) {
+        let m = &p.moves;
         unsafe {
-            // An agent's call in flight still needs a page off the stage
-            // drawn, on the park window, not over the shown one.
-            if p.driven {
-                let _ = p.controller.SetParentWindow(park_hwnd());
-            } else {
-                let _ = p.controller.SetIsVisible(false);
-                let _ = p.controller.SetParentWindow(pane.unwrap_or_else(park_hwnd));
-                sleep(&p.controller);
+            if let Some(v) = m.visible {
+                let _ = p.controller.SetIsVisible(v);
             }
+            if let Some(parent) = m.parent {
+                let _ = p.controller.SetParentWindow(HWND(parent as *mut _));
+            }
+        }
+        if m.sleep {
+            sleep(&p.controller);
         }
     }
     for p in placed.iter().filter(|p| p.shown) {
-        unsafe {
-            let _ = p.controller.SetParentWindow(pane.unwrap_or_else(park_hwnd));
+        if let Some(parent) = p.moves.parent {
+            let _ = unsafe { p.controller.SetParentWindow(HWND(parent as *mut _)) };
         }
         apply(&p.controller, bounds, p.zoom, fitted);
-        if let Ok(view) = unsafe { p.controller.CoreWebView2() } {
-            rouse(&view);
+        if p.woken {
+            if let Ok(view) = unsafe { p.controller.CoreWebView2() } {
+                rouse(&view);
+            }
         }
-        unsafe {
-            let _ = p.controller.SetIsVisible(!p.start);
+        if let Some(v) = p.moves.visible {
+            let _ = unsafe { p.controller.SetIsVisible(v) };
         }
     }
     if let Some(p) = pane {
@@ -1904,6 +1992,7 @@ pub fn detach(key: &str, hwnd: HWND) {
     }) {
         return;
     }
+    let park = park_hwnd().0 as isize;
     let controllers = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key)?;
@@ -1913,20 +2002,28 @@ pub fn detach(key: &str, hwnd: HWND) {
         web.pane = None;
         Some(
             web.tabs
-                .iter()
-                .filter_map(|t| Some((t.controller.clone()?, t.driven > 0)))
+                .iter_mut()
+                .filter_map(|t| {
+                    let c = t.controller.clone()?;
+                    // An agent's call in flight still needs it drawn.
+                    let visible = (t.driven == 0).then_some(false);
+                    let was = t.placed();
+                    t.place_at(park, visible.unwrap_or(was.1));
+                    Some((c, moves(was, park, visible)))
+                })
                 .collect::<Vec<_>>(),
         )
     });
-    for (c, driven) in controllers.unwrap_or_default() {
+    for (c, m) in controllers.unwrap_or_default() {
         unsafe {
-            // An agent's call in flight still needs it drawn.
-            if !driven {
-                let _ = c.SetIsVisible(false);
+            if let Some(v) = m.visible {
+                let _ = c.SetIsVisible(v);
             }
-            let _ = c.SetParentWindow(park_hwnd());
+            if let Some(parent) = m.parent {
+                let _ = c.SetParentWindow(HWND(parent as *mut _));
+            }
         }
-        if !driven {
+        if m.sleep {
             sleep(&c);
         }
     }
@@ -2337,10 +2434,11 @@ fn make_controller(env: &ICoreWebView2Environment, key: &str, id: u64) {
         .with(|w| w.borrow().get(key).and_then(|w| w.pane))
         .unwrap_or_else(park_hwnd);
     let owned = key.to_string();
+    let made_in = parent.0 as isize;
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |result, controller| {
             match (result, controller) {
-                (Ok(()), Some(c)) => ready(&owned, id, c),
+                (Ok(()), Some(c)) => ready(&owned, id, c, made_in),
                 (Err(e), _) if other_arguments(&e) => {
                     eprintln!("horadric: cannot open the browser pane: {HELD}");
                     lost(&owned, id);
@@ -2400,9 +2498,10 @@ fn lost(key: &str, id: u64) {
     }
 }
 
-/// WebView2 made the tab's WebView: put it where its pane is, if one is,
-/// open what was asked for, and hear its title and address change.
-fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
+/// WebView2 made the tab's WebView, in the window `made_in`: put it where
+/// its pane is, if one is, open what was asked for, and hear its title and
+/// address change. Only this tab is placed; the others are where they were.
+fn ready(key: &str, id: u64, controller: ICoreWebView2Controller, made_in: isize) {
     let Ok(view) = (unsafe { controller.CoreWebView2() }) else {
         return;
     };
@@ -2415,6 +2514,8 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
         let tab = web.by_id(id)?;
         tab.controller = Some(controller.clone());
         tab.webview = Some(view.clone());
+        // Hidden below, before anything can draw it.
+        tab.place_at(made_in, false);
         Some((
             pane,
             shown,
@@ -2451,7 +2552,7 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
             begin(&view, opener, pending);
         }
     }
-    show(key);
+    place_tabs(key, Some(id));
     // Only while the stage is still in front: what opened meanwhile, the
     // prompt for an address, keeps the keyboard.
     let front = pane.is_some_and(|p| unsafe { GetAncestor(p, GA_ROOT) == GetForegroundWindow() });
@@ -3602,6 +3703,59 @@ mod tests {
         assert!(another_document(&mut counted, None));
         assert!(another_document(&mut counted, None));
         assert!(another_document(&mut counted, Some(10)));
+    }
+
+    #[test]
+    fn a_page_already_where_it_goes_is_not_told_again() {
+        let (pane, park) = (10, 20);
+        // Shown in the pane it is in, visible already: nothing to do.
+        assert_eq!(
+            moves((pane, true), pane, Some(true)),
+            Moves {
+                parent: None,
+                visible: None,
+                sleep: false
+            }
+        );
+        // Hidden behind the shown tab, as it was: nothing either, and no
+        // sleep for a page that sleeps already.
+        assert_eq!(
+            moves((pane, false), pane, Some(false)),
+            Moves {
+                parent: None,
+                visible: None,
+                sleep: false
+            }
+        );
+        // The shown tab when another is chosen: hidden and put to sleep.
+        assert_eq!(
+            moves((pane, true), pane, Some(false)),
+            Moves {
+                parent: None,
+                visible: Some(false),
+                sleep: true
+            }
+        );
+        // The pane goes: a hidden page only moves to the park window.
+        assert_eq!(
+            moves((pane, false), park, Some(false)),
+            Moves {
+                parent: Some(park),
+                visible: None,
+                sleep: false
+            }
+        );
+        // An agent's page keeps whatever it is, wherever it goes.
+        assert_eq!(
+            moves((pane, true), park, None),
+            Moves {
+                parent: Some(park),
+                visible: None,
+                sleep: false
+            }
+        );
+        // A page never placed is always put somewhere.
+        assert_eq!(moves((0, false), park, Some(false)).parent, Some(park));
     }
 
     #[test]
