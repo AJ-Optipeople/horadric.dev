@@ -32,6 +32,11 @@ impl App {
             Event::Mic(true) => self.hireling_listen(),
             Event::Mic(false) => self.hireling_deaf(),
             Event::Show => self.hireling_show_own(),
+            Event::Stop => {
+                self.hireling_stop();
+                // Taken now, so the orb shows the stop at once.
+                self.hireling_tend();
+            }
             Event::Hidden => {
                 // Put away, nobody is left to answer what it asked.
                 self.takeover_orb_put_away();

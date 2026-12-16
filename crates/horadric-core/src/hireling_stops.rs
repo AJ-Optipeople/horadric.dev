@@ -568,6 +568,34 @@ impl EscTaps {
     }
 }
 
+/// What the human can see of the Hireling at work, for whether a press of
+/// theirs (the talk chord, a click on the cube, Esc twice) stops it rather
+/// than doing what it does at rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Busy {
+    /// A talker turn is out: the orb thinks, acts or streams its reply.
+    pub turn_out: bool,
+    /// Sentences wait for the talker: the orb shows "On it.".
+    pub waiting: bool,
+    /// The doer works on a task handed over.
+    pub doer: bool,
+    /// A reflex is under way.
+    pub reflex: bool,
+    /// The voice says something, or is about to.
+    pub speaking: bool,
+    /// The human stopped it already and has not spoken since.
+    pub paused: bool,
+}
+
+/// Whether the human sees the Hireling at work now, so their press is a
+/// stop. The voice counts even once stopped: a line the app says after a
+/// stop is heard, and must be as easy to cut. The rest does not once
+/// stopped: a cut turn still ending shows nothing, and the press is the
+/// orb's own again.
+pub fn busy(b: Busy) -> bool {
+    b.speaking || (!b.paused && (b.turn_out || b.waiting || b.doer || b.reflex))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1076,34 @@ mod tests {
         assert_eq!(e.left(1000), DOUBLE_ESC_US);
         assert_eq!(e.left(101_000), DOUBLE_ESC_US - 100_000);
         assert_eq!(e.left(1000 + DOUBLE_ESC_US + 1), 0);
+    }
+
+    #[test]
+    fn a_press_stops_only_what_is_seen_at_work() {
+        assert!(!busy(Busy::default()));
+        let thinking = Busy {
+            turn_out: true,
+            ..Busy::default()
+        };
+        assert!(busy(thinking));
+        // Stopped, the turn that is still ending is nobody's to stop again.
+        assert!(!busy(Busy {
+            paused: true,
+            ..thinking
+        }));
+        // The voice is cut whenever it speaks, stopped or not.
+        assert!(busy(Busy {
+            speaking: true,
+            paused: true,
+            ..Busy::default()
+        }));
+        assert!(busy(Busy {
+            waiting: true,
+            ..Busy::default()
+        }));
+        assert!(busy(Busy {
+            doer: true,
+            ..Busy::default()
+        }));
     }
 }
