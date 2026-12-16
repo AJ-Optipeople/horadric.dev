@@ -317,10 +317,18 @@ impl App {
     /// the orb's answer would wait on it.
     fn hireling_quest_add(&mut self, project: &str, title: &str, notes: &str, reply: Reply) {
         let found = self.hireling_project(project).and_then(|(name, dir, _)| {
-            Ok((name, reach::quest_args(&dir.to_string_lossy(), title, notes)?))
+            Ok((
+                name,
+                reach::quest_args(&dir.to_string_lossy(), title, notes)?,
+            ))
         });
         match found {
-            Ok((name, args)) => run_quest(args, format!("Added to {name}'s quest log."), "added", reply),
+            Ok((name, args)) => run_quest(
+                args,
+                format!("Added to {name}'s quest log."),
+                "added",
+                reply,
+            ),
             Err(e) => reply.send(json!({ "error": e })),
         }
     }
@@ -329,10 +337,15 @@ impl App {
     /// refuses a quest a session holds or another waits for.
     fn hireling_quest_remove(&mut self, project: &str, title: &str, reply: Reply) {
         let found = self.hireling_project(project).and_then(|(name, dir, _)| {
-            Ok((name, reach::quest_remove_args(&dir.to_string_lossy(), title)?))
+            Ok((
+                name,
+                reach::quest_remove_args(&dir.to_string_lossy(), title)?,
+            ))
         });
         match found {
-            Ok((name, args)) => run_quest(args, format!("From {name}'s quest log:"), "removed", reply),
+            Ok((name, args)) => {
+                run_quest(args, format!("From {name}'s quest log:"), "removed", reply)
+            }
             Err(e) => reply.send(json!({ "error": e })),
         }
     }
@@ -436,4 +449,3 @@ mod tests {
         assert_eq!(cut("abcdef", 3), "abc...");
     }
 }
-

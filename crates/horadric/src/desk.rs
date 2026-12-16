@@ -327,6 +327,7 @@ pub(crate) fn is_tool(name: &str) -> bool {
             | "desk_type"
             | "desk_press"
             | "desk_scroll"
+            | "desk_drag"
             | "desk_apps"
             | "desk_open"
     )
@@ -361,8 +362,8 @@ pub fn tools() -> Vec<Value> {
                  needs a desktop app, the mouse or the keyboard outside a web page; for a \
                  plain web page prefer the browser_ tools. {OPEN} Its text line gives the \
                  screen in physical pixels and the factor to multiply a spot in the picture \
-                 by for the x and y desk_click and desk_scroll take, since the picture may \
-                 be scaled down to width. With zoom the picture is only that region of the \
+                 by for the x and y desk_click, desk_scroll and desk_drag take, since the \
+                 picture may be scaled down to width. With zoom the picture is only that region of the \
                  screen, at full resolution, and the line says what to add to a spot in it \
                  as well: look at the whole desk first, then zoom in where the text is too \
                  small to read."
@@ -444,6 +445,16 @@ pub fn tools() -> Vec<Value> {
                 },
             }),
             &["x", "y", "delta"],
+        ),
+        tool(
+            "desk_drag",
+            &format!(
+                "Drag the mouse on the agent's desk: press at a point, glide to another and let \
+                 go. {} {ACT} Points are screen pixels, as for desk_click. {OPEN}",
+                crate::remote::DRAG
+            ),
+            crate::remote::drag_schema(None),
+            &[],
         ),
         tool(
             "desk_apps",
@@ -894,6 +905,7 @@ mod tests {
             ("desk_type", json!({ "text": "x" })),
             ("desk_press", json!({ "key": "Enter" })),
             ("desk_scroll", json!({ "x": 1, "y": 2, "delta": 1 })),
+            ("desk_drag", json!({ "from": [1, 2], "to": [30, 40] })),
             ("desk_apps", json!({})),
             ("desk_open", json!({ "app": "notepad" })),
         ]

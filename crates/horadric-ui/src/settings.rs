@@ -144,6 +144,8 @@ pub enum Field {
     DictationLanguage,
     /// Parakeet or Whisper for English.
     DictationEngine,
+    /// Whether dictation is written as English whatever is spoken.
+    TranslateDictation,
     /// Opens the words dictation should know.
     DictationWords,
     /// Whether Haiku tidies what was dictated.
@@ -244,6 +246,7 @@ impl Field {
             Field::DictationModel => "Larger ones hear better and take longer",
             Field::DictationLanguage => "What you speak, for a model that hears any language",
             Field::DictationEngine => "Parakeet hears English best and quickest; Danish stays on Whisper",
+            Field::TranslateDictation => "Speak any language, get English typed; uses the small any-language model",
             Field::DictationWords => "Names it mishears, and what you meant",
             Field::TidyDictation => "Haiku drops the ums and carries out \"scratch that\"",
             Field::Companion => {
@@ -309,6 +312,7 @@ impl Field {
             Field::Key(Action::Hireling) => {
                 "Puts the helper on your screen up, listening; again to type to it, once more away"
             }
+            Field::Key(Action::HirelingMute) => "Mutes the helper or lets it hear again, as a click on its cube does",
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
@@ -484,6 +488,8 @@ pub struct Values {
     pub dictation_language: String,
     /// The engine for English, by its label.
     pub dictation_engine: String,
+    /// Dictation is written as English whatever is spoken.
+    pub translate: bool,
     /// Haiku tidies what was dictated before it is typed.
     pub tidy: bool,
     /// The companion follows the work in other programs.
@@ -711,6 +717,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
         }
         Section::Dictation => {
             let (tidy, t) = switch(v.tidy);
+            let (translate, tr) = switch(v.translate);
             vec![
                 line(
                     Field::Microphone,
@@ -736,6 +743,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     &v.dictation_language,
                     Control::List,
                 ),
+                line(Field::TranslateDictation, "Translate to English", translate, tr),
                 line(
                     Field::DictationWords,
                     "Words it should know",
@@ -2387,6 +2395,7 @@ mod tests {
             dictation_model: "Small, English".into(),
             dictation_language: "English".into(),
             dictation_engine: "Automatic".into(),
+            translate: false,
             tidy: false,
             companion: false,
             towns: Vec::new(),
@@ -2497,6 +2506,7 @@ mod tests {
                 Field::DictationEngine,
                 Field::DictationModel,
                 Field::DictationLanguage,
+                Field::TranslateDictation,
                 Field::DictationWords,
                 Field::TidyDictation
             ]
@@ -2555,6 +2565,7 @@ mod tests {
                 Field::Key(Action::CompanionType),
                 Field::Key(Action::CompanionPause),
                 Field::Key(Action::Hireling),
+                Field::Key(Action::HirelingMute),
                 Field::KeysNote
             ]
         );

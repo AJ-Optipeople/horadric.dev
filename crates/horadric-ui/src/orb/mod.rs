@@ -23,6 +23,8 @@
 //! - [`set_voice`]: the voice switch as the app has it.
 //! - [`set_listening`]: whether its microphone is open. [`mic_on`]:
 //!   whether its mic switch is on, which the app opens the microphone by.
+//!   [`toggle_mic`]: the switch flipped, as a click on the cube flips it,
+//!   for the mute shortcut. [`set_mute_key`]: that shortcut's name.
 //! - [`set_fog`], [`fog`]: the fog setting. [`set_simple`], [`simple`]:
 //!   the flat cube in place of the real stone.
 //! - [`window`], [`owns`]: the cube's windows while it is up, for
@@ -37,7 +39,8 @@
 //! # What the human does on it
 //!
 //! A click on the cube mutes or unmutes the microphone; while it asks, a
-//! click takes the keyboard for the answer instead. A drag moves it. A
+//! click takes the keyboard for the answer instead, and while it thinks,
+//! acts or speaks, a click stops it. A drag moves it. A
 //! right click opens a small menu with the rest. The chord again while it
 //! is up takes the keyboard for typing to it: a bare line with a caret
 //! under the cube, Enter sends, Esc leaves; the chord once more hides it.
@@ -108,6 +111,9 @@ pub enum Event {
     Fog(bool),
     /// Show the session at work on the stage.
     Show,
+    /// Stop what it does now, by a click on the cube while it works or
+    /// its menu.
+    Stop,
     /// It went away, by the chord or its menu.
     Hidden,
 }
@@ -171,6 +177,8 @@ struct Model {
     /// What the human typed and has not sent: kept when the keyboard went
     /// elsewhere by a click, so it is there at the next chord.
     typed: String,
+    /// The mute shortcut's name, shown beside the menu's mute line.
+    mute_key: Option<String>,
 }
 
 impl Default for Model {
@@ -186,6 +194,7 @@ impl Default for Model {
             simple: false,
             keys: None,
             typed: String::new(),
+            mute_key: None,
         }
     }
 }
@@ -408,6 +417,11 @@ pub fn set_listening(on: bool) {
     if with_model(|m| std::mem::replace(&mut m.listening, on)) != on {
         refresh();
     }
+}
+
+/// The mute shortcut's name, None while it is not registered.
+pub fn set_mute_key(name: Option<String>) {
+    with_model(|m| m.mute_key = name);
 }
 
 /// Whether the mic switch is on.
@@ -642,13 +656,24 @@ fn on_float(e: float::Event) {
     }
 }
 
-/// A click on the cube: the answer's keyboard while it asks, else the
-/// mic switch.
+/// A click on the cube: the answer's keyboard while it asks, a stop while
+/// it works, else the mic switch.
 fn click() {
     if with_model(|m| m.question.is_some()) {
         take_keys();
         return;
     }
+    if working() {
+        send(Event::Stop);
+        return;
+    }
+    toggle_mic();
+}
+
+/// Flips the mic switch. The app opens or closes the microphone on the
+/// event, which it does only while the cube is up; put away, the switch
+/// still holds for the next time it comes up.
+pub fn toggle_mic() {
     let on = with_model(|m| {
         m.mic = !m.mic;
         m.mic
@@ -769,6 +794,16 @@ fn edit(f: impl FnOnce(&mut String)) {
     refresh();
 }
 
+/// Whether the cube shows it at work or its voice is heard: what a click
+/// stops, since what the human sees working they must be able to cut.
+fn working() -> bool {
+    let state = with_model(|m| m.state);
+    matches!(
+        state,
+        OrbState::Thinking | OrbState::Acting | OrbState::Speaking
+    ) || crate::voice::speaking()
+}
+
 /// The menu's lines, by id.
 const MIC: usize = 1;
 const VOICE: usize = 2;
@@ -777,25 +812,36 @@ const TYPE: usize = 4;
 const FOG: usize = 5;
 const SETTINGS: usize = 6;
 const HIDE: usize = 7;
+const STOP: usize = 8;
 
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
 /// drop the cube: [`hide`] buries it instead.
 fn open_menu() {
-    let (mic, voice, fog) = with_model(|m| (m.mic, m.voice, m.fog));
+    let (mic, voice, fog, mute_key) =
+        with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone()));
+    let mute = if mic {
+        "Mute microphone"
+    } else {
+        "Unmute microphone"
+    };
     let check = |id, label: &str, on| Item::Action {
         id,
         label: label.to_string(),
         checked: on,
         bold: false,
     };
-    let items = [
+    let mut items = vec![];
+    if working() {
+        items.push(Item::action(STOP, "Stop"));
+        items.push(Item::Separator);
+    }
+    items.extend([
         Item::action(
             MIC,
-            if mic {
-                "Mute microphone"
-            } else {
-                "Unmute microphone"
+            match mute_key {
+                Some(key) => format!("{mute}	{key}"),
+                None => mute.to_string(),
             },
         ),
         check(VOICE, "Voice", voice),
@@ -805,16 +851,10 @@ fn open_menu() {
         Item::Separator,
         Item::action(SETTINGS, "Settings"),
         Item::action(HIDE, "Hide"),
-    ];
+    ]);
     match menu::popup(&items) {
-        Some(MIC) => {
-            let on = with_model(|m| {
-                m.mic = !m.mic;
-                m.mic
-            });
-            refresh();
-            send(Event::Mic(on));
-        }
+        Some(STOP) => send(Event::Stop),
+        Some(MIC) => toggle_mic(),
         Some(VOICE) => {
             let on = with_model(|m| {
                 m.voice = !m.voice;

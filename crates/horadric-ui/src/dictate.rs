@@ -56,7 +56,7 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     DEVICE_STATE_ACTIVE, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, WAVEFORMATEX,
 };
@@ -225,12 +225,37 @@ static MIC: Mutex<Option<String>> = Mutex::new(None);
 static PICKED: Mutex<Voice> = Mutex::new(Voice {
     model: Model::SmallEn,
     language: Language::English,
+    translate: false,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Voice {
     pub model: Model,
     pub language: Language,
+    /// Written as English whatever is spoken, by Whisper's translate task.
+    pub translate: bool,
+}
+
+impl Voice {
+    /// The language Parakeet is asked about. Translating is Whisper's
+    /// task, so Parakeet is never picked for it, whatever is spoken.
+    pub fn engine_language(self) -> &'static str {
+        if self.translate {
+            "translate"
+        } else {
+            self.language.code()
+        }
+    }
+}
+
+/// The model translating needs: the one asked for when it can translate,
+/// else the small multilingual one, so it stays quick.
+pub fn translating_model(model: Model) -> Model {
+    if model.can_translate() {
+        model
+    } else {
+        Model::Small
+    }
 }
 
 /// The languages Settings offers. Whisper hears some ninety; these are
@@ -288,6 +313,7 @@ pub fn voice() -> Voice {
     PICKED.lock().map(|v| *v).unwrap_or(Voice {
         model: Model::SmallEn,
         language: Language::English,
+        translate: false,
     })
 }
 
@@ -358,19 +384,70 @@ pub fn engine_label(engine: Engine) -> String {
 fn listening_with() -> Which {
     let v = voice();
     match models() {
-        Some(m) => ears::pick(engine(), v.model, v.language.code(), &m),
+        Some(m) => ears::pick(engine(), v.model, v.engine_language(), &m),
         None => Which::Whisper(v.model),
     }
 }
 
+/// The voice with translating turned `on` or off. Turning it on needs the
+/// small any-language model and a spoken language that is not English,
+/// since English with the translate task is no translating: the model
+/// the human had is returned as the second value so turning it off puts
+/// it back, and Danish, the one other language, is picked.
+pub fn with_translate(v: Voice, on: bool, before: Option<Model>) -> (Voice, Option<Model>) {
+    if on {
+        let model = translating_model(v.model);
+        let language = match v.language {
+            Language::English => Language::Danish,
+            l => l,
+        };
+        let before = if model != v.model { Some(v.model) } else { before };
+        (Voice { model, language, translate: true }, before)
+    } else {
+        let model = before.filter(|_| v.translate).unwrap_or(v.model);
+        (Voice { model, translate: false, ..v }, None)
+    }
+}
+
+/// The model the human had before translating switched them to the small
+/// one, so turning translating off puts it back.
+static BEFORE_TRANSLATE: Mutex<Option<Model>> = Mutex::new(None);
+
+pub fn model_before_translate() -> Option<Model> {
+    BEFORE_TRANSLATE.lock().ok().and_then(|b| *b)
+}
+
+pub fn use_model_before_translate(model: Option<Model>) {
+    if let Ok(mut b) = BEFORE_TRANSLATE.lock() {
+        *b = model;
+    }
+}
+
+/// Translating on or off from Settings, with the model and language it
+/// needs ([`with_translate`]).
+pub fn use_translate(on: bool) {
+    let (v, before) = with_translate(voice(), on, model_before_translate());
+    use_model_before_translate(before);
+    use_voice(v);
+}
+
 /// The voice saved settings name, the small English model and English
-/// for what they do not.
-pub fn saved_voice(model: Option<&str>, language: Option<&str>) -> Voice {
-    Voice {
-        model: model.and_then(Model::from_folder).unwrap_or(Model::SmallEn),
-        language: language
-            .and_then(Language::from_code)
-            .unwrap_or(Language::English),
+/// for what they do not. A state file that translates with a model that
+/// cannot is read with the one that can.
+pub fn saved_voice(model: Option<&str>, language: Option<&str>, translate: bool) -> Voice {
+    let model = model.and_then(Model::from_folder).unwrap_or(Model::SmallEn);
+    let language = language
+        .and_then(Language::from_code)
+        .unwrap_or(Language::English);
+    let v = Voice {
+        model,
+        language,
+        translate: false,
+    };
+    if translate {
+        with_translate(v, true, None).0
+    } else {
+        v
     }
 }
 
@@ -1335,6 +1412,7 @@ fn writer() -> &'static Sender<Job> {
                     // Only the codes Settings offers are given, and every
                     // multilingual model knows them.
                     let _ = l.set_language(wanted.language.code());
+                    let _ = l.set_translate(wanted.translate);
                 }
                 match job {
                     Job::Prepare(_) => note(pane, Note::Ready),
@@ -1505,13 +1583,166 @@ fn record(stop: &AtomicBool, heard: &mut dyn FnMut(&[f32]) -> bool) -> Result<St
     }
 }
 
+/// A stream that hands over no packets this long is dead: shared mode
+/// sends one every 10 ms even from a muted microphone.
+const NO_PACKETS: Duration = Duration::from_secs(2);
+
+/// Nothing but exact zeros this long, after real sound came, and the
+/// stream is taken for dead. A microphone in a quiet room still hisses; a
+/// Bluetooth headset whose voice link dropped sends zeros for good.
+const FLATLINE: Duration = Duration::from_secs(5);
+
+/// How often the microphone to use is looked up again, to follow a change
+/// of Windows' default.
+const RECHECK: Duration = Duration::from_secs(2);
+
+/// Reopens in a row that brought not one packet before it gives up and
+/// says the microphone could not be read.
+const MOST_REOPENS: u32 = 3;
+
+/// Tells a capture stream gone dead from a quiet room, from what it hands
+/// over each turn. Pure, so it is tested without a microphone.
+#[derive(Default)]
+struct Pulse {
+    since_packet: Duration,
+    flat_for: Duration,
+    /// Real sound came on this stream, so zeros now mean it died.
+    sounded: bool,
+    /// Any packet came on this stream.
+    got: bool,
+}
+
+impl Pulse {
+    /// `step` passed and `chunk` came (empty when no packet did); `moved`
+    /// when the microphone to use is no longer this stream's. Why the
+    /// stream must be opened again, if it must.
+    fn beat(&mut self, step: Duration, chunk: &[f32], moved: bool) -> Option<&'static str> {
+        if chunk.is_empty() {
+            self.since_packet += step;
+        } else {
+            self.since_packet = Duration::ZERO;
+            self.got = true;
+            if chunk.iter().all(|&x| x == 0.0) {
+                self.flat_for += step;
+            } else {
+                self.flat_for = Duration::ZERO;
+                self.sounded = true;
+            }
+        }
+        if moved {
+            Some("the microphone to use changed")
+        } else if self.since_packet >= NO_PACKETS {
+            Some("no packets came")
+        } else if self.sounded && self.flat_for >= FLATLINE {
+            Some("it went flat")
+        } else {
+            None
+        }
+    }
+}
+
+/// Why the stream was reopened, for the trace and a debug run: a stream
+/// that died looks like a pause to the ear, which cannot tell the two.
+fn reopened(why: &str, mic: &str) {
+    mark_here("mic.reopen", None, why);
+    if std::env::var_os("HORADRIC_DEBUG").is_some() {
+        eprintln!("horadric: dictate: {mic} reopened, {why}");
+    }
+}
+
+/// The microphone, opened again whenever its stream dies, until `stop`,
+/// `heard` says it is done or [`LONGEST`] passed. A Bluetooth headset
+/// that switches profiles, or a default that moves, leaves a stream that
+/// errs, sends nothing or sends zeros; held on to, it stayed deaf until
+/// the headset was restarted.
 unsafe fn capture(
     stop: &AtomicBool,
     heard: &mut dyn FnMut(&[f32]) -> bool,
 ) -> windows::core::Result<String> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let mic = microphone(&devices)?;
-    let name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
+    let began = Instant::now();
+    let mut chunk = Vec::with_capacity(RATE as usize / 10);
+    let mut done = false;
+    let mut empty_reopens = 0u32;
+    let mut name = "the microphone".to_string();
+    let mut first = true;
+    loop {
+        // The first open fails at once, as before. A reopen can land while
+        // a Bluetooth headset is still switching profiles and its endpoint
+        // is being rebuilt, so a failed reopen is tried again like a dead
+        // stream rather than ending the dictation.
+        let opened = microphone(&devices).and_then(|mic| {
+            let stream = open_stream(&mic)?;
+            Ok((mic, stream))
+        });
+        let (mic, (client, capture)) = match opened {
+            Ok(o) => o,
+            Err(e) if first => return Err(e),
+            Err(e) => {
+                empty_reopens += 1;
+                if empty_reopens > MOST_REOPENS {
+                    return Err(e);
+                }
+                reopened(&format!("opening failed: {e}"), &name);
+                thread::sleep(Duration::from_millis(200));
+                if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+                    return Ok(name);
+                }
+                continue;
+            }
+        };
+        first = false;
+        let id = device_id(&mic);
+        name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
+        let mut pulse = Pulse::default();
+        let mut checked = Instant::now();
+        let mut last = Instant::now();
+        let mut why = None;
+        while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
+            thread::sleep(Duration::from_millis(20));
+            chunk.clear();
+            let read = drain(&capture, &mut chunk);
+            // What came is heard before the stream is given up on: when
+            // the default moves mid word, this chunk is real speech.
+            if !chunk.is_empty() {
+                done = heard(&chunk);
+            }
+            if let Err(e) = read {
+                why = Some(format!("reading failed: {e}"));
+                break;
+            }
+            let moved = checked.elapsed() >= RECHECK && {
+                checked = Instant::now();
+                microphone(&devices).is_ok_and(|now| device_id(&now) != id)
+            };
+            let step = last.elapsed();
+            last = Instant::now();
+            if let Some(w) = pulse.beat(step, &chunk, moved) {
+                why = Some(w.to_string());
+                break;
+            }
+        }
+        let _ = client.Stop();
+        let Some(why) = why.filter(|_| !done) else {
+            return Ok(name);
+        };
+        reopened(&why, &name);
+        empty_reopens = if pulse.got { 0 } else { empty_reopens + 1 };
+        if empty_reopens > MOST_REOPENS {
+            return Err(windows::core::Error::new(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+                format!("{name} stopped sending sound ({why})"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+        if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+            return Ok(name);
+        }
+    }
+}
+
+/// A shared mode stream on `mic` at [`RATE`], mono floats, started.
+unsafe fn open_stream(mic: &IMMDevice) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
     let client: IAudioClient = mic.Activate(CLSCTX_ALL, None)?;
     let format = WAVEFORMATEX {
         // WAVE_FORMAT_IEEE_FLOAT.
@@ -1534,37 +1765,50 @@ unsafe fn capture(
     )?;
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
-    let began = Instant::now();
-    let mut chunk = Vec::with_capacity(RATE as usize / 10);
-    let mut done = false;
-    while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
-        thread::sleep(Duration::from_millis(20));
-        chunk.clear();
-        while capture.GetNextPacketSize()? > 0 {
-            let mut data = std::ptr::null_mut();
-            let (mut frames, mut flags) = (0u32, 0u32);
-            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                chunk.extend(std::iter::repeat_n(0.0, frames as usize));
-            } else {
-                chunk.extend_from_slice(std::slice::from_raw_parts(
-                    data.cast::<f32>(),
-                    frames as usize,
-                ));
-            }
-            capture.ReleaseBuffer(frames)?;
+    Ok((client, capture))
+}
+
+/// Every packet waiting in `capture`, appended to `chunk`.
+unsafe fn drain(capture: &IAudioCaptureClient, chunk: &mut Vec<f32>) -> windows::core::Result<()> {
+    while capture.GetNextPacketSize()? > 0 {
+        let mut data = std::ptr::null_mut();
+        let (mut frames, mut flags) = (0u32, 0u32);
+        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+            chunk.extend(std::iter::repeat_n(0.0, frames as usize));
+        } else {
+            chunk.extend_from_slice(std::slice::from_raw_parts(
+                data.cast::<f32>(),
+                frames as usize,
+            ));
         }
-        if !chunk.is_empty() {
-            done = heard(&chunk);
-        }
+        capture.ReleaseBuffer(frames)?;
     }
-    let _ = client.Stop();
-    Ok(name)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translating_keeps_only_a_model_that_can() {
+        assert_eq!(translating_model(Model::SmallEn), Model::Small);
+        assert_eq!(translating_model(Model::LargeEn), Model::Small);
+        assert_eq!(translating_model(Model::Turbo), Model::Small);
+        assert_eq!(translating_model(Model::Small), Model::Small);
+        let v = saved_voice(Some("whisper-large-v3-turbo"), Some("da"), true);
+        assert_eq!((v.model, v.translate), (Model::Small, true));
+        // English is no language to translate from, and the old model
+        // comes back when translating goes off.
+        let e = Voice { model: Model::LargeEn, language: Language::English, translate: false };
+        let (on, before) = with_translate(e, true, None);
+        assert_eq!((on.model, on.language), (Model::Small, Language::Danish));
+        assert_eq!(before, Some(Model::LargeEn));
+        let (off, before) = with_translate(on, false, before);
+        assert_eq!((off.model, off.translate, before), (Model::LargeEn, false, None));
+        assert_eq!(saved_voice(Some("whisper-large-v3-turbo"), None, false).model, Model::Turbo);
+    }
 
     /// `secs` of a tone `loud` RMS, in 20 ms chunks as WASAPI gives them.
     fn sound(loud: f32, secs: f32) -> Vec<Vec<f32>> {
@@ -1686,6 +1930,38 @@ mod tests {
         let loudest = s.iter().map(|v| v.unsigned_abs()).max().unwrap();
         assert!(loudest < i16::MAX as u16 / 6, "{loudest}");
         assert!(s.last().unwrap().unsigned_abs() < 200);
+    }
+
+    #[test]
+    fn a_dead_stream_is_told_from_a_quiet_room() {
+        let step = Duration::from_millis(20);
+        let hiss = vec![0.001f32; ms(20)];
+        let zeros = vec![0.0f32; ms(20)];
+        // A quiet room hisses for a minute and is never reopened.
+        let mut pulse = Pulse::default();
+        assert!((0..3000).all(|_| pulse.beat(step, &hiss, false).is_none()));
+        // Zeros from the start are a muted microphone, left alone.
+        let mut pulse = Pulse::default();
+        assert!((0..3000).all(|_| pulse.beat(step, &zeros, false).is_none()));
+        // Sound, then zeros for good: a headset's voice link dropped.
+        let mut pulse = Pulse::default();
+        pulse.beat(step, &hiss, false);
+        let flat = (1..=1000).find(|_| pulse.beat(step, &zeros, false).is_some());
+        assert_eq!(flat, Some(250));
+        // No packets at all for two seconds.
+        let mut pulse = Pulse::default();
+        pulse.beat(step, &hiss, false);
+        let none = (1..=1000).find(|_| pulse.beat(step, &[], false).is_some());
+        assert_eq!(none, Some(100));
+        // A late packet keeps it alive.
+        let mut pulse = Pulse::default();
+        for _ in 0..90 {
+            pulse.beat(step, &[], false);
+        }
+        assert!(pulse.beat(step, &hiss, false).is_none());
+        assert!(pulse.beat(step, &[], false).is_none());
+        // A new default is followed at once.
+        assert!(Pulse::default().beat(step, &hiss, true).is_some());
     }
 
     #[test]

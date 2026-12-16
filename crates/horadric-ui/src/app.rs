@@ -838,6 +838,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::companion::link::restore(saved.companion, saved.companion_paused);
     let keys_live = Action::ALL.map(|a| register_key(notify, a, keys[a.index()]));
     crate::dictate::use_chord(keys[Action::Dictate.index()]);
+    tell_orb_mute_key(&keys, &keys_live);
     web::set_sizes(&saved.page_sizes);
     ghost::set_speed_saved(saved.desktop_glide_ms);
     // On unless turned off: the human asked for no glide (2026-12-15).
@@ -1101,7 +1102,14 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::dictate::use_voice(crate::dictate::saved_voice(
         saved.dictation_model.as_deref(),
         saved.dictation_language.as_deref(),
+        saved.dictation_translate,
     ));
+    crate::dictate::use_model_before_translate(
+        saved
+            .dictation_model_before_translate
+            .as_deref()
+            .and_then(horadric_memory::speech::Model::from_folder),
+    );
     crate::dictate::use_engine(
         saved
             .dictation_engine
@@ -1351,6 +1359,13 @@ fn chords(saved: &BTreeMap<String, String>) -> [Chord; hotkey::COUNT] {
             .and_then(|s| Chord::parse(s))
             .unwrap_or_else(|| a.default_chord(horadric_hooks::dev()))
     })
+}
+
+/// The cube's menu shows the mute shortcut beside its mute line, but only
+/// one Windows holds: a chord another program took would mislead.
+fn tell_orb_mute_key(keys: &[Chord; hotkey::COUNT], live: &[bool; hotkey::COUNT]) {
+    let i = Action::HirelingMute.index();
+    crate::orb::set_mute_key(live[i].then(|| keys[i].name()));
 }
 
 /// Registers `action`'s shortcut on `chord`. False when another program
@@ -4622,10 +4637,13 @@ impl App {
                 Some(Action::CompanionType) => self.companion_type(),
                 Some(Action::CompanionPause) => self.companion_pause(),
                 Some(Action::Hireling) => {
-                    // While it acts, the chord is a stop before anything else.
-                    let stopped = crate::hireling_touch::chord_down();
+                    // While it is seen at work, the chord is a stop before
+                    // anything else, thinking or speaking as much as acting.
+                    let stopped =
+                        crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
                     self.hireling_chord(stopped);
                 }
+                Some(Action::HirelingMute) => crate::orb::toggle_mic(),
                 Some(Action::Toggle) => {
                     self.toggle();
                 }
@@ -6650,6 +6668,7 @@ impl App {
                     "English, as the model hears no other".to_string()
                 }
             },
+            translate: crate::dictate::voice().translate,
             tidy: crate::dictate::tidies(),
             companion: crate::companion::link::is_on(),
             towns: crate::town_settings::views(),
@@ -6817,6 +6836,7 @@ impl App {
             unregister_key(self.notify, a);
             self.keys_live[a.index()] = register_key(self.notify, a, self.keys[a.index()]);
         }
+        tell_orb_mute_key(&self.keys, &self.keys_live);
     }
 
     /// Gives Windows the companion's chords or takes them back, after the
@@ -7488,6 +7508,10 @@ impl App {
                 self.save();
             }
             Field::DictationWords => crate::dictate::edit_words(),
+            Field::TranslateDictation => {
+                crate::dictate::use_translate(!crate::dictate::voice().translate);
+                self.save();
+            }
             Field::TidyDictation => {
                 crate::dictate::use_tidy(!crate::dictate::tidies());
                 self.save();
@@ -7633,13 +7657,25 @@ impl App {
             Field::DictationModel => {
                 if let Some(m) = horadric_memory::speech::Model::ALL.get(i) {
                     let v = crate::dictate::voice();
-                    crate::dictate::use_voice(crate::dictate::Voice { model: *m, ..v });
+                    // A model picked is the one wanted, so none is put
+                    // back later; one that cannot translate wins over
+                    // the switch, which then reads off.
+                    crate::dictate::use_model_before_translate(None);
+                    crate::dictate::use_voice(crate::dictate::Voice {
+                        model: *m,
+                        translate: v.translate && m.can_translate(),
+                        ..v
+                    });
                     self.save();
                 }
             }
             Field::DictationLanguage => {
                 use horadric_memory::speech::Model;
                 if let Some(l) = crate::dictate::Language::ALL.get(i) {
+                    // English is no language to translate from.
+                    if *l == crate::dictate::Language::English {
+                        crate::dictate::use_translate(false);
+                    }
                     let v = crate::dictate::voice();
                     // Danish asked of an English model means a model for
                     // any language, the small one so it stays quick.
@@ -7650,6 +7686,7 @@ impl App {
                     crate::dictate::use_voice(crate::dictate::Voice {
                         model,
                         language: *l,
+                        ..v
                     });
                     self.save();
                 }
@@ -9972,6 +10009,9 @@ impl App {
             companion_paused: crate::companion::link::paused(),
             dictation_model: Some(crate::dictate::voice().model)
                 .filter(|m| *m != horadric_memory::speech::Model::SmallEn)
+                .map(|m| m.folder().to_string()),
+            dictation_translate: crate::dictate::voice().translate,
+            dictation_model_before_translate: crate::dictate::model_before_translate()
                 .map(|m| m.folder().to_string()),
             dictation_language: Some(crate::dictate::voice().language)
                 .filter(|l| *l != crate::dictate::Language::English)

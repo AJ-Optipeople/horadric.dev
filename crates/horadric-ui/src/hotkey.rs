@@ -33,10 +33,13 @@ pub enum Action {
     CompanionPause,
     /// The Hireling: its orb up and listening, or away.
     Hireling,
+    /// Mutes the Hireling's microphone or opens it again, as a click on
+    /// its cube does.
+    HirelingMute,
 }
 
 /// How many shortcuts there are.
-pub const COUNT: usize = 11;
+pub const COUNT: usize = 12;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -51,6 +54,7 @@ impl Action {
         Action::CompanionType,
         Action::CompanionPause,
         Action::Hireling,
+        Action::HirelingMute,
     ];
 
     /// Registered with Windows for every program, rather than read by the
@@ -103,6 +107,7 @@ impl Action {
             Action::CompanionType => "companion_type",
             Action::CompanionPause => "companion_pause",
             Action::Hireling => "hireling",
+            Action::HirelingMute => "hireling_mute",
         }
     }
 
@@ -119,6 +124,7 @@ impl Action {
             Action::CompanionType => "Type the companion's answer",
             Action::CompanionPause => "Pause the companion",
             Action::Hireling => "Call the Hireling",
+            Action::HirelingMute => "Mute the Hireling",
         }
     }
 
@@ -130,13 +136,29 @@ impl Action {
     /// terminal; it is no global, so dev and installed share it.
     /// The companion's letters, G, J and B, type nothing with AltGr on
     /// the Danish, German and Polish layouts, and Word has no shortcut
-    /// of its own on Ctrl+Alt with any of them. The Hireling's U is the
-    /// same.
+    /// of its own on Ctrl+Alt with any of them. The Hireling's mute, Y,
+    /// is the same: M would read better, but AltGr+M types µ on the
+    /// Danish and German layouts and Word puts a comment on Ctrl+Alt+M.
+    /// The Hireling is called often, so its chord is one hand, thumb and
+    /// pinky: Ctrl+Shift+Space, which types nothing. Ctrl+Shift+C was
+    /// nearer to hand but is Copy in terminals and DevTools. Shift is
+    /// held already, so a dev instance keeps the Hireling's old dev
+    /// chord, Ctrl+Alt+Shift+U.
     pub fn default_chord(self, dev: bool) -> Chord {
         if self == Action::Dictate {
             return Chord {
                 mods: Mods {
                     ctrl: true,
+                    ..Mods::default()
+                },
+                key: VK_SPACE,
+            };
+        }
+        if self == Action::Hireling && !dev {
+            return Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
                     ..Mods::default()
                 },
                 key: VK_SPACE,
@@ -153,6 +175,7 @@ impl Action {
             Action::CompanionType => u16::from(b'J'),
             Action::CompanionPause => u16::from(b'B'),
             Action::Hireling => u16::from(b'U'),
+            Action::HirelingMute => u16::from(b'Y'),
             Action::Dictate => VK_SPACE,
         };
         Chord {
@@ -382,12 +405,17 @@ mod tests {
                 "Ctrl+Alt+G",
                 "Ctrl+Alt+J",
                 "Ctrl+Alt+B",
-                "Ctrl+Alt+U"
+                "Ctrl+Shift+Space",
+                "Ctrl+Alt+Y"
             ]
         );
         assert_eq!(
             Action::Next.default_chord(true).name(),
             "Ctrl+Alt+Shift+Space"
+        );
+        assert_eq!(
+            Action::Hireling.default_chord(true).name(),
+            "Ctrl+Alt+Shift+U"
         );
     }
 

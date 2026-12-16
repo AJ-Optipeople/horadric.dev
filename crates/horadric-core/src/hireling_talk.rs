@@ -59,6 +59,7 @@ pub const TOOLS: &[&str] = &[
     "takeover_click",
     "takeover_type",
     "takeover_press",
+    "takeover_drag",
     "takeover_do",
     "takeover_open",
     "trail_recall",
@@ -90,6 +91,7 @@ pub const DENIED: &[&str] = &[
     "companion_offer",
     "desk_apps",
     "desk_click",
+    "desk_drag",
     "desk_open",
     "desk_press",
     "desk_screenshot",
@@ -105,6 +107,7 @@ pub const DENIED: &[&str] = &[
     "lore_outline",
     "lore_recall",
     "remote_click",
+    "remote_drag",
     "remote_open",
     "remote_press",
     "remote_screenshot",
@@ -156,7 +159,9 @@ pub const SYSTEM: &str = "You are the Hireling, a helper on the human's own Wind
     off, say you can only see the window in front. \
     Each command comes with the window in front and what can be acted on in it, by ref, and \
     each action's answer tells what changed since: act on those refs at once, and call \
-    takeover_snapshot only when what you need was not told. A thing of one to three steps, \
+    takeover_snapshot only when what you need was not told. To draw, as in Paint, or to drag \
+    and drop, use takeover_drag with points read off a takeover_screenshot of the whole \
+    window, a whole figure in one call. A thing of one to three steps, \
     like going to a site or opening a program, you do yourself, at once, in one takeover_do, \
     each action with what you expect to see after it, rather than one tool call at a time. \
     Hand over to the doer with hireling_hand_over only work that needs many steps or \
