@@ -15,6 +15,8 @@
 - A [/] quest whose session a dev instance started (state in %APPDATA%\Horadric-dev) died with it: no tell reaches it, hand it to the human with "restart it" at once (lore #51).
 
 ## Lately
+- 2026-12-16 "improve the words it speaks" stopped while its two workers still run: own work, no tell, noted it.
+- 2026-12-16 Kept "teach the Hireling how to pronounce words" apart from "improve the words it speaks" (hearing vs speaking, the running quest says so); kept its After: line, noted Assumed and sonnet.
 - 2026-12-16 Left "translate what the user says" apart from "improve the words it speaks" (translation vs vocabulary fixes), noted Assumed and sonnet.
 - 2026-10-30 Round (21:13, hourly, main at 4a72e18): the human's tray, Cube removal and 3D Sanctuary commits (21:00 to 21:12) are past the 15:54 build, but app.rs, layout.rs, render.rs and settings.rs sit uncommitted from a live session, so held "Ship Local". No aim, log done.
 - 2026-10-30 Round (hourly, main at b390489, only my memory since the v0.37.0 ship): no aim, log done. Nothing to do.
