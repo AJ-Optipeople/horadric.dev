@@ -10,7 +10,8 @@
 
 /// The `horadric mcp` tools the talker and the doer have beside takeover,
 /// listed only to a Hireling session. The first two only read; the rest
-/// change something.
+/// change something. `hireling_clear` is about the talker itself, not a
+/// project: its session ends once its turn does, never under it.
 pub const TOOLS: &[&str] = &[
     "hireling_projects",
     "hireling_sessions",
@@ -18,6 +19,7 @@ pub const TOOLS: &[&str] = &[
     "hireling_start",
     "hireling_send",
     "hireling_quest_add",
+    "hireling_clear",
 ];
 
 /// What the talker is told of these tools, after its own prompt.
@@ -35,7 +37,10 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     operate your own orb or Horadric's Settings, which only the human changes (you may open \
     them for the human to look at), and never answer a question Horadric puts to the human, about a \
     permission or a confirmation: those are theirs. For everything else on the PC, use the \
-    takeover tools as before.";
+    takeover tools as before. When the human asks you to clear yourself, forget this \
+    conversation or start over, call hireling_clear: once this turn ends, your next sentence \
+    goes to a fresh session that remembers nothing of this one, so say anything you still \
+    have to say in this turn.";
 
 /// What the stage shows as a sentence is sent: its project, by name and
 /// folder, and the session in front there, by name and id.
@@ -199,6 +204,14 @@ pub fn quest_args(project: &str, title: &str, notes: &str) -> Result<Vec<String>
     Ok(args)
 }
 
+/// Whether the talker that asked `hireling_clear` is ended now. Never
+/// while a turn of it is out: the call comes from inside that turn, and
+/// ending it there would cut the answer the human is waiting for. A turn
+/// the human's second half superseded is still ending too.
+pub fn clear_now(asked: bool, turn_out: bool, superseded: bool) -> bool {
+    asked && !turn_out && !superseded
+}
+
 /// `text` on one line, its runs of space made one.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -299,6 +312,14 @@ mod tests {
         assert!(quest_args("--cloud", "Fix", "").is_err());
         assert!(quest_args("", "Fix", "").is_err());
         assert!(quest_args("website", "  ", "").is_err());
+    }
+
+    #[test]
+    fn a_clear_waits_for_the_turn_that_asked_it_to_end() {
+        assert!(!clear_now(true, true, false));
+        assert!(!clear_now(true, false, true));
+        assert!(!clear_now(false, false, false));
+        assert!(clear_now(true, false, false));
     }
 
     #[test]

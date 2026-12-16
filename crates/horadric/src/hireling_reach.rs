@@ -1,7 +1,8 @@
 //! The Hireling's reach into Horadric's projects in `horadric mcp`
 //! (docs/plan/skydive.md, decided 2026-12-15): it lists the projects and
 //! their sessions, shows one on the stage, starts a session in a project,
-//! tells a session something and adds a quest to a project's log. Each is
+//! tells a session something, adds a quest to a project's log and clears
+//! the Hireling's own session once its turn ends. Each is
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
 
@@ -26,6 +27,7 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_start" => "hireling.start",
         "hireling_send" => "hireling.send",
         "hireling_quest_add" => "hireling.quest_add",
+        "hireling_clear" => "hireling.clear",
         _ => return None,
     })
 }
@@ -95,6 +97,14 @@ fn tools_for(hireling: bool) -> Vec<Value> {
                 "notes": s("What the session working on it should know"),
             }),
             &["project", "title"],
+        ),
+        tool(
+            "hireling_clear",
+            "Clears your own session, as /clear would: once this turn ends, your next sentence \
+             goes to a fresh session that remembers nothing of this conversation. Only when \
+             the human asks for it.",
+            json!({}),
+            &[],
         ),
     ]
 }

@@ -146,6 +146,9 @@ struct State {
     answered: bool,
     /// The talker's last sentence asked the human something.
     asked: bool,
+    /// The talker called `hireling_clear`: it ends once its turn does,
+    /// and the next one starts with no memory carried ([`ask_clear`]).
+    clear: bool,
     /// The human went on speaking right after a sentence ([`resumed`]):
     /// what waits is not sent until the rest of it comes, or since when.
     held: Option<Instant>,
@@ -550,6 +553,13 @@ pub(crate) fn live(id: &str) {
     }
 }
 
+/// The talker asked to be cleared, from inside its turn: it is ended once
+/// that turn ends ([`App::hireling_clear_if_asked`]), not now, which would
+/// cut the answer the human waits for.
+pub(super) fn ask_clear() {
+    with(|s| s.clear = true);
+}
+
 /// A prompt of the app's own went to the talker (the doer's report): its
 /// turn is out as a sentence's would be.
 fn prompted() {
@@ -865,6 +875,7 @@ impl App {
         }
         reflex::tend();
         self.hireling_watch_talker();
+        self.hireling_clear_if_asked();
         self.hireling_send();
         self.hireling_rest_if_idle();
         // For how long a quiet ends what the human says next.
@@ -980,6 +991,7 @@ impl App {
     /// that went away, and the stops' rest once a turn's last hook is in.
     pub(crate) fn hireling_tick(&mut self) {
         self.hireling_watch_talker();
+        self.hireling_clear_if_asked();
         self.hireling_send();
         self.hireling_rest_if_idle();
     }
@@ -1019,6 +1031,30 @@ impl App {
             s.talker = None;
             s.rotated = Some(id);
         });
+    }
+
+    /// Ends the talker that called `hireling_clear` once the turn it called
+    /// from is over, as a rotation ends one, and drops the memory a fresh
+    /// talker would be told: a clear that carried the last commands over
+    /// would clear nothing. Before the sentences waiting are sent, so what
+    /// the human said meanwhile goes to the fresh one. The grants pass on
+    /// as in a rotation: forgetting the talk takes back nothing the human
+    /// allowed.
+    fn hireling_clear_if_asked(&mut self) {
+        let (asked, out, superseded) = with(|s| (s.clear, s.turn_out, s.superseded));
+        if !horadric_core::hireling_reach::clear_now(asked, out, superseded) {
+            return;
+        }
+        let talker = with(|s| {
+            s.clear = false;
+            s.memory = Memory::default();
+            s.carry = false;
+            s.talker.take()
+        });
+        if let Some(id) = talker {
+            self.end(&id);
+            with(|s| s.rotated = Some(id));
+        }
     }
 
     /// The orb says once when a limit of the account is at 80 percent,

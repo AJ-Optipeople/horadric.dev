@@ -6,7 +6,8 @@
 //! (`projects`, `sessions`); the rest change something, each through the
 //! path the human's own click takes: the stage's `reveal` and
 //! `fill_stage`, a new Folio as the cluster's plus starts one,
-//! `send_prompt`, and `horadric quest add`.
+//! `send_prompt`, and `horadric quest add`. `clear` only marks the talker
+//! to be ended once its turn does ([`super::ask_clear`]).
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,11 @@ const TALKER_ONLY: &str = "Only the Hireling's talker, which hears the human, sh
 /// Why a turn the human did not begin changes nothing.
 const NOT_ASKED: &str = "The human said nothing that asked for this in this turn, so nothing was \
     done. Tell them in a sentence and let them say whether they want it.";
+
+/// What `hireling_clear` answers: the clear is only asked for here, and
+/// the talker still has its turn to finish.
+const CLEARED: &str = "Cleared. Once this turn ends, the human's next sentence goes to a fresh \
+    session that remembers nothing of this one. Finish what you were saying now.";
 
 /// How much of a session's last reply the listing tells.
 const SAID_CHARS: usize = 240;
@@ -89,6 +95,10 @@ impl App {
             "hireling.quest_add" => {
                 let (p, t, n) = (word(b, "project"), word(b, "title"), word(b, "notes"));
                 return self.hireling_quest_add(p, t, n, call.reply);
+            }
+            "hireling.clear" => {
+                super::ask_clear();
+                Ok(CLEARED.to_string())
             }
             _ => Err("unknown Hireling call".to_string()),
         };
