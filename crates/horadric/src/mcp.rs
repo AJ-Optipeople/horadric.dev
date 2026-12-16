@@ -1794,7 +1794,7 @@ mod tests {
             assert!(talker.contains(&mcp_tool(name)), "talker lacks {name}");
             assert!(doer.contains(&mcp_tool(name)), "doer lacks {name}");
         }
-        assert_eq!(crate::hand_over::is_tool(HAND_OVER_TOOL), true);
+        assert!(crate::hand_over::is_tool(HAND_OVER_TOOL));
         assert!(talker.contains(&mcp_tool(HAND_OVER_TOOL)));
         assert!(!doer.contains(&mcp_tool(HAND_OVER_TOOL)));
     }

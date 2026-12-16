@@ -993,8 +993,10 @@ impl Maker {
         let (pcm, data) = speak_split::wav(&bytes).ok_or_else(bad)?;
         let skip = if pcm.bits == 16 {
             let samples: Vec<i16> = data
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
                 .collect();
             speak_split::onset(&samples, pcm.channels as usize, pcm.rate) * pcm.frame()
         } else {

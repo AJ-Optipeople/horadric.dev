@@ -19,7 +19,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows_numerics::Vector2;
 
-use super::layer::{d2rect, Pen};
+use super::layer::{d2rect, Pen, Pose};
 use crate::particles::{self, Burst, Kind};
 use crate::render::{self, color};
 use crate::sparks::RUNES;
@@ -73,7 +73,7 @@ pub(super) unsafe fn draw(p: &Pen, s: &MarkScene) {
     p.circle(tip, 2.8, ink, None);
 
     let at = (TIP + RUNE_AT.0, TIP + RUNE_AT.1);
-    p.rune_on_anything(s.rune, at, (0.0, -1.0), RUNE_H, ink, RUNE_CUT, 1.0);
+    p.rune_on_anything(s.rune, Pose::upright(at, RUNE_H), ink, RUNE_CUT, 1.0);
 
     if let Some((layout, w)) = s.name {
         // A small dark plate, so the name reads on whatever is behind.

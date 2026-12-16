@@ -205,7 +205,7 @@ fn check() -> Result<(), Refusal> {
 fn uac_up() -> Option<&'static str> {
     let mine = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
         .ok()
-        .and_then(|d| desktop_name(d));
+        .and_then(desktop_name);
     let input = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
         .ok()
         .and_then(|d| {

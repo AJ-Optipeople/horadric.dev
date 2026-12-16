@@ -423,6 +423,25 @@ pub(super) struct Pen<'a> {
     round: Option<&'a ID2D1StrokeStyle>,
 }
 
+/// Where a rune stands: `h` tall, centred on `at`, its head toward `up`
+/// (a unit vector, (0, -1) for one standing upright).
+#[derive(Clone, Copy)]
+pub(super) struct Pose {
+    pub at: (f32, f32),
+    pub up: (f32, f32),
+    pub h: f32,
+}
+
+impl Pose {
+    pub fn upright(at: (f32, f32), h: f32) -> Self {
+        Pose {
+            at,
+            up: (0.0, -1.0),
+            h,
+        }
+    }
+}
+
 pub(super) fn d2rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left: x,
@@ -493,23 +512,14 @@ impl Pen<'_> {
         );
     }
 
-    /// One of the twelve runes of [`crate::sparks::RUNES`], `h` tall and
-    /// centred on `at`, its head toward `up` (a unit vector, (0, -1) for
-    /// one standing upright), `drawn` of its strokes cut so far in the
-    /// order a hand would cut them, `width` wide in `ink`.
-    pub unsafe fn rune(
-        &self,
-        which: usize,
-        at: (f32, f32),
-        up: (f32, f32),
-        h: f32,
-        ink: Color,
-        width: f32,
-        drawn: f32,
-    ) {
+    /// One of the twelve runes of [`crate::sparks::RUNES`], standing as
+    /// `pose` says, `drawn` of its strokes cut so far in the order a hand
+    /// would cut them, `width` wide in `ink`.
+    pub unsafe fn rune(&self, which: usize, pose: Pose, ink: Color, width: f32, drawn: f32) {
         if ink.a <= 0.0 {
             return;
         }
+        let Pose { at, up, h } = pose;
         let strokes = RUNES[which % RUNES.len()];
         // Across is a quarter turn from up, so an upright rune reads as
         // the table draws it.
@@ -549,15 +559,13 @@ impl Pen<'_> {
     pub unsafe fn rune_on_anything(
         &self,
         which: usize,
-        at: (f32, f32),
-        up: (f32, f32),
-        h: f32,
+        pose: Pose,
         ink: Color,
         width: f32,
         level: f32,
     ) {
         let bed = Color::rgb(0x000000).with_alpha(0.55 * level);
-        self.rune(which, at, up, h, bed, width + 2.0, 1.0);
-        self.rune(which, at, up, h, ink.with_alpha(level), width, 1.0);
+        self.rune(which, pose, bed, width + 2.0, 1.0);
+        self.rune(which, pose, ink.with_alpha(level), width, 1.0);
     }
 }

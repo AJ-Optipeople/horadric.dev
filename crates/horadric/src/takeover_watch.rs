@@ -2520,7 +2520,9 @@ pub(crate) mod tests {
             text: Some(t.into()),
             ..Default::default()
         };
-        let hit = |t: &str, c: &Change| verdict(&u(t), &[], &[c.clone()], 0, 0, None).is_some();
+        let hit = |t: &str, c: &Change| {
+            verdict(&u(t), &[], std::slice::from_ref(c), 0, 0, None).is_some()
+        };
         // The title of the window a value changed in did not appear.
         let v = value(0, Some("a"), "b");
         assert!(!hit("Settings", &v));
@@ -2560,7 +2562,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let note = Change::skipped(5);
-        assert_eq!(verdict(&u, &[], &[note.clone()], 0, 0, None), None);
+        assert_eq!(
+            verdict(&u, &[], std::slice::from_ref(&note), 0, 0, None),
+            None
+        );
         assert_eq!(note.brought(), None);
         assert_eq!(note.title, "");
         let mut p = value(0, None, "");

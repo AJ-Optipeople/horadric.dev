@@ -207,6 +207,9 @@ thread_local! {
     static FLOAT: RefCell<Option<Box<Float>>> = const { RefCell::new(None) };
     /// Cubes put away whose windows may still be in a message of theirs:
     /// dropped from the message loop, never from inside one.
+    // The windows hold a pointer to their Float, so each stays in the box
+    // it was made in: moving it into the Vec would leave them dangling.
+    #[allow(clippy::vec_box)]
     static GRAVE: RefCell<Vec<Box<Float>>> = const { RefCell::new(Vec::new()) };
     static PUSHED: RefCell<Pushed> = RefCell::new(Pushed::default());
     static PULSE: Cell<usize> = const { Cell::new(0) };

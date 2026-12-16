@@ -110,7 +110,7 @@ static SINK: SinkVtable = SinkVtable {
 
 impl Sink {
     /// A sink with one reference, which the `IUnknown` returned owns.
-    fn new(to: HWND, message: u32, mark: u16) -> IUnknown {
+    fn unknown(to: HWND, message: u32, mark: u16) -> IUnknown {
         let sink = Box::new(Sink {
             vtable: &SINK,
             refs: Cell::new(1),
@@ -294,7 +294,7 @@ impl Rdp {
     }
 
     fn listen(&self, to: HWND, message: u32, mark: u16) -> Option<(IConnectionPoint, u32)> {
-        let sink = Sink::new(to, message, mark);
+        let sink = Sink::unknown(to, message, mark);
         unsafe {
             let points: IConnectionPointContainer = self.control.0.cast().ok()?;
             let point = points.FindConnectionPoint(&EVENTS).ok()?;

@@ -626,9 +626,8 @@ impl Encoder {
     unsafe fn new(size: (u32, u32), bitrate: u32) -> Result<Encoder, String> {
         let mut why = String::from("no H.264 encoder is installed");
         let hardware = !HARDWARE_FAILED.load(Ordering::SeqCst);
-        let tries = hardware
-            .then(|| encoders(true))
-            .unwrap_or_default()
+        let first = if hardware { encoders(true) } else { Vec::new() };
+        let tries = first
             .into_iter()
             .map(|a| (a, true))
             .chain(encoders(false).into_iter().map(|a| (a, false)));

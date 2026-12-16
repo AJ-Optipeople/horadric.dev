@@ -2836,8 +2836,10 @@ unsafe fn clip_bytes(format: u32) -> Option<Vec<u8>> {
 unsafe fn open_clip_text() -> Option<String> {
     let bytes = clip_bytes(CF_UNICODETEXT)?;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_ne_bytes(b))
         .take_while(|u| *u != 0)
         .collect();
     Some(String::from_utf16_lossy(&units))
@@ -4006,7 +4008,7 @@ impl Takeover {
             more: false,
             origin,
         };
-        walk(&root, 0, "", &mut read, None, false);
+        walk(root, 0, "", &mut read, None, false);
         Ok(read)
     }
 

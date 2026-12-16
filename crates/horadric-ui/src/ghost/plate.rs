@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::Vector2;
 
-use super::layer::{d2rect, Area, Pen};
+use super::layer::{d2rect, Area, Pen, Pose};
 use super::rules::*;
 use super::shells::*;
 use super::Now;
@@ -132,7 +132,7 @@ pub(super) unsafe fn draw_title_runes(p: &Pen, t: Option<f32>, working: bool, by
         } else {
             (theme::text_dim().mix(lamp(bypass), 0.25).fade(0.6), 1.0)
         };
-        p.rune(rune, at, (0.0, -1.0), TITLE_RUNE_H, ink, RUNE_CUT, drawn);
+        p.rune(rune, Pose::upright(at, TITLE_RUNE_H), ink, RUNE_CUT, drawn);
     }
 }
 
@@ -154,9 +154,7 @@ pub(super) unsafe fn draw_running(p: &Pen, area: Area, rune: usize, t: Option<f3
     let at = (area.0 + area.2 / 2.0, area.1 + area.3 / 2.0);
     p.rune(
         rune,
-        at,
-        (0.0, -1.0),
-        11.0,
+        Pose::upright(at, 11.0),
         theme::working(),
         RUNE_CUT,
         cut_at(t, 0.0),

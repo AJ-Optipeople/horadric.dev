@@ -1175,7 +1175,9 @@ fn luma_of(x: i32, y: i32, w: i32, h: i32) -> Option<f32> {
             if StretchBlt(mem, 0, 0, N, N, Some(screen), x, y, w, h, SRCCOPY).as_bool() {
                 let px = std::slice::from_raw_parts(bits as *const u8, (N * N * 4) as usize);
                 let sum: f32 = px
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| 0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32)
                     .sum();
                 out = Some(sum / (N * N) as f32);
