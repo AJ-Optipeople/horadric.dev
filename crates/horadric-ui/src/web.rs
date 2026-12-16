@@ -17,7 +17,8 @@
 //! The pane window is destroyed whenever the stage shows another project,
 //! and a destroyed WebView loses its page. So the WebViews belong to this
 //! module, not to the pane: the pane lends them a window while it is shown,
-//! and the rest of the time they wait, hidden, on the app's window.
+//! and the rest of the time they wait on a hidden window of
+//! their own (see `park_hwnd`).
 //!
 //! The browser listens for the DevTools protocol on a port on 127.0.0.1,
 //! so the agent in a session can see and drive the page you see. The port
@@ -157,7 +158,7 @@ struct Tab {
     snap: u64,
     /// Agents' DevTools calls still unanswered. A hidden page draws
     /// nothing, and a screenshot or a click waits for it to draw, so a
-    /// page off the stage is shown on the app's hidden window meanwhile.
+    /// page off the stage is shown on the hidden park window meanwhile.
     driven: u32,
     /// The DevTools calls sent to it and not yet answered, so they can be
     /// failed when it goes: WebView2 need not answer a call whose page or
@@ -266,7 +267,7 @@ impl Tab {
 struct Web {
     tabs: Vec<Tab>,
     active: usize,
-    /// The pane it is shown in, or None while it waits on the app window.
+    /// The pane it is shown in, or None while it waits on the park window.
     pane: Option<HWND>,
     /// Where the page goes in the pane, in the pane's pixels.
     bounds: RECT,
@@ -357,7 +358,7 @@ thread_local! {
     /// the stage. See [`crate::web_window`].
     static POPPED: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
-    /// The app's hidden window, where a page not on the stage waits.
+    /// The hidden window a page not on the stage waits on, once made.
     static PARK: Cell<isize> = const { Cell::new(0) };
     /// The pages the user went to, read from its file when first needed.
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
@@ -509,13 +510,67 @@ fn set_busy(key: &str, id: u64, set: impl FnOnce(&mut Option<u64>)) {
     }
 }
 
-/// Where a page not on the stage waits: the app's hidden window.
-pub fn init(park: HWND) {
-    PARK.with(|p| p.set(park.0 as isize));
+/// Where a page not on the stage waits: a hidden window of the browser's
+/// own, made the first time a page needs it.
+fn park_hwnd() -> HWND {
+    let mut park = PARK.with(Cell::get);
+    if park == 0 {
+        park = match make_park() {
+            Ok(h) => h.0 as isize,
+            Err(e) => {
+                eprintln!("horadric: no window for the browser's pages: {e}");
+                0
+            }
+        };
+        PARK.with(|p| p.set(park));
+    }
+    HWND(park as *mut _)
 }
 
-fn park_hwnd() -> HWND {
-    HWND(PARK.with(Cell::get) as *mut _)
+/// The park window. Never the app's own: a page parked there is a child
+/// window of the browser's process, which ties the parent's input to
+/// that process, and the app's window takes the tray's clicks, so a busy
+/// browser left the tray menu white and dead.
+fn make_park() -> windows::core::Result<HWND> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let class = windows::core::w!("HoradricWebPark");
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(park_proc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        // Never shown, and a tool window, so it never reaches alt-tab.
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            windows::core::w!("Horadric browser"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+}
+
+unsafe extern "system" fn park_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// The one profile every Horadric shares, dev instances too, so a login
@@ -1770,7 +1825,7 @@ fn show(key: &str) {
     for p in placed.iter().filter(|p| !p.shown) {
         unsafe {
             // An agent's call in flight still needs a page off the stage
-            // drawn, on the app window, not over the shown one.
+            // drawn, on the park window, not over the shown one.
             if p.driven {
                 let _ = p.controller.SetParentWindow(park_hwnd());
             } else {
@@ -1831,7 +1886,7 @@ fn apply(c: &ICoreWebView2Controller, bounds: RECT, zoom: Option<f64>, fitted: b
     }
 }
 
-/// The pane `hwnd` is going: the tabs wait on the app window, hidden,
+/// The pane `hwnd` is going: the tabs wait on the park window, hidden,
 /// until a pane shows them again. Only when they are still that pane's,
 /// since a new pane may have taken them first.
 pub fn detach(key: &str, hwnd: HWND) {

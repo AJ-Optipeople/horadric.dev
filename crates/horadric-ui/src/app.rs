@@ -824,7 +824,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     let notify = create_app_window()?;
     let notify_id = notify.0 as isize;
     APP_WINDOW.with(|w| w.set(notify_id));
-    web::init(notify);
     crate::forge::init(notify_id, WM_HORADRIC_INPUT);
     // Locking the screen is going away, and unlocking it coming back.
     unsafe {
