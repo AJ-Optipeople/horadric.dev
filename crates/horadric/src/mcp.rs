@@ -1237,6 +1237,7 @@ fn call_turn(name: &str) -> Option<String> {
 /// Asks the app through `app`, marking the ask and the answer in the
 /// current turn, which goes with the body so the app marks its own
 /// stages (the human's answer, the glide) in it too.
+#[cfg(windows)]
 fn traced_ask<A: FnMut(Value) -> Result<Value, String>>(
     app: &mut A,
     mut body: Value,
