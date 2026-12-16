@@ -494,10 +494,9 @@ pub(crate) fn local(list: &[Task]) -> Vec<Task> {
 
 /// The quest the runner sends next, by index: the first open one of the
 /// cloud's the list's order lets through. The order is the runner's own
-/// (`tasks::next`), so a quest waiting on the human, a paused session or
-/// an `After:` line holds a send as it holds a start. A quest for a
-/// session here does not, and neither do the sessions in hand: the cloud
-/// takes no place among them.
+/// (`tasks::next`), so a paused session or an `After:` line holds a send
+/// as it holds a start. A quest for a session here does not, and neither
+/// do the sessions in hand: the cloud takes no place among them.
 pub(crate) fn to_send(list: &[Task], mode: Mode, holder: impl Fn(&str) -> Holder) -> Option<usize> {
     if !sends(mode) {
         return None;
@@ -520,7 +519,7 @@ fn next_in(list: &[Task], mode: Mode, holder: impl Fn(&str) -> Holder) -> Option
             false => t,
         })
         .collect();
-    match tasks::next(&view, mode, usize::MAX, false, holder, |_| false) {
+    match tasks::next(&view, mode, usize::MAX, holder, |_| false) {
         Next::Start(i) => Some(i),
         _ => None,
     }
@@ -1736,17 +1735,17 @@ mod tests {
         let view = local(&list);
         let met = |t: &Task| t.wait.as_ref().and_then(|w| w.met(0)).unwrap_or(true);
         assert_eq!(
-            tasks::next(&view, Mode::Auto, 4, false, live, met),
+            tasks::next(&view, Mode::Auto, 4, live, met),
             Next::Start(0)
         );
         let done = LOG.replace("- [ ] Tidy", "- [x] Tidy");
         let view = local(&tasks::parse(&done));
         assert_eq!(
-            tasks::next(&view, Mode::Auto, 4, false, live, met),
+            tasks::next(&view, Mode::Auto, 4, live, met),
             Next::Wait
         );
         assert_eq!(
-            tasks::next(&view, Mode::Review, 4, false, live, met),
+            tasks::next(&view, Mode::Review, 4, live, met),
             Next::Wait
         );
     }
@@ -1778,8 +1777,9 @@ mod tests {
 
     #[test]
     fn what_holds_a_start_holds_a_send() {
+        // A question to the human holds neither: the runner passes it.
         let asked = format!("- [!] Pick a colour @pick-1: which one\n{LOG}");
-        assert_eq!(next_in(&tasks::parse(&asked), Mode::Auto, live), None);
+        assert_eq!(next_in(&tasks::parse(&asked), Mode::Auto, live), Some(2));
         let working = tasks::take(LOG, 0, "Tidy the footer", "tidy-1").unwrap();
         let list = tasks::parse(&working);
         assert_eq!(next_in(&list, Mode::Auto, |_| Holder::Paused), None);
@@ -2161,7 +2161,7 @@ mod tests {
             let list = local(&tasks::parse(text));
             // As the runner asks: what waits outside is never over.
             let met = |t: &Task| t.wait.as_ref().and_then(|w| w.met(0)).unwrap_or(true);
-            tasks::next(&list, mode, 4, false, live, met)
+            tasks::next(&list, mode, 4, live, met)
         };
         // The one for here starts, in every mode that runs.
         for mode in [Mode::Review, Mode::Auto, Mode::Warriv] {

@@ -1714,7 +1714,6 @@ pub(crate) trait Runner: Host {
                         &b.tasks,
                         b.mode,
                         b.parallel,
-                        self.drives().contains_key(key),
                         |id| self.holder(id),
                         |t| self.wait_met(key, t, now),
                     ),
@@ -2021,7 +2020,6 @@ pub(crate) trait Runner: Host {
                 &b.tasks,
                 b.mode,
                 b.parallel,
-                self.drives().contains_key(key),
                 |_| Holder::Live,
                 |_| false,
             );
@@ -2086,7 +2084,6 @@ pub(crate) trait Runner: Host {
             &cloud::local(&b.tasks),
             b.mode,
             b.parallel,
-            self.drives().contains_key(key),
             |id| self.holder(id),
             |t| self.wait_met(key, t, now),
         );

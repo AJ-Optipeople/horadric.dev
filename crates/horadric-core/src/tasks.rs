@@ -1758,9 +1758,9 @@ pub enum Next {
     /// As many items are in hand as the project lets run at once, or one
     /// of them waits for a click to resume.
     Wait,
-    /// The item at this index is in the way: blocked on the human (unless
-    /// Warriv drives), or held by a session that is gone. The order is the
-    /// order, so the runner stops there.
+    /// The item at this index is in the way: held by a session that is
+    /// gone, or in a cycle of `After:` lines. The order is the order, so
+    /// the runner stops there.
     Stuck(usize),
     /// The blocked item at this index waited on something that is over:
     /// its session goes on, or it starts again when that is gone.
@@ -1780,18 +1780,18 @@ pub enum Holder {
 }
 
 /// The runner's decision, given the list, the mode, how many items may be
-/// in hand at once, whether Warriv drives, what became of each holder, and
-/// whether what a blocked item waits on is over. It takes the first ready
-/// open item, passing those whose `After:` quests are not done. A blocked
-/// item that waits on something the runner can check is passed by until
-/// then. One that waits on the human stops the list, since the order may
-/// matter to them, but not while Warriv drives: nobody is there to answer
-/// soon, and the rest of the caravan moves. A cycle always stops it.
+/// in hand at once, what became of each holder, and whether what a
+/// blocked item waits on is over. It takes the first ready open item,
+/// passing those whose `After:` quests are not done. A blocked item is
+/// passed by as well, whether it waits on the human or on something the
+/// runner can check: one question must not leave the other places empty,
+/// and what needs its answer says so with `After:`. An item waiting for
+/// review takes a place only in review mode, where the human's approval
+/// is the gate on purpose. A cycle always stops the list.
 pub fn next(
     tasks: &[Task],
     mode: Mode,
     parallel: usize,
-    drives: bool,
     holder: impl Fn(&str) -> Holder,
     met: impl Fn(&Task) -> bool,
 ) -> Next {
@@ -1799,24 +1799,25 @@ pub fn next(
         return Next::Off;
     }
     let of = |t: &Task| t.holder.as_deref().map_or(Holder::Gone, &holder);
-    let in_hand: Vec<Holder> = tasks
+    let takes_place = |m: Mark| m == Mark::Working || (m == Mark::Review && mode == Mode::Review);
+    let held: Vec<(Mark, Holder)> = tasks
         .iter()
         .filter(|t| matches!(t.mark, Mark::Working | Mark::Review))
-        .map(of)
-        .filter(|h| *h != Holder::Gone)
+        .map(|t| (t.mark, of(t)))
+        .filter(|(_, h)| *h != Holder::Gone)
         .collect();
-    if in_hand.contains(&Holder::Paused) || in_hand.len() >= parallel.max(1) {
+    let in_hand = held.iter().filter(|(m, _)| takes_place(*m)).count();
+    if held.iter().any(|(_, h)| *h == Holder::Paused) || in_hand >= parallel.max(1) {
         return Next::Wait;
     }
     let ready = readiness(tasks);
-    let mut waits = false;
+    let mut waits = !held.is_empty();
     for (i, t) in tasks.iter().enumerate() {
         match (t.mark, &ready[i]) {
             (Mark::Done, _) => {}
             (Mark::Open, _) if t.title.trim().is_empty() => {}
             (Mark::Working | Mark::Review, _) if of(t) == Holder::Live => {}
             (Mark::Working | Mark::Review, _) => return Next::Stuck(i),
-            (Mark::Blocked, _) if t.wait.is_none() && !drives => return Next::Stuck(i),
             (Mark::Blocked, _) if t.wait.is_none() => waits = true,
             // Only a human breaks a cycle, so the list stops there.
             (Mark::Open | Mark::Blocked, Ready::Cycle) => return Next::Stuck(i),
@@ -1828,10 +1829,10 @@ pub fn next(
             (Mark::Open | Mark::Blocked, _) => waits = true,
         }
     }
-    if in_hand.is_empty() && !waits {
-        Next::Finished
-    } else {
+    if waits {
         Next::Wait
+    } else {
+        Next::Finished
     }
 }
 
@@ -2365,11 +2366,11 @@ mod tests {
         );
         assert_eq!(list[0].holder.as_deref(), Some("a-1.x3"));
         assert_eq!(
-            next(&list, Mode::Auto, 2, false, |_| Holder::Live, unmet),
+            next(&list, Mode::Auto, 2, |_| Holder::Live, unmet),
             Next::Start(1)
         );
         assert_eq!(
-            next(&list, Mode::Auto, 2, false, |_| Holder::Gone, unmet),
+            next(&list, Mode::Auto, 2, |_| Holder::Gone, unmet),
             Next::Stuck(0)
         );
     }
@@ -2700,21 +2701,21 @@ mod tests {
     #[test]
     fn the_runner_passes_quests_that_wait_and_takes_the_first_ready() {
         let t = parse("- [ ] B\n  After: A\n- [ ] A\n- [ ] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Start(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(1));
         // A chain of three on three places: one runs, the others wait.
         let t = parse("- [/] A @a-1\n- [ ] B\n  After: A\n- [ ] C\n  After: B\n");
-        assert_eq!(next(&t, Mode::Auto, 3, false, live, unmet), Next::Wait);
+        assert_eq!(next(&t, Mode::Auto, 3, live, unmet), Next::Wait);
         let t = parse("- [/] A @a-1\n- [ ] B\n  After: A\n- [ ] D\n");
-        assert_eq!(next(&t, Mode::Auto, 3, false, live, unmet), Next::Start(2));
+        assert_eq!(next(&t, Mode::Auto, 3, live, unmet), Next::Start(2));
         // Once A is done, B goes.
         let t = parse("- [x] A @a-1\n- [ ] B\n  After: A\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Start(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(1));
         // A typo is passed over, not started early and not the end.
         let t = parse("- [x] A\n- [ ] B\n  After: Typo\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Wait);
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Wait);
         // A cycle stops the list there.
         let t = parse("- [ ] A\n  After: B\n- [ ] B\n  After: A\n- [ ] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Stuck(0));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Stuck(0));
     }
 
     #[test]
@@ -2727,10 +2728,10 @@ mod tests {
         );
         let t = parse(&out);
         assert_eq!(t[0].wait, Some(Wait::After));
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, met), Next::Start(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, met), Next::Start(1));
         let done = set_mark(&out, 3, "A", Mark::Done).unwrap();
         let t = parse(&done);
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, met), Next::Resume(0));
+        assert_eq!(next(&t, Mode::Auto, 1, live, met), Next::Resume(0));
         assert!(waited("hx", &t[0]).starts_with("The quest \"A\" is done"));
         // The same name twice is one line.
         assert_eq!(
@@ -2746,39 +2747,39 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_block_with_after_lines_still_waits_on_the_human() {
+    fn a_plain_block_with_after_lines_is_passed_over_like_any_question() {
         let t = parse("- [x] A\n- [!] B @b-1: why\n  After: A\n- [ ] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, met), Next::Stuck(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, met), Next::Start(2));
     }
 
     #[test]
     fn the_runner_passes_a_quest_that_waits_on_something_it_can_check() {
         let t = parse("- [!] A @a-1: later {on file: b.txt}\n- [ ] B\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Start(1));
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, met), Next::Resume(0));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, met), Next::Resume(0));
         assert_eq!(
-            next(&t, Mode::Auto, 1, false, |_| Holder::Gone, met),
+            next(&t, Mode::Auto, 1, |_| Holder::Gone, met),
             Next::Resume(0)
         );
         // A paused session waits for a click, and the list goes on.
         assert_eq!(
-            next(&t, Mode::Auto, 1, false, |_| Holder::Paused, met),
+            next(&t, Mode::Auto, 1, |_| Holder::Paused, met),
             Next::Start(1)
         );
         // A wait that is not over is not the end of the list.
         let t = parse("- [!] A @a-1 {on file: b.txt}\n- [x] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Wait);
-        // A plain why still stops it.
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Wait);
+        // A plain why is passed over too.
         let t = parse("- [!] A @a-1 {on file: b.txt}\n- [!] C @c-1: why\n- [ ] D\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Stuck(1));
-        assert_eq!(next(&t, Mode::Manual, 1, false, live, met), Next::Off);
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(2));
+        assert_eq!(next(&t, Mode::Manual, 1, live, met), Next::Off);
     }
 
     #[test]
     fn going_on_takes_a_free_place_like_a_start() {
         let t = parse("- [/] A @a-1\n- [!] B @b-1 {on file: x.txt}\n- [ ] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, met), Next::Wait);
-        assert_eq!(next(&t, Mode::Auto, 2, false, live, met), Next::Resume(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, met), Next::Wait);
+        assert_eq!(next(&t, Mode::Auto, 2, live, met), Next::Resume(1));
     }
 
     #[test]
@@ -2859,83 +2860,82 @@ mod tests {
     #[test]
     fn the_runner_waits_for_the_item_in_hand() {
         let t = parse(SAMPLE);
-        assert_eq!(next(&t, Mode::Manual, 1, false, live, unmet), Next::Off);
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Wait);
+        assert_eq!(next(&t, Mode::Manual, 1, live, unmet), Next::Off);
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Wait);
     }
 
     #[test]
-    fn the_runner_stops_at_a_blocked_item_or_one_whose_session_is_gone() {
+    fn the_runner_stops_at_an_item_whose_session_is_gone_not_at_a_blocked_one() {
         let t = parse(SAMPLE);
         // The login fix's session is gone: that item is in the way.
         assert_eq!(
-            next(&t, Mode::Auto, 1, false, |_| Holder::Gone, unmet),
+            next(&t, Mode::Auto, 1, |_| Holder::Gone, unmet),
             Next::Stuck(1)
         );
         let t = parse("- [x] A\n- [!] B @b-1: why\n- [ ] C\n");
         assert_eq!(
-            next(&t, Mode::Review, 1, false, live, unmet),
-            Next::Stuck(1)
+            next(&t, Mode::Review, 1, live, unmet),
+            Next::Start(2)
         );
     }
 
     #[test]
-    fn while_warriv_drives_a_quest_blocked_on_the_human_is_passed_over() {
-        let t = parse(
-            "- [x] A
+    fn a_quest_blocked_on_the_human_is_passed_over_in_every_mode_that_runs() {
+        for mode in [Mode::Review, Mode::Auto, Mode::Warriv] {
+            let t = parse(
+                "- [x] A
 - [!] B @b-1: why
 - [ ] C
 - [ ] D
   After: B
 ",
-        );
-        assert_eq!(next(&t, Mode::Auto, 1, true, live, unmet), Next::Start(2));
-        // What needs it waits, and the list is not finished while it is open.
-        let t = parse(
-            "- [!] B @b-1: why
+            );
+            assert_eq!(next(&t, mode, 1, live, unmet), Next::Start(2));
+            // What needs it waits, and the list is not finished while it is open.
+            let t = parse(
+                "- [!] B @b-1: why
 - [ ] D
   After: B
 ",
-        );
-        assert_eq!(next(&t, Mode::Auto, 1, true, live, unmet), Next::Wait);
-        // A session gone and a cycle still stop it.
-        let t = parse(
-            "- [/] A @a-1
+            );
+            assert_eq!(next(&t, mode, 1, live, unmet), Next::Wait);
+            // A session gone and a cycle still stop it.
+            let t = parse(
+                "- [/] A @a-1
 - [ ] C
 ",
-        );
-        assert_eq!(
-            next(&t, Mode::Auto, 1, true, |_| Holder::Gone, unmet),
-            Next::Stuck(0)
-        );
-        let t = parse(
-            "- [ ] A
+            );
+            assert_eq!(next(&t, mode, 1, |_| Holder::Gone, unmet), Next::Stuck(0));
+            let t = parse(
+                "- [ ] A
   After: B
 - [ ] B
   After: A
 - [ ] C
 ",
-        );
-        assert_eq!(next(&t, Mode::Auto, 1, true, live, unmet), Next::Stuck(0));
+            );
+            assert_eq!(next(&t, mode, 1, live, unmet), Next::Stuck(0));
+        }
     }
 
     #[test]
     fn the_runner_starts_the_first_open_item_then_finishes() {
         let t = parse("- [x] A @a-1\n- [ ]\n- [ ] B\n- [ ] C\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Start(2));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(2));
         let t = parse("- [x] A\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Finished);
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Finished);
         assert_eq!(
-            next(&[], Mode::Review, 1, false, live, unmet),
+            next(&[], Mode::Review, 1, live, unmet),
             Next::Finished
         );
     }
 
     #[test]
     fn a_blocked_item_does_not_count_as_in_hand() {
-        // Its session is still there, but it waits on the human: nothing
-        // else starts past it either.
+        // Its session is still there, but it waits on the human, so its
+        // place goes to the next item.
         let t = parse("- [!] A @a-1: why\n- [ ] B\n");
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Stuck(0));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(1));
     }
 
     #[test]
@@ -2946,32 +2946,55 @@ mod tests {
 - [ ] C
 ",
         );
-        assert_eq!(next(&t, Mode::Auto, 1, false, live, unmet), Next::Wait);
-        assert_eq!(next(&t, Mode::Auto, 2, false, live, unmet), Next::Start(1));
+        assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Wait);
+        assert_eq!(next(&t, Mode::Auto, 2, live, unmet), Next::Start(1));
         let t = parse(
             "- [/] A @a-1
 - [?] B @b-1
 - [ ] C
 ",
         );
-        assert_eq!(next(&t, Mode::Review, 2, false, live, unmet), Next::Wait);
+        assert_eq!(next(&t, Mode::Review, 2, live, unmet), Next::Wait);
         assert_eq!(
-            next(&t, Mode::Review, 3, false, live, unmet),
+            next(&t, Mode::Review, 3, live, unmet),
             Next::Start(2)
         );
+        // Outside review mode an item waiting for review takes no place.
+        for mode in [Mode::Auto, Mode::Warriv] {
+            assert_eq!(next(&t, mode, 2, live, unmet), Next::Start(2));
+        }
+        let t = parse(
+            "- [?] A @a-1
+- [?] B @b-1
+",
+        );
+        assert_eq!(next(&t, Mode::Review, 1, live, unmet), Next::Wait);
+        // Nor is the list finished while they wait.
+        assert_eq!(next(&t, Mode::Warriv, 1, live, unmet), Next::Wait);
+        // Even outside review mode, one paused for a click holds the runner.
+        assert_eq!(
+            next(&t, Mode::Warriv, 4, |_| Holder::Paused, unmet),
+            Next::Wait
+        );
+        let t = parse(
+            "- [/] A @a-1
+- [?] B @b-1
+- [ ] C
+",
+        );
         // Everything started, nothing finished yet.
-        assert_eq!(next(&t[..2], Mode::Auto, 3, false, live, unmet), Next::Wait);
+        assert_eq!(next(&t[..2], Mode::Auto, 3, live, unmet), Next::Wait);
     }
 
     #[test]
-    fn with_several_at_once_a_blocked_item_still_stops_the_list() {
+    fn with_several_at_once_a_blocked_item_is_passed_and_a_gone_one_stops_the_list() {
         let t = parse(
             "- [/] A @a-1
 - [!] B @b-1: why
 - [ ] C
 ",
         );
-        assert_eq!(next(&t, Mode::Auto, 3, false, live, unmet), Next::Stuck(1));
+        assert_eq!(next(&t, Mode::Auto, 3, live, unmet), Next::Start(2));
         let t = parse(
             "- [/] A @a-1
 - [/] B @b-1
@@ -2985,7 +3008,7 @@ mod tests {
                 Holder::Live
             }
         };
-        assert_eq!(next(&t, Mode::Auto, 3, false, gone, unmet), Next::Stuck(1));
+        assert_eq!(next(&t, Mode::Auto, 3, gone, unmet), Next::Stuck(1));
     }
 
     #[test]
@@ -2996,7 +3019,7 @@ mod tests {
 ",
         );
         assert_eq!(
-            next(&t, Mode::Auto, 4, false, |_| Holder::Paused, unmet),
+            next(&t, Mode::Auto, 4, |_| Holder::Paused, unmet),
             Next::Wait
         );
     }
@@ -3275,7 +3298,6 @@ mod tests {
             &parse(&left),
             Mode::Auto,
             1,
-            false,
             |_| Holder::Gone,
             |_| false,
         );
