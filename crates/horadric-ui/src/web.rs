@@ -2467,6 +2467,13 @@ pub fn start() {
         return;
     }
     let park = park_hwnd().0 as isize;
+    // With no park window nothing would hear the sweep end, and the tabs
+    // would wait for a browser for good. This runs from the app's queue
+    // already, so the browser starts from it now, unswept.
+    if park == 0 {
+        eprintln!("horadric: no park window, the browser starts without a sweep");
+        return started();
+    }
     let folder = profile();
     let swept = std::thread::Builder::new()
         .name("browser sweep".into())
