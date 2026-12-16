@@ -178,6 +178,17 @@ that it isolates itself, sessions inside its own tile and project."
   be told apart from a key press that moves to it, so the whole window
   is the human's. It may open Settings for the human to look at.
 
+On 2026-12-16, after the human heard the catalogue's male and unlabelled
+voices:
+
+- **The Hireling's voice is The Thing Under the Stairs** (2026-12-16,
+  "honestly this is the best one"). One of Gradium's character voices,
+  first in Settings and the default; Vyrmathrax the Ancient, also liked,
+  is second. Both are pinned from the same ONNX commit as the other six.
+  A user who never picked a voice follows the new default; one who
+  picked Hadley keeps it. It is about a tenth slower than Hadley a
+  sentence, from longer pauses at commas (see step 9).
+
 ## What done feels like
 
 The human taps a chord and says "reply that Thursday works". At the
@@ -1076,8 +1087,13 @@ frame, so the first sound is out after one frame and a stop lands
 within one. Its model (162 MB) is fetched on first use; Windows speaks
 until then, for Danish (Phonon is English only), and whenever Phonon
 fails. Settings, Hireling, Engine: Automatic (Phonon once here and
-faster than 1.5 times real time), Phonon, Windows. Six of its voices are
-offered, Hadley by default. Measured on this PC: see Built below. The
+faster than 1.5 times real time), Phonon, Windows. Eight of its voices
+are offered, The Thing Under the Stairs by default since 2026-12-16
+(Hadley before). Spoken sentence by sentence it takes 2.4 s a sentence
+against Hadley's 2.2 and Preston's 2.0: a comma pause of 0.5 to 0.75 s
+where Hadley's is under 0.2. Trimming cuts only the silence before and
+after a sentence, so it leaves these; a faster speed in Settings
+shortens them with the rest. Measured on this PC: see Built below. The
 model and its licence are in [dependencies](../dependencies.md).
 
 **Speech in.** A faster speech model than today's Whisper path, to cut

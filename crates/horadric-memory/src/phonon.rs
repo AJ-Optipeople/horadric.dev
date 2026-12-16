@@ -85,8 +85,19 @@ pub struct Voice {
 }
 
 /// Calm, clear and plain ones only: the catalogue's others are made for
-/// adverts and cartoons.
-pub const VOICES: [Voice; 6] = [
+/// adverts and cartoons. The first two, character voices, are the
+/// exceptions the human picked by ear.
+pub const VOICES: [Voice; 8] = [
+    Voice {
+        id: "GXaSqMEmOg12OIYb",
+        name: "The Thing Under the Stairs",
+        about: "gravelly, breathy and low",
+    },
+    Voice {
+        id: "xO8xQo3BrB8FuI6J",
+        name: "Vyrmathrax the Ancient",
+        about: "very low, slow and unhurried",
+    },
     Voice {
         id: "bXwrkHhURL1VFJdG",
         name: "Hadley",
@@ -119,8 +130,10 @@ pub const VOICES: [Voice; 6] = [
     },
 ];
 
-/// Hadley, Gradium's own runtime's default: even, kind and clear.
-pub const DEFAULT_VOICE: &str = "bXwrkHhURL1VFJdG";
+/// The Thing Under the Stairs, picked by the human on 2026-12-16 after
+/// hearing the catalogue's male and unlabelled voices. First in
+/// [`VOICES`], as [`voice`] falls back to the first.
+pub const DEFAULT_VOICE: &str = "GXaSqMEmOg12OIYb";
 
 /// The voice `id` names, the default for one not offered.
 pub fn voice(id: Option<&str>) -> &'static Voice {
@@ -143,6 +156,16 @@ const GRAPHS: Pinned = Pinned {
             name: "onnx/mimi_decoder.onnx",
             sha256: "842ba85dc849f9ed19d2a34dfaed2985fde729de75c7647f6033707454ec1d3d",
             size: 41_267_821,
+        },
+        File {
+            name: "voices/GXaSqMEmOg12OIYb.bin",
+            sha256: "dec73768fcc4d11c6d41b4abe59eb297e0c033c9b7a039ae26729e049a069387",
+            size: 256_000,
+        },
+        File {
+            name: "voices/xO8xQo3BrB8FuI6J.bin",
+            sha256: "83a6971ff65e789a539f06fe6e70b65a0376ceb89bfb4c5c45b5f776a2c47556",
+            size: 256_000,
         },
         File {
             name: "voices/bXwrkHhURL1VFJdG.bin",
@@ -757,6 +780,7 @@ mod tests {
         assert_eq!(voice(None).id, DEFAULT_VOICE);
         assert_eq!(voice(Some("nope")).id, DEFAULT_VOICE);
         assert_eq!(voice(Some("YyKcxPG7iIgS3jsK")).name, "Hugh");
+        assert_eq!(VOICES[0].id, DEFAULT_VOICE);
     }
 
     /// Where a test finds the model and the runtime, or None to skip.
@@ -820,6 +844,8 @@ mod tests {
     fn a_take_without_noise_matches_the_reference() {
         let Some((env, dir)) = here() else { return };
         let mut s = Speaker::load_with(&env, &dir).unwrap();
+        // The reference was made in Hadley's voice, the default then.
+        s.use_voice("bXwrkHhURL1VFJdG").unwrap();
         let mut pcm = Vec::new();
         let options = Options {
             temperature: 0.0,

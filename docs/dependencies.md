@@ -130,7 +130,7 @@ SHA-256 like Parakeet's (`phonon::GRAPHS`, `phonon::TOKENIZER`):
   whose decoder keeps its state between frames. Later commits there,
   and rasa/phonon-31m-en-onnx, decode without state and ran under four
   times real time on this desktop's CPU.
-- `voices/<id>.bin` from the same commit for the six voices offered,
+- `voices/<id>.bin` from the same commit for the eight voices offered,
   the gradium/phonon-voices voices as raw floats.
 - `tokenizer.5.0.0.json` from gradium/phonon-31m-en at `0a160415`.
 
