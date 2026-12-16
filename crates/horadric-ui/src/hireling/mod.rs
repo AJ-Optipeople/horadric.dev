@@ -387,6 +387,8 @@ pub(super) fn say(app: &mut App, text: String) {
     app.hireling_mark_limits();
     app.hireling_summon();
     app.hireling_send();
+    // Esc twice stops it from the first "On it.", not a tick later.
+    crate::hireling_touch::watch(true);
 }
 
 /// The orb's question `text` answers, and how, when one is up and `text`
@@ -570,6 +572,45 @@ fn prompted() {
 }
 
 impl App {
+    /// Whether the human sees the Hireling at work: thinking, speaking,
+    /// acting or a task handed over. Then their chord, a click on the cube
+    /// and Esc twice stop it.
+    pub(crate) fn hireling_busy(&self) -> bool {
+        let busy = with(|s| horadric_core::hireling_stops::Busy {
+            turn_out: s.turn_out,
+            waiting: !s.waiting.is_empty(),
+            doer: false,
+            reflex: false,
+            speaking: false,
+            paused: s.paused,
+        });
+        horadric_core::hireling_stops::busy(horadric_core::hireling_stops::Busy {
+            doer: self.hireling_doer_acting().is_some(),
+            reflex: reflex::busy(),
+            speaking: crate::voice::speaking(),
+            ..busy
+        })
+    }
+
+    /// The human asked it to stop: the voice is cut mid word, what waits
+    /// is dropped and the turn in flight ends, as Esc twice would. The
+    /// engine refuses any input allowed before now.
+    pub(crate) fn hireling_stop(&mut self) {
+        crate::hireling_touch::stop_now();
+        // At once, not at the wake: the voice thread drops what it plays.
+        stop_speaking();
+        interrupt();
+    }
+
+    /// Stops it when [`Self::hireling_busy`]. True when it did.
+    pub(crate) fn hireling_stop_if_busy(&mut self) -> bool {
+        if !self.hireling_busy() {
+            return false;
+        }
+        self.hireling_stop();
+        true
+    }
+
     /// The Hireling's chord went down. While the Hireling acts it was a
     /// stop (`stopped`, from `chord_down`), and the orb stays up with it.
     /// Otherwise it is the orb's ([`crate::orb::chord`]): up, listening
@@ -882,6 +923,7 @@ impl App {
         let acting = with(|s| s.turn_out && s.answered) || self.hireling_doer_acting().is_some();
         let asked = with(|s| s.asked) || self.takeover_orb_asking().is_some();
         crate::dictate::open::set_turn(asked, acting);
+        crate::hireling_touch::watch(self.hireling_busy());
     }
 
     /// The human began speaking again just after a sentence went: unless
@@ -994,6 +1036,9 @@ impl App {
         self.hireling_clear_if_asked();
         self.hireling_send();
         self.hireling_rest_if_idle();
+        // The voice starts and ends on threads of its own: a second late
+        // is soon enough for Esc twice to be heard or let go.
+        crate::hireling_touch::watch(self.hireling_busy());
     }
 
     /// Takes the stops' hooks out once nothing of the Hireling's acts: no
