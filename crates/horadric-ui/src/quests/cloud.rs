@@ -1734,20 +1734,11 @@ mod tests {
         // it, in the modes that start sessions.
         let view = local(&list);
         let met = |t: &Task| t.wait.as_ref().and_then(|w| w.met(0)).unwrap_or(true);
-        assert_eq!(
-            tasks::next(&view, Mode::Auto, 4, live, met),
-            Next::Start(0)
-        );
+        assert_eq!(tasks::next(&view, Mode::Auto, 4, live, met), Next::Start(0));
         let done = LOG.replace("- [ ] Tidy", "- [x] Tidy");
         let view = local(&tasks::parse(&done));
-        assert_eq!(
-            tasks::next(&view, Mode::Auto, 4, live, met),
-            Next::Wait
-        );
-        assert_eq!(
-            tasks::next(&view, Mode::Review, 4, live, met),
-            Next::Wait
-        );
+        assert_eq!(tasks::next(&view, Mode::Auto, 4, live, met), Next::Wait);
+        assert_eq!(tasks::next(&view, Mode::Review, 4, live, met), Next::Wait);
     }
 
     #[test]

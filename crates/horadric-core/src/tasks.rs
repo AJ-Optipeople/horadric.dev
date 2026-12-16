@@ -2873,10 +2873,7 @@ mod tests {
             Next::Stuck(1)
         );
         let t = parse("- [x] A\n- [!] B @b-1: why\n- [ ] C\n");
-        assert_eq!(
-            next(&t, Mode::Review, 1, live, unmet),
-            Next::Start(2)
-        );
+        assert_eq!(next(&t, Mode::Review, 1, live, unmet), Next::Start(2));
     }
 
     #[test]
@@ -2924,10 +2921,7 @@ mod tests {
         assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Start(2));
         let t = parse("- [x] A\n");
         assert_eq!(next(&t, Mode::Auto, 1, live, unmet), Next::Finished);
-        assert_eq!(
-            next(&[], Mode::Review, 1, live, unmet),
-            Next::Finished
-        );
+        assert_eq!(next(&[], Mode::Review, 1, live, unmet), Next::Finished);
     }
 
     #[test]
@@ -2955,10 +2949,7 @@ mod tests {
 ",
         );
         assert_eq!(next(&t, Mode::Review, 2, live, unmet), Next::Wait);
-        assert_eq!(
-            next(&t, Mode::Review, 3, live, unmet),
-            Next::Start(2)
-        );
+        assert_eq!(next(&t, Mode::Review, 3, live, unmet), Next::Start(2));
         // Outside review mode an item waiting for review takes no place.
         for mode in [Mode::Auto, Mode::Warriv] {
             assert_eq!(next(&t, mode, 2, live, unmet), Next::Start(2));
@@ -3294,13 +3285,7 @@ mod tests {
         assert!(t.reason.as_deref().is_some_and(|r| r.contains("Laptop")));
         assert_eq!(t.notes, ["a note"]);
         // Never started again as an orphan, and the quest after it waits.
-        let next = next(
-            &parse(&left),
-            Mode::Auto,
-            1,
-            |_| Holder::Gone,
-            |_| false,
-        );
+        let next = next(&parse(&left), Mode::Auto, 1, |_| Holder::Gone, |_| false);
         assert_eq!(next, Next::Wait);
         assert_eq!(moved_away(log, "other-1", "Laptop", 0), None);
     }

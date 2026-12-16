@@ -56,9 +56,10 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    DEVICE_STATE_ACTIVE, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, WAVEFORMATEX,
+    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, SND_ASYNC, SND_MEMORY,
+    SND_NODEFAULT, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
@@ -401,11 +402,29 @@ pub fn with_translate(v: Voice, on: bool, before: Option<Model>) -> (Voice, Opti
             Language::English => Language::Danish,
             l => l,
         };
-        let before = if model != v.model { Some(v.model) } else { before };
-        (Voice { model, language, translate: true }, before)
+        let before = if model != v.model {
+            Some(v.model)
+        } else {
+            before
+        };
+        (
+            Voice {
+                model,
+                language,
+                translate: true,
+            },
+            before,
+        )
     } else {
         let model = before.filter(|_| v.translate).unwrap_or(v.model);
-        (Voice { model, translate: false, ..v }, None)
+        (
+            Voice {
+                model,
+                translate: false,
+                ..v
+            },
+            None,
+        )
     }
 }
 
@@ -1742,7 +1761,9 @@ unsafe fn capture(
 }
 
 /// A shared mode stream on `mic` at [`RATE`], mono floats, started.
-unsafe fn open_stream(mic: &IMMDevice) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+unsafe fn open_stream(
+    mic: &IMMDevice,
+) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
     let client: IAudioClient = mic.Activate(CLSCTX_ALL, None)?;
     let format = WAVEFORMATEX {
         // WAVE_FORMAT_IEEE_FLOAT.
@@ -1801,13 +1822,23 @@ mod tests {
         assert_eq!((v.model, v.translate), (Model::Small, true));
         // English is no language to translate from, and the old model
         // comes back when translating goes off.
-        let e = Voice { model: Model::LargeEn, language: Language::English, translate: false };
+        let e = Voice {
+            model: Model::LargeEn,
+            language: Language::English,
+            translate: false,
+        };
         let (on, before) = with_translate(e, true, None);
         assert_eq!((on.model, on.language), (Model::Small, Language::Danish));
         assert_eq!(before, Some(Model::LargeEn));
         let (off, before) = with_translate(on, false, before);
-        assert_eq!((off.model, off.translate, before), (Model::LargeEn, false, None));
-        assert_eq!(saved_voice(Some("whisper-large-v3-turbo"), None, false).model, Model::Turbo);
+        assert_eq!(
+            (off.model, off.translate, before),
+            (Model::LargeEn, false, None)
+        );
+        assert_eq!(
+            saved_voice(Some("whisper-large-v3-turbo"), None, false).model,
+            Model::Turbo
+        );
     }
 
     /// `secs` of a tone `loud` RMS, in 20 ms chunks as WASAPI gives them.

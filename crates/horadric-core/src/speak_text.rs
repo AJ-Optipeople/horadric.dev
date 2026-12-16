@@ -1461,7 +1461,10 @@ mod tests {
     #[test]
     fn digits_beside_hyphens_and_apostrophes_are_said() {
         says("A 24-hour day.", "A twenty four hour day.");
-        says("After COVID-19 it changed.", "After covid nineteen it changed.");
+        says(
+            "After COVID-19 it changed.",
+            "After covid nineteen it changed.",
+        );
         says("Set x-2 now.", "Set x two now.");
         says("The mp3's tags.", "The M P three's tags.");
         says("See a-b-c-1 here.", "See a b c one here.");
@@ -1470,15 +1473,44 @@ mod tests {
     #[test]
     fn odd_marks_always_end() {
         let odd = [
-            "-", "'", "--", "''", "-'-", "'-'", "a-", "-1", "1-", "1'", "'1", "1''2", "x-'-2",
-            "a²b", "²", "x٣y", "٣-٣", "ab²-3", "Ⅻ-4", "3'-'4", "mp3's-x", "A-1'B", "_-_",
-            "a::1-b", "1-a.b-2", "1-2-3-4-5-a", "COVID-19's", "24-hour's", "x-2/y-3",
+            "-",
+            "'",
+            "--",
+            "''",
+            "-'-",
+            "'-'",
+            "a-",
+            "-1",
+            "1-",
+            "1'",
+            "'1",
+            "1''2",
+            "x-'-2",
+            "a²b",
+            "²",
+            "x٣y",
+            "٣-٣",
+            "ab²-3",
+            "Ⅻ-4",
+            "3'-'4",
+            "mp3's-x",
+            "A-1'B",
+            "_-_",
+            "a::1-b",
+            "1-a.b-2",
+            "1-2-3-4-5-a",
+            "COVID-19's",
+            "24-hour's",
+            "x-2/y-3",
         ];
         for w in odd {
             let said = english(w);
             assert!(said.len() < 200, "{w:?} as {said:?}");
             let said = english(&format!("Say {w} now."));
-            assert!(said.starts_with("Say") && said.ends_with("now."), "{w:?} as {said:?}");
+            assert!(
+                said.starts_with("Say") && said.ends_with("now."),
+                "{w:?} as {said:?}"
+            );
         }
     }
 

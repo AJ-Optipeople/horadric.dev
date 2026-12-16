@@ -743,7 +743,12 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     &v.dictation_language,
                     Control::List,
                 ),
-                line(Field::TranslateDictation, "Translate to English", translate, tr),
+                line(
+                    Field::TranslateDictation,
+                    "Translate to English",
+                    translate,
+                    tr,
+                ),
                 line(
                     Field::DictationWords,
                     "Words it should know",

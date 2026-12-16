@@ -818,8 +818,7 @@ const STOP: usize = 8;
 /// loop runs inside the cube's message, so nothing the loop handles may
 /// drop the cube: [`hide`] buries it instead.
 fn open_menu() {
-    let (mic, voice, fog, mute_key) =
-        with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone()));
+    let (mic, voice, fog, mute_key) = with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone()));
     let mute = if mic {
         "Mute microphone"
     } else {

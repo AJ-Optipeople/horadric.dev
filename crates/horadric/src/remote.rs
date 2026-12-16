@@ -1385,12 +1385,8 @@ pub(crate) fn input_events(
                 ),
             ))
         })(),
-        "drag" => horadric_core::drag::Drag::parse(args).and_then(|drag| {
-            Ok((
-                drag.hand_bodies(horadric_core::drag::MOVE_MS)?,
-                drag.done(),
-            ))
-        }),
+        "drag" => horadric_core::drag::Drag::parse(args)
+            .and_then(|drag| Ok((drag.hand_bodies(horadric_core::drag::MOVE_MS)?, drag.done()))),
         _ => return None,
     })
 }

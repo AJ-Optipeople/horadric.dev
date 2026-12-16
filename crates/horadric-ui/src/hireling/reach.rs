@@ -418,7 +418,9 @@ fn hireling_say_learn(written: &str, said: &str) -> Result<String, String> {
     let (written, said) = reach::say_learn_args(written, said)?;
     let path = crate::voice::pronounce_file().ok_or("Horadric has no folder for its state")?;
     words::learn_with(&path, words::SAY_HEADER, &written, &said)?;
-    Ok(format!("Learned: {written} is said {said} from the next sentence"))
+    Ok(format!(
+        "Learned: {written} is said {said} from the next sentence"
+    ))
 }
 
 /// `hireling_say_forget`: the pronunciation out of the list.

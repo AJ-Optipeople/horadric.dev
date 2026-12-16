@@ -708,7 +708,9 @@ fn pronounced(text: &str) -> String {
     if cache.as_ref().is_none_or(|(at, _)| *at != modified) {
         *cache = Some((modified, words::Words::load(&path, None)));
     }
-    cache.as_ref().map_or_else(|| text.to_string(), |(_, w)| w.apply(text))
+    cache
+        .as_ref()
+        .map_or_else(|| text.to_string(), |(_, w)| w.apply(text))
 }
 
 fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {

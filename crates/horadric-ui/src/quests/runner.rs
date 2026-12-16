@@ -2016,13 +2016,7 @@ pub(crate) trait Runner: Host {
             }
         }
         if b.mode.runs() && self.tasks().ran.contains(key) {
-            let finished = tasks::next(
-                &b.tasks,
-                b.mode,
-                b.parallel,
-                |_| Holder::Live,
-                |_| false,
-            );
+            let finished = tasks::next(&b.tasks, b.mode, b.parallel, |_| Holder::Live, |_| false);
             if let Next::Finished = finished {
                 out.push((
                     format!("finished:{key}"),

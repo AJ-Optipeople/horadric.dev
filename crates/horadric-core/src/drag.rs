@@ -66,7 +66,9 @@ fn point(v: &Value, what: &str) -> Result<Point, String> {
     };
     match (x, y) {
         (Some(x), Some(y)) if x >= 0 && y >= 0 => Ok((x, y)),
-        (Some(_), Some(_)) => Err(format!("{what} is off the top or left edge: no point is negative")),
+        (Some(_), Some(_)) => Err(format!(
+            "{what} is off the top or left edge: no point is negative"
+        )),
         _ => Err(format!("{what} is a point: [x, y] in pixels")),
     }
 }
@@ -84,7 +86,11 @@ fn modifiers(hold: Option<&Value>) -> Result<Vec<(u16, &'static str)>, String> {
             "shift" => (0x10, "Shift"),
             "ctrl" | "control" => (0x11, "Ctrl"),
             "alt" => (0x12, "Alt"),
-            _ => return Err(format!("hold is Shift, Ctrl or Alt, or some joined by +, not {word:?}")),
+            _ => {
+                return Err(format!(
+                    "hold is Shift, Ctrl or Alt, or some joined by +, not {word:?}"
+                ))
+            }
         };
         if !out.contains(&key) {
             out.push(key);
@@ -241,14 +247,18 @@ impl Drag {
             let (first, last) = (path[0], path[path.len() - 1]);
             let mut press: Vec<Value> = self.hold.iter().map(|(vk, _)| key(*vk, true)).collect();
             press.push(json!({ "kind": "move", "x": first.0, "y": first.1 }));
-            press.push(json!({ "kind": "down", "x": first.0, "y": first.1, "button": self.button }));
+            press
+                .push(json!({ "kind": "down", "x": first.0, "y": first.1, "button": self.button }));
             out.push(batch_body(&press)?);
             out.extend(std::iter::repeat_n(alive.clone(), still(PRESS_MS)));
             for p in &path[1..] {
-                out.push(batch_body(&[json!({ "kind": "move", "x": p.0, "y": p.1 })])?);
+                out.push(batch_body(&[
+                    json!({ "kind": "move", "x": p.0, "y": p.1 }),
+                ])?);
             }
             out.extend(std::iter::repeat_n(alive.clone(), still(DROP_MS)));
-            let mut lift = vec![json!({ "kind": "up", "x": last.0, "y": last.1, "button": self.button })];
+            let mut lift =
+                vec![json!({ "kind": "up", "x": last.0, "y": last.1, "button": self.button })];
             lift.extend(self.hold.iter().rev().map(|(vk, _)| key(*vk, false)));
             out.push(batch_body(&lift)?);
         }
@@ -272,7 +282,10 @@ pub fn glide(stroke: &[Point], fewest: usize) -> Vec<Point> {
         if far == 0 {
             continue;
         }
-        let n = (far as u64).div_ceil(STEP as u64).max(fewest as u64).min(far as u64);
+        let n = (far as u64)
+            .div_ceil(STEP as u64)
+            .max(fewest as u64)
+            .min(far as u64);
         for i in 1..=n {
             // Rounded to the nearest pixel, so the steps are even.
             let at = |a: i32, d: i64| (a as f64 + d as f64 * i as f64 / n as f64).round() as i32;
@@ -313,10 +326,16 @@ mod tests {
         assert_eq!(glide(&[(10, 10), (10, 10)], 1), [(10, 10)]);
         assert_eq!(glide(&[(5, 5)], 1), [(5, 5)]);
         assert_eq!(glide(&[], 1), Vec::<Point>::new());
-        assert_eq!(glide(&[(0, 0), (24, -24)], 1), [(0, 0), (12, -12), (24, -24)]);
+        assert_eq!(
+            glide(&[(0, 0), (24, -24)], 1),
+            [(0, 0), (12, -12), (24, -24)]
+        );
         // At least as many moves as asked, though never less than a pixel.
         assert_eq!(glide(&[(0, 0), (16, 0)], 8).len(), 9);
-        assert_eq!(glide(&[(0, 0), (3, 0)], 8), [(0, 0), (1, 0), (2, 0), (3, 0)]);
+        assert_eq!(
+            glide(&[(0, 0), (3, 0)], 8),
+            [(0, 0), (1, 0), (2, 0), (3, 0)]
+        );
     }
 
     #[test]
@@ -326,8 +345,10 @@ mod tests {
         assert_eq!(d.button, "left");
         assert_eq!(d.done(), "dragged from 10,20 to 300,40");
         assert!(d.paths()[0].len() > DRAG_MOVES);
-        let d = Drag::parse(&json!({ "from": [0, 0], "to": [5, 0], "button": "right", "hold": "ctrl+Shift" }))
-            .unwrap();
+        let d = Drag::parse(
+            &json!({ "from": [0, 0], "to": [5, 0], "button": "right", "hold": "ctrl+Shift" }),
+        )
+        .unwrap();
         assert_eq!(d.hold, [(0x11, "Ctrl"), (0x10, "Shift")]);
         assert_eq!(
             d.what(),
@@ -337,8 +358,8 @@ mod tests {
 
     #[test]
     fn a_drawing_is_read_from_strokes() {
-        let d = Drag::parse(&json!({ "strokes": [[[0, 0], [50, 50], [100, 0]], [[10, 10]]] }))
-            .unwrap();
+        let d =
+            Drag::parse(&json!({ "strokes": [[[0, 0], [50, 50], [100, 0]], [[10, 10]]] })).unwrap();
         assert_eq!(d.strokes.len(), 2);
         assert_eq!(d.done(), "drew 2 strokes through 4 points");
         assert_eq!(d.points().count(), 4);
@@ -349,7 +370,9 @@ mod tests {
         let e = |args: Value| Drag::parse(&args).unwrap_err();
         assert!(e(json!({})).contains("say where"));
         assert!(e(json!({ "from": [1, 2] })).contains("to is a point"));
-        assert!(e(json!({ "from": [1, 2], "to": [3, 4], "strokes": [[[1, 1]]] })).contains("not both"));
+        assert!(
+            e(json!({ "from": [1, 2], "to": [3, 4], "strokes": [[[1, 1]]] })).contains("not both")
+        );
         assert!(e(json!({ "from": [-1, 2], "to": [3, 4] })).contains("negative"));
         assert!(e(json!({ "strokes": [] })).contains("list of strokes"));
         assert!(e(json!({ "strokes": [[]] })).contains("stroke 1"));
@@ -380,7 +403,10 @@ mod tests {
         let still = (PRESS_MS / 10) as usize;
         assert!(bodies[1..=still].iter().all(|b| *b == alive));
         let moves = d.paths()[0].len() - 1;
-        assert_eq!(bodies[still + 1], json!([{ "kind": "move", "x": 3, "y": 0 }]));
+        assert_eq!(
+            bodies[still + 1],
+            json!([{ "kind": "move", "x": 3, "y": 0 }])
+        );
         let drop = (DROP_MS / 10) as usize;
         assert_eq!(bodies.len(), 1 + still + moves + drop + 1);
         assert_eq!(

@@ -341,7 +341,11 @@ impl Listener {
         if !self.multilingual {
             return Ok(());
         }
-        let token = if translate { "<|translate|>" } else { "<|transcribe|>" };
+        let token = if translate {
+            "<|translate|>"
+        } else {
+            "<|transcribe|>"
+        };
         let id = self
             .tokenizer
             .token_to_id(token)

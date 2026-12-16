@@ -2794,7 +2794,11 @@ fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
     let screen = |(x, y): (i32, i32)| absolute(x, y, desk);
-    let keys = |up: bool| drag.hold.iter().map(move |&(vk, _)| key_input(Stroke::Vk { vk, up }));
+    let keys = |up: bool| {
+        drag.hold
+            .iter()
+            .map(move |&(vk, _)| key_input(Stroke::Vk { vk, up }))
+    };
     let paths = drag.paths();
     let n = paths.len();
     for (i, path) in paths.iter().enumerate() {

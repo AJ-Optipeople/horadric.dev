@@ -418,8 +418,13 @@ tiles => files
     fn a_pronunciation_is_made_on_the_written_word() {
         assert!(Words::parse(SAY_HEADER, None).is_empty());
         let text = learned(SAY_HEADER, "Horadric", "Hor add rick");
-        assert!(text.starts_with(SAY_HEADER) && text.ends_with("Horadric => Hor add rick
-"));
+        assert!(
+            text.starts_with(SAY_HEADER)
+                && text.ends_with(
+                    "Horadric => Hor add rick
+"
+                )
+        );
         let w = Words::parse(&text, None);
         assert_eq!(
             w.apply("Horadric shows horadric's tiles."),
