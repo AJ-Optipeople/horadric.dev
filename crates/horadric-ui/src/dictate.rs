@@ -846,20 +846,37 @@ fn changed(pane: HWND) {
     }
 }
 
+/// At most this many of the human's spellings go in the hints, so the
+/// prompt stays short.
+const HINTED_SPELLINGS: usize = 12;
+
 /// The words Whisper is told come before the speech: Claude, the
-/// project's name and branch, and the end of what is already typed. Kept
+/// project's name and branch, the spellings in the human's list, and the
+/// end of what is already typed, last so the speech goes on from it. Kept
 /// short: given a paragraph, distil-whisper loops or drops a sentence, so
 /// Claude's last reply is not in it, much as it would help.
 fn hints(dir: Option<&Path>, before: &str) -> String {
     let mut out = vec!["Claude".to_string()];
+    let project = dir.and_then(|d| d.file_name()).and_then(|n| n.to_str());
     if let Some(dir) = dir {
-        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+        if let Some(name) = project {
             out.push(name.to_string());
         }
         if let Some(branch) = branch(dir) {
             out.push(branch);
         }
     }
+    let words = words_file()
+        .map(|f| Words::load(&f, project))
+        .unwrap_or_default();
+    let fresh: Vec<String> = words
+        .spellings()
+        .iter()
+        .filter(|s| !out.iter().any(|o| o.eq_ignore_ascii_case(s)))
+        .take(HINTED_SPELLINGS)
+        .cloned()
+        .collect();
+    out.extend(fresh);
     let mut said = format!("{}.", out.join(", "));
     let before = tail(before.trim(), 100);
     let before = before.trim_start_matches('…');

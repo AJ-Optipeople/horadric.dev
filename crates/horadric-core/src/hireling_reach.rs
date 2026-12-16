@@ -20,6 +20,8 @@ pub const TOOLS: &[&str] = &[
     "hireling_send",
     "hireling_quest_add",
     "hireling_quest_remove",
+    "hireling_word_learn",
+    "hireling_word_forget",
     "hireling_clear",
 ];
 
@@ -39,7 +41,10 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     operate your own orb or Horadric's Settings, which only the human changes (you may open \
     them for the human to look at), and never answer a question Horadric puts to the human, about a \
     permission or a confirmation: those are theirs. For everything else on the PC, use the \
-    takeover tools as before. When the human asks you to clear yourself, forget this \
+    takeover tools as before. When the human says you misheard or misspelled a word, or spells \
+    a word for you, call hireling_word_learn with what dictation wrote as heard and the right \
+    spelling as meant, so their dictation writes it right from then on; hireling_word_forget \
+    takes a learned word back out. When the human asks you to clear yourself, forget this \
     conversation or start over, call hireling_clear: once this turn ends, your next sentence \
     goes to a fresh session that remembers nothing of this one, so say anything you still \
     have to say in this turn.";
@@ -228,6 +233,42 @@ pub fn quest_remove_args(project: &str, title: &str) -> Result<Vec<String>, Stri
     ])
 }
 
+/// The words of `hireling_word_learn`, checked: what dictation wrote and
+/// what was meant, each on one line. An empty or same `heard` only keeps
+/// the spelling of `meant`. Refused for what the word list would read as
+/// something else: a fix's arrow, a comment or a project's heading.
+pub fn word_learn_args(heard: &str, meant: &str) -> Result<(String, String), String> {
+    let (heard, meant) = (one_line(heard), one_line(meant));
+    if meant.is_empty() {
+        return Err("say the right spelling: meant".into());
+    }
+    list_word(&meant)?;
+    list_word(&heard)?;
+    let heard = if heard == meant { String::new() } else { heard };
+    Ok((heard, meant))
+}
+
+/// The word of `hireling_word_forget`, checked as a learned one is.
+pub fn word_forget_args(heard: &str) -> Result<String, String> {
+    let heard = one_line(heard);
+    if heard.is_empty() {
+        return Err("say which word to forget: heard".into());
+    }
+    list_word(&heard)?;
+    Ok(heard)
+}
+
+/// Refuses words a line of the word list would not read as words.
+fn list_word(words: &str) -> Result<(), String> {
+    if words.contains("=>") || words.contains("->") {
+        return Err("a word may not hold => or ->; give heard and meant apart".into());
+    }
+    if words.starts_with('#') || words.starts_with('[') {
+        return Err("a word may not start with # or [".into());
+    }
+    Ok(())
+}
+
 /// Whether the talker that asked `hireling_clear` is ended now. Never
 /// while a turn of it is out: the call comes from inside that turn, and
 /// ending it there would cut the answer the human is waiting for. A turn
@@ -347,6 +388,27 @@ mod tests {
         assert!(quest_remove_args("website", "Fix --project x").is_err());
         assert!(quest_remove_args("", "Fix").is_err());
         assert!(quest_remove_args("website", " ").is_err());
+    }
+
+    #[test]
+    fn a_learned_word_is_one_line_and_no_list_syntax() {
+        assert_eq!(
+            word_learn_args(" Hore  tric ", " Horadric ").unwrap(),
+            ("Hore tric".to_string(), "Horadric".to_string())
+        );
+        assert_eq!(
+            word_learn_args("", "Folio").unwrap(),
+            (String::new(), "Folio".to_string())
+        );
+        assert_eq!(word_learn_args("Folio", "Folio").unwrap().0, "");
+        assert!(word_learn_args("pains", " ").is_err());
+        assert!(word_learn_args("pains => x", "panes").is_err());
+        assert!(word_learn_args("pains", "a -> b").is_err());
+        assert!(word_learn_args("# x", "panes").is_err());
+        assert!(word_learn_args("pains", "[site]").is_err());
+        assert_eq!(word_forget_args(" Hore  tric ").unwrap(), "Hore tric");
+        assert!(word_forget_args("  ").is_err());
+        assert!(word_forget_args("a => b").is_err());
     }
 
     #[test]

@@ -6,14 +6,17 @@
 //! (`projects`, `sessions`); the rest change something, each through the
 //! path the human's own click takes: the stage's `reveal` and
 //! `fill_stage`, a new Folio as the cluster's plus starts one,
-//! `send_prompt`, and `horadric quest add` and `remove`. `clear` only marks the talker
-//! to be ended once its turn does ([`super::ask_clear`]).
+//! `send_prompt`, and `horadric quest add` and `remove`. `word_learn` and
+//! `word_forget` edit dictation's word list, as the human's own edit of it
+//! does. `clear` only marks the talker to be ended once its turn does
+//! ([`super::ask_clear`]).
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use horadric_core::hireling_reach::{self as reach, Candidate, Staged};
 use horadric_hooks::listener::{BrowserCall, Reply};
+use horadric_memory::speech::words;
 use serde_json::{json, Value};
 
 use super::super::{App, SessionSpec, Workplace};
@@ -32,7 +35,7 @@ const STOPPED: &str = "The human stopped the Hireling, so nothing was done. Do n
 
 /// Why the doer may only read with these tools.
 const TALKER_ONLY: &str = "Only the Hireling's talker, which hears the human, shows, starts, \
-    sends, adds or removes; nothing was done. Say in your report what the human may want done.";
+    sends, adds, removes or learns words; nothing was done. Say in your report what the human may want done.";
 
 /// Why a turn the human did not begin changes nothing.
 const NOT_ASKED: &str = "The human said nothing that asked for this in this turn, so nothing was \
@@ -100,6 +103,8 @@ impl App {
                 let (p, t) = (word(b, "project"), word(b, "title"));
                 return self.hireling_quest_remove(p, t, call.reply);
             }
+            "hireling.word_learn" => hireling_word_learn(word(b, "heard"), word(b, "meant")),
+            "hireling.word_forget" => hireling_word_forget(word(b, "heard")),
             "hireling.clear" => {
                 super::ask_clear();
                 Ok(CLEARED.to_string())
@@ -366,6 +371,28 @@ impl App {
             Some(id) => self.reveal(&id, false),
             None => crate::orb::set_line("Nothing to show yet: the Hireling has no session up."),
         }
+    }
+}
+
+/// `hireling_word_learn`: one line more in dictation's word list, which
+/// is read again at each dictation, so the next one writes it right.
+fn hireling_word_learn(heard: &str, meant: &str) -> Result<String, String> {
+    let (heard, meant) = reach::word_learn_args(heard, meant)?;
+    let path = crate::dictate::words_file().ok_or("Horadric has no folder for its state")?;
+    words::learn(&path, &heard, &meant)?;
+    Ok(match heard.is_empty() {
+        true => format!("Learned: {meant} is written so, whatever case dictation hears"),
+        false => format!("Learned: {heard} is written {meant}"),
+    })
+}
+
+/// `hireling_word_forget`: the learned word out of dictation's list.
+fn hireling_word_forget(heard: &str) -> Result<String, String> {
+    let heard = reach::word_forget_args(heard)?;
+    let path = crate::dictate::words_file().ok_or("Horadric has no folder for its state")?;
+    match words::forget(&path, &heard)? {
+        true => Ok(format!("Forgot: {heard}")),
+        false => Err(format!("{heard} is not a learned word")),
     }
 }
 
