@@ -143,6 +143,15 @@ impl Ears {
         }
     }
 
+    /// Whisper's [`speech::Listener::set_translate`]. Parakeet only writes
+    /// what it hears, and is never picked while translating.
+    pub fn set_translate(&mut self, translate: bool) -> Result<(), String> {
+        match self {
+            Ears::Whisper(l) => l.set_translate(translate),
+            Ears::Parakeet(_) => Ok(()),
+        }
+    }
+
     /// What was said in `pcm`, beginning with the settled words `start`.
     /// Whisper reads `prompt` as what came before; Parakeet takes none.
     pub fn transcribe_from(

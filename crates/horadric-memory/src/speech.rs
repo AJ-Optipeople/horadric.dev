@@ -160,6 +160,13 @@ impl Model {
         matches!(self, Model::Small | Model::Turbo)
     }
 
+    /// Whether it can write speech in another language as English. Only
+    /// the small multilingual one: Whisper's large-v3-turbo was trained
+    /// without translation data and answers in the spoken language.
+    pub fn can_translate(self) -> bool {
+        matches!(self, Model::Small)
+    }
+
     /// How big the first fetch is, for the human waiting on it.
     pub fn download_size(self) -> usize {
         self.pinned().files.iter().map(|f| f.size).sum()
@@ -322,6 +329,24 @@ impl Listener {
             .token_to_id(&token)
             .ok_or_else(|| format!("the model does not know the language {code}"))?;
         self.task[0] = id;
+        Ok(())
+    }
+
+    /// Write what is heard as English from now on (Whisper's translate
+    /// task) instead of in the language spoken. An English only model
+    /// ignores it, as it has no task token. Settled words forced by
+    /// [`Listener::transcribe_from`] stay consistent, since every draft
+    /// is written in the same task.
+    pub fn set_translate(&mut self, translate: bool) -> Result<(), String> {
+        if !self.multilingual {
+            return Ok(());
+        }
+        let token = if translate { "<|translate|>" } else { "<|transcribe|>" };
+        let id = self
+            .tokenizer
+            .token_to_id(token)
+            .ok_or_else(|| format!("the tokenizer has no {token}"))?;
+        self.task[1] = id;
         Ok(())
     }
 
