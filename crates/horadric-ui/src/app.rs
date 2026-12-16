@@ -579,6 +579,10 @@ pub(crate) enum Input {
     /// with None the whole browser process: mended from the queue, not
     /// from inside the dying page's own call.
     WebCrashed(Option<(String, u64)>),
+    /// A browser page was asked for and the browser is not running: it
+    /// starts from the queue, so never before the message loop runs and
+    /// the stage has painted.
+    WebStart,
     /// Something picked on the stage, as its reference: paste it into the
     /// prompt of the session with this id.
     Hand(String, String),
@@ -10741,6 +10745,7 @@ impl App {
                 }
                 Input::WebCrashed(Some((key, id))) => web::reload_crashed(&key, id),
                 Input::WebCrashed(None) => web::rebuild(),
+                Input::WebStart => web::start(),
                 Input::WebAsk(key, what) => {
                     self.web_ask = Some((key, what));
                     post(self.notify.0 as isize, WM_HORADRIC_WEB, 0);

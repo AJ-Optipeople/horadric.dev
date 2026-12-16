@@ -107,6 +107,11 @@ struct Tab {
     id: u64,
     /// None until WebView2 has made it, a moment after it was asked for.
     controller: Option<ICoreWebView2Controller>,
+    /// Whether its page was asked of WebView2. A tab restored at start is
+    /// not, until a pane shows it or an agent reaches for it: a page made
+    /// for every saved tab at once kept the browser starting while the
+    /// stage waited on it, and left the stage white.
+    asked: bool,
     webview: Option<ICoreWebView2>,
     /// The zoom factor it was last given, so a zoom the user made with
     /// Ctrl and the wheel in a fitted page is not undone by every resize.
@@ -228,6 +233,7 @@ impl Tab {
         Tab {
             id,
             controller: None,
+            asked: false,
             webview: None,
             zoom: 1.0,
             own: None,
@@ -482,9 +488,10 @@ pub fn stop(key: &str) {
 }
 
 /// A tab still being made with somewhere to go is loading too: its page
-/// is on its way, WebView2 has only not said so yet.
+/// is on its way, WebView2 has only not said so yet. One restored and not
+/// asked for yet is not: nothing is on its way.
 fn loads(t: &Tab) -> bool {
-    t.busy.is_some() || (t.webview.is_none() && !is_blank("", t.pending.as_deref()))
+    t.busy.is_some() || (t.asked && t.webview.is_none() && !is_blank("", t.pending.as_deref()))
 }
 
 /// Sets which navigation the tab `id` is in, None when it ended, and has
@@ -593,17 +600,20 @@ pub fn open(key: &str, url: Option<&str>) {
                     tab.pending = Some(u.to_string());
                 }
             }
-            return Some(tab.webview.clone());
+            return Some((tab.id, tab.webview.clone()));
         }
         None
     });
     match known {
-        Some(Some(view)) => {
+        Some((_, Some(view))) => {
             if let Some(u) = url {
                 navigate_view(&view, u);
             }
         }
-        Some(None) => retiled(key),
+        Some((id, None)) => {
+            want(key, id);
+            retiled(key);
+        }
         None => {
             add_tab(key, Tab::new(url.map(str::to_string)), true);
         }
@@ -670,7 +680,21 @@ fn add_tab(key: &str, tab: Tab, front: bool) {
         }
     });
     show(key);
-    make(key, id);
+    want(key, id);
+}
+
+/// Asks WebView2 for the tab `id`'s page, unless it was asked already.
+/// Everything that needs a tab's page comes here first: a pane showing
+/// it, an agent's call, a navigation.
+fn want(key: &str, id: u64) {
+    let ask = WEBS.with(|w| {
+        let mut w = w.borrow_mut();
+        let tab = w.get_mut(key)?.by_id(id)?;
+        Some(!std::mem::replace(&mut tab.asked, true))
+    });
+    if ask == Some(true) {
+        make(key, id);
+    }
 }
 
 /// The tab `session`'s agent works in, opening one for it when `make` and
@@ -733,11 +757,15 @@ pub fn navigate(key: &str, id: u64, url: &str) {
             tab.pending = Some(url.to_string());
         }
         tab.called = Some(Instant::now());
-        tab.webview.clone()
+        Some(tab.webview.clone())
     });
     match view {
-        Some(v) => navigate_view(&v, url),
-        None => retiled(key),
+        Some(Some(v)) => navigate_view(&v, url),
+        Some(None) => {
+            want(key, id);
+            retiled(key);
+        }
+        None => {}
     }
 }
 
@@ -947,8 +975,9 @@ pub fn is_shown(key: &str) -> bool {
     WEBS.with(|w| w.borrow().get(key).is_some_and(|w| w.pane.is_some()))
 }
 
-/// Runs `f` with the tab `id`'s page once it is made, at once when it is.
-/// None when the tab is gone, or it could not be made.
+/// Runs `f` with the tab `id`'s page once it is made, at once when it is,
+/// asking for it when nothing has yet. None when the tab is gone, or it
+/// could not be made.
 pub fn with_view(key: &str, id: u64, f: impl FnOnce(Option<ICoreWebView2>) + 'static) {
     let f: Box<dyn FnOnce(Option<ICoreWebView2>)> = Box::new(f);
     let now = WEBS.with(|w| {
@@ -964,13 +993,15 @@ pub fn with_view(key: &str, id: u64, f: impl FnOnce(Option<ICoreWebView2>) + 'st
             }
         }
     });
-    if let Some((f, view)) = now {
-        f(view);
+    match now {
+        Some((f, view)) => f(view),
+        None => want(key, id),
     }
 }
 
 /// Runs `f` once the tab `id`'s next navigation ends, saying whether it
-/// loaded. False at once when the tab is gone.
+/// loaded. False at once when the tab is gone. A tab not made yet is
+/// asked for, since its first page is the navigation waited on.
 pub fn after_load(key: &str, id: u64, f: impl FnOnce(bool) + 'static) {
     let f: Box<dyn FnOnce(bool)> = Box::new(f);
     let gone = WEBS.with(
@@ -982,8 +1013,9 @@ pub fn after_load(key: &str, id: u64, f: impl FnOnce(bool) + 'static) {
             None => Some(f),
         },
     );
-    if let Some(f) = gone {
-        f(false);
+    match gone {
+        Some(f) => f(false),
+        None => want(key, id),
     }
 }
 
@@ -1575,7 +1607,9 @@ fn saved_of(web: &Web) -> Option<SavedPages> {
 }
 
 /// Opens the project's tabs as they were saved, the shown one shown, each
-/// at its address. Off the stage until a pane attaches it.
+/// at its address. Only their titles, addresses and pictures come back
+/// now: a tab's page is made when a pane shows it or an agent reaches for
+/// it (see [`want`]), so a start with many saved tabs starts no browser.
 pub fn restore(key: &str, saved: &SavedPages) {
     let ids: Vec<u64> = WEBS.with(|w| {
         let mut w = w.borrow_mut();
@@ -1597,9 +1631,6 @@ pub fn restore(key: &str, saved: &SavedPages) {
         crate::forge::restored(key, *id, &t.url);
     }
     show(key);
-    for id in ids {
-        make(key, id);
-    }
 }
 
 /// The pane showing the page has room for this size unscaled.
@@ -1720,11 +1751,20 @@ fn show(key: &str) {
                 })
             })
             .collect();
-        Some((pane, web.bounds, placed))
+        // The tab a pane shows needs its page, whether it was restored
+        // without one or the browser died under it.
+        let wanted = pane
+            .and_then(|_| web.tabs.get(active))
+            .filter(|t| !t.asked)
+            .map(|t| t.id);
+        Some((pane, web.bounds, placed, wanted))
     });
-    let Some((pane, bounds, placed)) = state else {
+    let Some((pane, bounds, placed, wanted)) = state else {
         return;
     };
+    if let Some(id) = wanted {
+        want(key, id);
+    }
     let fitted = size(key).is_none();
     // Hidden first, so two pages are never seen over each other.
     for p in placed.iter().filter(|p| !p.shown) {
@@ -2127,7 +2167,10 @@ pub fn find(key: &str, term: &str) {
 }
 
 /// Makes the tab's WebView, making the shared environment first when it
-/// is not there yet.
+/// is not there yet. The environment is started from the app's queue,
+/// not from here: a pane shown while the app starts asks for its page
+/// before the message loop runs, and a browser started then held the
+/// first paint of the stage.
 fn make(key: &str, id: u64) {
     let env = ENV.with(|e| {
         let mut e = e.borrow_mut();
@@ -2140,13 +2183,22 @@ fn make(key: &str, id: u64) {
             Env::None => {
                 *e = Env::Starting(vec![(key.to_string(), id)]);
                 drop(e);
-                start_env();
+                app::push(Input::WebStart);
                 None
             }
         }
     });
     if let Some(env) = env {
         make_controller(&env, key, id);
+    }
+}
+
+/// Starts the browser for the tabs waiting on it, from the app's queue.
+/// Nothing when nothing waits any more: the app shut the browser down
+/// meanwhile.
+pub fn start() {
+    if ENV.with(|e| matches!(*e.borrow(), Env::Starting(_))) {
+        start_env();
     }
 }
 
