@@ -1229,6 +1229,41 @@ pub fn remove(text: &str, line: usize, title: &str) -> Option<String> {
     Some(join(lines, ending, text.ends_with('\n')))
 }
 
+/// Which quest `name` means, if it may come out of the log. Not one a
+/// session holds: its work would go on with no quest to land on, so that
+/// session is stopped or the quest dropped first. Not one an unfinished
+/// quest names in `After:` either, which would then wait on a name that
+/// matches nothing; that line goes first.
+pub fn removable(tasks: &[Task], name: &str) -> Result<usize, String> {
+    let i = match find(tasks, name) {
+        Ok(i) => i,
+        Err(0) => return Err(format!("no quest is called \"{name}\"")),
+        Err(_) => return Err(format!("\"{name}\" matches more than one quest")),
+    };
+    let t = &tasks[i];
+    if t.mark.held() {
+        return Err(format!(
+            "a session holds \"{}\"; it is not removed while that session works it",
+            t.title
+        ));
+    }
+    let waiting: Vec<String> = tasks
+        .iter()
+        .enumerate()
+        .filter(|&(j, w)| j != i && w.mark != Mark::Done)
+        .filter(|(_, w)| w.after().iter().any(|n| find(tasks, n) == Ok(i)))
+        .map(|(_, w)| format!("\"{}\"", w.title))
+        .collect();
+    if !waiting.is_empty() {
+        return Err(format!(
+            "\"{}\" is not removed: {} wait for it with an After: line",
+            t.title,
+            waiting.join(", ")
+        ));
+    }
+    Ok(i)
+}
+
 /// The item on `line` titled `title` swapped with the item above it, or
 /// below, notes and all. Whatever lies between the two, a heading say,
 /// stays where it is, so an item can move from one section to the next.
@@ -3176,6 +3211,20 @@ mod tests {
             "# Quests\n- [ ] First\n  a note\n\n  after a blank\n\n## Later\n- [/] Second @second-1\n"
         );
         assert_eq!(remove(LOG, 8, "Second"), None);
+    }
+
+    #[test]
+    fn a_quest_held_or_waited_on_is_not_removable() {
+        let log = parse(
+            "- [ ] Base\n- [ ] Next\n  After: Base\n- [/] Busy @s-1\n- [ ] Lone\n\
+             - [x] Old\n- [x] Later\n  After: Old\n",
+        );
+        assert_eq!(removable(&log, "lone"), Ok(3));
+        assert!(removable(&log, "Base").unwrap_err().contains("\"Next\""));
+        assert!(removable(&log, "Busy").unwrap_err().contains("session holds"));
+        assert_eq!(removable(&log, "Old"), Ok(4));
+        assert!(removable(&log, "Nothing").is_err());
+        assert!(removable(&log, "L").is_err());
     }
 
     #[test]

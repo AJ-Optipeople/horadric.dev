@@ -41,6 +41,8 @@ usage: horadric quest done [\"summary\"]  The quest this session works is comple
        horadric quest ask \"title\" \"what the human would do\"
                                         Say it for a quest blocked on the human
        horadric quest drop \"title\" \"why\"  The human dropped a blocked quest: it closes
+       horadric quest remove \"title\"   Take a quest nobody holds out of the log,
+                                        notes and all
        horadric quest add \"title\"       Add a quest to the end of the log
              [--notes \"text\"]          with notes for the agent under it,
              [--after \"title\"]         to start once that quest is done,
@@ -59,7 +61,7 @@ usage: horadric quest done [\"summary\"]  The quest this session works is comple
                                         the next quests toward it when the log runs dry
        horadric quest aim done \"text\"   That aim is reached
        horadric quest list              Show the log
-       horadric quest add|list --project <name|folder>
+       horadric quest add|list|remove --project <name|folder>
                                         Do it in another known project's log
        horadric projects                Every project: folder, sessions, open quests,
                                         last commit
@@ -89,8 +91,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         )?),
         None => here,
     };
-    if elsewhere && !matches!(args.first().map(String::as_str), Some("add" | "list")) {
-        return Err("--project works with `quest add` and `quest list`".into());
+    if elsewhere
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("add" | "list" | "remove")
+        )
+    {
+        return Err("--project works with `quest add`, `quest list` and `quest remove`".into());
     }
     match args.first().map(String::as_str) {
         Some("done") => report(&cwd, None, &args[1..].join(" ")),
@@ -127,6 +134,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("drop") => {
             let (title, why) = title_and_text(&args[1..], "drop")?;
             drop_quest(&cwd, &title, &why)
+        }
+        Some("remove") => {
+            let title = tasks::one_line(&args[1..].join(" "));
+            if title.is_empty() {
+                return Err("say which: horadric quest remove \"title\"".into());
+            }
+            remove(&cwd, &title, elsewhere)
         }
         Some("add") => {
             let (title, notes, below) = title_and_notes(&args[1..])?;
@@ -797,6 +811,26 @@ fn drop_quest(cwd: &Path, title: &str, why: &str) -> Result<(), String> {
     })?;
     tell_app(&project);
     println!("Dropped. It is closed with why under it.");
+    Ok(())
+}
+
+/// Takes a quest out of the log, notes and all, as the quest log's Delete
+/// does. In another project, its own log: this session's main tree is not
+/// that one's.
+fn remove(cwd: &Path, title: &str, elsewhere: bool) -> Result<(), String> {
+    let project = match elsewhere {
+        true => file::find_list(cwd).ok_or_else(|| NO_LOG.to_string())?,
+        false => log_of(cwd)?,
+    };
+    let mut gone = String::new();
+    write(&project, |log| {
+        let list = tasks::parse(log);
+        let t = &list[tasks::removable(&list, title)?];
+        gone = t.title.clone();
+        tasks::remove(log, t.line, &t.title).ok_or_else(|| "the log changed".to_string())
+    })?;
+    tell_app(&project);
+    println!("Removed \"{gone}\" from the log.");
     Ok(())
 }
 

@@ -6,7 +6,7 @@
 //! (`projects`, `sessions`); the rest change something, each through the
 //! path the human's own click takes: the stage's `reveal` and
 //! `fill_stage`, a new Folio as the cluster's plus starts one,
-//! `send_prompt`, and `horadric quest add`. `clear` only marks the talker
+//! `send_prompt`, and `horadric quest add` and `remove`. `clear` only marks the talker
 //! to be ended once its turn does ([`super::ask_clear`]).
 
 use std::os::windows::process::CommandExt;
@@ -32,7 +32,7 @@ const STOPPED: &str = "The human stopped the Hireling, so nothing was done. Do n
 
 /// Why the doer may only read with these tools.
 const TALKER_ONLY: &str = "Only the Hireling's talker, which hears the human, shows, starts, \
-    sends or adds; nothing was done. Say in your report what the human may want done.";
+    sends, adds or removes; nothing was done. Say in your report what the human may want done.";
 
 /// Why a turn the human did not begin changes nothing.
 const NOT_ASKED: &str = "The human said nothing that asked for this in this turn, so nothing was \
@@ -95,6 +95,10 @@ impl App {
             "hireling.quest_add" => {
                 let (p, t, n) = (word(b, "project"), word(b, "title"), word(b, "notes"));
                 return self.hireling_quest_add(p, t, n, call.reply);
+            }
+            "hireling.quest_remove" => {
+                let (p, t) = (word(b, "project"), word(b, "title"));
+                return self.hireling_quest_remove(p, t, call.reply);
             }
             "hireling.clear" => {
                 super::ask_clear();
@@ -304,39 +308,28 @@ impl App {
     }
 
     /// `hireling_quest_add`: `horadric quest add --project`, as a session
-    /// or the human runs it, on a thread since it writes files and may run
-    /// git. No model weighs the quest against the log: the orb's answer
-    /// would wait on it.
+    /// or the human runs it. No model weighs the quest against the log:
+    /// the orb's answer would wait on it.
     fn hireling_quest_add(&mut self, project: &str, title: &str, notes: &str, reply: Reply) {
         let found = self.hireling_project(project).and_then(|(name, dir, _)| {
-            let args = reach::quest_args(&dir.to_string_lossy(), title, notes)?;
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            Ok((name, exe, args))
+            Ok((name, reach::quest_args(&dir.to_string_lossy(), title, notes)?))
         });
-        let (name, exe, args) = match found {
-            Ok(f) => f,
-            Err(e) => return reply.send(json!({ "error": e })),
-        };
-        std::thread::spawn(move || {
-            let out = std::process::Command::new(&exe)
-                .args(&args)
-                .env("HORADRIC_SCOPE_MODEL", "0")
-                .current_dir(exe.parent().unwrap_or(Path::new(".")))
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            let answer = match out {
-                Ok(o) if o.status.success() => {
-                    let said = String::from_utf8_lossy(&o.stdout);
-                    json!({ "text": format!("Added to {name}'s quest log. {}", cut(&said, 300)) })
-                }
-                Ok(o) => {
-                    let why = String::from_utf8_lossy(&o.stderr);
-                    json!({ "error": format!("The quest was not added: {}", cut(&why, 300)) })
-                }
-                Err(e) => json!({ "error": format!("The quest was not added: {e}") }),
-            };
-            reply.send(answer);
+        match found {
+            Ok((name, args)) => run_quest(args, format!("Added to {name}'s quest log."), "added", reply),
+            Err(e) => reply.send(json!({ "error": e })),
+        }
+    }
+
+    /// `hireling_quest_remove`: `horadric quest remove --project`, which
+    /// refuses a quest a session holds or another waits for.
+    fn hireling_quest_remove(&mut self, project: &str, title: &str, reply: Reply) {
+        let found = self.hireling_project(project).and_then(|(name, dir, _)| {
+            Ok((name, reach::quest_remove_args(&dir.to_string_lossy(), title)?))
         });
+        match found {
+            Ok((name, args)) => run_quest(args, format!("From {name}'s quest log:"), "removed", reply),
+            Err(e) => reply.send(json!({ "error": e })),
+        }
     }
 
     /// What the stage shows, for the line each sentence carries. None when
@@ -376,6 +369,36 @@ impl App {
     }
 }
 
+/// `horadric` run with `args` and its answer told the Hireling, on a
+/// thread since it writes files and may run git. `done` heads what it
+/// said; `failed` names the change that did not happen.
+fn run_quest(args: Vec<String>, done: String, failed: &'static str, reply: Reply) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return reply.send(json!({ "error": e.to_string() })),
+    };
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(&exe)
+            .args(&args)
+            .env("HORADRIC_SCOPE_MODEL", "0")
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let answer = match out {
+            Ok(o) if o.status.success() => {
+                let said = String::from_utf8_lossy(&o.stdout);
+                json!({ "text": format!("{done} {}", cut(&said, 300)) })
+            }
+            Ok(o) => {
+                let why = String::from_utf8_lossy(&o.stderr);
+                json!({ "error": format!("The quest was not {failed}: {}", cut(&why, 300)) })
+            }
+            Err(e) => json!({ "error": format!("The quest was not {failed}: {e}") }),
+        };
+        reply.send(answer);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,3 +409,4 @@ mod tests {
         assert_eq!(cut("abcdef", 3), "abc...");
     }
 }
+
