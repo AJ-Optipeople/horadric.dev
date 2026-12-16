@@ -79,18 +79,24 @@ pub fn end(folder: &Path) {
         .ok()
         .and_then(|p| Some(p.file_name()?.to_string_lossy().to_lowercase()))
         .unwrap_or_else(|| "horadric.exe".into());
-    let mut left = Vec::new();
-    for p in all
-        .iter()
-        .filter(|p| p.exe.eq_ignore_ascii_case("msedgewebview2.exe"))
-    {
+    let webview2 = |p: &&Process| p.exe.eq_ignore_ascii_case("msedgewebview2.exe");
+    // Each process is opened once, its creation time and command line are
+    // read through that handle, and it is waited on and ended through it
+    // alone: a handle held keeps its id from being given to another
+    // process, which a second open by id could reach instead.
+    let mut left: Vec<Vec<(u32, Held)>> = Vec::new();
+    for p in all.iter().filter(webview2) {
         if p.parent == me {
             continue;
         }
-        let Some(started) = born(p.pid) else {
+        let Some(browser) = Held::open(p.pid) else {
             continue;
         };
-        let ours = command_line(p.pid)
+        let Some(started) = browser.born() else {
+            continue;
+        };
+        let ours = browser
+            .command_line()
             .and_then(|c| profile_of(&c))
             .is_some_and(|dir| within(&dir, &folder));
         if !ours {
@@ -104,13 +110,20 @@ pub fn end(folder: &Path) {
         if owner_alive {
             continue;
         }
-        let mut tree = vec![p.pid];
-        tree.extend(
-            all.iter()
-                .filter(|q| q.parent == p.pid && born(q.pid).is_some_and(|b| b >= started))
-                .map(|q| q.pid),
-        );
-        if shown_elsewhere(&tree) {
+        let mut tree = vec![(p.pid, browser)];
+        // A helper is known by its own command line naming the profile,
+        // not only by the id its parent had in the snapshot.
+        for q in all.iter().filter(webview2).filter(|q| q.parent == p.pid) {
+            let Some(helper) = Held::open(q.pid) else {
+                continue;
+            };
+            let same = helper.born().is_some_and(|b| b >= started)
+                && helper.command_line().is_some_and(|c| mentions(&c, &folder));
+            if same {
+                tree.push((q.pid, helper));
+            }
+        }
+        if shown_elsewhere(&pids(&tree)) {
             continue;
         }
         left.push(tree);
@@ -120,24 +133,67 @@ pub fn end(folder: &Path) {
     }
     let until = Instant::now() + GRACE;
     for tree in left {
+        let wait = until.saturating_duration_since(Instant::now()).as_millis() as u32;
         // The browser first: its helpers usually go with it.
-        for (n, pid) in tree.iter().enumerate() {
-            let Ok(h) =
-                (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, *pid) })
-            else {
-                continue;
-            };
-            let wait = until.saturating_duration_since(Instant::now()).as_millis() as u32;
-            if unsafe { WaitForSingleObject(h, wait) } != WAIT_OBJECT_0 {
-                let _ = unsafe { TerminateProcess(h, 1) };
-                if n == 0 {
-                    eprintln!(
-                        "horadric: ended browser {pid}, left behind by a Horadric that is gone"
-                    );
-                }
-            }
-            let _ = unsafe { CloseHandle(h) };
+        if tree[0].1.wait(wait) {
+            continue;
         }
+        for (_, h) in &tree {
+            h.end();
+        }
+        eprintln!(
+            "horadric: ended browser {}, left behind by a Horadric that is gone",
+            tree[0].0
+        );
+    }
+}
+
+fn pids(tree: &[(u32, Held)]) -> Vec<u32> {
+    tree.iter().map(|(pid, _)| *pid).collect()
+}
+
+/// Whether a command line names the folder `folder` anywhere, compared
+/// as Windows compares paths. A browser's helpers name its profile in
+/// arguments of their own (`--user-data-dir`, Crashpad's `--database`).
+pub fn mentions(command_line: &str, folder: &str) -> bool {
+    let plain = |p: &str| p.replace('/', "\\").to_lowercase();
+    let folder = plain(folder);
+    let folder = folder.trim_end_matches('\\');
+    !folder.is_empty() && plain(command_line).contains(folder)
+}
+
+/// A process held open to read, wait on and end, closed when dropped.
+struct Held(HANDLE);
+
+impl Held {
+    fn open(pid: u32) -> Option<Held> {
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        unsafe { OpenProcess(rights, false, pid) }.ok().map(Held)
+    }
+
+    fn born(&self) -> Option<u64> {
+        created(self.0)
+    }
+
+    fn command_line(&self) -> Option<String> {
+        command_line(self.0)
+    }
+
+    /// Whether it exited within `ms` milliseconds.
+    fn wait(&self, ms: u32) -> bool {
+        (unsafe { WaitForSingleObject(self.0, ms) }) == WAIT_OBJECT_0
+    }
+
+    fn end(&self) {
+        if !self.wait(0) {
+            let _ = unsafe { TerminateProcess(self.0, 1) };
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -173,10 +229,16 @@ fn processes() -> Vec<Process> {
 /// is gone or will not say.
 fn born(pid: u32) -> Option<u64> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let at = created(h);
+    let _ = unsafe { CloseHandle(h) };
+    at
+}
+
+/// When the process open as `h` started, in Windows' file time.
+fn created(h: HANDLE) -> Option<u64> {
     let mut t = [FILETIME::default(); 4];
     let [created, exited, kernel, user] = &mut t;
     let ok = unsafe { GetProcessTimes(h, created, exited, kernel, user) }.is_ok();
-    let _ = unsafe { CloseHandle(h) };
     ok.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
@@ -199,9 +261,8 @@ extern "system" {
     ) -> i32;
 }
 
-/// The command line the process `pid` was started with.
-fn command_line(pid: u32) -> Option<String> {
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+/// The command line the process open as `h` was started with.
+fn command_line(h: HANDLE) -> Option<String> {
     // A counted string's header, then its text, in `u64`s so the header's
     // pointer is aligned.
     let mut buf = vec![0u64; 8200];
@@ -210,7 +271,6 @@ fn command_line(pid: u32) -> Option<String> {
     let status = unsafe {
         NtQueryInformationProcess(h, 60, buf.as_mut_ptr().cast(), bytes as u32, &mut returned)
     };
-    let _ = unsafe { CloseHandle(h) };
     if status < 0 {
         return None;
     }
@@ -309,6 +369,20 @@ mod tests {
             profile_of(r#"msedgewebview2.exe --embedded-browser-webview=1 --user-data-dir="""#),
             None
         );
+    }
+
+    #[test]
+    fn a_helper_is_ours_when_its_command_line_names_our_folder() {
+        let ours = r"C:\Users\Ann Ø\AppData\Local\Horadric\web\";
+        let renderer = format!("{BROWSER} --type=renderer");
+        assert!(mentions(&renderer, ours));
+        assert!(mentions(
+            r#"msedgewebview2.exe --type=crashpad-handler "--database=c:/users/ann ø/appdata/local/horadric/web/EBWebView/Crashpad""#,
+            ours
+        ));
+        // A process given a helper's id after it went names no such folder.
+        assert!(!mentions(r"C:\Windows\notepad.exe C:\notes.txt", ours));
+        assert!(!mentions(&renderer, ""));
     }
 
     #[test]
