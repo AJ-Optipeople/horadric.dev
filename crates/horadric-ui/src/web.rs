@@ -1653,14 +1653,6 @@ fn reopen(key: &str, saved: Option<SavedPages>) {
 /// again.
 pub fn rebuild() {
     DEAD.with(|d| d.borrow_mut().clear());
-    // The cookie helpers were pages of that browser too. The made ones
-    // went with the rest; those still being made never will be.
-    let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
-    for helper in helpers.into_values() {
-        if let Helper::Making(waiting) = helper {
-            waiting.into_iter().for_each(|f| f(None));
-        }
-    }
     let again = REBUILT.with(|r| may_rebuild(&mut r.borrow_mut(), Instant::now()));
     let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
     if !again {
@@ -1713,15 +1705,20 @@ fn browser_gone(env: Option<&ICoreWebView2Environment>) {
             tab.place_at(0, false);
         }
     });
-    HELPERS.with(|h| {
-        h.borrow_mut().retain(|_, helper| match helper {
-            Helper::Ready(c) => {
-                dead.push(c.clone().into());
-                false
-            }
-            Helper::Making(_) => true,
-        })
-    });
+    // The cookie helpers were pages of that browser too. Those still
+    // being made never will be, so whoever waits on one hears so now,
+    // whether or not any page went with the browser.
+    let mut making = Vec::new();
+    let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for helper in helpers.into_values() {
+        match helper {
+            Helper::Ready(c) => dead.push(c.into()),
+            Helper::Making(waiting) => making.extend(waiting),
+        }
+    }
+    for f in making {
+        f(None);
+    }
     if dead.is_empty() {
         return;
     }
