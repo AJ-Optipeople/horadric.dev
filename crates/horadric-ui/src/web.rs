@@ -380,6 +380,8 @@ impl Web {
     }
 }
 
+type EnvWork = Box<dyn FnOnce(Option<ICoreWebView2Environment>)>;
+
 enum Env {
     None,
     /// Asked for; these tabs wait on it.
@@ -409,6 +411,8 @@ thread_local! {
     static REBUILT: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
     /// Whether the browser `ENV` waits for was asked of WebView2 yet.
     static ASKED: Cell<bool> = const { Cell::new(false) };
+    /// Work on the profile waiting for the browser to start.
+    static ENV_WAITING: RefCell<Vec<EnvWork>> = const { RefCell::new(Vec::new()) };
     /// The pages of a browser that exited, until [`rebuild`] lets them go.
     static DEAD: RefCell<Vec<IUnknown>> = const { RefCell::new(Vec::new()) };
 }
@@ -2398,14 +2402,49 @@ fn make(key: &str, id: u64) {
             Env::None => {
                 *e = Env::Starting(vec![(key.to_string(), id)]);
                 drop(e);
-                ASKED.with(|a| a.set(false));
-                app::push(Input::WebStart);
+                begin_env();
                 None
             }
         }
     });
     if let Some(env) = env {
         make_controller(&env, key, id);
+    }
+}
+
+/// Has the browser started from the app's queue, `ENV` being `Starting`.
+fn begin_env() {
+    ASKED.with(|a| a.set(false));
+    app::push(Input::WebStart);
+}
+
+/// Runs `f` with the browser's environment, starting the browser when it
+/// is not running, or with None when it cannot start. For work on the
+/// profile itself (deleting one, clearing a site's cookies), which must
+/// not wait for a page that only a pane showing it would make.
+fn with_env(f: impl FnOnce(Option<ICoreWebView2Environment>) + 'static) {
+    if let Some(env) = ready_env() {
+        return f(Some(env));
+    }
+    ENV_WAITING.with(|w| w.borrow_mut().push(Box::new(f)));
+    let begin = ENV.with(|e| {
+        let mut e = e.borrow_mut();
+        let none = matches!(*e, Env::None);
+        if none {
+            *e = Env::Starting(Vec::new());
+        }
+        none
+    });
+    if begin {
+        begin_env();
+    }
+}
+
+/// Gives the work waiting on the browser its environment, or None.
+fn env_waiters(env: Option<&ICoreWebView2Environment>) {
+    let waiting = ENV_WAITING.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for f in waiting {
+        f(env.cloned());
     }
 }
 
@@ -2467,6 +2506,7 @@ fn env_failed(why: &str) {
     for (key, id) in waiting {
         lost(&key, id);
     }
+    env_waiters(None);
 }
 
 fn start_env() {
@@ -2515,6 +2555,7 @@ fn start_env() {
         for (key, id) in waiting {
             make_controller(&env, &key, id);
         }
+        env_waiters(Some(&env));
         Ok(())
     }));
     let started = unsafe {
@@ -3334,12 +3375,21 @@ pub fn delete_profile(profile: &str) {
         reprofile(&key);
     }
     COPIED.with(|c| c.borrow_mut().remove(profile));
-    let Some(env) = ready_env() else {
-        eprintln!("horadric: browser profile {profile} is kept, the browser is not running");
-        return;
-    };
+    // The browser starts for it when no page has started it yet: pages
+    // are made only when shown, so waiting for one would keep the logins.
     let name = profile.to_string();
-    helper(&env, profile, move |view| {
+    with_env(move |env| {
+        let Some(env) = env else {
+            eprintln!("horadric: browser profile {name} is kept, the browser did not start");
+            return;
+        };
+        delete_in(&env, name);
+    });
+}
+
+fn delete_in(env: &ICoreWebView2Environment, name: String) {
+    let profile = name.clone();
+    helper(env, &profile, move |view| {
         let deleted = match view {
             Some(v) => unsafe {
                 v.cast::<ICoreWebView2_13>()
@@ -3682,13 +3732,21 @@ pub fn clear_site(profile: &str, site: &str, given_back: bool) {
             .values()
             .any(|web| web.profile.as_deref() == Some(profile))
     });
-    let Some(env) = ready_env().filter(|_| !open) else {
+    if open {
         return resplit();
-    };
-    let sites = vec![site.to_string()];
+    }
+    // Started for it when no page has: pages are made only when shown.
+    let (profile, site) = (profile.to_string(), site.to_string());
+    with_env(move |env| match env {
+        Some(env) => clear_in(&env, profile, site, given_back),
+        None => resplit(),
+    });
+}
+
+fn clear_in(env: &ICoreWebView2Environment, profile: String, site: String, given_back: bool) {
+    let sites = vec![site];
     let env2 = env.clone();
-    let profile = profile.to_string();
-    helper(&env, "", move |shared| {
+    helper(env, "", move |shared| {
         let after_shared = move |theirs: Vec<serde_json::Value>| {
             let name = profile.clone();
             helper(&env2, &profile, move |own| {
