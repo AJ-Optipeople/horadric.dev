@@ -28,6 +28,16 @@ pub const HEADER: &str = "\
 
 ";
 
+/// Written into a new list of how the Hireling says words. It is the same
+/// format and machinery as dictation's list, read the other way round:
+/// the words on the left are those in the text, on the right how to say them.
+pub const SAY_HEADER: &str = "# How the Hireling says words, one a line:
+#   Horadric => Hor add rick     how it is written => how it is said
+# Respell a word the way it sounds right. Whole words, whatever their case.
+# Lines starting with # are ignored. Saved, it applies from the next sentence.
+
+";
+
 /// One fix: the words heard, lower case, and what is written instead.
 #[derive(Debug, Clone, PartialEq)]
 struct Fix {
@@ -277,9 +287,20 @@ fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
 /// Learns `heard => meant` into the list at `path` ([`learned`]), made with
 /// its header first if there is none yet.
 pub fn learn(path: &std::path::Path, heard: &str, meant: &str) -> Result<(), String> {
+    learn_with(path, HEADER, heard, meant)
+}
+
+/// [`learn`] for a list with a header of its own, as the Hireling's
+/// pronunciations have.
+pub fn learn_with(
+    path: &std::path::Path,
+    header: &str,
+    heard: &str,
+    meant: &str,
+) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => header.to_string(),
         Err(e) => return Err(format!("reading {}: {e}", path.display())),
     };
     write(path, &learned(&text, heard, meant))
@@ -391,6 +412,21 @@ tiles => files
         assert!(!text.contains("Folio"));
         assert_eq!(forgotten(LIST, "pains"), LIST);
         assert!(text.starts_with("# a comment\n"));
+    }
+
+    #[test]
+    fn a_pronunciation_is_made_on_the_written_word() {
+        assert!(Words::parse(SAY_HEADER, None).is_empty());
+        let text = learned(SAY_HEADER, "Horadric", "Hor add rick");
+        assert!(text.starts_with(SAY_HEADER) && text.ends_with("Horadric => Hor add rick
+"));
+        let w = Words::parse(&text, None);
+        assert_eq!(
+            w.apply("Horadric shows horadric's tiles."),
+            "Hor add rick shows Hor add rick's tiles."
+        );
+        // The said words are not fixed again, nor a part of a longer word.
+        assert_eq!(w.apply("Horadrics"), "Horadrics");
     }
 
     #[test]

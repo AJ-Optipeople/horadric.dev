@@ -27,6 +27,7 @@ use horadric_core::hireling_trace::mark_here;
 use horadric_core::speak_split::{self, Engine, Feed, Lang, Pcm, VoiceInfo, VoiceSetting};
 use horadric_core::speak_text;
 use horadric_memory::phonon::{self, Speaker};
+use horadric_memory::speech::words;
 use windows::core::HSTRING;
 use windows::Media::SpeechSynthesis::{
     SpeechAppendedSilence, SpeechPunctuationSilence, SpeechSynthesizer, VoiceInformation,
@@ -685,6 +686,31 @@ fn tend_feed() {
     }
 }
 
+/// The Hireling's list of how words are said ([`words::SAY_HEADER`]).
+pub fn pronounce_file() -> Option<std::path::PathBuf> {
+    Some(horadric_hooks::state_dir()?.join("pronounce-words.txt"))
+}
+
+/// The list as last read and the modified time it was read at, so a
+/// sentence reads the disk only when the file changed (a hand edit, or a
+/// word the Hireling learned) and not once a sentence.
+static PRONOUNCED: Mutex<Option<(Option<std::time::SystemTime>, words::Words)>> = Mutex::new(None);
+
+/// `text` with the words the human taught the Hireling to say respelled.
+fn pronounced(text: &str) -> String {
+    let Some(path) = pronounce_file() else {
+        return text.to_string();
+    };
+    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let Ok(mut cache) = PRONOUNCED.lock() else {
+        return text.to_string();
+    };
+    if cache.as_ref().is_none_or(|(at, _)| *at != modified) {
+        *cache = Some((modified, words::Words::load(&path, None)));
+    }
+    cache.as_ref().map_or_else(|| text.to_string(), |(_, w)| w.apply(text))
+}
+
 fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -718,6 +744,8 @@ fn make_loop(jobs: Receiver<Job>, clips: Sender<Clip>) {
                 )
             }
         };
+        // Before the language is told, and so for both engines.
+        let text = if warm { text } else { pronounced(&text) };
         let stale = round != ROUND.load(Ordering::Acquire);
         let lang = speak_split::language(&text);
         if !warm && !stale && wants_phonon && lang == Lang::English {

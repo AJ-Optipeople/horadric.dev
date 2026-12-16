@@ -22,6 +22,8 @@ pub const TOOLS: &[&str] = &[
     "hireling_quest_remove",
     "hireling_word_learn",
     "hireling_word_forget",
+    "hireling_say_learn",
+    "hireling_say_forget",
     "hireling_clear",
 ];
 
@@ -44,7 +46,10 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     takeover tools as before. When the human says you misheard or misspelled a word, or spells \
     a word for you, call hireling_word_learn with what dictation wrote as heard and the right \
     spelling as meant, so their dictation writes it right from then on; hireling_word_forget \
-    takes a learned word back out. When the human asks you to clear yourself, forget this \
+    takes a learned word back out. When the human corrects how you say a word, call \
+    hireling_say_learn with the word as written and a spelling that sounds right spoken, a \
+    respelling such as \"Hor add rick\"; hireling_word_learn stays for what you hear, and \
+    hireling_say_forget takes a pronunciation back. When the human asks you to clear yourself, forget this \
     conversation or start over, call hireling_clear: once this turn ends, your next sentence \
     goes to a fresh session that remembers nothing of this one, so say anything you still \
     have to say in this turn.";
@@ -258,6 +263,36 @@ pub fn word_forget_args(heard: &str) -> Result<String, String> {
     Ok(heard)
 }
 
+/// The words of `hireling_say_learn`, checked as a learned word is, but
+/// both are needed: a pronunciation of nothing, or by nothing, says nothing.
+/// Written the same as said is no change, so it is refused too.
+pub fn say_learn_args(written: &str, said: &str) -> Result<(String, String), String> {
+    let (written, said) = (one_line(written), one_line(said));
+    if written.is_empty() {
+        return Err("say which word: written".into());
+    }
+    if said.is_empty() {
+        return Err("say how it sounds, respelled: said".into());
+    }
+    list_word(&written)?;
+    list_word(&said)?;
+    // A change of case alone is no new sound, and would be saved as a bare spelling fix.
+    if written.eq_ignore_ascii_case(&said) {
+        return Err("said is written already; respell it the way it sounds".into());
+    }
+    Ok((written, said))
+}
+
+/// The word of `hireling_say_forget`, checked as a learned one is.
+pub fn say_forget_args(written: &str) -> Result<String, String> {
+    let written = one_line(written);
+    if written.is_empty() {
+        return Err("say which word to forget: written".into());
+    }
+    list_word(&written)?;
+    Ok(written)
+}
+
 /// Refuses words a line of the word list would not read as words.
 fn list_word(words: &str) -> Result<(), String> {
     if words.contains("=>") || words.contains("->") {
@@ -409,6 +444,22 @@ mod tests {
         assert_eq!(word_forget_args(" Hore  tric ").unwrap(), "Hore tric");
         assert!(word_forget_args("  ").is_err());
         assert!(word_forget_args("a => b").is_err());
+    }
+
+    #[test]
+    fn a_pronunciation_needs_both_words_and_a_change() {
+        assert_eq!(
+            say_learn_args(" Horadric ", " Hor  add rick ").unwrap(),
+            ("Horadric".to_string(), "Hor add rick".to_string())
+        );
+        assert!(say_learn_args("", "x").is_err());
+        assert!(say_learn_args("Horadric", " ").is_err());
+        assert!(say_learn_args("Horadric", "Horadric").is_err());
+        assert!(say_learn_args("a => b", "c").is_err());
+        assert!(say_learn_args("a", "[b]").is_err());
+        assert_eq!(say_forget_args(" Hor  adric ").unwrap(), "Hor adric");
+        assert!(say_forget_args(" ").is_err());
+        assert!(say_forget_args("# x").is_err());
     }
 
     #[test]

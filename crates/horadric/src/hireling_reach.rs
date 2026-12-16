@@ -30,6 +30,8 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_quest_remove" => "hireling.quest_remove",
         "hireling_word_learn" => "hireling.word_learn",
         "hireling_word_forget" => "hireling.word_forget",
+        "hireling_say_learn" => "hireling.say_learn",
+        "hireling_say_forget" => "hireling.say_forget",
         "hireling_clear" => "hireling.clear",
         _ => return None,
     })
@@ -129,6 +131,23 @@ fn tools_for(hireling: bool) -> Vec<Value> {
             &["heard"],
         ),
         tool(
+            "hireling_say_learn",
+            "Teaches your own voice how to say a word, so it is said so from the next sentence \
+             on: when the human corrects how you pronounce a word. Give a respelling that \
+             sounds right read aloud, such as Hor add rick.",
+            json!({
+                "written": s("The word as it is written, such as Horadric"),
+                "said": s("How to say it, respelled the way it sounds, such as Hor add rick"),
+            }),
+            &["written", "said"],
+        ),
+        tool(
+            "hireling_say_forget",
+            "Takes a pronunciation hireling_say_learn taught back out of your voice.",
+            json!({ "written": s("The word as written, as it was taught") }),
+            &["written"],
+        ),
+        tool(
             "hireling_clear",
             "Clears your own session, as /clear would: once this turn ends, your next sentence \
              goes to a fresh session that remembers nothing of this conversation. Only when \
@@ -164,6 +183,7 @@ fn answer(
         body.insert("op".into(), json!(op));
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
+            "written", "said",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));

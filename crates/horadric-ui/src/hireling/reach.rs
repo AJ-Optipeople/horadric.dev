@@ -7,8 +7,9 @@
 //! path the human's own click takes: the stage's `reveal` and
 //! `fill_stage`, a new Folio as the cluster's plus starts one,
 //! `send_prompt`, and `horadric quest add` and `remove`. `word_learn` and
-//! `word_forget` edit dictation's word list, as the human's own edit of it
-//! does. `clear` only marks the talker to be ended once its turn does
+//! `word_forget` edit dictation's word list, and `say_learn` and
+//! `say_forget` the list of how words are said, as the human's own edit of
+//! either does. `clear` only marks the talker to be ended once its turn does
 //! ([`super::ask_clear`]).
 
 use std::os::windows::process::CommandExt;
@@ -105,6 +106,8 @@ impl App {
             }
             "hireling.word_learn" => hireling_word_learn(word(b, "heard"), word(b, "meant")),
             "hireling.word_forget" => hireling_word_forget(word(b, "heard")),
+            "hireling.say_learn" => hireling_say_learn(word(b, "written"), word(b, "said")),
+            "hireling.say_forget" => hireling_say_forget(word(b, "written")),
             "hireling.clear" => {
                 super::ask_clear();
                 Ok(CLEARED.to_string())
@@ -406,6 +409,25 @@ fn hireling_word_forget(heard: &str) -> Result<String, String> {
     match words::forget(&path, &heard)? {
         true => Ok(format!("Forgot: {heard}")),
         false => Err(format!("{heard} is not a learned word")),
+    }
+}
+
+/// `hireling_say_learn`: one line more in the Hireling's pronunciations,
+/// which the voice reads again when the file changes.
+fn hireling_say_learn(written: &str, said: &str) -> Result<String, String> {
+    let (written, said) = reach::say_learn_args(written, said)?;
+    let path = crate::voice::pronounce_file().ok_or("Horadric has no folder for its state")?;
+    words::learn_with(&path, words::SAY_HEADER, &written, &said)?;
+    Ok(format!("Learned: {written} is said {said} from the next sentence"))
+}
+
+/// `hireling_say_forget`: the pronunciation out of the list.
+fn hireling_say_forget(written: &str) -> Result<String, String> {
+    let written = reach::say_forget_args(written)?;
+    let path = crate::voice::pronounce_file().ok_or("Horadric has no folder for its state")?;
+    match words::forget(&path, &written)? {
+        true => Ok(format!("Forgot how {written} is said")),
+        false => Err(format!("{written} has no learned pronunciation")),
     }
 }
 
