@@ -838,6 +838,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::companion::link::restore(saved.companion, saved.companion_paused);
     let keys_live = Action::ALL.map(|a| register_key(notify, a, keys[a.index()]));
     crate::dictate::use_chord(keys[Action::Dictate.index()]);
+    tell_orb_mute_key(&keys, &keys_live);
     web::set_sizes(&saved.page_sizes);
     ghost::set_speed_saved(saved.desktop_glide_ms);
     // On unless turned off: the human asked for no glide (2026-12-15).
@@ -1351,6 +1352,13 @@ fn chords(saved: &BTreeMap<String, String>) -> [Chord; hotkey::COUNT] {
             .and_then(|s| Chord::parse(s))
             .unwrap_or_else(|| a.default_chord(horadric_hooks::dev()))
     })
+}
+
+/// The cube's menu shows the mute shortcut beside its mute line, but only
+/// one Windows holds: a chord another program took would mislead.
+fn tell_orb_mute_key(keys: &[Chord; hotkey::COUNT], live: &[bool; hotkey::COUNT]) {
+    let i = Action::HirelingMute.index();
+    crate::orb::set_mute_key(live[i].then(|| keys[i].name()));
 }
 
 /// Registers `action`'s shortcut on `chord`. False when another program
@@ -4626,6 +4634,7 @@ impl App {
                     let stopped = crate::hireling_touch::chord_down();
                     self.hireling_chord(stopped);
                 }
+                Some(Action::HirelingMute) => crate::orb::toggle_mic(),
                 Some(Action::Toggle) => {
                     self.toggle();
                 }
@@ -6817,6 +6826,7 @@ impl App {
             unregister_key(self.notify, a);
             self.keys_live[a.index()] = register_key(self.notify, a, self.keys[a.index()]);
         }
+        tell_orb_mute_key(&self.keys, &self.keys_live);
     }
 
     /// Gives Windows the companion's chords or takes them back, after the

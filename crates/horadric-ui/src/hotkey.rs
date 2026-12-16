@@ -33,10 +33,13 @@ pub enum Action {
     CompanionPause,
     /// The Hireling: its orb up and listening, or away.
     Hireling,
+    /// Mutes the Hireling's microphone or opens it again, as a click on
+    /// its cube does.
+    HirelingMute,
 }
 
 /// How many shortcuts there are.
-pub const COUNT: usize = 11;
+pub const COUNT: usize = 12;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -51,6 +54,7 @@ impl Action {
         Action::CompanionType,
         Action::CompanionPause,
         Action::Hireling,
+        Action::HirelingMute,
     ];
 
     /// Registered with Windows for every program, rather than read by the
@@ -103,6 +107,7 @@ impl Action {
             Action::CompanionType => "companion_type",
             Action::CompanionPause => "companion_pause",
             Action::Hireling => "hireling",
+            Action::HirelingMute => "hireling_mute",
         }
     }
 
@@ -119,6 +124,7 @@ impl Action {
             Action::CompanionType => "Type the companion's answer",
             Action::CompanionPause => "Pause the companion",
             Action::Hireling => "Call the Hireling",
+            Action::HirelingMute => "Mute the Hireling",
         }
     }
 
@@ -131,7 +137,9 @@ impl Action {
     /// The companion's letters, G, J and B, type nothing with AltGr on
     /// the Danish, German and Polish layouts, and Word has no shortcut
     /// of its own on Ctrl+Alt with any of them. The Hireling's U is the
-    /// same.
+    /// same, and so is its mute's Y: M would read better, but AltGr+M
+    /// types µ on the Danish and German layouts and Word puts a comment
+    /// on Ctrl+Alt+M.
     pub fn default_chord(self, dev: bool) -> Chord {
         if self == Action::Dictate {
             return Chord {
@@ -153,6 +161,7 @@ impl Action {
             Action::CompanionType => u16::from(b'J'),
             Action::CompanionPause => u16::from(b'B'),
             Action::Hireling => u16::from(b'U'),
+            Action::HirelingMute => u16::from(b'Y'),
             Action::Dictate => VK_SPACE,
         };
         Chord {
@@ -382,7 +391,8 @@ mod tests {
                 "Ctrl+Alt+G",
                 "Ctrl+Alt+J",
                 "Ctrl+Alt+B",
-                "Ctrl+Alt+U"
+                "Ctrl+Alt+U",
+                "Ctrl+Alt+Y"
             ]
         );
         assert_eq!(
