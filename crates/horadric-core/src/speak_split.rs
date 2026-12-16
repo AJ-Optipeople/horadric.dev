@@ -211,8 +211,7 @@ fn undecided(t: &str) -> bool {
 /// The bytes a list mark or quote mark takes at the start of `t`.
 fn list_mark(t: &str) -> usize {
     for mark in ["- ", "* ", "+ ", "> "] {
-        if t.starts_with(mark) {
-            let rest = &t[mark.len()..];
+        if let Some(rest) = t.strip_prefix(mark) {
             // "- [ ] task" and "- [x] task".
             let box_len = if rest.starts_with("[ ] ") || rest.starts_with("[x] ") {
                 4

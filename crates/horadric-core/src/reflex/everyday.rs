@@ -1488,8 +1488,8 @@ pub fn find_app(said: &str, apps: &[StartApp]) -> Result<usize, super::Refused> 
             .iter()
             .find_map(|v| n.strip_prefix(&format!("{v} ")).map(str::to_string))
     };
-    let tiers: [&dyn Fn(&str) -> Option<String>; 3] =
-        [&|n| Some(app_norm(n)), &unvendored, &|n| super::loose(n)];
+    type Tier<'a> = &'a dyn Fn(&str) -> Option<String>;
+    let tiers: [Tier; 3] = [&|n| Some(app_norm(n)), &unvendored, &|n| super::loose(n)];
     for tier in tiers {
         let mut hits: Vec<usize> = (0..apps.len())
             .filter(|&i| tier(&apps[i].name).is_some_and(|n| wanted.contains(&n)))

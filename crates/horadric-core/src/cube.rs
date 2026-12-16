@@ -1257,6 +1257,9 @@ pub struct Sprite {
     pub ph: f32,
 }
 
+// The table below reads as one row per sprite only with positional
+// arguments; the fields are named once, in `Sprite`, right above.
+#[allow(clippy::too_many_arguments)]
 const fn sprite(
     back: bool,
     ox: f32,
@@ -1686,11 +1689,12 @@ mod tests {
         let table = ink.strokes();
         for (g, glyph) in GLYPHS.iter().enumerate() {
             let n = glyph.len();
-            for i in 0..n {
-                assert_eq!(table[g][i], ink.stroke(i, n));
+            let row = &table[g];
+            for (i, got) in row[..n].iter().enumerate() {
+                assert_eq!(got, &ink.stroke(i, n));
             }
-            for i in n..STROKES {
-                assert_eq!(table[g][i], table[g][n - 1]);
+            for got in &row[n..STROKES] {
+                assert_eq!(got, &row[n - 1]);
             }
         }
         // Half lit: the first strokes burn, the last are dim.

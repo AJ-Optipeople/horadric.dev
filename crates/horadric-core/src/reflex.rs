@@ -949,7 +949,8 @@ pub fn find(t: &Target, els: &[Element], roles: &[&str]) -> Result<usize, Refuse
     // With a ref the engine aims at this very element, so one on screen
     // is enough; by name it takes the first of that name.
     let counts = |e: &Element| able(e) && (e.on_screen || e.ref_id.is_none());
-    let tiers: [&dyn Fn(&Element, &str) -> bool; 2] = [&|e, n| norm(&e.name) == n, &|e, n| {
+    type Tier<'a> = &'a dyn Fn(&Element, &str) -> bool;
+    let tiers: [Tier; 2] = [&|e, n| norm(&e.name) == n, &|e, n| {
         loose(&e.name).is_some_and(|l| l == n)
     }];
     let wanted: Vec<(&str, Option<RoleHint>)> = t
