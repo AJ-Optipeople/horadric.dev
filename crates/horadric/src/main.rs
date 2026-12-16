@@ -9,7 +9,8 @@
 //! state stream as a table, `reload` hands the running app over to this
 //! build, `release` signs a build for the updater, and the rest set
 //! Horadric up on this machine. `host` is not for people: the app starts
-//! one per session to hold its console.
+//! one per session to hold its console. Nor is `watch`, which the app
+//! starts beside itself to start it again after a crash.
 
 #[cfg(not(target_os = "linux"))]
 mod applog;
@@ -73,6 +74,8 @@ mod takeover_watch;
 #[cfg(not(target_os = "linux"))]
 mod task;
 mod trail;
+#[cfg(windows)]
+mod watch;
 
 use std::io::Read;
 #[cfg(not(target_os = "linux"))]
@@ -331,6 +334,11 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("app") => {
             applog::start();
+            // After the check `run` makes too, so a second copy, which
+            // leaves at once, starts no watcher.
+            if !running() {
+                watch::start();
+            }
             horadric_core::hireling_trace::init("app", horadric_hooks::state_dir().as_deref());
             horadric_ui::sanctuary::set_source(lore::graph_at);
             horadric_ui::memory::set_code_source(lore::code_files);
@@ -338,10 +346,12 @@ fn main() -> ExitCode {
             horadric_ui::sanctuary::set_town_source(lore::town_graph);
             takeover::ride::register();
             takeover::reflex::register();
-            horadric_ui::app::run(
+            let ran = horadric_ui::app::run(
                 horadric_hooks::port(),
                 args.get(1).is_some_and(|a| a == "--reload"),
-            )
+            );
+            watch::ended();
+            ran
         }
         #[cfg(not(target_os = "linux"))]
         Some("reload") => reload::request(&args[1..]),
@@ -385,6 +395,8 @@ fn main() -> ExitCode {
         Some("takeover" | "desktop") => takeover_programs::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
         Some("swap") => reload::swap(&args[1..]),
+        #[cfg(windows)]
+        Some("watch") => watch::run(&args[1..]),
         Some("install") => install_command(),
         Some("uninstall") => uninstall_command(),
         Some("-h" | "--help" | "help") => {

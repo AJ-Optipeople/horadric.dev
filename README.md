@@ -140,6 +140,8 @@ servers and logs.
   sessions open, and no CPU between events.
 - Sessions survive a crash, a restart of Horadric or an update. Click a
   paused tile after a reboot and the conversation resumes.
+- Starts itself again after a crash, up to three times in ten minutes,
+  and says so. `restart.log` in its state folder has each restart.
 - Updates itself, with every build signed.
 - Optional Discord status: "Playing Horadric: 2 agents working, 1 waits for
   you".

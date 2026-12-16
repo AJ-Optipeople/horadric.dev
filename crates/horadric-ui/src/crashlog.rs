@@ -63,6 +63,21 @@ pub fn take_last_crash() -> Option<String> {
     Some(said.trim().to_string())
 }
 
+/// Adds `text` to what the next start says about the last run, after
+/// whatever a panic left there. The watcher's word, since a kill or an
+/// access violation leaves nothing of its own.
+pub fn note(text: &str) {
+    let Some(p) = marker_path() else {
+        return;
+    };
+    let before = std::fs::read_to_string(&p).unwrap_or_default();
+    let said = match before.trim() {
+        "" => text.to_string(),
+        panic => format!("{panic}\n{text}"),
+    };
+    let _ = std::fs::write(p, said);
+}
+
 /// A quit that got this far was no crash, whatever marker a caught panic
 /// on the main thread may have left behind.
 pub fn clean_exit() {
