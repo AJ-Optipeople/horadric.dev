@@ -56,7 +56,7 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     DEVICE_STATE_ACTIVE, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, WAVEFORMATEX,
 };
@@ -1488,13 +1488,135 @@ fn record(stop: &AtomicBool, heard: &mut dyn FnMut(&[f32]) -> bool) -> Result<St
     }
 }
 
+/// A stream that hands over no packets this long is dead: shared mode
+/// sends one every 10 ms even from a muted microphone.
+const NO_PACKETS: Duration = Duration::from_secs(2);
+
+/// Nothing but exact zeros this long, after real sound came, and the
+/// stream is taken for dead. A microphone in a quiet room still hisses; a
+/// Bluetooth headset whose voice link dropped sends zeros for good.
+const FLATLINE: Duration = Duration::from_secs(5);
+
+/// How often the microphone to use is looked up again, to follow a change
+/// of Windows' default.
+const RECHECK: Duration = Duration::from_secs(2);
+
+/// Reopens in a row that brought not one packet before it gives up and
+/// says the microphone could not be read.
+const MOST_REOPENS: u32 = 3;
+
+/// Tells a capture stream gone dead from a quiet room, from what it hands
+/// over each turn. Pure, so it is tested without a microphone.
+#[derive(Default)]
+struct Pulse {
+    since_packet: Duration,
+    flat_for: Duration,
+    /// Real sound came on this stream, so zeros now mean it died.
+    sounded: bool,
+    /// Any packet came on this stream.
+    got: bool,
+}
+
+impl Pulse {
+    /// `step` passed and `chunk` came (empty when no packet did); `moved`
+    /// when the microphone to use is no longer this stream's. Why the
+    /// stream must be opened again, if it must.
+    fn beat(&mut self, step: Duration, chunk: &[f32], moved: bool) -> Option<&'static str> {
+        if chunk.is_empty() {
+            self.since_packet += step;
+        } else {
+            self.since_packet = Duration::ZERO;
+            self.got = true;
+            if chunk.iter().all(|&x| x == 0.0) {
+                self.flat_for += step;
+            } else {
+                self.flat_for = Duration::ZERO;
+                self.sounded = true;
+            }
+        }
+        if moved {
+            Some("the microphone to use changed")
+        } else if self.since_packet >= NO_PACKETS {
+            Some("no packets came")
+        } else if self.sounded && self.flat_for >= FLATLINE {
+            Some("it went flat")
+        } else {
+            None
+        }
+    }
+}
+
+/// Why the stream was reopened, for the trace and a debug run: a stream
+/// that died looks like a pause to the ear, which cannot tell the two.
+fn reopened(why: &str, mic: &str) {
+    mark_here("mic.reopen", None, why);
+    if std::env::var_os("HORADRIC_DEBUG").is_some() {
+        eprintln!("horadric: dictate: {mic} reopened, {why}");
+    }
+}
+
+/// The microphone, opened again whenever its stream dies, until `stop`,
+/// `heard` says it is done or [`LONGEST`] passed. A Bluetooth headset
+/// that switches profiles, or a default that moves, leaves a stream that
+/// errs, sends nothing or sends zeros; held on to, it stayed deaf until
+/// the headset was restarted.
 unsafe fn capture(
     stop: &AtomicBool,
     heard: &mut dyn FnMut(&[f32]) -> bool,
 ) -> windows::core::Result<String> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let mic = microphone(&devices)?;
-    let name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
+    let began = Instant::now();
+    let mut chunk = Vec::with_capacity(RATE as usize / 10);
+    let mut done = false;
+    let mut empty_reopens = 0u32;
+    loop {
+        let mic = microphone(&devices)?;
+        let id = device_id(&mic);
+        let name = device_name(&mic).unwrap_or_else(|| "the microphone".to_string());
+        let (client, capture) = open_stream(&mic)?;
+        let mut pulse = Pulse::default();
+        let mut checked = Instant::now();
+        let mut last = Instant::now();
+        let mut why = None;
+        while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
+            thread::sleep(Duration::from_millis(20));
+            chunk.clear();
+            if let Err(e) = drain(&capture, &mut chunk) {
+                why = Some(format!("reading failed: {e}"));
+                break;
+            }
+            let moved = checked.elapsed() >= RECHECK && {
+                checked = Instant::now();
+                microphone(&devices).is_ok_and(|now| device_id(&now) != id)
+            };
+            let step = last.elapsed();
+            last = Instant::now();
+            if let Some(w) = pulse.beat(step, &chunk, moved) {
+                why = Some(w.to_string());
+                break;
+            }
+            if !chunk.is_empty() {
+                done = heard(&chunk);
+            }
+        }
+        let _ = client.Stop();
+        let Some(why) = why else {
+            return Ok(name);
+        };
+        reopened(&why, &name);
+        empty_reopens = if pulse.got { 0 } else { empty_reopens + 1 };
+        if empty_reopens > MOST_REOPENS {
+            return Err(windows::core::Error::new(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+                format!("{name} stopped sending sound ({why})"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A shared mode stream on `mic` at [`RATE`], mono floats, started.
+unsafe fn open_stream(mic: &IMMDevice) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
     let client: IAudioClient = mic.Activate(CLSCTX_ALL, None)?;
     let format = WAVEFORMATEX {
         // WAVE_FORMAT_IEEE_FLOAT.
@@ -1517,32 +1639,26 @@ unsafe fn capture(
     )?;
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
-    let began = Instant::now();
-    let mut chunk = Vec::with_capacity(RATE as usize / 10);
-    let mut done = false;
-    while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
-        thread::sleep(Duration::from_millis(20));
-        chunk.clear();
-        while capture.GetNextPacketSize()? > 0 {
-            let mut data = std::ptr::null_mut();
-            let (mut frames, mut flags) = (0u32, 0u32);
-            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                chunk.extend(std::iter::repeat_n(0.0, frames as usize));
-            } else {
-                chunk.extend_from_slice(std::slice::from_raw_parts(
-                    data.cast::<f32>(),
-                    frames as usize,
-                ));
-            }
-            capture.ReleaseBuffer(frames)?;
+    Ok((client, capture))
+}
+
+/// Every packet waiting in `capture`, appended to `chunk`.
+unsafe fn drain(capture: &IAudioCaptureClient, chunk: &mut Vec<f32>) -> windows::core::Result<()> {
+    while capture.GetNextPacketSize()? > 0 {
+        let mut data = std::ptr::null_mut();
+        let (mut frames, mut flags) = (0u32, 0u32);
+        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+            chunk.extend(std::iter::repeat_n(0.0, frames as usize));
+        } else {
+            chunk.extend_from_slice(std::slice::from_raw_parts(
+                data.cast::<f32>(),
+                frames as usize,
+            ));
         }
-        if !chunk.is_empty() {
-            done = heard(&chunk);
-        }
+        capture.ReleaseBuffer(frames)?;
     }
-    let _ = client.Stop();
-    Ok(name)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1669,6 +1785,38 @@ mod tests {
         let loudest = s.iter().map(|v| v.unsigned_abs()).max().unwrap();
         assert!(loudest < i16::MAX as u16 / 6, "{loudest}");
         assert!(s.last().unwrap().unsigned_abs() < 200);
+    }
+
+    #[test]
+    fn a_dead_stream_is_told_from_a_quiet_room() {
+        let step = Duration::from_millis(20);
+        let hiss = vec![0.001f32; ms(20)];
+        let zeros = vec![0.0f32; ms(20)];
+        // A quiet room hisses for a minute and is never reopened.
+        let mut pulse = Pulse::default();
+        assert!((0..3000).all(|_| pulse.beat(step, &hiss, false).is_none()));
+        // Zeros from the start are a muted microphone, left alone.
+        let mut pulse = Pulse::default();
+        assert!((0..3000).all(|_| pulse.beat(step, &zeros, false).is_none()));
+        // Sound, then zeros for good: a headset's voice link dropped.
+        let mut pulse = Pulse::default();
+        pulse.beat(step, &hiss, false);
+        let flat = (1..=1000).find(|_| pulse.beat(step, &zeros, false).is_some());
+        assert_eq!(flat, Some(250));
+        // No packets at all for two seconds.
+        let mut pulse = Pulse::default();
+        pulse.beat(step, &hiss, false);
+        let none = (1..=1000).find(|_| pulse.beat(step, &[], false).is_some());
+        assert_eq!(none, Some(100));
+        // A late packet keeps it alive.
+        let mut pulse = Pulse::default();
+        for _ in 0..90 {
+            pulse.beat(step, &[], false);
+        }
+        assert!(pulse.beat(step, &hiss, false).is_none());
+        assert!(pulse.beat(step, &[], false).is_none());
+        // A new default is followed at once.
+        assert!(Pulse::default().beat(step, &hiss, true).is_some());
     }
 
     #[test]
