@@ -29,6 +29,10 @@ const PAUSED: &str = "The human stopped the Hireling, with the mouse, the keys o
     chord. Nothing was done. Do nothing more until they speak again; say in one sentence where \
     you stopped.";
 
+/// Why a takeover call is refused while the PC is locked: the human talks
+/// with the Hireling from a phone (decided 2026-12-20).
+pub(super) const LOCKED: &str = "The PC is locked, so the Hireling can not use the user's     own desktop now. Nothing was done. Tell the user in one sentence; sessions, quests and     the agent's desk still work.";
+
 /// Why the Hireling does nothing now, when a program that runs as
 /// administrator is in front.
 pub(super) fn front_refused() -> Option<&'static str> {
@@ -56,6 +60,9 @@ impl App {
         }
         if super::paused() {
             return Some(PAUSED);
+        }
+        if self.away.locked() {
+            return Some(LOCKED);
         }
         front_refused()
     }

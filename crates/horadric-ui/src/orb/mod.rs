@@ -440,6 +440,7 @@ pub fn owns(h: HWND) -> bool {
 
 pub fn set_state(state: OrbState) {
     if with_model(|m| std::mem::replace(&mut m.state, state)) != state {
+        crate::app::hireling::phone::state(state);
         refresh();
     }
 }
@@ -450,7 +451,19 @@ pub fn act() {
     with_float(Float::act);
 }
 
+/// The words of a sentence said to the Hireling, whole.
 pub fn set_heard(text: &str) {
+    crate::app::hireling::phone::heard(text.trim(), true);
+    heard(text);
+}
+
+/// The words being said so far.
+pub fn set_draft(text: &str) {
+    crate::app::hireling::phone::heard(text.trim(), false);
+    heard(text);
+}
+
+fn heard(text: &str) {
     let text = text.trim();
     with_model(|m| {
         if text.is_empty() {
@@ -475,11 +488,15 @@ pub fn set_line(text: &str) {
 /// What went wrong: the cube turns red, and back once its line faded.
 pub fn set_error(text: &str) {
     with_model(|m| m.state = OrbState::Error);
+    crate::app::hireling::phone::state(OrbState::Error);
     say(text, ERROR_FOR);
 }
 
 fn say(text: &str, long: Duration) {
     let text = text.trim();
+    // Every line, though the voice says only a reply's first sentences:
+    // the phone shows what it did not hear.
+    crate::app::hireling::phone::line(text);
     with_model(|m| {
         if text.is_empty() {
             if m.line.own {
@@ -499,6 +516,7 @@ fn say(text: &str, long: Duration) {
 /// Puts a question up. A newer one replaces one not yet answered, whose
 /// answer then never comes.
 pub fn ask(question: &str, id: u64) {
+    crate::app::hireling::phone::ask(id, question.trim());
     with_model(|m| {
         m.question = Some(Question {
             id,

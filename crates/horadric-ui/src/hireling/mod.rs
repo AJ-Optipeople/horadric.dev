@@ -43,6 +43,7 @@ mod ahead;
 pub(crate) mod doer;
 mod guard;
 pub(crate) mod held_key;
+pub(crate) mod phone;
 mod reach;
 pub(crate) mod reflex;
 mod talker;
@@ -1163,7 +1164,7 @@ impl App {
         // Before the sentences heard, so a sentence's own words replace
         // its last draft and never the other way round.
         if let Some(draft) = crate::dictate::open::take_draft() {
-            orb::set_heard(&draft);
+            orb::set_draft(&draft);
         }
         let (resumed, released) = inbox(|i| {
             (

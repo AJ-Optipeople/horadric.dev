@@ -77,6 +77,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use super::output::{Kind, Output};
 use super::{ms, Ear, Job, TAIL};
 
+pub mod phone;
+
 /// Speech that begins this soon after a sentence went is its second
 /// half more often than a new command ("What's happening? I don't see
 /// LinkedIn up."): the app holds the first so both go as one. Past the
@@ -300,6 +302,23 @@ pub(super) fn loudness(chunk: &[f32]) -> f32 {
 /// nothing, and a sentence written since is not said.
 pub fn set_locked(locked: bool) {
     LOCKED.store(locked, Ordering::Release);
+    crate::app::hireling::phone::locked_now(locked);
+}
+
+/// Whether the PC is locked.
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::Acquire)
+}
+
+/// Whether what listening `gen` hears is still to be said: the orb's
+/// microphone while it is open and the PC unlocked, the phone's while its
+/// session is open, locked or not (decided 2026-12-20: the phone works
+/// while the human is away from the PC).
+fn live(gen: u64) -> bool {
+    match phone::owns(gen) {
+        true => phone::live(gen),
+        false => gen == GEN.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire),
+    }
 }
 
 /// The newest draft of the words being said, for the orb, on the app's
@@ -318,7 +337,7 @@ pub fn take_draft() -> Option<String> {
 /// writer's thread: said to the Hireling while that listening is still
 /// the one.
 pub(super) fn heard(gen: u64, text: Result<String, String>, turn: Option<String>) {
-    let live = gen == GEN.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire);
+    let live = live(gen);
     let from = take_said(turn.as_deref());
     // Whatever is not said lets go of an answer the app held for it, and
     // of a turn the talker began on it ahead of its pause.
@@ -347,6 +366,9 @@ pub(super) fn heard(gen: u64, text: Result<String, String>, turn: Option<String>
 /// What the model wrote of [`Job::Hearing`] `seq`, on the writer's thread,
 /// `took` long: taken up by the listening thread at its next chunk.
 pub(super) fn written(gen: u64, seq: u64, text: Result<String, String>, took: Duration) {
+    if phone::owns(gen) {
+        return phone::written(gen, seq, text, took);
+    }
     if gen != GEN.load(Ordering::Acquire) {
         return;
     }
@@ -461,7 +483,18 @@ fn listen(gen: u64, stop: &AtomicBool) {
 /// Marks where the sentence traced in `turn` came from, and keeps it for
 /// when its words are said. `kind` is where the PC's sound goes, and
 /// `through` whether the microphone heard through the echo canceller.
-fn mark_said(turn: &str, over: Over, kind: Option<Kind>, through: bool) {
+fn mark_said(gen: u64, turn: &str, over: Over, kind: Option<Kind>, through: bool) {
+    if phone::owns(gen) {
+        // What the PC plays says nothing of whose words a phone heard, and
+        // the browser takes the phone's own sound out: a sentence from it
+        // counts as one said at the PC in a quiet room (decided
+        // 2026-12-20), so music on the PC never makes it less sure.
+        let from = Said::SpokenQuiet;
+        let note = format!("{}, from the phone", said::word(from));
+        trace::mark(turn, trace::SAID, Some(over.percent()), &note);
+        keep_said(turn, from);
+        return;
+    }
     let from = over.said();
     let device = kind.map_or("no output", Kind::word);
     let voice = match (crate::voice::speaking(), through) {
@@ -525,6 +558,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool)
                 turn: early.then_some(turn),
             });
         }
+        Out::Draft { text, .. } if phone::owns(gen) => phone::draft(text),
         Out::Draft { phrase, text } => {
             let first = turns.shown.replace(phrase) != Some(phrase);
             let turn = Some(turns.of(phrase));
@@ -545,7 +579,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool)
             let turn = turns.done(phrase);
             let note = format!("open early, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", None, &note);
-            mark_said(&turn, over, kind, through);
+            mark_said(gen, &turn, over, kind, through);
             heard(gen, Ok(text), Some(turn));
         }
         Out::Sentence {
@@ -557,7 +591,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool)
             let turn = turns.done(phrase);
             let note = format!("open, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", Some(pcm.len() as u64), &note);
-            mark_said(&turn, over, kind, through);
+            mark_said(gen, &turn, over, kind, through);
             let _ = super::writer().send(Job::Sentence {
                 gen,
                 pcm,
@@ -567,8 +601,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool)
         Out::Resumed => crate::app::hireling::resumed(),
         Out::Dropped => crate::app::hireling::resume_dropped(),
         Out::Early { phrase, text } => {
-            let live = gen == GEN.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire);
-            if live && worth_saying(&text) {
+            if live(gen) && worth_saying(&text) {
                 crate::app::hireling::heard_early(text, turns.of(phrase));
             }
         }

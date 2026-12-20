@@ -1113,6 +1113,10 @@ fn listen(id: u64, pane: isize, stop: &AtomicBool, keep: &AtomicBool) {
 /// Not held back in a presentation as the loot sounds are: the human just
 /// pressed the key.
 fn tick(open: bool) {
+    // A phone talks with the Hireling: the PC makes none of its sounds.
+    if crate::voice::elsewhere() {
+        return;
+    }
     // Played asynchronously, the buffer has to outlive the call.
     static OPEN: OnceLock<Vec<u8>> = OnceLock::new();
     static CLOSE: OnceLock<Vec<u8>> = OnceLock::new();

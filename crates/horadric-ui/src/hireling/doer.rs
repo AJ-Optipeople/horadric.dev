@@ -193,6 +193,11 @@ impl App {
     /// up, and lends it the talker's hold on the programs named. What the
     /// talker is told back.
     fn hireling_hand_over(&mut self, asker: &str, body: &Value) -> Result<String, String> {
+        // The doer works on the human's desktop, and its loan would end at
+        // once on the lock: refused with words the talker can say.
+        if self.away.locked() {
+            return Err(super::guard::LOCKED.to_string());
+        }
         let task = body["task"].as_str().unwrap_or_default().trim().to_string();
         let named: Vec<String> = (body["programs"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)

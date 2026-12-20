@@ -158,7 +158,7 @@ struct Clip {
 
 /// Speaks `text` as one sentence, after any queued before it.
 pub fn speak(text: &str) {
-    if !ON.load(Ordering::Relaxed) {
+    if !on() {
         return;
     }
     if let Some(s) = speak_split::clean(text) {
@@ -171,7 +171,7 @@ pub fn speak(text: &str) {
 /// are spoken. A pause in the stream ends the reply on its own; call
 /// [`feed_end`] when the caller knows sooner.
 pub fn feed(chunk: &str) {
-    if !ON.load(Ordering::Relaxed) {
+    if !on() {
         return;
     }
     let sentences = {
@@ -194,7 +194,7 @@ pub fn feed_end() {
         }
         Err(_) => return,
     };
-    if ON.load(Ordering::Relaxed) {
+    if on() {
         for s in sentences {
             queue(s);
         }
@@ -204,7 +204,12 @@ pub fn feed_end() {
 /// Cuts speech off at once, and the rest of the reply being streamed. A
 /// [`speak`] after it is heard: "On it" after the talk key.
 pub fn stop() {
+    let was = speaking();
     ROUND.fetch_add(1, Ordering::AcqRel);
+    // The phone holds what it was sent ahead, which only it can drop.
+    if let Some(sink) = sink().filter(|_| was) {
+        sink(Sound::Stop);
+    }
     if let Ok(mut f) = FEED.lock() {
         // Only a reply being streamed is hushed: a hush with none would
         // last into the next reply, whose end is what lifts it.
@@ -224,6 +229,174 @@ pub fn set_on(on: bool) {
 
 pub fn is_on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// Whether the voice speaks: the orb's switch, or a phone talking with the
+/// Hireling, whose human came for its voice whatever the PC's switch says.
+fn on() -> bool {
+    ON.load(Ordering::Relaxed) || elsewhere()
+}
+
+/// The rate the voice goes to a phone at: Phonon's own, so its pieces go
+/// as they are made.
+pub const PHONE_RATE: u32 = 24_000;
+
+/// Samples in one frame to a phone: 80 ms, Phonon's piece.
+const PHONE_FRAME: usize = PHONE_RATE as usize * 80 / 1000;
+
+/// How far ahead of the phone's playing the frames may go. Enough to ride
+/// out the network's jitter, short enough that a hush leaves little said
+/// after it and that [`speaking`] ends near when the phone falls silent.
+const PHONE_LEAD: Duration = Duration::from_millis(300);
+
+/// What goes to the phone instead of the PC's speakers.
+pub enum Sound {
+    /// [`PHONE_FRAME`] samples, the last of a sentence fewer: 16 bit mono
+    /// at [`PHONE_RATE`].
+    Frame(Vec<i16>),
+    /// A sentence was said whole.
+    End,
+    /// What was sent is cut: the phone drops what it still holds.
+    Stop,
+}
+
+pub type Sink = std::sync::Arc<dyn Fn(Sound) + Send + Sync>;
+
+/// While a phone talks with the Hireling, its voice goes there and only
+/// there (decided 2026-12-20): the PC stays silent.
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+/// Sends the voice to `sink`, or back to the PC's speakers with None.
+/// What was being said stops either way: half a sentence in one place and
+/// the rest in another says nothing whole.
+pub fn set_sink(sink: Option<Sink>) {
+    stop();
+    if let Ok(mut s) = SINK.lock() {
+        *s = sink;
+    }
+}
+
+fn sink() -> Option<Sink> {
+    SINK.lock().ok().and_then(|s| s.clone())
+}
+
+/// Whether the voice plays on a phone, not here: the PC makes no sound of
+/// the Hireling's then, its microphone's ticks neither.
+pub fn elsewhere() -> bool {
+    SINK.lock().is_ok_and(|s| s.is_some())
+}
+
+/// A clip's sound as a phone takes it: 16 bit mono at [`PHONE_RATE`], its
+/// channels averaged and its rate moved by straight lines between samples,
+/// which for speech is clean enough. Empty for anything but 16 bit.
+fn for_phone(pcm: Pcm, data: &[u8]) -> Vec<i16> {
+    if pcm.bits != 16 || pcm.channels == 0 || pcm.rate == 0 {
+        return Vec::new();
+    }
+    let channels = usize::from(pcm.channels);
+    let mono: Vec<f32> = data
+        .chunks_exact(pcm.frame())
+        .map(|f| {
+            let sum: i32 = (f.chunks_exact(2))
+                .map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])))
+                .sum();
+            sum as f32 / channels as f32
+        })
+        .collect();
+    if pcm.rate == PHONE_RATE {
+        return mono.iter().map(|x| *x as i16).collect();
+    }
+    let Some(last) = mono.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let step = f64::from(pcm.rate) / f64::from(PHONE_RATE);
+    let n = (mono.len() as f64 / step).floor() as usize;
+    (0..n)
+        .map(|i| {
+            let at = i as f64 * step;
+            let j = (at.floor() as usize).min(last);
+            let k = (j + 1).min(last);
+            let t = (at - j as f64) as f32;
+            (mono[j] + (mono[k] - mono[j]) * t).round() as i16
+        })
+        .collect()
+}
+
+/// The voice on its way to a phone, on the playing thread.
+struct Far {
+    /// The round its frames belong to: a stop throws the rest away.
+    round: u64,
+    /// When the phone will have played all that was sent, as near as can
+    /// be told from here.
+    clock: Instant,
+    /// The start of a frame not yet full, which the next piece fills.
+    held: Vec<i16>,
+}
+
+impl Far {
+    fn new() -> Self {
+        Far {
+            round: ROUND.load(Ordering::Acquire),
+            clock: Instant::now(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Sends `clip` to `sink`, frame by frame, no further ahead of the
+    /// phone than [`PHONE_LEAD`]. The sentence's last clip is sent whole
+    /// and waited out, so [`speaking`] holds until the phone falls silent.
+    fn send(&mut self, sink: &Sink, clip: &Clip) {
+        if self.round != clip.round {
+            *self = Far::new();
+            self.round = clip.round;
+        }
+        let mut pcm = std::mem::take(&mut self.held);
+        pcm.extend(for_phone(clip.pcm, &clip.data));
+        let mut frames = pcm.chunks(PHONE_FRAME).peekable();
+        let mut first = clip.first;
+        while let Some(frame) = frames.next() {
+            let last = frames.peek().is_none();
+            if last && clip.more && frame.len() < PHONE_FRAME {
+                self.held = frame.to_vec();
+                break;
+            }
+            if !self.wait_until(PHONE_LEAD, clip.round) {
+                return;
+            }
+            if std::mem::take(&mut first) {
+                heard(clip);
+            }
+            let rms = (frame.iter().map(|x| f32::from(*x).powi(2)).sum::<f32>()
+                / frame.len().max(1) as f32)
+                .sqrt()
+                / 32768.0;
+            LEVEL.store(((rms * 5.0).sqrt().min(1.0)).to_bits(), Ordering::Relaxed);
+            sink(Sound::Frame(frame.to_vec()));
+            let now = Instant::now();
+            let long = Duration::from_micros(frame.len() as u64 * 1_000_000 / u64::from(PHONE_RATE));
+            self.clock = self.clock.max(now) + long;
+        }
+        if !clip.more {
+            sink(Sound::End);
+            self.wait_until(Duration::ZERO, clip.round);
+            LEVEL.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until the phone is no more than `lead` behind what was sent.
+    /// False when a stop came meanwhile.
+    fn wait_until(&self, lead: Duration, round: u64) -> bool {
+        loop {
+            if ROUND.load(Ordering::Acquire) != round {
+                LEVEL.store(0, Ordering::Relaxed);
+                return false;
+            }
+            if self.clock.saturating_duration_since(Instant::now()) <= lead {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Whether the voice is speaking or about to, or was a moment ago: the
@@ -679,7 +852,7 @@ fn tend_feed() {
             Vec::new()
         }
     };
-    if ON.load(Ordering::Relaxed) {
+    if on() {
         for s in sentences {
             queue(s);
         }
@@ -1055,7 +1228,32 @@ fn play_loop(clips: Receiver<Clip>) {
     let mut out: Option<Out> = None;
     // The device is running mid sentence, between Phonon's pieces.
     let mut live = false;
+    let mut far = Far::new();
     for clip in clips {
+        if let Some(sink) = sink() {
+            if live {
+                // The phone took over mid sentence: the PC falls silent.
+                if let Some(o) = out.as_ref() {
+                    unsafe {
+                        let _ = o.client.Stop();
+                        let _ = o.client.Reset();
+                    }
+                }
+                live = false;
+            }
+            if clip.round == ROUND.load(Ordering::Acquire) && !clip.warm {
+                far.send(&sink, &clip);
+                if !clip.more {
+                    if let Ok(mut q) = QUIET_SINCE.lock() {
+                        *q = Some(Instant::now());
+                    }
+                }
+            }
+            if !clip.more {
+                done(clip.warm);
+            }
+            continue;
+        }
         if clip.round == ROUND.load(Ordering::Acquire) {
             if let Some(devices) = &devices {
                 // Once more on a fresh device when it fails: one unplugged
@@ -1228,5 +1426,55 @@ fn heard(clip: &Clip) {
                 engine: clip.engine,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn phonon_goes_to_the_phone_as_it_is() {
+        let pcm = [0, 100, -100, i16::MAX, i16::MIN];
+        assert_eq!(for_phone(PHONON_PCM, &bytes(&pcm)), pcm);
+    }
+
+    #[test]
+    fn stereo_is_averaged_and_the_rate_moved() {
+        let stereo = Pcm {
+            channels: 2,
+            rate: 48_000,
+            bits: 16,
+        };
+        // 48 kHz stereo, each frame's two channels averaging to its index.
+        let frames: Vec<i16> = (0..480).flat_map(|i| [i - 10, i + 10]).collect();
+        let out = for_phone(stereo, &bytes(&frames));
+        assert_eq!(out.len(), 240);
+        assert_eq!(&out[..4], &[0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn a_lower_rate_is_drawn_between_its_samples() {
+        let low = Pcm {
+            channels: 1,
+            rate: 16_000,
+            bits: 16,
+        };
+        let out = for_phone(low, &bytes(&[0, 300, 600]));
+        assert_eq!(out, [0, 200, 400, 600]);
+    }
+
+    #[test]
+    fn what_is_not_sixteen_bit_is_not_sent() {
+        let eight = Pcm {
+            channels: 1,
+            rate: 24_000,
+            bits: 8,
+        };
+        assert!(for_phone(eight, &[1, 2, 3]).is_empty());
     }
 }
