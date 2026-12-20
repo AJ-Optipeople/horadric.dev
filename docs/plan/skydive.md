@@ -583,14 +583,30 @@ Built 2026-12-20 (`talk_key.rs`, `dictate/held.rs`,
 `hireling/held_key.rs`, pure in `horadric_core::talk_key`). Not yet
 tried by a human.
 
-- **The keys.** Two slots, Settings, Hireling, Talk key and Second
-  talk key, each set by clicking it and pressing the key or mouse
-  button wanted (Esc keeps it, Backspace clears it). Defaults: Mouse 5
+- **Chosen, never assumed** (decided 2026-12-20, "the first time a
+  user starts the Hireling, they must set their own hotkey for push to
+  talk"). No key is watched until the human chose one: a default
+  swallowed unasked is a mouse button that stopped working for no
+  reason they can see. The cube's first start in push to talk asks
+  on the cube itself, before anything else: "Press your talk key", the
+  press picking it (a mouse side button anywhere, a key while the cube
+  holds the keyboard, a held key's repeat never). A refused key says why
+  in a few words and it listens on. Taken, it says "Hold Mouse 5 to
+  talk" and offers key 2, skipped by Esc or by just talking with key 1.
+  Esc before key 1 is later: asked again at the next start. The cube's
+  menu, Choose talk keys, and a click on it while it shows the keys,
+  ask again. State keeps `hireling_talk_key_chosen`; a file from before
+  it counts as chosen when it names a key, which only Settings wrote.
+  The edge has no line to ask on, so it waits for the cube.
+- **The keys.** Two slots, Settings, Hireling, Talk key 1 and Talk key
+  2, either one talks, each set by clicking it and pressing the key or mouse
+  button wanted (Esc keeps it, Backspace clears it). Suggested: Mouse 5
   (the forward side button, which a browser misses least and most
   games leave free) and Right Ctrl (on nearly every keyboard, laptops
   too, rarely bound in games, typing nothing; Right Alt is AltGr on the
-  Danish and German layouts). A dev instance has Mouse 4 and Scroll
-  Lock, so the two never take each other's key. Keys that type, Esc,
+  Danish and German layouts); a slot chosen as its default is not
+  written. A dev instance's are Mouse 4 and Scroll Lock, so the two
+  never take each other's key. Keys that type, Esc,
   the left modifiers and the Windows keys are refused.
 - **Swallowed.** The talk key, down and up, never reaches the program
   in front: a game must not also act on it. That is why typing keys are

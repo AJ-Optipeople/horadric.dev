@@ -18,12 +18,19 @@
 //! screen it stays away, since a window coming up over one can throw the
 //! game out of its full screen: the voice answers there, and a soft tick
 //! says the microphone opened.
+//!
+//! No key is watched until the human chose one (decided 2026-12-20, "the
+//! first time a user starts the Hireling, they must set their own hotkey
+//! for push to talk"): a default swallowed unasked is a mouse button that
+//! stopped working for no reason the human can see. So the cube's first
+//! start asks for key 1 before anything else, on the cube itself, the
+//! press picking it, then offers key 2 ([`horadric_core::talk_key::Pick`]).
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use horadric_core::saved::SavedState;
-use horadric_core::talk_key::{self as keys, Mode, Release, TalkKey, TapDoes};
+use horadric_core::talk_key::{self as keys, Mode, Pick, Release, TalkKey, TapDoes};
 use horadric_core::hireling_trace as trace;
 use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -53,6 +60,9 @@ struct Talk {
     /// administrator already told of.
     front: isize,
     told: Vec<u32>,
+    /// The cube asking for the talk keys, from its first start or its
+    /// menu, until the first talk or until it goes away.
+    pick: Option<Pick>,
 }
 
 thread_local! {
@@ -69,10 +79,19 @@ pub(crate) fn load(saved: &SavedState) {
     let dev = horadric_hooks::dev();
     watch::set_mode(saved.hireling_talk_mode);
     watch::set_always_on(saved.hireling_always_on.unwrap_or(true));
-    watch::set_keys([
-        keys::saved(saved.hireling_talk_key.as_deref(), TalkKey::default_mouse(dev)),
-        keys::saved(saved.hireling_talk_key2.as_deref(), TalkKey::default_key(dev)),
-    ]);
+    let chosen = keys::chosen_before(
+        saved.hireling_talk_key_chosen,
+        saved.hireling_talk_key.as_deref(),
+        saved.hireling_talk_key2.as_deref(),
+    );
+    watch::set_chosen(chosen);
+    watch::set_keys(match chosen {
+        true => [
+            keys::saved(saved.hireling_talk_key.as_deref(), TalkKey::default_mouse(dev)),
+            keys::saved(saved.hireling_talk_key2.as_deref(), TalkKey::default_key(dev)),
+        ],
+        false => [None, None],
+    });
     if watch::mode().is_push() && watch::always_on() {
         crate::dictate::held::prepare();
     }
@@ -85,8 +104,11 @@ pub(crate) fn save(saved: &mut SavedState) {
     let [first, second] = watch::keys();
     saved.hireling_talk_mode = watch::mode();
     saved.hireling_always_on = (!watch::always_on()).then_some(false);
-    saved.hireling_talk_key = keys::to_save(first, TalkKey::default_mouse(dev));
-    saved.hireling_talk_key2 = keys::to_save(second, TalkKey::default_key(dev));
+    saved.hireling_talk_key_chosen = watch::chosen();
+    if watch::chosen() {
+        saved.hireling_talk_key = keys::to_save(first, TalkKey::default_mouse(dev));
+        saved.hireling_talk_key2 = keys::to_save(second, TalkKey::default_key(dev));
+    }
 }
 
 /// Whether the talk key is watched and opens the microphone, as the mode,
@@ -102,6 +124,7 @@ pub(crate) fn arm() {
         crate::dictate::held::close();
     }
     orb::set_talk(push.then(watch::names).flatten());
+    orb::set_push(push);
 }
 
 /// Whether push to talk is the way the Hireling hears now.
@@ -127,7 +150,8 @@ impl App {
                     opened,
                 } => self.talk_down(&turn, speaking, opened),
                 Heard::Up { release, held_ms } => self.talk_up(release, held_ms),
-                Heard::Captured { slot, got } => self.talk_captured(slot, got),
+                Heard::Captured { got, cube: true, .. } => self.pick_captured(got),
+                Heard::Captured { slot, got, .. } => self.talk_captured(slot, got),
             }
         }
     }
@@ -135,6 +159,11 @@ impl App {
     /// The key went down. The microphone is open already, and the voice
     /// cut, by the hook's thread: here the cube shows it.
     fn talk_down(&mut self, turn: &str, speaking: bool, opened: bool) {
+        // Talking is the key tried: the asking is done, key 2 skipped.
+        if with(|t| t.pick.take()).is_some() {
+            watch::capture_from_cube(None);
+            orb::set_pick(None, false);
+        }
         let busy = speaking || self.hireling_busy();
         with(|t| {
             t.spoke = speaking;
@@ -218,11 +247,78 @@ impl App {
                 }
             },
         };
+        if keys != watch::keys() {
+            watch::set_chosen(true);
+        }
         watch::set_keys(keys);
         watch::set_note(note.map(|n| (slot, n)));
         arm();
         self.save();
         self.refresh_settings();
+    }
+
+    /// The cube came up: at its first start in push to talk, with no key
+    /// chosen, it asks for one before anything else. The edge has no line
+    /// to ask on, so it waits for the cube.
+    pub(crate) fn talk_first_start(&mut self) {
+        let must = keys::must_pick(watch::mode(), watch::chosen());
+        if must && orb::face() == orb::Face::Cube && with(|t| t.pick.is_none()) {
+            self.pick_show(Some(Pick::start()));
+        }
+    }
+
+    /// Choose the talk keys, by the cube's menu or a click on it while it
+    /// asks: asking already, it goes on; done, it starts again.
+    pub(crate) fn talk_pick_again(&mut self) {
+        match with(|t| t.pick) {
+            Some(p) if p.slot().is_some() => self.pick_show(Some(p)),
+            _ => self.pick_show(Some(Pick::start())),
+        }
+    }
+
+    /// The cube went away: an asking not done is asked again at the next
+    /// start, while no key is chosen.
+    pub(crate) fn talk_pick_away(&mut self) {
+        if with(|t| t.pick.take()).is_some() {
+            watch::capture_from_cube(None);
+            orb::set_pick(None, false);
+        }
+    }
+
+    /// The cube's capture took `got`.
+    fn pick_captured(&mut self, got: Captured) {
+        let Some(pick) = with(|t| t.pick) else {
+            return;
+        };
+        let next = match got {
+            Captured::Keep => pick.skipped(),
+            // Backspace types: refused like any key that does.
+            Captured::Clear => Some(pick.pressed(TalkKey::Key(0x08))),
+            Captured::Key(k) => Some(pick.pressed(k)),
+        };
+        if let Some(p) = next {
+            let now = watch::keys();
+            let keys = p.keys(now);
+            if keys != now || (!watch::chosen() && p.slot() != Some(0)) {
+                watch::set_chosen(true);
+                watch::set_keys(keys);
+                arm();
+                self.save();
+                self.refresh_settings();
+            }
+        }
+        self.pick_show(next);
+        if next.is_none() {
+            orb::set_line("Pick keys from my menu");
+        }
+    }
+
+    /// The cube asks as `pick` says, and the capture waits for its slot.
+    fn pick_show(&mut self, pick: Option<Pick>) {
+        with(|t| t.pick = pick);
+        let slot = pick.and_then(|p| p.slot());
+        watch::capture_from_cube(slot);
+        orb::set_pick(pick.map(|p| (p.line(), p.hint())), slot.is_some());
     }
 
     /// Once a second: the cube the key brought goes away once the answer

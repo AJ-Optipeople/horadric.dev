@@ -29,6 +29,9 @@
 //!   hover hint. [`set_held`]: the key is held, and the cube listens.
 //!   [`show_by_key`]: up because the key went down, and [`auto_shown`]
 //!   says so, for the app to put it away again once the answer is done.
+//!   [`set_pick`]: the cube asks for the talk keys, its line and hint
+//!   over everything but a held key, the keyboard taken so a key pressed
+//!   reaches the capture. [`set_push`]: whether its menu offers that.
 //! - [`set_fog`], [`fog`]: the fog setting. [`set_simple`], [`simple`]:
 //!   the flat cube in place of the real stone.
 //! - [`set_face`], [`face`]: the cube, or the band at the screen's top
@@ -143,6 +146,8 @@ pub enum Event {
     Hush,
     /// It went away, by the chord or its menu.
     Hidden,
+    /// Choose the talk keys, by its menu or a click while it asks for them.
+    PickKeys,
 }
 
 /// A question waiting on yes or no.
@@ -215,6 +220,10 @@ struct Model {
     /// It came up for the talk key, not the chord: the app puts it away
     /// once the answer is done.
     auto: bool,
+    /// Asking for the talk keys: its line and hint.
+    pick: Option<(String, &'static str)>,
+    /// Push to talk is on, so its menu offers to choose the keys.
+    push: bool,
 }
 
 impl Default for Model {
@@ -235,6 +244,8 @@ impl Default for Model {
             talk: None,
             held: false,
             auto: false,
+            pick: None,
+            push: false,
         }
     }
 }
@@ -536,6 +547,29 @@ pub fn set_talk(name: Option<String>) {
     }
 }
 
+/// The cube shows this line and hint about the talk keys, or no longer;
+/// `listen` while it waits for a key. It holds the keyboard while it
+/// waits, since a key is captured only while a window of Horadric's is in
+/// front, and gives it back after.
+pub fn set_pick(pick: Option<(String, &'static str)>, listen: bool) {
+    with_model(|m| m.pick = pick);
+    if listen && with_float(|_| ()).is_some() {
+        take_keys();
+    } else if !listen && with_model(|m| m.typed.is_empty() && m.question.is_none()) {
+        give_back();
+    }
+    refresh();
+}
+
+/// Whether the cube asks for the talk keys now.
+pub fn picking() -> bool {
+    with_model(|m| m.pick.is_some())
+}
+
+pub fn set_push(on: bool) {
+    with_model(|m| m.push = on);
+}
+
 /// The talk key is held, or let go.
 pub fn set_held(on: bool) {
     if with_model(|m| std::mem::replace(&mut m.held, on)) != on {
@@ -724,15 +758,17 @@ fn refresh() {
         let mood = match (m.held, crate::dictate::held::hearing()) {
             (true, true) => Mood::Hearing,
             (true, false) => Mood::Listening,
+            _ if m.pick.is_some() => Mood::Asking,
             _ => mood_of(shown, m.listening, m.listening && hearing),
         };
-        (
-            mood,
-            line_of(m, Instant::now()),
-            m.fog,
-            m.simple,
-            hint(mood, m.talk.as_deref(), m.mic, m.held),
-        )
+        let (line, hint) = match &m.pick {
+            Some((line, hint)) if !m.held => ((line.clone(), true), hint.to_string()),
+            _ => (
+                line_of(m, Instant::now()),
+                self::hint(mood, m.talk.as_deref(), m.mic, m.held),
+            ),
+        };
+        (mood, line, m.fog, m.simple, hint)
     });
     let was = PUSHED.with(|p| {
         let mut p = p.borrow_mut();
@@ -838,6 +874,11 @@ fn on_float(e: float::Event) {
 fn click() {
     if with_model(|m| m.question.is_some()) {
         take_keys();
+        return;
+    }
+    if picking() {
+        take_keys();
+        send(Event::PickKeys);
         return;
     }
     if crate::voice::speaking() {
@@ -1004,12 +1045,14 @@ const SETTINGS: usize = 6;
 const HIDE: usize = 7;
 const STOP: usize = 8;
 const EDGE_FACE: usize = 9;
+const PICK: usize = 10;
 
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
 /// drop the cube: [`hide`] buries it instead.
 fn open_menu() {
-    let (mic, voice, fog, mute_key) = with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone()));
+    let (mic, voice, fog, mute_key, push) =
+        with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone(), m.push));
     let mute = if mic {
         "Mute microphone"
     } else {
@@ -1039,6 +1082,11 @@ fn open_menu() {
         Item::action(TYPE, "Type to it"),
         check(FOG, "Fog", fog),
         Item::action(EDGE_FACE, "Move to the screen's edge"),
+    ]);
+    if push {
+        items.push(Item::action(PICK, "Choose talk keys"));
+    }
+    items.extend([
         Item::Separator,
         Item::action(SETTINGS, "Settings"),
         Item::action(HIDE, "Hide"),
@@ -1064,6 +1112,7 @@ fn open_menu() {
             send(Event::Face(Face::Edge));
         }
         Some(SETTINGS) => crate::app::open_hireling_settings(),
+        Some(PICK) => send(Event::PickKeys),
         Some(HIDE) => hide(),
         _ => {}
     }

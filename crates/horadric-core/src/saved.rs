@@ -279,6 +279,10 @@ pub struct SavedState {
     pub hireling_talk_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_talk_key2: Option<String>,
+    /// Whether the human chose the talk keys (`talk_key::chosen_before`):
+    /// until then none is watched and the cube asks at its first start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_talk_key_chosen: bool,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.
     #[serde(

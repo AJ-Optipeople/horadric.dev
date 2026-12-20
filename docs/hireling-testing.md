@@ -409,13 +409,32 @@ lines for that sentence.
 ## K. Push to talk
 
 Built 2026-12-20 ([the plan](plan/skydive.md), Push to talk), not yet
-tried on screen. Section A without `HORADRIC_AGENT`, and do not call
-the orb up first: the Hireling is to be ready without it. The dev
-instance's talk keys are Mouse 4 and Scroll Lock (Mouse 5 and Right
-Ctrl on the installed one); Settings, Hireling shows them. After a step,
+tried on screen. Section A without `HORADRIC_AGENT`. No key is set
+until the human chooses one, so step 0 comes first. On the dev
+instance choose Mouse 4 and Scroll Lock (the installed one may watch
+Mouse 5 and Right Ctrl, and two hooks on one key fight); Settings,
+Hireling shows them as Talk key 1 and Talk key 2. After a step,
 `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 5`
 shows the stages named.
 
+0. **The first start.** Stop the dev instance, open
+   `%APPDATA%\Horadric-dev\state.json` and delete the lines
+   `hireling_talk_key`, `hireling_talk_key2` and
+   `hireling_talk_key_chosen` (keep the copy made for section Z), start
+   it again. Pass: Mouse 4 and Mouse 5 still go back and forward in a
+   browser. Bring the cube up with the chord: before anything else it
+   says "Press your talk key", the cube asking, its hover hint naming a
+   mouse side button. Press A: "That key types", and it listens on.
+   Press Left Ctrl: "Shortcuts need that key". Press Mouse 4 (with
+   another window in front too): "Hold Mouse 4 to talk", and the browser
+   did not go back. Press Mouse 4 again here: it talks, not "key 1
+   already". Bring the cube back with the chord; right click, Choose
+   talk keys: it asks again. Press Mouse 4, then Scroll Lock: "Scroll
+   Lock talks too", and both now talk. Click the cube: it asks again.
+   Press Esc: Mouse 4 and Scroll Lock still talk. Restart the dev
+   instance: it does not ask again. Then delete the three lines once
+   more, start it, chord, press Esc: "Pick keys from my menu", nothing
+   talks, and the next chord asks again.
 1. **A desktop program.** Notepad in front. Hold Mouse 4, say "type
    hello in Notepad", let go. Pass: the cube comes up as the key goes
    down and listens while held, the sentence goes the moment you let go
@@ -446,10 +465,10 @@ shows the stages named.
 8. **Over a video.** A video with speech on the speakers, hold the key
    and say "delete the file cats.txt" (made first). Pass: asked, the
    trace's `said` says spoken over output. On a headset: not asked.
-9. **Settings.** Click Talk key and press the A key: refused, it
+9. **Settings.** Click Talk key 1 and press the A key: refused, it
    types, and the row says why. Click it again and press F8: set, F8
    now talks and Mouse 4 no longer does. Click it again and press Mouse
-   4: back. Click Second talk key and press Backspace: cleared. Put it
+   4: back. Click Talk key 2 and press Backspace: cleared. Put it
    back with Scroll Lock.
 10. **Mute and off.** Click the cube to mute, put it away, hold the key:
     the cube comes up muted and nothing is heard. Unmute. Turn Always

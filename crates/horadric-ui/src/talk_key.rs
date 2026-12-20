@@ -28,7 +28,8 @@
 //!
 //! Settings asks this thread for the next key or button pressed
 //! ([`capture`]), since the Settings window's own keyboard hook knows no
-//! mouse buttons.
+//! mouse buttons. So does the cube at the first start ([`capture_from_cube`]),
+//! which asks for the keys before any is watched.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -41,6 +42,7 @@ use horadric_core::talk_key::{Mode, Presses, Release, TalkKey};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
@@ -64,6 +66,13 @@ static CAPTURE: AtomicU8 = AtomicU8::new(0);
 /// The key or button a capture took, packed: its up is swallowed too, or
 /// a browser would go back on the side button's up.
 static CAPTURED_UP: AtomicU32 = AtomicU32::new(0);
+/// The capture is the cube's: a mouse button is taken whichever window is
+/// in front, since the cube asked for one and a side button types
+/// nothing, and a talk key already set goes on talking, so key 1 can be
+/// tried while key 2 is asked for.
+static FROM_CUBE: AtomicBool = AtomicBool::new(false);
+/// Whether the human chose the keys; until then none is set.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
 
 /// The settings, kept here so the hook thread, the app and Settings read
 /// one copy.
@@ -104,8 +113,13 @@ pub(crate) enum Heard {
     },
     /// It went up after `held_ms`.
     Up { release: Release, held_ms: u64 },
-    /// Settings' capture for `slot` took this.
-    Captured { slot: usize, got: Captured },
+    /// The capture for `slot` took this; `cube` whether the cube asked,
+    /// not Settings.
+    Captured {
+        slot: usize,
+        got: Captured,
+        cube: bool,
+    },
 }
 
 /// A key pressed while Settings waits for one.
@@ -187,7 +201,15 @@ pub(crate) fn names() -> Option<String> {
     (!names.is_empty()).then(|| names.join(" or "))
 }
 
-/// The slot Settings waits on, if it does.
+pub(crate) fn chosen() -> bool {
+    CHOSEN.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_chosen(on: bool) {
+    CHOSEN.store(on, Ordering::Relaxed);
+}
+
+/// The slot Settings or the cube waits on, if one does.
 pub(crate) fn capturing() -> Option<usize> {
     match CAPTURE.load(Ordering::Acquire) {
         0 => None,
@@ -207,7 +229,16 @@ pub(crate) fn arm(watch: bool, live: bool) {
 /// Settings waits for the next key or mouse button pressed anywhere for
 /// talk key `slot`, or no longer (None).
 pub(crate) fn capture(slot: Option<usize>) {
+    FROM_CUBE.store(false, Ordering::Release);
     CAPTURE.store(slot.map_or(0, |s| s as u8 + 1), Ordering::Release);
+    poke();
+}
+
+/// The cube waits for the next key or mouse button for talk key `slot`,
+/// or no longer (None).
+pub(crate) fn capture_from_cube(slot: Option<usize>) {
+    CAPTURE.store(slot.map_or(0, |s| s as u8 + 1), Ordering::Release);
+    FROM_CUBE.store(slot.is_some(), Ordering::Release);
     poke();
 }
 
@@ -425,7 +456,8 @@ fn handle(e: Event) {
         Event::Captured(got) => {
             let Some(slot) = capturing() else { return };
             CAPTURE.store(0, Ordering::Release);
-            tell(Heard::Captured { slot, got });
+            let cube = FROM_CUBE.swap(false, Ordering::AcqRel);
+            tell(Heard::Captured { slot, got, cube });
             settle();
         }
     }
@@ -448,6 +480,20 @@ fn ours_in_front() -> bool {
     pid == std::process::id()
 }
 
+/// Whether a key's down is a fresh press, not a repeat of one held as
+/// the capture began (the chord that brought the cube up): a low level
+/// hook sees the down before the key's state says it, so only a repeat
+/// finds it down already.
+fn fresh(vk: u32) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) >= 0 }
+}
+
+/// Whether the cube's capture lets this press through to talk: it is a
+/// talk key already, watched, and the cube asks for the other one.
+fn talking_past(is: impl Fn(TalkKey) -> bool) -> bool {
+    FROM_CUBE.load(Ordering::Acquire) && WATCH.load(Ordering::Acquire) && slot_of(is).is_some()
+}
+
 /// Which talk key slot `is` matches, if any.
 fn slot_of(is: impl Fn(TalkKey) -> bool) -> Option<usize> {
     (0..2).find(|&slot| TalkKey::unpack(KEYS[slot].load(Ordering::Acquire)).is_some_and(&is))
@@ -460,7 +506,12 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             let msg = wparam.0 as u32;
             let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-            if CAPTURE.load(Ordering::Acquire) != 0 && down && ours_in_front() {
+            if CAPTURE.load(Ordering::Acquire) != 0
+                && down
+                && ours_in_front()
+                && fresh(k.vkCode)
+                && !talking_past(|t| t.is_key(k.vkCode))
+            {
                 let got = match k.vkCode {
                     0x1B => Captured::Keep,
                     0x08 => Captured::Clear,
@@ -498,7 +549,12 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 let middle = matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP);
                 let x = (m.mouseData >> 16) as u16;
                 let down = matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN);
-                if CAPTURE.load(Ordering::Acquire) != 0 && down && ours_in_front() {
+                let anywhere = FROM_CUBE.load(Ordering::Acquire);
+                if CAPTURE.load(Ordering::Acquire) != 0
+                    && down
+                    && (anywhere || ours_in_front())
+                    && !talking_past(|t| t.is_button(middle, x))
+                {
                     use horadric_core::talk_key::Button;
                     let b = match (middle, x) {
                         (true, _) => Some(Button::Middle),

@@ -260,6 +260,153 @@ pub fn to_save(key: Option<TalkKey>, default: TalkKey) -> Option<String> {
     }
 }
 
+/// Whether the human has chosen a talk key. The defaults used to apply
+/// unasked; since 2026-12-20 the first start asks instead, so a key is
+/// only watched once chosen. A state file from before the flag counts as
+/// chosen when it names a key, which only a choice in Settings wrote.
+pub fn chosen_before(flag: bool, key: Option<&str>, key2: Option<&str>) -> bool {
+    flag || [key, key2].iter().any(|k| k.is_some_and(|s| !s.is_empty()))
+}
+
+/// Whether the cube asks for a talk key before anything else: push to
+/// talk with nothing chosen hears nothing at all.
+pub fn must_pick(mode: Mode, chosen: bool) -> bool {
+    mode.is_push() && !chosen
+}
+
+/// The cube asking for the talk keys: the first start's step, and the
+/// menu's "Choose talk keys". The press itself picks; key 2 is offered
+/// once key 1 is taken and skipped by Esc or by simply talking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// Waiting for key 1, and why the last press was not taken.
+    First { refused: Option<&'static str> },
+    /// Key 1 taken and ready to try; a second may be pressed.
+    Second {
+        first: TalkKey,
+        refused: Option<&'static str>,
+    },
+    /// Both steps done: the line says how to talk until the first talk.
+    Done {
+        first: TalkKey,
+        second: Option<TalkKey>,
+    },
+}
+
+impl Pick {
+    pub fn start() -> Pick {
+        Pick::First { refused: None }
+    }
+
+    /// The slot a press is taken for now, None once done.
+    pub fn slot(&self) -> Option<usize> {
+        match self {
+            Pick::First { .. } => Some(0),
+            Pick::Second { .. } => Some(1),
+            Pick::Done { .. } => None,
+        }
+    }
+
+    /// `key` was pressed. A refused one is said why and listened past.
+    pub fn pressed(self, key: TalkKey) -> Pick {
+        let why = brief_refusal(key);
+        match self {
+            Pick::First { .. } => match why {
+                Some(why) => Pick::First { refused: Some(why) },
+                None => Pick::Second {
+                    first: key,
+                    refused: None,
+                },
+            },
+            Pick::Second { first, .. } if key == first => Pick::Second {
+                first,
+                refused: Some("That is key 1 already"),
+            },
+            Pick::Second { first, .. } => match why {
+                Some(why) => Pick::Second {
+                    first,
+                    refused: Some(why),
+                },
+                None => Pick::Done {
+                    first,
+                    second: Some(key),
+                },
+            },
+            done => done,
+        }
+    }
+
+    /// Esc: before key 1, later (None, asked again next start); at key
+    /// 2, skipped.
+    pub fn skipped(self) -> Option<Pick> {
+        match self {
+            Pick::First { .. } => None,
+            Pick::Second { first, .. } => Some(Pick::Done {
+                first,
+                second: None,
+            }),
+            done => Some(done),
+        }
+    }
+
+    /// The two slots as this leaves them, from what they are `now`. Key 1
+    /// replaces slot 1; slot 2 keeps its key unless a new one was pressed
+    /// or it would now be key 1 twice.
+    pub fn keys(&self, now: [Option<TalkKey>; 2]) -> [Option<TalkKey>; 2] {
+        let (first, second) = match *self {
+            Pick::First { .. } => return now,
+            Pick::Second { first, .. } | Pick::Done { first, second: None } => (first, None),
+            Pick::Done { first, second } => (first, second),
+        };
+        let kept = second.or(now[1].filter(|k| *k != first));
+        [Some(first), kept]
+    }
+
+    /// The line under the cube, short enough to fit it whole.
+    pub fn line(&self) -> String {
+        let fit = |s: String, or: &str| match s.chars().count() <= crate::cube::LINE_CHARS {
+            true => s,
+            false => or.to_string(),
+        };
+        match *self {
+            Pick::First { refused: None } => "Press your talk key".to_string(),
+            Pick::First { refused: Some(why) } | Pick::Second { refused: Some(why), .. } => {
+                why.to_string()
+            }
+            Pick::Second { first, .. } | Pick::Done { first, second: None } => {
+                fit(format!("Hold {} to talk", first.name()), "Hold it to talk")
+            }
+            Pick::Done {
+                second: Some(k), ..
+            } => fit(format!("{} talks too", k.name()), "Both keys talk now"),
+        }
+    }
+
+    /// The hint, shown while the pointer is on the cube.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Pick::First { refused: None } => "try a mouse side button, esc: later",
+            Pick::First { .. } => "press another key or button, esc: later",
+            Pick::Second { refused: None, .. } => "press a second key to add one, esc skips",
+            Pick::Second { .. } => "press another, esc skips",
+            Pick::Done { .. } => "click me to choose again",
+        }
+    }
+}
+
+/// Why a press can not be a talk key, short enough for the cube's line.
+fn brief_refusal(key: TalkKey) -> Option<&'static str> {
+    let TalkKey::Key(vk) = key else {
+        return None;
+    };
+    key.refused().map(|_| match vk {
+        0x1B => "Esc is my stop key",
+        0x5B | 0x5C => "That is Windows' key",
+        0xA0 | 0xA2 | 0xA4 | 0x10..=0x12 => "Shortcuts need that key",
+        _ => "That key types",
+    })
+}
+
 /// What a press came to when it was let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Release {
@@ -427,6 +574,48 @@ mod tests {
         assert_eq!(tap_does(true, false), TapDoes::Hush);
         assert_eq!(tap_does(false, true), TapDoes::Stop);
         assert_eq!(tap_does(false, false), TapDoes::Nothing);
+    }
+
+    #[test]
+    fn the_first_start_picks_key_one_then_offers_key_two() {
+        // Only a key the human chose counts; the defaults never did.
+        assert!(!chosen_before(false, None, None));
+        assert!(!chosen_before(false, Some(""), Some("")));
+        assert!(chosen_before(false, Some("F13"), None));
+        assert!(chosen_before(true, None, None));
+        assert!(must_pick(Mode::PushToTalk, false));
+        assert!(!must_pick(Mode::OpenMic, false));
+        assert!(!must_pick(Mode::PushToTalk, true));
+
+        let m5 = TalkKey::Mouse(Button::Forward);
+        let f13 = TalkKey::Key(0x7C);
+        let p = Pick::start();
+        assert_eq!(p.slot(), Some(0));
+        assert_eq!(p.skipped(), None);
+        // A typing key is refused, said why, and listened past.
+        let p = p.pressed(TalkKey::Key(0x41));
+        assert_eq!(p, Pick::First { refused: Some("That key types") });
+        let p = p.pressed(m5);
+        assert_eq!(p.slot(), Some(1));
+        assert_eq!(p.line(), "Hold Mouse 5 to talk");
+        assert_eq!(p.keys([None, None]), [Some(m5), None]);
+        // Key 2 may not be key 1 again.
+        assert_eq!(p.pressed(m5).line(), "That is key 1 already");
+        let done = p.pressed(f13);
+        assert_eq!(done, Pick::Done { first: m5, second: Some(f13) });
+        assert_eq!(done.keys([None, None]), [Some(m5), Some(f13)]);
+        assert_eq!(done.line(), "F13 talks too");
+        // Skipped, key 2 keeps what it had, unless that is key 1 now.
+        let skipped = p.skipped().unwrap();
+        assert_eq!(skipped.slot(), None);
+        assert_eq!(skipped.keys([None, Some(f13)]), [Some(m5), Some(f13)]);
+        assert_eq!(skipped.keys([None, Some(m5)]), [Some(m5), None]);
+        for p in [Pick::start(), p, done, Pick::First { refused: Some("Shortcuts need that key") }] {
+            assert!(p.line().chars().count() <= crate::cube::LINE_CHARS, "{}", p.line());
+        }
+        let long = Pick::start().pressed(TalkKey::Mouse(Button::Middle));
+        // "Hold Middle mouse to talk" would not fit the line.
+        assert_eq!(long.line(), "Hold it to talk");
     }
 
     #[test]
