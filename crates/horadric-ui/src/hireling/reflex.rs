@@ -21,9 +21,11 @@
 //! the touch and the double Esc, the cube's snap. The one
 //! difference is that a reflex's call never puts a question: what the app
 //! would ask it refuses ([`crate::reflex_engine::WOULD_ASK`]), and the
-//! sentence goes to the talker, which asks. With the `hireling_ask`
-//! setting on Never, the default, nothing is asked, so a risky target is
-//! a reflex too (`reflex::decide_with`); only one match still counts.
+//! sentence goes to the talker, which asks. Unless the `hireling_ask`
+//! setting is Always, a risky target passes the reflex's own check
+//! (`reflex::decide_with`) and the app judges the call: under the floor,
+//! the default since 2026-12-20, what the human's sentence commanded
+//! goes, so "click Send" is a reflex too; only one match still counts.
 //!
 //! A sentence the reflex can not take goes back through
 //! [`super::heard`] and so to [`super::say`] again, marked so it is not

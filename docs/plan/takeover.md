@@ -43,6 +43,20 @@ The tools:
   not tell.
 - `takeover_click`: a real mouse click at the element's middle, after
   the window comes forward. The human's pointer is put back after.
+  Since 2026-12-20 one case is not a real click, and only for the
+  Hireling's own session: a plain left click on a checkbox, a radio
+  button, a tab or a row goes by the element's UI Automation pattern,
+  with no pointer and no window brought forward. The pattern is called
+  in a throwaway child process (`takeover-helper act`), ended after a
+  second, so a program that holds the call behind a modal dialog holds
+  that process and not the engine. That hold is why invoke was dropped
+  on 2026-11-16; invoke is built again under this containment and
+  stays behind `HORADRIC_HIRELING_INVOKE=1` until tried on screen. See
+  [the Hireling's plan](skydive.md), Decided. Every other session's
+  click is real as before.
+- `takeover_point`: frames a control on screen and does nothing to it,
+  for "where is X" (2026-12-20). It needs only the look grant and sends
+  no input.
 - `takeover_type`: text into a field. What the field holds is read back
   before Enter, and Enter is not pressed when it is not what was typed.
   The question about it shows the whole text, with each line break, tab
@@ -64,7 +78,11 @@ What the engine holds itself to:
 - Reading never presses anything.
 - A click reads its target again after the question, and refuses one
   that is gone, off screen or covered by another program. It also
-  refuses while the human holds a mouse button.
+  refuses while the human holds a mouse button. Since 2026-12-20 it
+  also asks the program what is at the click point (a hit test, at most
+  250 ms) and refuses when a menu, a popup or an overlay of the same
+  program is in the way; no answer in time lets the click go on.
+  `HORADRIC_HIT_TEST=0` turns it off. Not yet tried on screen.
 - Typing stops when another window takes the front. A line break or a
   tab typed as keys is refused outside a document.
 - Space and access keys in a dialog count as risky: they press buttons
@@ -463,7 +481,11 @@ this has been seen working on a real program:
   keyboard, in place of today's held Esc and the refused click while a
   mouse button is down.
 - A frame drawn round the element acted on, so the human sees where in
-  the program the agent is.
+  the program the agent is. Covered in part since 2026-12-20:
+  `takeover_point` frames a control when asked where it is, and the
+  Hireling's rune flashes where its action lands
+  ([the Hireling's plan](skydive.md)). Left: a frame at every action of
+  an ordinary session, which has the travelling rune.
 - Whether answered grants should outlive Horadric, per project and
   program. The lists are the ahead of time answer for every project.
 - A page in the app's settings for the lists, beside the command.

@@ -1054,9 +1054,10 @@ fn the_overlay_never_rests_under_a_call_on_its_way_shown_or_not() {
 }
 
 #[test]
-fn the_hirelings_instant_call_answers_at_once_with_nothing_shown() {
+fn the_hirelings_instant_call_answers_at_once_with_no_overlay_shown() {
     let speed = Duration::from_millis(1500);
-    // No glide to wait for, and no mark to wait on: the instant path
+    // No glide to wait for, and its rune's flash (`flash_at`) is painted
+    // after the answer, so there is no mark to wait on: the instant path
     // lands in the same look it starts (`next_glide`).
     assert!(glide_for(speed, true, true, false).is_zero());
     assert!(!overlay_shows(true));

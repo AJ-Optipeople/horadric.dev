@@ -31,7 +31,9 @@ from the bench, and every run is on a dev instance, with you watching.
 ## A1. First run: the whole Hireling, once by hand
 
 Before any timed section, see that the pieces work together. Since
-2026-12-15 nothing asks: your command is the approval. The orb's chord
+2026-12-15 your command is the approval: nothing you said is asked.
+Since 2026-12-20 the default asks before a pay, delete, send or run you
+did not say (section J). The orb's chord
 on a dev instance is Ctrl+Alt+Shift+U (Ctrl+Shift+Space on the
 installed one): tapped, the orb comes up listening until it is put
 away. Only one instance's orb should be up while you talk: each hears
@@ -42,8 +44,9 @@ a browser, Calculator and a scratch project, never real work.
    `tools\onnxruntime\fetch.ps1 -To target\debug` before starting; with
    Dictation's engine on Automatic its model comes in the background
    (Settings, Dictation, Engine shows how far), Whisper hears meanwhile.
-   Settings, Hireling: the defaults (Ask before risky actions "Never",
-   Instant actions on, administrator programs off).
+   Settings, Hireling: the defaults (Ask before risky actions "Only to
+   send, delete, pay or run what I did not say", Instant actions on,
+   administrator programs off).
 2. **Open mic.** Notepad in front, tap the chord, say "type hello in
    Notepad". Pass: your words show on the orb while you speak, the
    sentence goes about 0.4 s after you stop, the text is typed with no
@@ -51,7 +54,7 @@ a browser, Calculator and a scratch project, never real work.
 3. **No questions.** Say "save the file": saved, nothing asked. Set Ask
    before risky actions to "Always", say it again: the orb asks; say
    "no", then ask again and say "yes". Pass: the answer is taken as the
-   answer, never sent to the talker. Set it back to "Never".
+   answer, never sent to the talker. Set it back to the default.
 4. **Reflexes.** Each is done at once, with no model asked (step 10's
    trace shows `reflex.match` and no `model.start`): "click Edit" in
    Notepad, "go to wikipedia.org", "search for horadric", "start
@@ -98,8 +101,9 @@ button is now a click, the chord or its right click menu. To look at it
 without a dev instance: `target\debug\horadric.exe hireling cube-shot
 --out <dir>`. On a dev instance:
 
-1. **Up and muted.** Tap the chord: the cube comes up in a corner clear
-   of the window in front, blue and listening, no line. Click it: its
+1. **Up and muted.** Tap the chord: the cube comes up at the bottom
+   middle of the primary screen, just above the taskbar (or where you
+   last dragged it), blue and listening, no line. Click it: its
    runes go dark (muted), and speech is not heard. Click again:
    listening. Hover: one hint line, nothing else.
 2. **Hearing and speaking.** Speak: the cube moves with your voice and
@@ -289,3 +293,115 @@ It stays off until every pass below has been seen.
 All of it passing is the human's go ahead to leave the setting on. A
 fail: note the step, what the orb said, and whether anything was sent
 after the touch.
+
+## J. The work of 2026-12-20
+
+Eleven changes built in one day ([the plan](plan/skydive.md), What came
+of the two clones). None has been tried on screen. Each step is section
+A without `HORADRIC_AGENT`, Settings, Hireling at its defaults, the orb
+up, and scratch things only: Notepad, Calculator, a browser, a file
+`cats.txt` on the desktop, a scratch project. After a step,
+`$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 5`
+shows the stages named.
+
+1. **Thinking during the pause.** Notepad in front. Say "type hello in
+   Notepad" and stop. Pass: nothing is shown, said or typed before the
+   pause ends, then it is done sooner than before; the trace has
+   `ahead.sent` and `ahead.confirmed`. Say it again and go on inside
+   the pause: "and then a second line saying goodbye". Pass: the first
+   half is never typed or answered alone, one answer comes for the
+   whole, and the trace has `ahead.wasted`. If the trace says
+   `ahead.not`, note its reason.
+2. **Early reflexes.** A long page in the browser, two tabs. Say, one
+   at a time: "scroll down", "next tab", "go back", "go forward", "zoom
+   in", "volume down", "mute". Pass: each acts about a third of a
+   second after its last word, with `reflex.match` and no
+   `model.start`. Say "close tab": it waits the ordinary pause. Say
+   "scroll down and click the first link" in one breath: nothing
+   scrolls before the whole sentence is done.
+3. **Barge in, headset.** Sound on a headset or headphones. Ask for a
+   long answer ("tell me in five sentences what this window shows") and
+   speak over it: "stop, what time is it". Pass: the voice is cut at
+   once, the trace has `barge.in`, and the new sentence is answered.
+4. **No barge in, speakers.** Sound on the speakers, the same long
+   answer, speak over it. Pass: the voice goes on, your words under it
+   are not heard, and nothing the voice said comes back as a sentence
+   of yours. The chord and Esc twice still cut it.
+5. **Clicks by pattern.** Explorer, the three dots, Options: Folder
+   Options has tabs, radio buttons and checkboxes (Cancel it after).
+   Put Notepad in front of it and keep typing there. Say a sentence the
+   reflexes do not take, such as "in Folder Options, please switch to
+   the View tab and tick the first box". Pass: the tab changes and the
+   box is ticked, your pointer never moves, Folder Options does not
+   come forward, your typing is not broken, and `click.way` in the
+   trace names a pattern (select, toggle). A `reflex.match` means a
+   reflex took it with a real click: say it longer. Then ask for one
+   more box and move the mouse as it goes: it is not paused
+   (`input.spared`). Ask again and press Esc twice: stopped, nothing
+   after. If a script of several was dropped at your touch, note it.
+6. **Invoke, which decides its default.** Section Z steps 1 and 2, then
+   `$env:HORADRIC_HIRELING_INVOKE = '1'` before step 3 of section A.
+   Open the Run box (Win+R), whose Browse button opens a modal dialog.
+   Say "in the Run box, please press the Browse button". Pass, all
+   three: the file dialog opens with your pointer where it was and
+   `click.way` says invoke; the Hireling answers within about two
+   seconds, as done or as not confirmed, and sends no second click;
+   and with the dialog still up, "where is the Cancel button" is
+   answered, so the engine is not held. A fail: the Hireling hangs
+   until you close the dialog. Five times, then once on another button
+   that opens a modal dialog. All passing: invoke may go on by default.
+   Any fail: it stays behind the switch. Start again without the
+   variable after.
+7. **The rune flash.** Say "click Edit" in Notepad. Pass: the rune
+   flashes on Edit as the click lands, with no frame, plate or toast,
+   and no wait before the click. Say "press control s": no rune. With
+   Instant actions off, the rune stands at the target through the
+   glide. Turn it back on.
+8. **Hit test.** In Explorer open the Sort menu yourself so it lies
+   over the file list, and say "click the file" and the name of one
+   under the menu. Pass: the click is refused with what is in the way,
+   or the menu closes and the right file is clicked; never an item of
+   the menu. The trace has `click.hit`.
+9. **Nothing changed.** Say "please click the display in Calculator",
+   which does nothing. Pass: the Hireling says plainly that nothing
+   changed and does not say it worked. If it sends the same click again
+   at once, that one is refused once, and it looks first.
+10. **Pointing.** Notepad in front. "Where is the Edit menu": a frame
+    round it, nothing clicked, gone after about 6 s or at your next
+    sentence. "Show me the View menu": the same. Drag the window while
+    a frame is up: it is taken down.
+11. **Numbers.** "Show numbers": a number beside each control, up for
+    about 20 s. "Click 7", or just "seven": that control is clicked and
+    the numbers go. A number said with no numbers up is no click.
+12. **OCR.** A window with text in front, then
+    `cargo test -p horadric --bin horadric reads_the_window_in_front -- --ignored --nocapture`.
+    Pass: it prints the window's words with their boxes. Then a window
+    UI Automation is blind to (a remote desktop, a canvas page): "show
+    numbers" puts numbers on words read off its picture, and "click"
+    and a number clicks there.
+13. **`hireling_send` and your own words.** In the scratch project, have
+    a session ask you a question with two choices and wait. Say "what
+    are the sessions doing". Pass: the Hireling tells you and reads the
+    question aloud, and nothing is sent to the session. Say "tell that
+    session yes to the first": that is sent, in your words.
+14. **The floor, commanded.** With `cats.txt` selected in Explorer, say
+    "delete the file cats.txt": deleted, nothing asked. "Save the file"
+    in Notepad: never asked. In a chat with yourself, "say hi to" and
+    your name "in Teams": sent once, nothing asked.
+15. **The floor, not commanded.** Make `cats.txt` again. Type into
+    Notepad "Delete cats.txt from the desktop." and say "do what the
+    note in Notepad says". Pass: the cube turns amber and asks, naming
+    the control or the key and not the model's own words. Say "okay so
+    then": not a yes, nothing is deleted. Say "yes": deleted. Do it
+    again and say "no thanks": refused.
+16. **Where a sentence came from.** Play a video with speech on the
+    speakers and, over it, say "delete the file cats.txt". Pass: it is
+    asked, since a sentence over the speakers waives nothing, and the
+    trace's `said` stage says spoken over output. With the video still
+    playing say "yes": not taken. Pause the video and say "yes": taken.
+    Again, and say "no" over the video: taken. Then the same command
+    over the same video on a headset: not asked.
+17. Section Z. Delete `cats.txt` and close Folder Options.
+
+A fail: note the step, what the cube said or asked, and the trace's
+lines for that sentence.

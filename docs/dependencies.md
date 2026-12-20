@@ -57,6 +57,11 @@ In `horadric`, four more for reading a window UI Automation is blind to
 off its picture with Windows' own OCR (`Media_Ocr`, `Graphics_Imaging`
 for the bitmap it takes, `Storage_Streams` for the buffer the bitmap is
 made from, `Globalization` for the language it reads in), 2026-12-20.
+In `horadric-ui`, one more the same day: `Win32_Media_Audio_Endpoints`,
+for `dictate/output.rs`, which reads the default output's peak meter
+(`IAudioMeterInformation`) to tell whether the PC sounded under a
+sentence the Hireling heard, beside the output's kind (headset or
+speakers).
 
 `libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 

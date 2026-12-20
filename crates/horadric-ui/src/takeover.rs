@@ -1742,8 +1742,9 @@ impl App {
     /// The Thinking plate and the frame round the screens say the rest, so
     /// the toast comes once, as control begins. For the Hireling the cube
     /// says it all: the overlay shows none of its calls
-    /// (`ghost::rules::overlay_shows`). `unasked` is a call only bypass let
-    /// through, held for Esc before it is answered.
+    /// (`ghost::rules::overlay_shows`) but its rune's flash where one
+    /// lands (`ghost::rules::flash_at`). `unasked` is a call only bypass
+    /// let through, held for Esc before it is answered.
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
