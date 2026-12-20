@@ -18,10 +18,10 @@
 //!
 //! Either runs beside the plain stream, never instead of it: recognition
 //! in a quiet room keeps the plain sound it was tuned on, and the
-//! cancelled sound is heard only while the voice speaks (see
-//! `open::listen`). Open the whole time the ear is, since the canceller
-//! learns the room as the voice plays and would start deaf to it at each
-//! sentence if it were opened for it.
+//! cancelled sound is heard only while the PC sounds through speakers,
+//! the voice or anything else (see `open::Through`). Open the whole time
+//! the ear is, since the canceller learns the room as the voice plays and
+//! would start deaf to it at each sentence if it were opened for it.
 //!
 //! `HORADRIC_HIRELING_AEC=0` turns it off, read once, for a machine where
 //! it does harm.

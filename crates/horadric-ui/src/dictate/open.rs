@@ -23,6 +23,14 @@
 //! voice ([`Residual`]). With no canceller it is deaf until the voice is
 //! done, as before.
 //!
+//! The same goes for every other sound the PC plays through speakers, a
+//! video, music or a ding (decided 2026-12-20: "it must only listen to my
+//! microphone, not all the other sounds on the PC"): while any of it
+//! sounds, the ear hears through the canceller ([`Through`]), so a
+//! video's words are taken out before anything is written down. With no
+//! canceller the room is heard as it is, since being deaf under music
+//! would leave the human unheard.
+//!
 //! Each sentence is also told apart from what the PC itself played: the
 //! output's loudness is measured under its speech, and the sentence goes
 //! on with where it came from ([`horadric_core::hireling_said`]). Under
@@ -110,8 +118,8 @@ const DRAFT_SPEECH: usize = ms(200);
 /// short loud clicks with quiet between, a fifth or so.
 const SPEECH_SHARE: usize = 4;
 
-/// The first this long of each time the voice speaks through the echo
-/// canceller, the ear only learns what the canceller leaves of it
+/// The first this long of each time the ear goes onto the echo
+/// canceller, it only learns what the canceller leaves of the PC's sound
 /// ([`Residual`]) and hears no speech: no one cuts in before the voice has
 /// said a word, and the leftover is loudest before the canceller has
 /// learned the room.
@@ -125,6 +133,17 @@ const MARGIN: f32 = 2.0;
 /// The leftover's loudness learned falls to half in this long without a
 /// chunk as loud, so one loud moment does not raise the bar for good.
 const RESIDUAL_HALF: usize = ms(2000);
+
+/// The ear stays on the canceller this long after the PC last sounded
+/// through speakers: the room rings on after the output's meter falls,
+/// and a video's short pauses must not flip it between the two streams,
+/// each flip settling anew ([`SETTLE`]).
+const LINGER: usize = ms(1000);
+
+/// This long without a sample from the canceller while nothing sounds,
+/// and it has stopped handing over (the DSP does when nothing plays):
+/// the plain stream is heard again rather than nothing.
+const STALLED: usize = ms(60);
 
 /// After the microphone fails, how long before it is tried again.
 const RETRY: Duration = Duration::from_secs(3);
@@ -349,6 +368,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mut output = Output::new();
     let mut ear = OpenEar::new();
+    let mut picks = Through::default();
     let mut turns = Turns::default();
     let mut failed = false;
     super::tick(true);
@@ -373,26 +393,33 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 // Speakers nobody could ask about may sound: deaf to the voice.
                 let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
                 let speaking = crate::voice::speaking();
-                // The voice through speakers is heard by the microphone: only
-                // through the canceller, or it would command itself.
-                let echo = speaking && !mix.echo_free();
-                let through = echo && cancelled.is_some();
-                let sample = match through {
+                // What the PC plays through speakers the microphone hears
+                // too, the voice and a video alike: only through the
+                // canceller, or the PC would command itself.
+                let hears = picks.pick(mix, speaking, chunk.len(), cancelled.map(<[f32]>::len));
+                let through = matches!(hears, Hears::Cancelled | Hears::Wait);
+                // Under the voice a sentence is judged on what plays besides
+                // it. Without the voice the whole mix is the other sound, and
+                // the canceller's leftover of a video may still hold words.
+                let sample = match through && speaking {
                     true => said::apart(mix, output.as_mut().and_then(Output::others)),
                     false => mix,
                 };
                 ear.set_output(sample, speaking, through);
-                if (echo && !through) || super::recording() || LOCKED.load(Ordering::Acquire) {
+                let deaf =
+                    hears == Hears::Deaf || super::recording() || LOCKED.load(Ordering::Acquire);
+                if deaf {
                     outs.extend(ear.deaf());
                     HEARING.store(false, Ordering::Release);
                     LEVEL.store(0, Ordering::Relaxed);
                 } else {
-                    let heard = match (through, cancelled) {
-                        (true, Some(c)) => c,
+                    let heard = match (hears, cancelled) {
+                        (Hears::Cancelled, Some(c)) => c,
+                        // The canceller hands over in its own frames, now
+                        // and then none in a turn.
+                        (Hears::Wait, _) => &[],
                         _ => chunk,
                     };
-                    // The canceller hands over in its own frames, now and then
-                    // none in a turn.
                     if !heard.is_empty() {
                         outs.extend(ear.hear(heard, ms(super::draft_every().as_millis() as usize)));
                         LEVEL.store(loudness(heard).to_bits(), Ordering::Relaxed);
@@ -441,7 +468,8 @@ fn mark_said(turn: &str, over: Over, kind: Option<Kind>, through: bool) {
     let voice = match (crate::voice::speaking(), through) {
         (true, true) => ", the voice speaking, through the echo canceller",
         (true, false) => ", the voice speaking",
-        (false, _) => "",
+        (false, true) => ", through the echo canceller",
+        (false, false) => "",
     };
     let note = format!("{}, {device}{voice}", said::word(from));
     trace::mark(turn, trace::SAID, Some(over.percent()), &note);
@@ -738,6 +766,85 @@ impl Residual {
         if !speech {
             let fall = 0.5f32.powf(len as f32 / RESIDUAL_HALF as f32);
             self.peak = rms.max(self.peak * fall);
+        }
+    }
+}
+
+/// What the ear hears of one turn of the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hears {
+    /// The microphone as it is.
+    Plain,
+    /// The microphone with the PC's output taken out.
+    Cancelled,
+    /// Nothing this turn: the canceller's frames are still to come.
+    Wait,
+    /// Nothing, and what was begun is dropped: the voice speaks through
+    /// speakers and nothing takes it out.
+    Deaf,
+}
+
+/// Which of the microphone's two streams the ear hears, turn by turn: the
+/// canceller's while the PC sounds through speakers and a moment after,
+/// the plain one in a quiet room, where recognition keeps the sound it
+/// was tuned on.
+struct Through {
+    /// Samples since the PC last sounded through speakers.
+    quiet: usize,
+    /// Samples since the canceller last handed any over.
+    empty: usize,
+}
+
+impl Default for Through {
+    fn default() -> Self {
+        Through {
+            quiet: LINGER,
+            empty: 0,
+        }
+    }
+}
+
+impl Through {
+    /// A turn of `plain` samples came while the PC played `mix`, the
+    /// Hireling's voice `speaking` or not, the canceller handing over
+    /// `cancelled` samples, None when there is no canceller.
+    fn pick(
+        &mut self,
+        mix: Sample,
+        speaking: bool,
+        plain: usize,
+        cancelled: Option<usize>,
+    ) -> Hears {
+        if mix.echo_free() {
+            // A headset: nothing of the PC reaches the microphone.
+            *self = Through::default();
+            return Hears::Plain;
+        }
+        // The voice counts before its first sample plays: the meter is a
+        // moment behind, and one word of it heard plain is a command.
+        let sounds = speaking || mix.sounds();
+        self.quiet = match sounds {
+            true => 0,
+            false => self.quiet.saturating_add(plain),
+        };
+        if self.quiet >= LINGER {
+            self.empty = 0;
+            return Hears::Plain;
+        }
+        match cancelled {
+            None if speaking => Hears::Deaf,
+            None => Hears::Plain,
+            Some(0) => {
+                self.empty = self.empty.saturating_add(plain);
+                match !sounds && self.empty >= STALLED {
+                    true => Hears::Plain,
+                    false => Hears::Wait,
+                }
+            }
+            Some(_) => {
+                self.empty = 0;
+                Hears::Cancelled
+            }
         }
     }
 }
@@ -1959,6 +2066,75 @@ mod tests {
         };
         assert_eq!(text, "Stop.");
         assert_eq!(w.from, [Said::SpokenQuiet]);
+    }
+
+    /// What the ear hears over `turns` of 20 ms, the canceller handing
+    /// over each turn's worth.
+    fn picked(t: &mut Through, mix: Sample, speaking: bool, turns: usize) -> Vec<Hears> {
+        (0..turns)
+            .map(|_| t.pick(mix, speaking, ms(20), Some(ms(20))))
+            .collect()
+    }
+
+    #[test]
+    fn a_video_through_speakers_is_heard_through_the_canceller() {
+        let mut t = Through::default();
+        let quiet = Sample::Speakers(0.0);
+        let video = Sample::Speakers(0.2);
+        // A quiet room keeps the plain microphone.
+        assert_eq!(picked(&mut t, quiet, false, 50), [Hears::Plain; 50]);
+        // The video's words never reach the ear as they are.
+        assert_eq!(picked(&mut t, video, false, 50), [Hears::Cancelled; 50]);
+        // Its short pauses do not flip the ear back and forth.
+        assert_eq!(picked(&mut t, quiet, false, 25), [Hears::Cancelled; 25]);
+        assert_eq!(picked(&mut t, video, false, 5), [Hears::Cancelled; 5]);
+        // Once it is over, the plain microphone again.
+        let after = picked(&mut t, quiet, false, 100);
+        assert_eq!(after[..49], [Hears::Cancelled; 49]);
+        assert_eq!(after[50..], [Hears::Plain; 50]);
+        // Speakers nobody could measure may sound.
+        assert_eq!(picked(&mut t, Sample::Unknown, false, 1), [Hears::Cancelled]);
+    }
+
+    #[test]
+    fn a_headset_keeps_the_plain_microphone_whatever_plays() {
+        let mut t = Through::default();
+        assert_eq!(picked(&mut t, Sample::Private, false, 5), [Hears::Plain; 5]);
+        assert_eq!(picked(&mut t, Sample::Private, true, 5), [Hears::Plain; 5]);
+        // And at once when the sound moves there from the speakers.
+        picked(&mut t, Sample::Speakers(0.3), false, 5);
+        assert_eq!(picked(&mut t, Sample::Private, false, 1), [Hears::Plain]);
+        assert_eq!(picked(&mut t, Sample::Silent, true, 1), [Hears::Plain]);
+    }
+
+    #[test]
+    fn with_no_canceller_only_the_voice_deafens() {
+        let mut t = Through::default();
+        let video = Sample::Speakers(0.2);
+        assert_eq!(t.pick(video, false, ms(20), None), Hears::Plain);
+        assert_eq!(t.pick(video, true, ms(20), None), Hears::Deaf);
+        // Before the voice's first sample plays, too.
+        let mut t = Through::default();
+        assert_eq!(t.pick(Sample::Speakers(0.0), true, ms(20), None), Hears::Deaf);
+    }
+
+    #[test]
+    fn a_canceller_gone_quiet_after_the_sound_gives_the_plain_microphone_back() {
+        let mut t = Through::default();
+        let quiet = Sample::Speakers(0.0);
+        picked(&mut t, Sample::Speakers(0.2), false, 10);
+        // While it sounds, a turn without frames waits for them.
+        assert_eq!(t.pick(Sample::Speakers(0.2), false, ms(20), Some(0)), Hears::Wait);
+        assert_eq!(t.pick(Sample::Speakers(0.2), false, ms(20), Some(ms(40))), Hears::Cancelled);
+        // The sound stopped and the canceller with it: the human is not
+        // left unheard for the rest of the second.
+        let after: Vec<_> = (0..5).map(|_| t.pick(quiet, false, ms(20), Some(0))).collect();
+        assert_eq!(after[..2], [Hears::Wait; 2]);
+        assert_eq!(after[2..], [Hears::Plain; 3]);
+        // Under the voice it waits however long: its first word is on its way.
+        let mut t = Through::default();
+        let waits: Vec<_> = (0..20).map(|_| t.pick(quiet, true, ms(20), Some(0))).collect();
+        assert_eq!(waits, [Hears::Wait; 20]);
     }
 
     #[test]

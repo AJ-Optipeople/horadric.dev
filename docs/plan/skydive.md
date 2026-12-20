@@ -1545,6 +1545,15 @@ mark `voice.first_audio` says which engine spoke.
   The verdict rides with the sentence into the Hireling's state
   (`said()`), which the approval rules judge by; joined sentences keep
   the less sure one. The sentence no longer outlives its turn.
+- **Only the microphone, not the PC's other sound** (2026-12-20,
+  `dictate/open.rs`, `Through`). The microphone was always a capture
+  endpoint, never loopback, but through speakers it hears the room, so
+  a video's words were written down and said as a command, only marked
+  spoken over output. Now the ear hears through Windows' echo canceller
+  whenever the PC sounds through speakers, and a second after, not only
+  under the Hireling's own voice. In a quiet room and on a headset it
+  keeps the plain stream. With no canceller the room is heard as
+  before. Not yet heard by a human.
 
 ### 10. Reflexes
 
