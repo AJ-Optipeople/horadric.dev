@@ -524,6 +524,35 @@ pub(super) struct Request {
     /// it points at, or the numbers. Never read off an action, which
     /// takes down what is drawn instead.
     pub show: Option<ghost::Shown>,
+    /// The window the engine says what is shown lies in, when it told: a
+    /// dialog of the program's is a window of its own, and what is drawn
+    /// goes over that one. The session's word, see [`shown_in`].
+    pub show_hwnd: Option<isize>,
+}
+
+/// The window a frame or the numbers go up over: `own`, the one the
+/// engine named, when `same` says it is of the same process as the window
+/// `hwnd` the look was allowed for, else `hwnd`. The look was judged for
+/// that program, so the session's word puts nothing over another's, where
+/// a number would lead a click.
+pub(super) fn shown_in(hwnd: isize, own: Option<isize>, same: impl Fn(isize, isize) -> bool) -> isize {
+    own.filter(|o| *o != hwnd && same(hwnd, *o)).unwrap_or(hwnd)
+}
+
+/// Whether windows `a` and `b` are both there and of one process.
+fn same_process(a: isize, b: isize) -> bool {
+    let pid = |hwnd: isize| {
+        let h = HWND(hwnd as *mut _);
+        let mut pid = 0u32;
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return None;
+            }
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        (pid != 0).then_some(pid)
+    };
+    pid(a).is_some_and(|p| pid(b) == Some(p))
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -753,6 +782,10 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
             Action::See => ghost::show_of(body.get("show")),
             Action::Operate => None,
         },
+        show_hwnd: (body.get("show").filter(|_| action == Action::See))
+            .and_then(|s| s.get("hwnd")?.as_i64())
+            .and_then(|h| isize::try_from(h).ok())
+            .filter(|h| *h != 0),
     })
 }
 
@@ -1921,7 +1954,10 @@ impl App {
             // A number leads to a click made in the Hireling's name, so
             // only the Hireling's own session puts numbers up.
             if show.kind != ghost::ShowKind::Numbers || hireling {
-                ghost::show(&self.shared, r.hwnd, show, &name);
+                // Over the dialog the controls are in, not its owner: the
+                // number said later is clicked in the window it stood in.
+                let over = shown_in(r.hwnd, r.show_hwnd, same_process);
+                ghost::show(&self.shared, over, show, &name);
             }
         }
         // The Hireling's orb, where the human looks, says what it does: a
@@ -2861,6 +2897,7 @@ mod tests {
                 effect: None,
                 no_input: false,
                 show: None,
+                show_hwnd: None,
             })
         );
     }
@@ -3156,6 +3193,27 @@ mod tests {
         line["risky"] = json!(false);
         let line = parse(&line).unwrap();
         assert_eq!(call_of(&line).effects(), vec![Effect::Run]);
+    }
+
+    #[test]
+    fn a_frame_goes_over_the_window_named_only_within_the_program() {
+        let same = |a: isize, b: isize| a / 10 == b / 10;
+        assert_eq!(shown_in(11, None, same), 11);
+        assert_eq!(shown_in(11, Some(12), same), 12);
+        // Another program's window: the one the look was allowed for.
+        assert_eq!(shown_in(11, Some(25), same), 11);
+        let look = |show: Value| {
+            parse(&json!({
+                "op": "desktop.allow",
+                "window": { "hwnd": 11, "title": "Files", "exe": "files.exe" },
+                "action": "see", "what": "point", "show": show,
+            }))
+            .unwrap()
+            .show_hwnd
+        };
+        assert_eq!(look(json!({ "kind": "numbers", "hwnd": 12, "items": [] })), Some(12));
+        assert_eq!(look(json!({ "kind": "numbers", "items": [] })), None);
+        assert_eq!(look(json!({ "kind": "numbers", "hwnd": "12", "items": [] })), None);
     }
 
     #[test]
