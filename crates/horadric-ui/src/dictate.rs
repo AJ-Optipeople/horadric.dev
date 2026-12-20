@@ -34,6 +34,7 @@
 mod ahead;
 pub mod anywhere;
 mod echo;
+pub mod held;
 pub mod open;
 mod output;
 mod plate;
@@ -540,6 +541,15 @@ enum Job {
         gen: u64,
         pcm: Vec<f32>,
         turn: Option<String>,
+    },
+    /// A sentence said with the Hireling's talk key held ([`held`]),
+    /// written and handed back on its own unless the key was closed for
+    /// good since `epoch`.
+    Held {
+        epoch: u64,
+        pcm: Vec<f32>,
+        turn: String,
+        said: horadric_core::hireling_said::Said,
     },
     /// What the open microphone heard of a sentence so far, written for
     /// the orb's draft or, once speech stopped, as the sentence's words
@@ -1120,6 +1130,16 @@ fn tick(open: bool) {
     }
 }
 
+/// The tick as the talk key opens the microphone and as it lets go, for
+/// when the cube can not show it: over a game in exclusive full screen.
+pub fn tick_open() {
+    tick(true);
+}
+
+pub fn tick_close() {
+    tick(false);
+}
+
 /// A short, quiet sine at `pitch` that falls away quickly, at the loot
 /// sounds' rate. Quiet so a laptop's microphone hears little of it.
 fn tick_samples(pitch: f32) -> Vec<i16> {
@@ -1373,7 +1393,7 @@ fn writer() -> &'static Sender<Job> {
                         takes.remove(id);
                         continue;
                     }
-                    Job::Sentence { .. } | Job::Hearing { .. } => NO_PANE,
+                    Job::Sentence { .. } | Job::Hearing { .. } | Job::Held { .. } => NO_PANE,
                 };
                 if let Job::Begin {
                     id, hints, project, ..
@@ -1402,6 +1422,7 @@ fn writer() -> &'static Sender<Job> {
                         | Job::Begin { .. }
                         | Job::Sentence { .. }
                         | Job::Hearing { .. }
+                        | Job::Held { .. }
                 );
                 if starts && listener.as_ref().is_some_and(|(m, _)| *m != with) {
                     listener = None;
@@ -1423,6 +1444,12 @@ fn writer() -> &'static Sender<Job> {
                                 }
                                 Job::Hearing { gen, seq, .. } => {
                                     open::written(gen, seq, Err(e), Duration::ZERO);
+                                    continue;
+                                }
+                                Job::Held {
+                                    epoch, turn, said, ..
+                                } => {
+                                    held::heard(epoch, Err(e), turn, said);
                                     continue;
                                 }
                                 _ => {}
@@ -1550,6 +1577,25 @@ fn writer() -> &'static Sender<Job> {
                         let text = write_open(l, &pcm);
                         mark("whisper.phrase");
                         open::written(gen, seq, text, began.elapsed());
+                    }
+                    Job::Held {
+                        epoch,
+                        pcm,
+                        turn,
+                        said,
+                    } => {
+                        let mark = |stage: &str| {
+                            horadric_core::hireling_trace::mark(
+                                &turn,
+                                stage,
+                                Some(pcm.len() as u64),
+                                "talk key",
+                            );
+                        };
+                        mark("whisper.phrase.start");
+                        let text = write_open(l, &pcm);
+                        mark("whisper.phrase");
+                        held::heard(epoch, text, turn, said);
                     }
                     Job::Drop(_) => {}
                 }

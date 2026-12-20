@@ -854,6 +854,9 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     crate::orb::set_face(saved.hireling_face);
     crate::takeover_mode::set_mode(saved.takeover);
     crate::hireling_touch::set_elevated_saved(saved.hireling_elevated);
+    // The talk key watched and the speech model loaded from the start, so
+    // the Hireling is ready in any program before its cube was ever up.
+    hireling::held_key::load(&saved);
     theme::set_accents(&saved.accents);
     web::set_docks(&saved.page_docks);
     sanctuary::set_docks(&saved.sky_docks);
@@ -6720,6 +6723,11 @@ impl App {
             edge: crate::orb::face() == crate::orb::Face::Edge,
             ask: hireling::ask_setting().label().to_string(),
             pause: crate::dictate::open::pace().label().to_string(),
+            talk_mode: crate::talk_key::mode().label().to_string(),
+            always_on: crate::talk_key::always_on(),
+            talk_keys: crate::talk_key::keys().map(|k| k.map(|k| k.name())),
+            capturing: crate::talk_key::capturing(),
+            talk_note: crate::talk_key::note(),
         }
     }
 
@@ -7343,6 +7351,14 @@ impl App {
                     Ask::ALL.iter().position(|a| *a == now).unwrap_or(0),
                 )
             }
+            Field::HirelingTalkMode => {
+                let (labels, current) = hireling::held_key::mode_labels();
+                list(
+                    "Push to talk hears only while the key is held; open mic hears every sentence while the cube is up",
+                    labels,
+                    current,
+                )
+            }
             Field::HirelingPause => {
                 use horadric_core::hireling_hush::Pace;
                 let now = crate::dictate::open::pace();
@@ -7436,6 +7452,7 @@ impl App {
             | Field::HirelingDoer
             | Field::HirelingAsk
             | Field::HirelingPause
+            | Field::HirelingTalkMode
             | Field::VoiceEngine
             | Field::VoiceName
             | Field::VoiceSpeed => {
@@ -7508,6 +7525,22 @@ impl App {
             Field::HirelingSimpleCube => {
                 crate::orb::set_simple(!crate::orb::simple());
                 self.save();
+            }
+            Field::HirelingAlwaysOn => {
+                let on = !crate::talk_key::always_on();
+                crate::talk_key::set_always_on(on);
+                if on && crate::talk_key::mode().is_push() {
+                    crate::dictate::held::prepare();
+                }
+                hireling::held_key::arm();
+                self.save();
+            }
+            Field::HirelingTalkKey(slot) => {
+                // Clicked again while it waits, it stops waiting.
+                let again = crate::talk_key::capturing() == Some(slot);
+                crate::talk_key::set_note(None);
+                crate::talk_key::capture((!again).then_some(slot));
+                self.refresh_settings();
             }
             Field::HirelingEdge => {
                 use crate::orb::Face;
@@ -7639,6 +7672,21 @@ impl App {
             Field::HirelingPause => {
                 if let Some(pace) = horadric_core::hireling_hush::Pace::ALL.get(i) {
                     crate::dictate::open::set_pace(*pace);
+                    self.save();
+                }
+            }
+            Field::HirelingTalkMode => {
+                if let Some(mode) = horadric_core::talk_key::Mode::ALL.get(i) {
+                    crate::talk_key::set_mode(*mode);
+                    if mode.is_push() {
+                        // The open microphone closes; the key opens it now.
+                        self.hireling_deaf();
+                        if crate::talk_key::always_on() {
+                            crate::dictate::held::prepare();
+                        }
+                    } else {
+                        self.hireling_listen();
+                    }
                     self.save();
                 }
             }
@@ -9960,7 +10008,7 @@ impl App {
         columns.forget(|k| {
             k == columns::USAGE || recent.contains(k) || self.clusters.iter().any(|c| c.key == k)
         });
-        SavedState {
+        let mut state = SavedState {
             clusters,
             folds,
             columns: columns.keys(),
@@ -10085,7 +10133,9 @@ impl App {
                 .map(|a| (a.key().to_string(), self.keys[a.index()].name()))
                 .collect(),
             ..Default::default()
-        }
+        };
+        hireling::held_key::save(&mut state);
+        state
     }
 
     /// Writes the state when it changed since the last write.

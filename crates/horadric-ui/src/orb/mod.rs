@@ -25,6 +25,10 @@
 //!   whether its mic switch is on, which the app opens the microphone by.
 //!   [`toggle_mic`]: the switch flipped, as a click on the cube flips it,
 //!   for the mute shortcut. [`set_mute_key`]: that shortcut's name.
+//! - [`set_talk`]: the talk key's name while push to talk is on, for the
+//!   hover hint. [`set_held`]: the key is held, and the cube listens.
+//!   [`show_by_key`]: up because the key went down, and [`auto_shown`]
+//!   says so, for the app to put it away again once the answer is done.
 //! - [`set_fog`], [`fog`]: the fog setting. [`set_simple`], [`simple`]:
 //!   the flat cube in place of the real stone.
 //! - [`set_face`], [`face`]: the cube, or the band at the screen's top
@@ -204,6 +208,13 @@ struct Model {
     typed: String,
     /// The mute shortcut's name, shown beside the menu's mute line.
     mute_key: Option<String>,
+    /// The talk keys' names while push to talk is on, for the hint.
+    talk: Option<String>,
+    /// The talk key is held: the cube listens, whatever it was doing.
+    held: bool,
+    /// It came up for the talk key, not the chord: the app puts it away
+    /// once the answer is done.
+    auto: bool,
 }
 
 impl Default for Model {
@@ -221,6 +232,9 @@ impl Default for Model {
             keys: None,
             typed: String::new(),
             mute_key: None,
+            talk: None,
+            held: false,
+            auto: false,
         }
     }
 }
@@ -348,8 +362,26 @@ fn take_down() -> bool {
     true
 }
 
+/// Brings it up for the talk key going down, unless it is up already: it
+/// is then the human's, and stays.
+pub fn show_by_key() {
+    if window().is_some() {
+        return;
+    }
+    show();
+    if window().is_some() {
+        with_model(|m| m.auto = true);
+    }
+}
+
+/// Whether it is up only because the talk key brought it.
+pub fn auto_shown() -> bool {
+    window().is_some() && with_model(|m| m.auto)
+}
+
 /// Puts it away; the keyboard goes back first if it had it.
 pub fn hide() {
+    with_model(|m| m.auto = false);
     give_back();
     if !take_down() {
         return;
@@ -368,6 +400,8 @@ unsafe extern "system" fn bury(_: HWND, _: u32, id: usize, _: u32) {
 /// it; typing, away. The edge has no line to type on: up, the chord puts
 /// it away.
 pub fn chord() {
+    // Called for by the human, it is theirs to put away.
+    with_model(|m| m.auto = false);
     if window().is_none() {
         show();
     } else if with_edge(|_| ()).is_some() || with_model(|m| m.keys.is_some()) {
@@ -493,6 +527,20 @@ pub fn set_listening(on: bool) {
 /// The mute shortcut's name, None while it is not registered.
 pub fn set_mute_key(name: Option<String>) {
     with_model(|m| m.mute_key = name);
+}
+
+/// The talk keys' names while push to talk is on, None while it is off.
+pub fn set_talk(name: Option<String>) {
+    if with_model(|m| std::mem::replace(&mut m.talk, name.clone())) != name {
+        refresh();
+    }
+}
+
+/// The talk key is held, or let go.
+pub fn set_held(on: bool) {
+    if with_model(|m| std::mem::replace(&mut m.held, on)) != on {
+        refresh();
+    }
 }
 
 /// Whether the mic switch is on.
@@ -633,6 +681,17 @@ fn hint_for(mood: Mood) -> &'static str {
     }
 }
 
+/// The hint, naming the talk key while push to talk is on: held, how to
+/// send; at rest, how to talk, or that it is muted.
+fn hint(mood: Mood, talk: Option<&str>, mic: bool, held: bool) -> String {
+    match talk {
+        Some(k) if held => format!("let go of {k} to send"),
+        Some(k) if mood == Mood::Muted && mic => format!("hold {k} to talk, click mutes"),
+        Some(k) if mood == Mood::Muted => format!("muted, click so {k} talks"),
+        _ => hint_for(mood).to_string(),
+    }
+}
+
 /// The line under the cube, and whether it is the Hireling's own: what is
 /// typed with its caret, else the question, else the last line while its
 /// time lasts.
@@ -658,16 +717,23 @@ fn refresh() {
     }
     let hearing = crate::dictate::open::hearing();
     let voice = crate::voice::speaking();
-    let (mood, line, fog, simple) = with_model(|m| {
+    let (mood, line, fog, simple, hint) = with_model(|m| {
         let shown = shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice);
+        // Held, the human is talking: the cube listens over whatever it
+        // was doing, so they see it hears them.
+        let mood = match (m.held, crate::dictate::held::hearing()) {
+            (true, true) => Mood::Hearing,
+            (true, false) => Mood::Listening,
+            _ => mood_of(shown, m.listening, m.listening && hearing),
+        };
         (
-            mood_of(shown, m.listening, m.listening && hearing),
+            mood,
             line_of(m, Instant::now()),
             m.fog,
             m.simple,
+            hint(mood, m.talk.as_deref(), m.mic, m.held),
         )
     });
-    let hint = hint_for(mood).to_string();
     let was = PUSHED.with(|p| {
         let mut p = p.borrow_mut();
         let was = Pushed {
@@ -736,6 +802,7 @@ unsafe extern "system" fn pulse(_: HWND, _: u32, _: usize, _: u32) {
     });
     refresh();
     let level = match PUSHED.with(|p| p.borrow().mood) {
+        Some(Mood::Hearing) if crate::dictate::held::held() => crate::dictate::held::level(),
         Some(Mood::Hearing) => crate::dictate::open::level(),
         Some(Mood::Speaking) => crate::voice::level(),
         _ => 0.0,
@@ -803,7 +870,11 @@ fn take_keys() {
         return;
     }
     let front = unsafe { GetForegroundWindow() };
-    with_model(|m| m.keys = Some(front));
+    // Typed to, it is the human's now, not the key's to put away.
+    with_model(|m| {
+        m.keys = Some(front);
+        m.auto = false;
+    });
     refresh();
     with_float(Float::take_keys);
 }
@@ -1163,6 +1234,16 @@ mod tests {
         // The hint says what a click does then.
         assert!(hint_for(Mood::Speaking).contains("hush"));
         assert!(hint_for(Mood::Acting).contains("stops"));
+    }
+
+    #[test]
+    fn the_hint_names_the_talk_key_while_push_to_talk_is_on() {
+        let k = Some("Mouse 5");
+        assert_eq!(hint(Mood::Muted, k, true, false), "hold Mouse 5 to talk, click mutes");
+        assert_eq!(hint(Mood::Muted, k, false, false), "muted, click so Mouse 5 talks");
+        assert_eq!(hint(Mood::Listening, k, true, true), "let go of Mouse 5 to send");
+        assert_eq!(hint(Mood::Acting, k, true, false), hint_for(Mood::Acting));
+        assert_eq!(hint(Mood::Muted, None, false, false), hint_for(Mood::Muted));
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub fn level() -> f32 {
 
 /// The loudness of a chunk, 0 to 1: speech near a twentieth of full scale
 /// already moves the cube well, and a near shout fills it.
-fn loudness(chunk: &[f32]) -> f32 {
+pub(super) fn loudness(chunk: &[f32]) -> f32 {
     if chunk.is_empty() {
         return 0.0;
     }
@@ -1199,7 +1199,7 @@ const NOT_SAID: [&str; 8] = [
 
 /// Whether Whisper's `text` is words someone said: letters, and not one
 /// of the lines it makes up from noise.
-fn worth_saying(text: &str) -> bool {
+pub(super) fn worth_saying(text: &str) -> bool {
     let bare: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '_')

@@ -214,6 +214,8 @@ pub use orb::cube_shot::run as cube_shot;
 #[path = "ghost/touch.rs"]
 pub(crate) mod hireling_touch;
 #[cfg(windows)]
+pub(crate) mod talk_key;
+#[cfg(windows)]
 mod pane;
 #[cfg(windows)]
 mod picker;

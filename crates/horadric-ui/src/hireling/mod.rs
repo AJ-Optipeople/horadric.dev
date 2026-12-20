@@ -45,6 +45,7 @@ mod guard;
 mod home;
 mod reach;
 pub(crate) mod reflex;
+pub(crate) mod held_key;
 mod talker;
 
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
@@ -936,9 +937,12 @@ impl App {
     }
 
     /// The orb came up, or its mic switch went on: the microphone opens,
-    /// unless the switch is off.
+    /// unless the switch is off. With push to talk it opens only while
+    /// the talk key is held ([`held_key`]), never here.
     pub(crate) fn hireling_listen(&mut self) {
-        if !orb::mic_on() || orb::window().is_none() {
+        held_key::arm();
+        if !orb::mic_on() || orb::window().is_none() || held_key::push() {
+            orb::set_listening(false);
             return;
         }
         if crate::dictate::open::start() {
@@ -953,6 +957,7 @@ impl App {
     /// The orb went away, or its mic switch went off: the microphone
     /// closes, and what it was still writing is not said.
     pub(crate) fn hireling_deaf(&mut self) {
+        held_key::arm();
         // No pause will end the sentence that went ahead.
         self.hireling_ahead_cut("the microphone closed");
         with(|s| s.held = None);
@@ -1153,6 +1158,9 @@ impl App {
     /// that waited for the talker, the reflexes' results, the grants'
     /// clock and the stops' rest.
     pub(crate) fn hireling_tend(&mut self) {
+        // The talk key first: a press cut the voice already, and the cube
+        // shows it listening before anything else changes it.
+        self.hireling_talk_tend();
         // Before the sentences heard, so a sentence's own words replace
         // its last draft and never the other way round.
         if let Some(draft) = crate::dictate::open::take_draft() {
@@ -1430,6 +1438,7 @@ impl App {
     /// Once a second, beside the wakes: a sentence that waited, a talker
     /// that went away, and the stops' rest once a turn's last hook is in.
     pub(crate) fn hireling_tick(&mut self) {
+        self.hireling_talk_tick();
         self.hireling_ahead_tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();

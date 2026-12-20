@@ -178,6 +178,12 @@ pub enum Field {
     HirelingAsk,
     /// How long the Hireling waits before it answers.
     HirelingPause,
+    /// Push to talk or the open microphone.
+    HirelingTalkMode,
+    /// Whether the talk key works while the cube is away.
+    HirelingAlwaysOn,
+    /// A talk key, 0 or 1: a click waits for the key or button pressed.
+    HirelingTalkKey(usize),
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
@@ -278,7 +284,14 @@ impl Field {
                 "A black band along the top of the screen in place of the cube; it takes no clicks"
             }
             Field::HirelingAsk => "What you say goes at once; this is when it asks about what you did not say",
-            Field::HirelingPause => "How long a pause it takes for done; it waits longer when you trail off",
+            Field::HirelingPause => "With the open mic: how long a pause it takes for done",
+            Field::HirelingTalkMode => "Hold a key to talk, or it hears every sentence while the cube is up",
+            Field::HirelingAlwaysOn => {
+                "The talk key works in any program, the cube away; off, only while the cube is up"
+            }
+            Field::HirelingTalkKey(_) => {
+                "Held, it hears you; games do not see it. Not in programs run as administrator"
+            }
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
             Field::Autostart => "Open Horadric when you sign in to Windows",
@@ -315,7 +328,7 @@ impl Field {
             Field::Key(Action::CompanionType) => "Types its answer where your cursor is",
             Field::Key(Action::CompanionPause) => "Stops it watching, or lets it watch again",
             Field::Key(Action::Hireling) => {
-                "Puts the helper on your screen up, listening; again to type to it, once more away"
+                "Puts the helper on your screen up; again to type to it, once more away"
             }
             Field::Key(Action::HirelingMute) => "Mutes the helper or lets it hear again, as a click on its cube does",
             Field::Vault(row) => crate::vault::settings::help(row),
@@ -560,6 +573,15 @@ pub struct Hireling {
     pub ask: String,
     /// How long it waits before it answers, by its label.
     pub pause: String,
+    /// Push to talk or open mic, by its label.
+    pub talk_mode: String,
+    pub always_on: bool,
+    /// The two talk keys' names, None for a slot with none.
+    pub talk_keys: [Option<String>; 2],
+    /// The talk key slot waiting for a key, if one is.
+    pub capturing: Option<usize>,
+    /// Why the last key pressed for a slot was not taken, and the slot.
+    pub talk_note: Option<(usize, String)>,
 }
 
 /// What the Backup section shows of the memory's backup.
@@ -817,7 +839,29 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (fog, fc) = switch(h.fog);
             let (simple, sc) = switch(h.simple);
             let (edge, dc) = switch(h.edge);
+            let (always, ac) = switch(h.always_on);
+            let talk_key = |slot: usize, label: &'static str| {
+                let capturing = h.capturing == Some(slot);
+                let value = match (&h.talk_note, &h.talk_keys[slot]) {
+                    _ if capturing => "Press a key or mouse button\u{2026}".to_string(),
+                    (Some((s, note)), _) if *s == slot => note.clone(),
+                    (_, Some(name)) => name.clone(),
+                    (_, None) => "None".to_string(),
+                };
+                let l = line(Field::HirelingTalkKey(slot), label, &value, Control::Button);
+                match capturing {
+                    true => Line {
+                        help: "Esc keeps it, Backspace clears it",
+                        ..l
+                    },
+                    false => l,
+                }
+            };
             vec![
+                line(Field::HirelingTalkMode, "Talk with", &h.talk_mode, Control::List),
+                talk_key(0, "Talk key"),
+                talk_key(1, "Second talk key"),
+                line(Field::HirelingAlwaysOn, "Always ready", always, ac),
                 line(
                     Field::HirelingTalker,
                     "Talker's model",
@@ -2529,6 +2573,10 @@ mod tests {
         assert_eq!(
             fields(Section::Hireling, &v),
             [
+                Field::HirelingTalkMode,
+                Field::HirelingTalkKey(0),
+                Field::HirelingTalkKey(1),
+                Field::HirelingAlwaysOn,
                 Field::HirelingTalker,
                 Field::HirelingDoer,
                 Field::Voice,

@@ -1,0 +1,344 @@
+//! The Hireling's ear while its talk key is held (decided 2026-12-20,
+//! docs/plan/skydive.md, Push to talk): the microphone opens as the key
+//! goes down ([`press`]) and the sentence ends as it comes up
+//! ([`release`]), straight to the writer and on to the Hireling. No pause
+//! is scored and none waited out: the human said when they were done.
+//!
+//! The microphone is not kept open between uses, though that would make
+//! the first syllable surer: Windows would show the microphone in use all
+//! the time, and a Bluetooth headset with its microphone open drops all of
+//! the PC's sound to call quality, game and music too. Instead it opens on
+//! the press, which takes a few tens of ms on a wired microphone, well
+//! under the time from pressing a key to the first word, and is traced as
+//! `talk.mic` so that is known, not hoped. Once open it stays open
+//! [`LINGER`] after the key comes up, keeping only the last [`PRE_ROLL`]
+//! of what it hears, which goes in front of the next press's sound: a
+//! word begun a moment before the key, in the talk that follows, is kept.
+//! Nothing heard is written down or kept past that unless the key is held.
+//!
+//! A sentence goes on as the human's own ([`keyed`]): the key proves they
+//! meant to speak to the Hireling, but not that the words were theirs if
+//! the speakers played meanwhile, so what the PC played under the speech
+//! is measured as the open ear does it.
+//!
+//! The Hireling's own voice is cut as the key goes down (the talk key's
+//! thread does it), so no echo canceller is needed: nobody talks over it.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use horadric_core::hireling_said::{self as said, keyed, Over, Sample};
+use horadric_core::hireling_trace as trace;
+use horadric_memory::speech;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+use super::output::Output;
+use super::{ms, Job, OVER_FLOOR, VOICE};
+
+/// What the microphone heard just before a press, put in front of its
+/// sound: the human often begins the word as the key goes down.
+const PRE_ROLL: usize = ms(300);
+
+/// The microphone stays open this long after the key came up, for the
+/// next press to find it warm. Past it, it closes.
+const LINGER: Duration = Duration::from_secs(20);
+
+/// Heard this much past the key's up: the human lets go on the last
+/// syllable, not after it, and the writer wants its tail to end a word.
+const AFTER_UP: usize = ms(120);
+
+/// Less speech than this in all that was held is no sentence: a breath,
+/// the click of the button. Shorter than the open ear's, since the key
+/// says the human meant it: "no" and "yes" are short.
+const MIN_SPEECH: usize = ms(150);
+
+/// A press held longer is cut here and sent: a minute of talk is plenty
+/// for one command, and the writer takes it in one go.
+const LONGEST: usize = ms(60_000);
+
+/// What the talk key's thread hands the ear's.
+#[derive(Default)]
+struct Ctl {
+    /// A press began: its number and trace turn, and when.
+    press: Option<(u64, String, Instant)>,
+    /// That press ended: its number and whether to send it.
+    release: Option<(u64, bool)>,
+}
+
+static CTL: Mutex<Ctl> = Mutex::new(Ctl {
+    press: None,
+    release: None,
+});
+/// The presses so far, so a release finds its own press.
+static PRESS: AtomicU64 = AtomicU64::new(0);
+/// Moved on when the microphone is closed for good (muted, switched
+/// off): what the writer still writes of a sentence before is not said.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The stop flag of the ear's thread while it runs.
+static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static HEARING: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicBool = AtomicBool::new(false);
+/// A sentence is with the writer.
+static WRITING: AtomicBool = AtomicBool::new(false);
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the speech model is on this machine. It is never fetched
+/// unasked: hundreds of megabytes.
+pub fn ready() -> bool {
+    super::models().is_some_and(|m| super::listening_with().is_fetched(&m))
+}
+
+/// Loads the speech model now, if it is here, so the first sentence does
+/// not wait on it: the Hireling is to be ready the moment Horadric runs.
+pub fn prepare() {
+    if ready() {
+        let _ = super::writer().send(Job::Prepare(super::NO_PANE));
+    }
+}
+
+/// The talk key went down, its sentence traced in `turn`: the microphone
+/// opens, or takes what it hears from now if it is open. False when there
+/// is no speech model to write it with.
+pub fn press(turn: &str) -> bool {
+    if !ready() {
+        return false;
+    }
+    let n = PRESS.fetch_add(1, Ordering::AcqRel) + 1;
+    HELD.store(true, Ordering::Release);
+    let Ok(mut running) = RUNNING.lock() else {
+        return false;
+    };
+    if let Ok(mut c) = CTL.lock() {
+        c.press = Some((n, turn.to_string(), Instant::now()));
+        c.release = None;
+    }
+    if running.is_none() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let spawned = thread::Builder::new()
+            .name("hireling-held-ear".into())
+            .spawn(move || listen(&s));
+        if spawned.is_err() {
+            return false;
+        }
+        *running = Some(stop);
+    }
+    true
+}
+
+/// The talk key came up: what was held is sent, if `send`, else dropped.
+pub fn release(send: bool) {
+    HELD.store(false, Ordering::Release);
+    let n = PRESS.load(Ordering::Acquire);
+    if let Ok(mut c) = CTL.lock() {
+        c.release = Some((n, send));
+    }
+}
+
+/// Closes the microphone now, and what is still being held or written is
+/// not said: muted, or the talk key no longer watched.
+pub fn close() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    HELD.store(false, Ordering::Release);
+    if let Some(stop) = RUNNING.lock().ok().and_then(|mut r| r.take()) {
+        stop.store(true, Ordering::Release);
+    }
+    if let Ok(mut c) = CTL.lock() {
+        *c = Ctl::default();
+    }
+    HEARING.store(false, Ordering::Release);
+    LEVEL.store(0, Ordering::Relaxed);
+}
+
+/// Whether the key is held now.
+pub fn held() -> bool {
+    HELD.load(Ordering::Acquire)
+}
+
+/// Whether speech is heard this moment, with the key held.
+pub fn hearing() -> bool {
+    HEARING.load(Ordering::Acquire)
+}
+
+/// How loud what is held is this moment, 0 to 1.
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+/// Whether a sentence let go of is still with the writer, for the cube
+/// to stay up until it comes.
+pub fn writing() -> bool {
+    WRITING.load(Ordering::Acquire)
+}
+
+/// What was held of one press.
+struct Take {
+    n: u64,
+    turn: String,
+    pcm: Vec<f32>,
+    /// Speech heard in it, in samples.
+    speech: usize,
+    /// What the PC played under that speech.
+    over: Over,
+    /// The key came up: send or not, once the sound reaches this length.
+    ends: Option<(usize, bool)>,
+}
+
+/// The room's loudness and whether a chunk is speech over it, as
+/// dictation's ear judges it: the floor falls at once to a quieter
+/// stretch and rises slowly, so speech never lifts it far.
+#[derive(Default)]
+struct Speech {
+    floor: Option<f32>,
+}
+
+impl Speech {
+    fn voiced(&mut self, chunk: &[f32]) -> bool {
+        let rms = speech::loudness(chunk);
+        let floor = match self.floor {
+            Some(f) if rms > f => f + (rms - f) * 0.002,
+            _ => rms,
+        };
+        self.floor = Some(floor);
+        rms > VOICE.max(floor * OVER_FLOOR)
+    }
+}
+
+/// The ear's thread: the microphone, opened again should it fail mid
+/// press, until [`LINGER`] past the last press or [`close`].
+fn listen(stop: &AtomicBool) {
+    // For the output's meter, which lives across the recordings below.
+    // SAFETY: paired with the CoUninitialize at the end of this thread.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let mut output = Output::new();
+    let mut take: Option<Take> = None;
+    let mut ring: VecDeque<f32> = VecDeque::with_capacity(PRE_ROLL);
+    let mut room = Speech::default();
+    loop {
+        let mut idle_since = Instant::now();
+        let got = super::record(stop, &mut |chunk: &[f32]| {
+            let (press, release) = CTL
+                .lock()
+                .map(|mut c| (c.press.take(), c.release.take()))
+                .unwrap_or_default();
+            if let Some((n, turn, at)) = press {
+                let opened = at.elapsed().as_millis() as u64;
+                let pre = ring.len();
+                trace::mark(&turn, "talk.mic", Some(opened), &format!("{} ms before", pre * 1000 / ms(1000)));
+                take = Some(Take {
+                    n,
+                    turn,
+                    pcm: ring.drain(..).collect(),
+                    speech: 0,
+                    over: Over::default(),
+                    ends: None,
+                });
+            }
+            let Some(t) = take.as_mut() else {
+                // Between presses only the last moment is kept.
+                room.voiced(chunk);
+                ring.extend(chunk.iter().copied());
+                let over = ring.len().saturating_sub(PRE_ROLL);
+                ring.drain(..over);
+                return idle_since.elapsed() >= LINGER;
+            };
+            if let Some((n, send)) = release {
+                if n == t.n && t.ends.is_none() {
+                    t.ends = Some((t.pcm.len() + chunk.len() + AFTER_UP, send));
+                }
+            }
+            t.pcm.extend_from_slice(chunk);
+            let voiced = room.voiced(chunk);
+            if voiced {
+                t.speech += chunk.len();
+                let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
+                let others = output.as_mut().and_then(Output::others);
+                t.over.add(said::apart(mix, others), (chunk.len() * 1000 / ms(1000)) as u64);
+            }
+            HEARING.store(voiced, Ordering::Release);
+            LEVEL.store(super::open::loudness(chunk).to_bits(), Ordering::Relaxed);
+            let done = match t.ends {
+                Some((at, _)) => t.pcm.len() >= at,
+                None => t.pcm.len() >= LONGEST,
+            };
+            if done {
+                if let Some(t) = take.take() {
+                    finish(t);
+                }
+                HEARING.store(false, Ordering::Release);
+                LEVEL.store(0, Ordering::Relaxed);
+                idle_since = Instant::now();
+            }
+            false
+        });
+        if let Err(e) = got {
+            take = None;
+            crate::app::hireling::ear_failed(e);
+            thread::sleep(Duration::from_millis(500));
+        }
+        // Gone quiet past the linger, or closed: the thread ends, unless a
+        // press came meanwhile. Decided under the lock `press` starts a
+        // thread under, so a press never finds a thread that is leaving.
+        let Ok(mut running) = RUNNING.lock() else { break };
+        let pending = CTL.lock().is_ok_and(|c| c.press.is_some());
+        if stop.load(Ordering::Acquire) || (!pending && take.is_none()) {
+            if !stop.load(Ordering::Acquire) {
+                *running = None;
+            }
+            break;
+        }
+    }
+    HEARING.store(false, Ordering::Release);
+    LEVEL.store(0, Ordering::Relaxed);
+    drop(output);
+    if com {
+        // SAFETY: pairs with the CoInitializeEx at the top.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// A press is over: what it held goes to the writer, unless it was a tap
+/// or held no speech.
+fn finish(t: Take) {
+    // Cut at its longest while still held, it is sent all the same.
+    let send = t.ends.is_none_or(|(_, send)| send);
+    if !send {
+        return;
+    }
+    if t.speech < MIN_SPEECH {
+        let heard = (t.speech * 1000 / ms(1000)) as u64;
+        trace::mark(&t.turn, "dropped", Some(heard), "talk key, no speech");
+        return;
+    }
+    let from = keyed(&t.over);
+    trace::mark(&t.turn, "speech.end", Some(t.pcm.len() as u64), "talk key");
+    let note = format!("{}, talk key", said::word(from));
+    trace::mark(&t.turn, trace::SAID, Some(t.over.percent()), &note);
+    WRITING.store(true, Ordering::Release);
+    let _ = super::writer().send(Job::Held {
+        epoch: EPOCH.load(Ordering::Acquire),
+        pcm: t.pcm,
+        turn: t.turn,
+        said: from,
+    });
+}
+
+/// What the writer made of a held sentence, on its thread: said to the
+/// Hireling unless the microphone was closed for good since.
+pub(super) fn heard(epoch: u64, text: Result<String, String>, turn: String, from: said::Said) {
+    WRITING.store(false, Ordering::Release);
+    if epoch != EPOCH.load(Ordering::Acquire) {
+        trace::mark(&turn, "dropped", None, "talk key closed");
+        return;
+    }
+    match text {
+        Ok(text) if super::open::worth_saying(&text) => {
+            crate::app::hireling::heard_open(text, Some(turn), from)
+        }
+        Ok(_) => trace::mark(&turn, "dropped", None, "no words"),
+        Err(e) => crate::app::hireling::ear_failed(e),
+    }
+}
