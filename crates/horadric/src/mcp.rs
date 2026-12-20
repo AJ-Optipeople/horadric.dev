@@ -1280,8 +1280,8 @@ fn traced_ask<A: FnMut(Value) -> Result<Value, String>>(
 struct Declared {
     /// A single tool's own effect.
     single: Option<Effect>,
-    /// A script's actions in order, each by its verb and its effect.
-    steps: Vec<(String, Option<Effect>)>,
+    /// A script's actions in order, each by its effect.
+    steps: Vec<Option<Effect>>,
     /// The first of `steps` not yet asked about.
     at: usize,
 }
@@ -1307,9 +1307,7 @@ impl Declared {
         let script = name.ends_with("_do");
         if let Some(actions) = args.get_mut("actions").and_then(Value::as_array_mut) {
             for action in actions.iter_mut().filter(|_| script) {
-                let declared = effect(action);
-                let verb = action.get("do").and_then(Value::as_str).unwrap_or_default();
-                steps.push((verb.to_string(), declared));
+                steps.push(effect(action));
             }
         }
         (
@@ -1323,26 +1321,32 @@ impl Declared {
     }
 
     /// Adds the declared effect to `body` when it asks the app about an
-    /// action. A script's actions are asked about in order, one question
-    /// each, so the next step of the question's kind is the one it is
-    /// about.
+    /// action: one with its parts (`act.kind`), or the start of a program
+    /// (`open`). The question before a program is first read has neither,
+    /// and an effect on it would spend the human's one waiver on a look.
+    ///
+    /// A script's actions are asked about in order, one question with
+    /// parts each, so the questions are counted and not matched by kind:
+    /// a drag is told as a click, and matching would hand it the next
+    /// click's effect. An effect the engine gave itself stays: it is read
+    /// off the machine, and the model's word only ever adds.
     fn mark(&mut self, body: &mut Value) {
         let asks = body["op"] == "desktop.allow"
             && body["action"] == "operate"
             && body["recheck"] != true;
-        if !asks {
+        let acts = body["act"]["kind"].is_string();
+        if !asks || !(acts || body["open"] == true) {
             return;
         }
         let mut effect = self.single;
-        let kind = body["act"]["kind"].as_str().unwrap_or_default();
-        let next = (self.steps.iter().enumerate())
-            .skip(self.at)
-            .find(|(_, (verb, _))| verb == kind);
-        if let Some((i, (_, declared))) = next {
-            effect = effect.or(*declared);
-            self.at = i + 1;
+        if acts {
+            if let Some(declared) = self.steps.get(self.at) {
+                effect = effect.or(*declared);
+            }
+            self.at += 1;
         }
-        if let Some(effect) = effect {
+        let given = body["effect"].as_str().and_then(Effect::parse);
+        if let Some(effect) = effect.filter(|_| given.is_none()) {
             body["effect"] = json!(effect.word());
         }
     }
@@ -1983,6 +1987,62 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [Value::Null, Value::Null, json!("send"), json!("delete")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_declared_effect_goes_on_the_action_and_not_on_the_look_before_it() {
+        let call = json!({ "window": "Mail", "name": "Send", "effect": "send" });
+        let (_, mut d) = Declared::of("takeover_click", &call);
+        // What is asked before a program is first read has no parts.
+        let mut first = json!({ "op": "desktop.allow", "action": "operate", "what": "click" });
+        d.mark(&mut first);
+        assert!(first["effect"].is_null(), "{first}");
+        let mut act = json!({ "op": "desktop.allow", "action": "operate",
+            "act": { "kind": "click" } });
+        d.mark(&mut act);
+        assert_eq!(act["effect"], "send");
+        // Starting a program is an action with no parts.
+        let (_, mut d) = Declared::of("takeover_open", &json!({ "name": "x", "effect": "run" }));
+        let mut open = json!({ "op": "desktop.allow", "action": "operate", "open": true });
+        d.mark(&mut open);
+        assert_eq!(open["effect"], "run");
+        // What the engine read off the machine is not written over or dropped.
+        for declared in [json!("send"), Value::Null] {
+            let call = json!({ "name": "x", "effect": declared });
+            let (_, mut d) = Declared::of("takeover_open", &call);
+            let mut open = json!({ "op": "desktop.allow", "action": "operate", "open": true,
+                "effect": "run" });
+            d.mark(&mut open);
+            assert_eq!(open["effect"], "run", "{declared}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_s_effects_go_by_the_place_of_each_action() {
+        // A drag is told to the app as a click.
+        let (_, mut d) = Declared::of(
+            "takeover_do",
+            &json!({ "window": "Mail", "actions": [
+                { "do": "click", "name": "Reply" },
+                { "do": "drag", "from": [1, 1], "to": [9, 9], "effect": "send" },
+                { "do": "click", "name": "Trash", "effect": "delete" },
+                { "do": "click", "name": "Next" },
+            ]}),
+        );
+        let mut first = json!({ "op": "desktop.allow", "action": "operate", "what": "click" });
+        d.mark(&mut first);
+        assert!(first["effect"].is_null());
+        let told: Vec<Value> = (0..4)
+            .map(|_| {
+                let mut body = json!({ "op": "desktop.allow", "action": "operate",
+                    "act": { "kind": "click" } });
+                d.mark(&mut body);
+                body["effect"].clone()
+            })
+            .collect();
+        assert_eq!(told, [Value::Null, json!("send"), json!("delete"), Value::Null]);
     }
 
     /// The Hireling's sessions run in `dontAsk`, which denies without a
