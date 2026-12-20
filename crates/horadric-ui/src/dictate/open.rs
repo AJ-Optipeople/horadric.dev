@@ -431,8 +431,13 @@ fn listen(gen: u64, stop: &AtomicBool) {
                     false => mix,
                 };
                 ear.set_output(sample, speaking, through);
-                let deaf =
-                    hears == Hears::Deaf || super::recording() || LOCKED.load(Ordering::Acquire);
+                // While a phone has the voice the PC speakers are silent, so
+                // the room near the PC would barge in on a reply it never
+                // hears and send its own words in the phone's turn.
+                let deaf = hears == Hears::Deaf
+                    || super::recording()
+                    || LOCKED.load(Ordering::Acquire)
+                    || crate::voice::elsewhere();
                 let hears = if deaf { Hears::Deaf } else { hears };
                 let heard = fed.take(hears, speaking, chunk, cancelled.unwrap_or(&[]));
                 if deaf {

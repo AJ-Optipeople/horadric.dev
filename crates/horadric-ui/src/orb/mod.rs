@@ -401,7 +401,9 @@ pub fn hide() {
     if !take_down() {
         return;
     }
-    stop_pulse();
+    if !crate::app::hireling::phone::is_open() {
+        stop_pulse();
+    }
     send(Event::Hidden);
 }
 
@@ -440,8 +442,27 @@ pub fn owns(h: HWND) -> bool {
 
 pub fn set_state(state: OrbState) {
     if with_model(|m| std::mem::replace(&mut m.state, state)) != state {
-        crate::app::hireling::phone::state(state);
         refresh();
+    }
+}
+
+/// Tells a phone what the cube shows, not the bare state: the voice it
+/// plays shows as speaking there as it does here.
+fn tell_phone() {
+    let voice = crate::voice::speaking();
+    let shown =
+        with_model(|m| shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice));
+    crate::app::hireling::phone::state(shown);
+}
+
+/// A phone began or stopped talking with the Hireling. The pulse runs while
+/// one does, cube or none: it is what sees the voice start and stop, and an
+/// error's red go, for the phone too.
+pub fn phone_open(open: bool) {
+    match open {
+        true if PULSE.get() == 0 => start_pulse(),
+        false if window().is_none() => stop_pulse(),
+        _ => {}
     }
 }
 
@@ -487,8 +508,7 @@ pub fn set_line(text: &str) {
 
 /// What went wrong: the cube turns red, and back once its line faded.
 pub fn set_error(text: &str) {
-    with_model(|m| m.state = OrbState::Error);
-    crate::app::hireling::phone::state(OrbState::Error);
+    set_state(OrbState::Error);
     say(text, ERROR_FOR);
 }
 
@@ -648,7 +668,9 @@ pub fn set_face(face: Face) {
     take_down();
     if !put_up() {
         // Nothing is up now, which the app must know.
-        stop_pulse();
+        if !crate::app::hireling::phone::is_open() {
+            stop_pulse();
+        }
         send(Event::Hidden);
     }
 }
@@ -775,6 +797,7 @@ fn line_of(m: &Model, now: Instant) -> (String, bool) {
 
 /// Hands the cube what the model says now, only what changed.
 fn refresh() {
+    tell_phone();
     if window().is_none() {
         return;
     }
@@ -875,14 +898,17 @@ fn stop_pulse() {
 /// running out: an error's red goes with its line.
 unsafe extern "system" fn pulse(_: HWND, _: u32, _: usize, _: u32) {
     let now = Instant::now();
-    with_model(|m| {
-        if m.line.until.is_some_and(|t| t <= now) {
+    let faded = with_model(|m| {
+        let faded = m.line.until.is_some_and(|t| t <= now);
+        if faded {
             m.line.until = None;
-            if m.state == OrbState::Error {
-                m.state = OrbState::Idle;
-            }
         }
+        faded && m.state == OrbState::Error
     });
+    // Through the one setter, so the phone hears the red is gone too.
+    if faded {
+        set_state(OrbState::Idle);
+    }
     refresh();
     let level = match PUSHED.with(|p| p.borrow().mood) {
         Some(Mood::Hearing) if crate::dictate::held::held() => crate::dictate::held::level(),

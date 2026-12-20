@@ -84,6 +84,15 @@ static ON: AtomicBool = AtomicBool::new(true);
 /// Moved on by [`stop`]: what was queued or made before it is dropped.
 static ROUND: AtomicU64 = AtomicU64::new(0);
 
+/// Held by [`stop`] while it moves [`ROUND`] on and tells the phone, and
+/// by the playing thread while it checks the round and sends a frame: a
+/// frame checked before a stop and sent after it would play stale words.
+static SENDING: Mutex<()> = Mutex::new(());
+
+/// Whether frames went to the phone since its last stop. A hush comes from
+/// the phone, the orb and the app at once; the phone is told only once.
+static SENT: AtomicBool = AtomicBool::new(false);
+
 /// Sentences queued, being made or being heard.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -204,11 +213,14 @@ pub fn feed_end() {
 /// Cuts speech off at once, and the rest of the reply being streamed. A
 /// [`speak`] after it is heard: "On it" after the talk key.
 pub fn stop() {
-    let was = speaking();
-    ROUND.fetch_add(1, Ordering::AcqRel);
-    // The phone holds what it was sent ahead, which only it can drop.
-    if let Some(sink) = sink().filter(|_| was) {
-        sink(Sound::Stop);
+    let sink = sink();
+    {
+        let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        ROUND.fetch_add(1, Ordering::AcqRel);
+        // The phone holds what it was sent ahead, which only it can drop.
+        if let Some(sink) = sink.filter(|_| SENT.swap(false, Ordering::AcqRel)) {
+            sink(Sound::Stop);
+        }
     }
     if let Ok(mut f) = FEED.lock() {
         // Only a reply being streamed is hushed: a hush with none would
@@ -370,15 +382,38 @@ impl Far {
                 / frame.len().max(1) as f32)
                 .sqrt()
                 / 32768.0;
-            LEVEL.store(((rms * 5.0).sqrt().min(1.0)).to_bits(), Ordering::Relaxed);
-            sink(Sound::Frame(frame.to_vec()));
+            let frame_out = frame.to_vec();
+            {
+                // The wait above may have passed just before a stop.
+                let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+                if ROUND.load(Ordering::Acquire) != clip.round {
+                    LEVEL.store(0, Ordering::Relaxed);
+                    return;
+                }
+                LEVEL.store(((rms * 5.0).sqrt().min(1.0)).to_bits(), Ordering::Relaxed);
+                SENT.store(true, Ordering::Release);
+                sink(Sound::Frame(frame_out));
+            }
             let now = Instant::now();
             let long = Duration::from_micros(frame.len() as u64 * 1_000_000 / u64::from(PHONE_RATE));
             self.clock = self.clock.max(now) + long;
         }
         if !clip.more {
-            sink(Sound::End);
-            self.wait_until(Duration::ZERO, clip.round);
+            {
+                let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+                if ROUND.load(Ordering::Acquire) != clip.round {
+                    LEVEL.store(0, Ordering::Relaxed);
+                    return;
+                }
+                sink(Sound::End);
+            }
+            if self.wait_until(Duration::ZERO, clip.round) {
+                // The phone played it all: a stop now has nothing to drop.
+                let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+                if ROUND.load(Ordering::Acquire) == clip.round {
+                    SENT.store(false, Ordering::Release);
+                }
+            }
             LEVEL.store(0, Ordering::Relaxed);
         }
     }

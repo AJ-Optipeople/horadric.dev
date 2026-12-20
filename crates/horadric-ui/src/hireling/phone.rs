@@ -85,6 +85,7 @@ pub fn open(ch: u32, send_to: PhoneSend) {
     voice::warm();
     listen();
     tell_state();
+    crate::orb::phone_open(true);
 }
 
 /// The phone on `ch` stopped talking with the Hireling: the voice comes
@@ -95,6 +96,7 @@ pub fn close(ch: u32) {
     }
     phone_ear::stop();
     voice::set_sink(None);
+    crate::orb::phone_open(false);
 }
 
 /// The phone's microphone, 16 bit mono at 16 kHz, from any thread.
@@ -215,10 +217,17 @@ fn tell_state() {
     );
 }
 
-/// The orb's state changed.
+/// What the orb shows, handed on every refresh: told only when it changed.
 pub(crate) fn state(state: OrbState) {
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
-    tell_state();
+    let was = std::mem::replace(&mut *STATE.lock().unwrap_or_else(|e| e.into_inner()), state);
+    if was != state {
+        tell_state();
+    }
+}
+
+/// Whether a phone talks with the Hireling.
+pub(crate) fn is_open() -> bool {
+    session(|s| s.is_some())
 }
 
 /// The PC locked or unlocked.

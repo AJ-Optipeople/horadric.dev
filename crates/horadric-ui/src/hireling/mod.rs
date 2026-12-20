@@ -526,9 +526,12 @@ fn say_from(app: &mut App, text: String, from: Said) {
         !out && s.waiting.is_empty()
     });
     // A reflex never acts beside a talker or a doer still at work. "Stop"
-    // touches no program, and is wanted most while something works.
+    // touches no program, and is wanted most while something works. A
+    // locked PC takes no reflex either: they open, switch and press keys on
+    // the human's desktop past the lock guard, so the sentence goes to the
+    // talker, whose desktop calls are refused with a reason it can say.
     let stop = horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop);
-    let may_reflex = stop || (idle && !busy);
+    let may_reflex = stop || (idle && !busy && !app.away.locked());
     if let Some(done) = may_reflex
         .then(|| reflex::try_reflex(&text, &turn))
         .flatten()

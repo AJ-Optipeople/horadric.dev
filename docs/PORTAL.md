@@ -786,7 +786,8 @@ What the PC sends the phone holding the session:
 - `{"t":"hireling_ask","id","text"}`: a yes or no question.
 - `{"t":"hireling_voice","seq":<n>,"rate":24000,"pcm":"<b64url>"}`: its
   speech, s16le mono.
-- `{"t":"hireling_voice_end"}`: the reply is over.
+- `{"t":"hireling_voice_end"}`: a sentence was said whole; a reply of
+  several sentences sends one after each.
 - `{"t":"hireling_voice_stop"}`: hushed or barged in on; drop what is
   buffered.
 - `{"t":"hireling_closed","why":"<a few words>"}`: the session is over:
