@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -23,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_WORDBREAK, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, TRANSPARENT,
 };
+use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameUserPrincipal};
 use windows::Win32::Security::Credentials::{
     CredPackAuthenticationBufferW, CredUIPromptForWindowsCredentialsW,
     CredUnPackAuthenticationBufferW, CREDUIWIN_GENERIC, CREDUI_INFOW, CRED_PACK_FLAGS,
@@ -36,8 +38,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSEnableChildSessions, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession, WTSQuerySessionInformationW,
-    WTSUserName,
+    WTSDomainName, WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession,
+    WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION, WTS_INFO_CLASS,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -101,6 +103,17 @@ const AGAIN_AFTER: u32 = 1000;
 /// A session that was signed in already runs no RunOnce: its hand
 /// answers at once or is gone.
 const HAND_AFTER_RETURN: u32 = 10_000;
+
+/// The first look at a sign-in the control has said nothing of.
+const PATIENCE: u32 = 60_000;
+/// How often a sign-in Windows is still busy with is looked at again.
+/// Often, because the hand RunOnce starts waits only so long for the
+/// window to name its session.
+const PATIENCE_AGAIN: u32 = 5000;
+/// The longest a sign-in Windows is busy with is waited for. An Entra ID
+/// account's first sign-in to a session asks the cloud for its token and
+/// runs its policies, and was seen to take well over a minute.
+const SIGN_IN_MOST: u32 = 240_000;
 
 /// The file in the state folder that holds the chosen screen's name.
 const SCREEN_FILE: &str = "desk-screen";
@@ -172,13 +185,96 @@ fn hand_command(exe: &str, dev: bool) -> String {
     format!("\"{exe}\" desk hand{dev}")
 }
 
-/// The name to sign in with: a Microsoft account's email as it is (with
-/// `MicrosoftAccount\` before it the sign-in hangs), a local account as
-/// `.\name`.
-fn account(microsoft: Option<&str>, local: &str) -> String {
-    match microsoft.map(str::trim).filter(|m| m.contains('@')) {
+/// The domain Windows names for an Entra ID (Azure AD) account.
+const ENTRA: &str = "AzureAD";
+
+/// Who this Windows user is, as far as the desk's sign-in cares.
+struct Who<'a> {
+    /// The domain of the human's own Windows session: `AzureAD`, an
+    /// Active Directory domain, or this PC's name for a local account
+    /// (a Microsoft account is a local account linked to it).
+    domain: &'a str,
+    computer: &'a str,
+    /// The session's user name, without the domain.
+    user: &'a str,
+    /// The account's user principal name, known for Entra ID and domain
+    /// accounts.
+    upn: Option<&'a str>,
+    /// The first Microsoft account Windows knows this user by. Only the
+    /// sign-in account on a local PC: an Entra ID PC lists a personal
+    /// Microsoft account here too when one was added for apps.
+    microsoft: Option<&'a str>,
+}
+
+fn email(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|t| t.contains('@'))
+}
+
+fn is_entra(domain: &str) -> bool {
+    domain.eq_ignore_ascii_case(ENTRA)
+}
+
+/// The name to sign in with. An Entra ID account as `AzureAD\upn`, the
+/// one form Windows takes for a password sign-in to an Entra joined PC
+/// beside the bare UPN. An Active Directory account as `domain\user`. A
+/// Microsoft account's email as it is (with `MicrosoftAccount\` before it
+/// the sign-in hangs), a local account as `.\name`.
+fn account(who: &Who) -> String {
+    if is_entra(who.domain) {
+        return match email(who.upn) {
+            Some(upn) => format!("{ENTRA}\\{upn}"),
+            None => format!("{ENTRA}\\{}", who.user),
+        };
+    }
+    let local = who.domain.is_empty()
+        || who.domain.eq_ignore_ascii_case(who.computer)
+        || who.domain.eq_ignore_ascii_case("MicrosoftAccount");
+    if !local {
+        return format!("{}\\{}", who.domain, who.user);
+    }
+    match email(who.microsoft) {
         Some(email) => email.to_string(),
-        None => format!(".\\{local}"),
+        None => format!(".\\{}", who.user),
+    }
+}
+
+/// Whether a sign-in name typed or kept earlier is one Windows takes for
+/// the account [`account`] chose. Only an Entra ID account is held to
+/// it: there the name filled in used to be an added personal Microsoft
+/// account's, which Windows meets with its own logon screen, and a
+/// sign-in the human then finished there kept that wrong name. Elsewhere
+/// the human's typing is trusted, as before.
+fn name_fits(name: &str, wanted: &str) -> bool {
+    let Some(upn) = wanted
+        .split_once('\\')
+        .filter(|(domain, _)| is_entra(domain))
+        .map(|(_, upn)| upn)
+    else {
+        return true;
+    };
+    let name = name.trim();
+    name.eq_ignore_ascii_case(wanted) || (upn.contains('@') && name.eq_ignore_ascii_case(upn))
+}
+
+/// What a sign-in the control has not told of yet comes to.
+#[derive(Debug, PartialEq)]
+enum Patience {
+    /// The desk's session is signed in and the control is linked to it:
+    /// the control only failed to say so, and the desk is shown.
+    Shown,
+    /// Windows is still signing the session in: wait a while more.
+    Wait,
+    GiveUp,
+}
+
+/// `waited` milliseconds after the connect, with `session` None while
+/// there is no desk session and else whether somebody is signed in to
+/// it, and `linked` whether the control is connected or on its way.
+fn patience(waited: u32, session: Option<bool>, linked: bool) -> Patience {
+    match session {
+        Some(true) if linked => Patience::Shown,
+        Some(false) if linked && waited < SIGN_IN_MOST => Patience::Wait,
+        _ => Patience::GiveUp,
     }
 }
 
@@ -266,6 +362,9 @@ struct Ready {
     secret: Vec<u8>,
     /// The sign-in came from Credential Manager.
     stored: bool,
+    /// A typed sign-in may be kept once Windows takes it: its name is
+    /// one the account signs in by, see [`name_fits`].
+    keep: bool,
     /// A hand answers already.
     hand: bool,
     /// The desk's session was signed in before this connect.
@@ -310,6 +409,8 @@ struct Desk {
     sizing: bool,
     /// The desk shows but its hand never answered, see [`hand_asked`].
     handless: bool,
+    /// When the control was told to connect, for [`patience`].
+    began: Option<Instant>,
 }
 
 thread_local! {
@@ -648,6 +749,7 @@ fn create(activate: bool) -> Result<(), String> {
             polls: 0,
             sizing: false,
             handless: false,
+            began: None,
         })
     });
     stand(hwnd);
@@ -770,7 +872,18 @@ fn run_enable() -> Result<(), String> {
 /// The second step: a sign-in, kept or asked for, and the connection.
 fn sign_in(hwnd: HWND) {
     let target = desk::credential_target(horadric_hooks::state_name());
+    let wanted = sign_in_name();
     let kept = credential::read(&target).filter(|(u, p)| !u.is_empty() && !p.is_empty());
+    // A name kept by an older Horadric that Windows does not take for
+    // this account would only meet Windows' logon screen again.
+    let kept = match kept {
+        Some((user, _)) if !name_fits(&user, &wanted) => {
+            debug("the kept sign-in names another account");
+            credential::delete(&target);
+            None
+        }
+        kept => kept,
+    };
     let answer = Answer::default();
     with(|d| d.answer = Some(answer.clone()));
     say(
@@ -789,13 +902,9 @@ fn sign_in(hwnd: HWND) {
         let owner = HWND(to as *mut c_void);
         let mut ready = Ready::default();
         ready.stored = kept.is_some();
-        let typed = kept.or_else(|| {
-            prompt(
-                owner,
-                &account(microsoft_account().as_deref(), &local_user()),
-            )
-        });
+        let typed = kept.or_else(|| prompt(owner, &wanted));
         if let Some((user, secret)) = typed {
+            ready.keep = name_fits(&user, &wanted);
             ready.user = user;
             ready.secret = secret;
             ready.hand = hand_answers(300);
@@ -865,7 +974,11 @@ fn connect(hwnd: HWND, mut ready: Ready) {
         Ok(rdp) => {
             debug(&format!(
                 "connecting as a {} account",
-                if user.contains('@') {
+                if user.split_once('\\').is_some_and(|(d, _)| is_entra(d)) {
+                    "Entra ID"
+                } else if user.contains('\\') && !user.starts_with(".\\") {
+                    "domain"
+                } else if user.contains('@') {
                     "Microsoft"
                 } else {
                     "local"
@@ -874,14 +987,16 @@ fn connect(hwnd: HWND, mut ready: Ready) {
             with(|d| {
                 d.rdp = Some(Rc::new(rdp));
                 d.stored = stored;
-                d.typed = (!stored).then(|| (user, std::mem::take(&mut ready.secret)));
+                d.typed = (!stored && ready.keep)
+                    .then(|| (user, std::mem::take(&mut ready.secret)));
                 d.armed = armed;
                 d.returning = ready.returning;
                 d.polls = 0;
                 d.handless = false;
+                d.began = Some(Instant::now());
             });
             unsafe {
-                SetTimer(Some(hwnd), T_PATIENCE, 60_000, None);
+                SetTimer(Some(hwnd), T_PATIENCE, PATIENCE, None);
             }
         }
         Err(e) => {
@@ -983,17 +1098,64 @@ fn prompt(owner: HWND, user: &str) -> Option<(String, Vec<u8>)> {
 
 /// The email of the Microsoft account this Windows user signs in with.
 fn microsoft_account() -> Option<String> {
+    first_subkey(
+        HKEY_CURRENT_USER,
+        &HSTRING::from("Software\\Microsoft\\IdentityCRL\\UserExtendedProperties"),
+    )
+}
+
+fn local_user() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// The name this Windows user signs in to the desk by, see [`account`].
+fn sign_in_name() -> String {
+    let domain = session_text(WTS_CURRENT_SESSION, WTSDomainName)
+        .filter(|d| !d.is_empty())
+        .or_else(|| std::env::var("USERDOMAIN").ok())
+        .unwrap_or_default();
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let user = local_user();
+    let upn = is_entra(&domain)
+        .then(|| principal_name().or_else(joined_email))
+        .flatten();
+    let microsoft = microsoft_account();
+    account(&Who {
+        domain: &domain,
+        computer: &computer,
+        user: &user,
+        upn: upn.as_deref(),
+        microsoft: microsoft.as_deref(),
+    })
+}
+
+/// This user's principal name (`ada@acme.com`), which Windows knows for
+/// an Entra ID or domain account.
+fn principal_name() -> Option<String> {
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    unsafe { GetUserNameExW(NameUserPrincipal, Some(PWSTR(name.as_mut_ptr())), &mut len) }
+        .then(|| String::from_utf16_lossy(&name[..(len as usize).min(name.len())]))
+        .filter(|n| n.contains('@'))
+}
+
+/// The email of the account that joined this PC to Entra ID. Used only
+/// when Windows does not tell the user's own principal name: on most
+/// Entra PCs the one who joined it is the one who uses it.
+fn joined_email() -> Option<String> {
+    let join = "SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo";
+    let first = first_subkey(HKEY_LOCAL_MACHINE, &HSTRING::from(join))?;
+    let path = HSTRING::from(format!("{join}\\{first}"));
+    reg_text(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), w!("UserEmail"))
+    .filter(|e| e.contains('@'))
+}
+
+fn first_subkey(root: HKEY, path: &HSTRING) -> Option<String> {
     unsafe {
         let mut key = HKEY::default();
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\IdentityCRL\\UserExtendedProperties"),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-        .ok()
-        .ok()?;
+        RegOpenKeyExW(root, path, None, KEY_READ, &mut key)
+            .ok()
+            .ok()?;
         let mut name = [0u16; 256];
         let mut len = name.len() as u32;
         let found = RegEnumKeyExW(
@@ -1011,8 +1173,40 @@ fn microsoft_account() -> Option<String> {
     }
 }
 
-fn local_user() -> String {
-    std::env::var("USERNAME").unwrap_or_default()
+fn reg_text(root: HKEY, path: PCWSTR, value: PCWSTR) -> Option<String> {
+    let mut text = [0u16; 1024];
+    let mut size = (text.len() * 2) as u32;
+    let got = unsafe {
+        RegGetValueW(
+            root,
+            path,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    (got == ERROR_SUCCESS).then(|| {
+        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        String::from_utf16_lossy(&text[..end])
+    })
+}
+
+/// A piece of text Windows keeps about session `id`.
+fn session_text(id: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    let mut text = PWSTR::null();
+    let mut bytes = 0u32;
+    unsafe {
+        if WTSQuerySessionInformationW(None, id, class, &mut text, &mut bytes).is_err()
+            || text.is_null()
+        {
+            return None;
+        }
+        let got = text.to_string().ok();
+        WTSFreeMemory(text.0 as *mut c_void);
+        got
+    }
 }
 
 /// Windows' "only allow Windows Hello sign-in for Microsoft accounts".
@@ -1060,39 +1254,13 @@ fn ask_hand(hwnd: HWND, mark: u16) {
 
 /// Whether somebody is signed in to Windows session `id`.
 fn has_user(id: u32) -> bool {
-    let mut name = PWSTR::null();
-    let mut bytes = 0u32;
-    unsafe {
-        if WTSQuerySessionInformationW(None, id, WTSUserName, &mut name, &mut bytes).is_err()
-            || name.is_null()
-        {
-            return false;
-        }
-        let signed_in = *name.0 != 0;
-        WTSFreeMemory(name.0 as *mut c_void);
-        signed_in
-    }
+    session_text(id, WTSUserName).is_some_and(|name| !name.is_empty())
 }
 
 /// The RunOnce line as it stands, whoever wrote it.
 fn run_once_line() -> Option<String> {
-    let mut text = [0u16; 1024];
-    let mut size = (text.len() * 2) as u32;
-    let got = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_ONCE_KEY,
-            &HSTRING::from(desk::RUN_ONCE),
-            RRF_RT_REG_SZ,
-            None,
-            Some(text.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    (got == ERROR_SUCCESS).then(|| {
-        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
-        String::from_utf16_lossy(&text[..end])
-    })
+    let name = HSTRING::from(desk::RUN_ONCE);
+    reg_text(HKEY_CURRENT_USER, RUN_ONCE_KEY, PCWSTR(name.as_ptr()))
 }
 
 /// Has the hand start at the desk's sign-in. True when the line was
@@ -1139,21 +1307,7 @@ fn on_event(hwnd: HWND, id: usize, mark: u16, number: i32) {
     match id {
         rdp::ON_CONNECTED | rdp::ON_LOGIN_COMPLETE => {
             // Both events come, in turn. The first one shows the desk.
-            let first = with(|d| {
-                if d.phase != Phase::Connecting {
-                    return false;
-                }
-                d.phase = Phase::Connected;
-                d.status.clear();
-                d.polls = 0;
-                true
-            });
-            if first == Some(true) {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), T_PATIENCE);
-                    SetTimer(Some(hwnd), T_SESSION, 500, None);
-                }
-            }
+            show(hwnd);
             if id != rdp::ON_LOGIN_COMPLETE {
                 return;
             }
@@ -1173,6 +1327,27 @@ fn on_event(hwnd: HWND, id: usize, mark: u16, number: i32) {
         rdp::ON_DISCONNECTED => disconnected(hwnd, number),
         rdp::ON_FATAL_ERROR | rdp::ON_LOGON_ERROR => {}
         _ => {}
+    }
+}
+
+/// The desk is shown: its session is looked for, to be named to the
+/// tools and the hand. Only the first call of a connect does anything.
+fn show(hwnd: HWND) {
+    let first = with(|d| {
+        if d.phase != Phase::Connecting {
+            return false;
+        }
+        d.phase = Phase::Connected;
+        d.status.clear();
+        d.polls = 0;
+        true
+    });
+    if first == Some(true) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_PATIENCE);
+            SetTimer(Some(hwnd), T_SESSION, 500, None);
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
     }
 }
 
@@ -1226,7 +1401,10 @@ fn disconnected(hwnd: HWND, reason: i32) {
     if reason == REFUSED && stored {
         credential::delete(&desk::credential_target(horadric_hooks::state_name()));
     }
-    let text = why(reason, hello_only(), said.as_deref());
+    // The setting is for Microsoft accounts: an Entra ID account's
+    // refusal has another cause.
+    let entra = session_text(WTS_CURRENT_SESSION, WTSDomainName).is_some_and(|d| is_entra(&d));
+    let text = why(reason, hello_only() && !entra, said.as_deref());
     say(
         hwnd,
         Phase::Idle,
@@ -1322,22 +1500,47 @@ fn on_timer(hwnd: HWND, timer: usize) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), T_PATIENCE);
             }
-            if with(|d| d.phase == Phase::Connecting) == Some(true) {
-                let rdp = let_go(hwnd);
-                if let Some(rdp) = &rdp {
-                    rdp.disconnect();
+            if with(|d| d.phase == Phase::Connecting) != Some(true) {
+                return;
+            }
+            let waited = with(|d| d.began.map(|b| b.elapsed().as_millis()))
+                .flatten()
+                .map_or(u32::MAX, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
+            let session = child_session();
+            let linked = the_rdp().is_some_and(|r| r.connected() != 0);
+            match patience(waited, session.map(has_user), linked) {
+                Patience::Shown => {
+                    debug("signed in without the control saying so");
+                    show(hwnd);
                 }
-                drop(rdp);
-                if with(|d| std::mem::take(&mut d.armed)) == Some(true) {
-                    disarm_hand();
+                Patience::Wait => {
+                    debug("Windows is still signing the desk in");
+                    say(
+                        hwnd,
+                        Phase::Connecting,
+                        "Windows is still signing in to the agent's desk.",
+                    );
+                    unsafe {
+                        SetTimer(Some(hwnd), T_PATIENCE, PATIENCE_AGAIN, None);
+                    }
                 }
-                let text = "Windows did not answer the sign-in within a minute.";
-                say(
-                    hwnd,
-                    Phase::Idle,
-                    &format!("{text}\nClick here to try again."),
-                );
-                tell("The agent's desk did not open", text);
+                Patience::GiveUp => {
+                    let rdp = let_go(hwnd);
+                    if let Some(rdp) = &rdp {
+                        rdp.disconnect();
+                    }
+                    drop(rdp);
+                    // A session Windows is still signing in may finish
+                    // after all, and runs RunOnce then: the hand it starts
+                    // waits for the next connect to name the session.
+                    // Taken back now, that desk would stay handless until
+                    // the human ends it. The window still takes it back
+                    // when it goes.
+                    if session.is_none() && with(|d| std::mem::take(&mut d.armed)) == Some(true) {
+                        disarm_hand();
+                    }
+                    give_up(hwnd);
+                }
             }
         }
         T_HAND => {
@@ -1353,6 +1556,17 @@ fn on_timer(hwnd: HWND, timer: usize) {
         }
         _ => {}
     }
+}
+
+fn give_up(hwnd: HWND) {
+    let text = "Windows did not finish the sign-in in time. If the desk's session signs in \
+                later, opening the desk again shows it.";
+    say(
+        hwnd,
+        Phase::Idle,
+        &format!("{text}\nClick here to try again."),
+    );
+    tell("The agent's desk did not open", text);
 }
 
 /// Takes the control out of the window without waiting for its
@@ -1604,11 +1818,54 @@ mod tests {
         assert!(hand_command(r"C:\h.exe", true).ends_with("desk hand --dev"));
     }
 
+    fn who<'a>(domain: &'a str, upn: Option<&'a str>, microsoft: Option<&'a str>) -> Who<'a> {
+        Who {
+            domain,
+            computer: "PC1",
+            user: "ada",
+            upn,
+            microsoft,
+        }
+    }
+
     #[test]
     fn a_microsoft_account_signs_in_by_its_email_alone() {
-        assert_eq!(account(Some("ada@example.com"), "ada"), "ada@example.com");
-        assert_eq!(account(None, "ada"), r".\ada");
-        assert_eq!(account(Some(""), "ada"), r".\ada");
+        let ms = Some("ada@example.com");
+        assert_eq!(account(&who("PC1", None, ms)), "ada@example.com");
+        assert_eq!(account(&who("pc1", None, None)), r".\ada");
+        assert_eq!(account(&who("", None, Some(""))), r".\ada");
+    }
+
+    #[test]
+    fn an_entra_account_signs_in_as_azuread_and_its_upn_never_an_added_microsoft_account() {
+        let upn = Some("ada@acme.com");
+        let personal = Some("ada.home@example.com");
+        assert_eq!(account(&who("AzureAD", upn, personal)), r"AzureAD\ada@acme.com");
+        assert_eq!(account(&who("AZUREAD", None, personal)), r"AzureAD\ada");
+        assert_eq!(account(&who("ACME", upn, personal)), r"ACME\ada");
+    }
+
+    #[test]
+    fn a_kept_name_must_fit_an_entra_account() {
+        let wanted = r"AzureAD\ada@acme.com";
+        assert!(name_fits(r"azuread\ADA@acme.com", wanted));
+        assert!(name_fits("ada@acme.com", wanted));
+        assert!(!name_fits("ada.home@example.com", wanted));
+        assert!(!name_fits(r".\ada", wanted));
+        // Without its principal name the bare short name is no UPN.
+        assert!(!name_fits("ada", r"AzureAD\ada"));
+        // Elsewhere what the human typed stands.
+        assert!(name_fits("someone@example.com", "ada@example.com"));
+        assert!(name_fits(r"ACME\bob", r".\ada"));
+    }
+
+    #[test]
+    fn a_slow_sign_in_is_waited_for_and_a_finished_one_shown() {
+        assert_eq!(patience(60_000, Some(false), true), Patience::Wait);
+        assert_eq!(patience(SIGN_IN_MOST, Some(false), true), Patience::GiveUp);
+        assert_eq!(patience(60_000, Some(true), true), Patience::Shown);
+        assert_eq!(patience(60_000, Some(true), false), Patience::GiveUp);
+        assert_eq!(patience(60_000, None, true), Patience::GiveUp);
     }
 
     #[test]

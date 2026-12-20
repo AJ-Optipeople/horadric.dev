@@ -36,8 +36,11 @@ const LOG_FILE: &str = "desk-hand.log";
 
 /// How long the hand waits at its start for the window to name its
 /// session in `desk::SESSION_FILE`. The window writes it a second or two
-/// after it connects, and autostart comes later, but not surely.
-const WAIT_FOR_DESK: Duration = Duration::from_secs(20);
+/// after it connects, and autostart comes later, but not surely: a slow
+/// sign-in (an Entra ID account's first, say) may finish after the window
+/// gave up on it, and then the session is named only at the next connect,
+/// which an agent's call makes after its two minute hold.
+const WAIT_FOR_DESK: Duration = Duration::from_secs(300);
 
 /// A debug build serves outside the desk with this set to 1, to try the
 /// server where there is no desk. Nothing is started or stopped then.
@@ -146,6 +149,14 @@ fn anywhere() -> bool {
 
 /// Serves the desk until its session ends. What `horadric desk hand` runs.
 pub fn run() -> Result<(), String> {
+    if other_session().is_some() {
+        // Started by a RunOnce value, the command line program comes up
+        // with a terminal window, which was seen on the desk and listed
+        // by `/apps`. Let go of, it closes, having no other program. Let
+        // go of before the wait, which can be minutes long.
+        // SAFETY: takes nothing; without a console it only fails.
+        let _ = unsafe { FreeConsole() };
+    }
     let session = wait_for_desk();
     if session.is_none() && !anywhere() {
         return Err(
@@ -159,11 +170,6 @@ pub fn run() -> Result<(), String> {
     // SAFETY: takes a constant; a refusal leaves the default.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if let Some(session) = session {
-        // Started by a RunOnce value, the command line program comes up
-        // with a terminal window, which was seen on the desk and listed
-        // by `/apps`. Let go of, it closes, having no other program.
-        // SAFETY: takes nothing; without a console it only fails.
-        let _ = unsafe { FreeConsole() };
         manners::start(session, LOG_FILE);
     }
     // No window and no message loop: the serving keeps the process
