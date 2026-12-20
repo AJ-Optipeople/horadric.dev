@@ -28,7 +28,7 @@ impl App {
                 crate::voice::set_on(on);
                 self.save();
             }
-            Event::Fog(_) => self.save(),
+            Event::Fog(_) | Event::Face(_) => self.save(),
             Event::Mic(true) => self.hireling_listen(),
             Event::Mic(false) => self.hireling_deaf(),
             Event::Show => self.hireling_show_own(),

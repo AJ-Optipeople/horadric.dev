@@ -27,6 +27,8 @@
 //!   for the mute shortcut. [`set_mute_key`]: that shortcut's name.
 //! - [`set_fog`], [`fog`]: the fog setting. [`set_simple`], [`simple`]:
 //!   the flat cube in place of the real stone.
+//! - [`set_face`], [`face`]: the cube, or the band at the screen's top
+//!   edge in its place (see The edge below).
 //! - [`window`], [`owns`]: the cube's windows while it is up, for
 //!   takeover's covered check and the Hireling's guards to leave out.
 //! - [`clear_of`]: moves it to another corner when a click's point is on
@@ -48,9 +50,20 @@
 //! under the cube, Enter sends, Esc leaves; the chord once more hides it.
 //! It never takes the keyboard but for those, and gives it back to the
 //! window that had it.
+//!
+//! # The edge
+//!
+//! The cube always lies on top of the work, which tires on a small
+//! screen. The other face ([`Face::Edge`], [`edge::Edge`]) is a black
+//! band along the top of the screen that moves with whoever speaks and
+//! takes no input at all. Everything above holds for it but what is done
+//! on the cube: no click, no drag, no menu, no typing, no line of words.
+//! The chord brings it up and puts it away, the mute shortcut mutes, a
+//! question is answered by voice, and Settings turns the cube back on.
 
 pub mod cube;
 pub mod cube_shot;
+pub mod edge;
 pub mod float;
 mod place;
 mod spots;
@@ -61,6 +74,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use horadric_core::cube::{heard_line, said_line, tail, Mood, CROP_H, CROP_W, HALF, LINE_CHARS};
+pub use horadric_core::edge::Face;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
@@ -74,6 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsWindow, KillTimer, SetForegroundWindow, SetTimer, ShowWindow, SW_HIDE,
 };
 
+use self::edge::Edge;
 use self::float::Float;
 use self::place::Box4;
 use crate::menu::{self, Item};
@@ -111,6 +126,8 @@ pub enum Event {
     Mic(bool),
     /// The fog, from its menu: kept with the settings.
     Fog(bool),
+    /// The face, from its menu: kept with the settings.
+    Face(Face),
     /// Show the session at work on the stage.
     Show,
     /// Stop what it does now, by a click on the cube while it works or
@@ -178,6 +195,8 @@ struct Model {
     fog: bool,
     /// The flat cube in place of the real stone.
     simple: bool,
+    /// The cube, or the band at the screen's edge.
+    face: Face,
     /// The cube has the keyboard, and the window that had it before.
     keys: Option<HWND>,
     /// What the human typed and has not sent: kept when the keyboard went
@@ -198,6 +217,7 @@ impl Default for Model {
             listening: false,
             fog: true,
             simple: false,
+            face: Face::Cube,
             keys: None,
             typed: String::new(),
             mute_key: None,
@@ -220,6 +240,9 @@ thread_local! {
     static SHARED: RefCell<Option<Rc<Shared>>> = const { RefCell::new(None) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
     static FLOAT: RefCell<Option<Box<Float>>> = const { RefCell::new(None) };
+    /// The band while the edge is the face and it is up: never beside a
+    /// cube.
+    static EDGE: RefCell<Option<Box<Edge>>> = const { RefCell::new(None) };
     /// Cubes put away whose windows may still be in a message of theirs:
     /// dropped from the message loop, never from inside one.
     // The windows hold a pointer to their Float, so each stays in the box
@@ -240,6 +263,11 @@ fn with_float<T>(f: impl FnOnce(&Float) -> T) -> Option<T> {
     FLOAT.with(|x| x.borrow().as_deref().map(f))
 }
 
+/// The band while it is up.
+fn with_edge<T>(f: impl FnOnce(&Edge) -> T) -> Option<T> {
+    EDGE.with(|x| x.borrow().as_deref().map(f))
+}
+
 /// What the window is drawn with, set by the app as it starts.
 pub fn init(shared: &Rc<Shared>) {
     SHARED.with(|s| *s.borrow_mut() = Some(Rc::clone(shared)));
@@ -255,33 +283,58 @@ fn send(e: Event) {
 
 /// Brings it up where the work is. Already up, it stays where it is.
 pub fn show() {
-    if with_float(Float::raise).is_some() {
+    if with_float(Float::raise).is_some() || with_edge(Edge::raise).is_some() {
         return;
     }
-    let Some(shared) = shared() else {
-        return;
-    };
-    let pos = place_new();
-    let fog = with_model(|m| m.fog);
-    match Float::new(&shared.gpu, pos, fog, Box::new(on_float)) {
-        Ok(f) => {
-            FLOAT.with(|x| *x.borrow_mut() = Some(f));
-            PUSHED.with(|p| *p.borrow_mut() = Pushed::default());
-            start_pulse();
-            refresh();
-            send(Event::Summoned);
-        }
-        Err(e) => eprintln!("horadric: orb: {e}"),
+    if put_up() {
+        start_pulse();
+        send(Event::Summoned);
     }
 }
 
-/// Puts it away; the keyboard goes back first if it had it.
-pub fn hide() {
-    give_back();
-    let Some(f) = FLOAT.with(|x| x.borrow_mut().take()) else {
-        return;
+/// Makes the face the model says and shows on it what the model holds.
+/// False when it could not be made.
+fn put_up() -> bool {
+    let Some(shared) = shared() else {
+        return false;
     };
-    stop_pulse();
+    let pos = place_new();
+    let (fog, face) = with_model(|m| (m.fog, m.face));
+    let made = match face {
+        Face::Cube => Float::new(&shared.gpu, pos, fog, Box::new(on_float))
+            .map(|f| FLOAT.with(|x| *x.borrow_mut() = Some(f))),
+        // On the monitor the cube would be on, by a point inside it.
+        Face::Edge => Edge::new(
+            &shared.gpu,
+            (pos.0 + 1, pos.1 + 1),
+            float::handed(),
+            Box::new(painted),
+        )
+        .map(|e| EDGE.with(|x| *x.borrow_mut() = Some(e))),
+    };
+    match made {
+        Ok(()) => {
+            PUSHED.with(|p| *p.borrow_mut() = Pushed::default());
+            refresh();
+            true
+        }
+        Err(e) => {
+            eprintln!("horadric: orb: {e}");
+            false
+        }
+    }
+}
+
+/// Takes the face down, whichever is up. False when none was.
+fn take_down() -> bool {
+    // The band is in no message of its own when this runs: nothing is
+    // done on it, so it can go at once.
+    if EDGE.with(|x| x.borrow_mut().take()).is_some() {
+        return true;
+    }
+    let Some(f) = FLOAT.with(|x| x.borrow_mut().take()) else {
+        return false;
+    };
     unsafe {
         let _ = ShowWindow(f.hand(), SW_HIDE);
         let _ = ShowWindow(f.hwnd(), SW_HIDE);
@@ -292,6 +345,16 @@ pub fn hide() {
     unsafe {
         SetTimer(None, 0, 0, Some(bury));
     }
+    true
+}
+
+/// Puts it away; the keyboard goes back first if it had it.
+pub fn hide() {
+    give_back();
+    if !take_down() {
+        return;
+    }
+    stop_pulse();
     send(Event::Hidden);
 }
 
@@ -302,26 +365,28 @@ unsafe extern "system" fn bury(_: HWND, _: u32, id: usize, _: u32) {
 }
 
 /// The chord: up and listening; up already, the keyboard for typing to
-/// it; typing, away.
+/// it; typing, away. The edge has no line to type on: up, the chord puts
+/// it away.
 pub fn chord() {
     if window().is_none() {
         show();
-    } else if with_model(|m| m.keys.is_some()) {
+    } else if with_edge(|_| ()).is_some() || with_model(|m| m.keys.is_some()) {
         hide();
     } else {
         take_keys();
     }
 }
 
-/// The cube's picture window while it is up.
+/// The face's window while it is up: the cube's picture, or the band.
 pub fn window() -> Option<HWND> {
-    with_float(Float::hwnd)
+    with_float(Float::hwnd).or_else(|| with_edge(Edge::hwnd))
 }
 
-/// Whether `h` is one of the cube's two windows, the picture or the hand
-/// that takes the mouse and the keyboard.
+/// Whether `h` is one of the face's windows: the cube's picture or the
+/// hand that takes the mouse and the keyboard, or the band.
 pub fn owns(h: HWND) -> bool {
     with_float(|f| f.hwnd() == h || f.hand() == h).unwrap_or(false)
+        || with_edge(|e| e.hwnd() == h).unwrap_or(false)
 }
 
 pub fn set_state(state: OrbState) {
@@ -455,6 +520,30 @@ pub fn set_simple(on: bool) {
 
 pub fn simple() -> bool {
     with_model(|m| m.simple)
+}
+
+/// The face setting. Changed while it is up, the one face is swapped
+/// for the other where it stands: the Hireling was not put away, so the
+/// app hears nothing of it and the microphone stays as it is.
+pub fn set_face(face: Face) {
+    if with_model(|m| std::mem::replace(&mut m.face, face)) == face {
+        return;
+    }
+    if window().is_none() {
+        return;
+    }
+    // The band can not hold the keyboard the cube had.
+    give_back();
+    take_down();
+    if !put_up() {
+        // Nothing is up now, which the app must know.
+        stop_pulse();
+        send(Event::Hidden);
+    }
+}
+
+pub fn face() -> Face {
+    with_model(|m| m.face)
 }
 
 /// Moves it to another corner of its monitor when the screen point `at`
@@ -614,6 +703,9 @@ fn refresh() {
             f.set_hint(&hint);
         }
     });
+    if was.mood != Some(mood) {
+        with_edge(|e| e.set_mood(mood));
+    }
 }
 
 fn start_pulse() {
@@ -649,6 +741,7 @@ unsafe extern "system" fn pulse(_: HWND, _: u32, _: usize, _: u32) {
         _ => 0.0,
     };
     with_float(|f| f.set_voice(level));
+    with_edge(|e| e.set_voice(level));
 }
 
 /// What the cube's window tells: called inside its window's messages, so
@@ -839,6 +932,7 @@ const FOG: usize = 5;
 const SETTINGS: usize = 6;
 const HIDE: usize = 7;
 const STOP: usize = 8;
+const EDGE_FACE: usize = 9;
 
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
@@ -873,6 +967,7 @@ fn open_menu() {
         Item::action(SHOW, "Show what it is doing"),
         Item::action(TYPE, "Type to it"),
         check(FOG, "Fog", fog),
+        Item::action(EDGE_FACE, "Move to the screen's edge"),
         Item::Separator,
         Item::action(SETTINGS, "Settings"),
         Item::action(HIDE, "Hide"),
@@ -892,6 +987,10 @@ fn open_menu() {
         Some(FOG) => {
             set_fog(!fog);
             send(Event::Fog(!fog));
+        }
+        Some(EDGE_FACE) => {
+            set_face(Face::Edge);
+            send(Event::Face(Face::Edge));
         }
         Some(SETTINGS) => crate::app::open_hireling_settings(),
         Some(HIDE) => hide(),

@@ -172,6 +172,8 @@ pub enum Field {
     HirelingFog,
     /// Whether the Hireling's cube is the flat one, not the real stone.
     HirelingSimpleCube,
+    /// Whether the Hireling is the band at the screen's edge, not the cube.
+    HirelingEdge,
     /// When the Hireling asks before a risky action.
     HirelingAsk,
     /// How long the Hireling waits before it answers.
@@ -271,6 +273,9 @@ impl Field {
             Field::HirelingFog => "Soft fog round the cube; still while muted or saving battery",
             Field::HirelingSimpleCube => {
                 "The flat cube in place of the carved stone; it is also used while saving battery"
+            }
+            Field::HirelingEdge => {
+                "A black band along the top of the screen in place of the cube; it takes no clicks"
             }
             Field::HirelingAsk => "What you say goes at once; this is when it asks about what you did not say",
             Field::HirelingPause => "How long a pause it takes for done; it waits longer when you trail off",
@@ -549,6 +554,8 @@ pub struct Hireling {
     pub fog: bool,
     /// The flat cube in place of the real stone.
     pub simple: bool,
+    /// The band at the screen's edge in place of the cube.
+    pub edge: bool,
     /// When it asks before a risky action, by its label.
     pub ask: String,
     /// How long it waits before it answers, by its label.
@@ -809,6 +816,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (instant, ic) = switch(h.instant);
             let (fog, fc) = switch(h.fog);
             let (simple, sc) = switch(h.simple);
+            let (edge, dc) = switch(h.edge);
             vec![
                 line(
                     Field::HirelingTalker,
@@ -834,6 +842,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 ),
                 line(Field::HirelingFog, "Fog round the cube", fog, fc),
                 line(Field::HirelingSimpleCube, "Simple cube", simple, sc),
+                line(Field::HirelingEdge, "At the screen's edge", edge, dc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
                 line(
                     Field::HirelingAsk,
@@ -2529,6 +2538,7 @@ mod tests {
                 Field::HirelingElevated,
                 Field::HirelingFog,
                 Field::HirelingSimpleCube,
+                Field::HirelingEdge,
                 Field::HirelingInstant,
                 Field::HirelingAsk,
                 Field::HirelingPause

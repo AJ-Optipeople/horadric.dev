@@ -139,7 +139,13 @@ thread_local! {
 pub fn set_handed(on: bool) {
     if HANDED.with(|h| h.replace(on)) != on {
         super::with_float(|f| f.handed_changed(on));
+        super::with_edge(|e| e.set_handed(on));
     }
+}
+
+/// Whether a task is with the doer now, for a face shown mid task.
+pub(super) fn handed() -> bool {
+    HANDED.with(Cell::get)
 }
 
 /// What the human did on the cube.
@@ -216,7 +222,7 @@ unsafe fn d3d(hardware: bool) -> Result<ID3D11Device> {
     d3d.ok_or_else(windows::core::Error::empty)
 }
 
-fn premultiplied() -> D2D1_PIXEL_FORMAT {
+pub(super) fn premultiplied() -> D2D1_PIXEL_FORMAT {
     D2D1_PIXEL_FORMAT {
         format: DXGI_FORMAT_B8G8R8A8_UNORM,
         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -231,7 +237,7 @@ pub unsafe fn hardware_device() -> Result<ID3D11Device> {
 /// A device context on the graphics card (else WARP, on a remote
 /// desktop) and the composition device beside it, and the Direct3D device
 /// under both.
-unsafe fn devices(gpu: &Gpu) -> Result<(ID3D11Device, IDCompositionDevice, ID2D1DeviceContext)> {
+pub(super) unsafe fn devices(gpu: &Gpu) -> Result<(ID3D11Device, IDCompositionDevice, ID2D1DeviceContext)> {
     let d3d = d3d(true).or_else(|_| d3d(false))?;
     let dxgi: IDXGIDevice = d3d.cast()?;
     let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;

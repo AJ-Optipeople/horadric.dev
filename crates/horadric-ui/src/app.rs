@@ -851,6 +851,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     );
     crate::orb::set_fog(saved.hireling_fog.unwrap_or(true));
     crate::orb::set_simple(saved.hireling_simple_cube);
+    crate::orb::set_face(saved.hireling_face);
     crate::takeover_mode::set_mode(saved.takeover);
     crate::hireling_touch::set_elevated_saved(saved.hireling_elevated);
     theme::set_accents(&saved.accents);
@@ -6716,6 +6717,7 @@ impl App {
             instant: ghost::instant_saved(),
             fog: crate::orb::fog(),
             simple: crate::orb::simple(),
+            edge: crate::orb::face() == crate::orb::Face::Edge,
             ask: hireling::ask_setting().label().to_string(),
             pause: crate::dictate::open::pace().label().to_string(),
         }
@@ -7505,6 +7507,14 @@ impl App {
             }
             Field::HirelingSimpleCube => {
                 crate::orb::set_simple(!crate::orb::simple());
+                self.save();
+            }
+            Field::HirelingEdge => {
+                use crate::orb::Face;
+                crate::orb::set_face(match crate::orb::face() {
+                    Face::Cube => Face::Edge,
+                    Face::Edge => Face::Cube,
+                });
                 self.save();
             }
             Field::DictationWords => crate::dictate::edit_words(),
@@ -10053,6 +10063,7 @@ impl App {
             hireling_pause: crate::dictate::open::pace(),
             hireling_fog: (!crate::orb::fog()).then_some(false),
             hireling_simple_cube: crate::orb::simple(),
+            hireling_face: crate::orb::face(),
             hireling_talker_model: hireling::doer::models_saved().0,
             hireling_doer_model: hireling::doer::models_saved().1,
             takeover: crate::takeover_mode::mode(),
