@@ -1,5 +1,8 @@
-//! `horadric node`: Horadric on a Linux server, with no tiles (see
-//! docs/plan/the-brotherhood.md, step 5).
+//! `horadric node`: the bot's node, Horadric on a Linux server with no
+//! tiles (see docs/plan/bot.md). The bot is the only thing Horadric
+//! offers on Linux (decided by the human on 2026-12-20): a node that was
+//! never told `horadric node bot on` serves, links and updates itself,
+//! but starts no session.
 //!
 //! `horadric node` runs the same hook listener the app runs, on its port,
 //! and the session hosts, and serves them to viewers on a socket of its
@@ -272,6 +275,17 @@ type Shared = Arc<Mutex<Node>>;
 /// as the node starts and never on any other, so whatever asks finds
 /// none there and the node takes no task.
 static BOT: OnceLock<node_bot::Bot> = OnceLock::new();
+
+/// Whether this node was told to be a bot, set as it starts. Read where
+/// [`BOT`] is not yet set, or never is because the state folder is
+/// missing, so a bot still starts sessions then.
+static A_BOT: AtomicBool = AtomicBool::new(false);
+
+/// What a node that is no bot answers a session asked of it: the plain
+/// node that ran a PC's sessions on any Linux box was removed on
+/// 2026-12-20, and the bot is the one Linux offering.
+const NO_PLAIN_NODE: &str = "This node is not a bot, and Horadric on Linux runs sessions only \
+                             as the bot: `horadric node bot on`, then restart it.";
 
 fn the_bot() -> Result<&'static node_bot::Bot, String> {
     BOT.get().ok_or_else(|| NOT_A_BOT.to_string())
@@ -996,6 +1010,10 @@ fn save(node: &Shared) {
 fn serve() -> Result<(), String> {
     let port = horadric_hooks::port();
     let switch = bot_switch();
+    A_BOT.store(switch.is_some(), Ordering::SeqCst);
+    if switch.is_none() {
+        eprintln!("horadric node: not a bot, so no session starts here: `horadric node bot on`");
+    }
     // Set before anything runs git or reads a session's folder: where the
     // sessions are another user's, that user does both.
     if let Some(run) = switch.as_ref().and_then(|s| s.run_as.as_ref()) {
@@ -1273,6 +1291,9 @@ fn leave_on_term(node: &Shared) {
 /// Starts a session in a host of its own, as `horadric new` or a viewer's
 /// `start` asked. Answers its id.
 fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
+    if !A_BOT.load(Ordering::SeqCst) {
+        return Err(NO_PLAIN_NODE.to_string());
+    }
     start_in(node, asked, None, Vec::new())
 }
 

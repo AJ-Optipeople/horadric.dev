@@ -319,7 +319,7 @@ fn main() -> ExitCode {
         Some("explorer") => explorer_command(args.get(1).map(String::as_str)),
         #[cfg(target_os = "linux")]
         None => Err(format!(
-            "on Linux Horadric is a node, see `horadric node`\n\n{USAGE}"
+            "on Linux Horadric is the bot's node, see `horadric node` and docs/plan/bot.md\n\n{USAGE}"
         )),
         // The user's autostart programs start in the agent's desk too,
         // and a second Horadric there would take the first one's
@@ -734,10 +734,10 @@ fn uninstall_command() -> Result<(), String> {
     Ok(())
 }
 
-/// A node is installed with its own command, which knows systemd.
+/// The bot's node is installed with its own command, which knows systemd.
 #[cfg(target_os = "linux")]
 fn install_command() -> Result<(), String> {
-    Err("on Linux Horadric is a node: `horadric node install`".into())
+    Err("on Linux Horadric is the bot's node: `horadric node install`".into())
 }
 
 #[cfg(target_os = "linux")]
