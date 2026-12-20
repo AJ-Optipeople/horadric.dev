@@ -1046,19 +1046,6 @@ pub(super) fn stopped_hard(seen: u64, now: Option<u64>) -> bool {
     now != Some(seen)
 }
 
-/// Whether window `hwnd` is this app's own, whatever its program is called.
-pub(super) fn ours(hwnd: isize) -> bool {
-    let h = HWND(hwnd as *mut _);
-    let mut pid = 0u32;
-    unsafe {
-        if hwnd == 0 || !IsWindow(Some(h)).as_bool() {
-            return false;
-        }
-        GetWindowThreadProcessId(h, Some(&mut pid));
-    }
-    pid == std::process::id()
-}
-
 /// The least time between two notices that Windows will ask, per session.
 const ELEVATING_APART: Duration = Duration::from_secs(20);
 
@@ -1507,8 +1494,9 @@ impl App {
         }
         let reflex = call.body.get("reflex") == Some(&json!(true));
         trace::mark(&request.trace, "allow.arrived", None, "");
-        // The MCP process refuses this too; the app is who decides.
-        if request.open && listed::is_horadric(listed_name(&request.exe, &request.path)) {
+        // The MCP process refuses this too; the app is who decides. The
+        // Hireling starts Horadric as the human would (decided 2026-12-20).
+        if request.open && !request.hireling && listed::is_horadric(listed_name(&request.exe, &request.path)) {
             return call
                 .reply
                 .send(json!({ "error": "Horadric's own programs are not started by takeover" }));
@@ -1530,16 +1518,6 @@ impl App {
         };
         if let Some(why) = self.hireling_refuses(&pending.session, pending.elevated) {
             return pending.reply.send(json!({ "error": why }));
-        }
-        // The Hireling works in Horadric's own windows as in any program's,
-        // but never in the orb, where its Yes is given, nor where Horadric
-        // asks the human: acting there it could answer its own question.
-        if pending.request.hireling && pending.request.action == Action::Operate {
-            let r = &pending.request;
-            let horadric = listed::is_horadric(listed_name(&r.exe, &r.path));
-            if let Some(why) = self.hireling_home_refuses(r.hwnd, r.point, horadric) {
-                return pending.reply.send(json!({ "error": why }));
-            }
         }
         if self.hireling_owns(&pending.session) {
             self.hireling_grant(&pending);

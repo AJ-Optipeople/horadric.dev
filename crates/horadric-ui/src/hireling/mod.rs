@@ -42,7 +42,6 @@
 mod ahead;
 pub(crate) mod doer;
 mod guard;
-mod home;
 mod reach;
 pub(crate) mod reflex;
 pub(crate) mod held_key;

@@ -83,8 +83,11 @@ pub fn packaged(id: &str) -> bool {
         .is_some_and(|(family, app)| !family.trim().is_empty() && !app.trim().is_empty())
 }
 
+/// Whether `what` is Horadric's own program, which only the Hireling
+/// starts, as the human would (decided 2026-12-20).
 fn own(what: &str) -> bool {
-    desk_apps::own_refusal(what).is_some() || is_horadric(&desk_apps::clean(what))
+    let horadric = desk_apps::own_refusal(what).is_some() || is_horadric(&desk_apps::clean(what));
+    horadric && !super::ride::is_hireling()
 }
 
 /// Reads `app` and `path` of a call.

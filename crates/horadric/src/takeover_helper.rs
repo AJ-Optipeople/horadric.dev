@@ -939,16 +939,9 @@ pub fn same_program(a: &str, b: &str) -> bool {
 pub fn unbindable(program: &str) -> Option<String> {
     let p = program.trim();
     let absolute = std::path::Path::new(p).is_absolute();
-    if p.is_empty() || !absolute || p.contains('"') {
-        return Some(
-            "Windows would not tell which program that window belongs to, so no helper can be \
-             bound to it and nothing was done"
-                .into(),
-        );
-    }
-    listed::is_horadric(p).then(|| {
-        "Horadric's own windows are never operated: a session that could would answer its own \
-         questions"
+    (p.is_empty() || !absolute || p.contains('"')).then(|| {
+        "Windows would not tell which program that window belongs to, so no helper can be \
+         bound to it and nothing was done"
             .into()
     })
 }
@@ -1696,8 +1689,7 @@ fn listed_name(path: &str) -> &str {
 /// mouse click on one of its buttons does, and not in its first moments,
 /// when a click already on its way could land on it. It draws its buttons
 /// itself, so UI Automation finds nothing in it to invoke. Windows keeps
-/// the input of programs that are not elevated out of it, and the desktop
-/// tools leave Horadric's own windows alone.
+/// the input of programs that are not elevated out of it.
 mod ask {
     use std::time::Duration;
 
@@ -2014,9 +2006,11 @@ mod tests {
         assert!(unbindable("").is_some());
         assert!(unbindable("AcmeStudio.exe").is_some());
         assert!(unbindable("C:\\a\" b.exe").is_some());
-        // Never Horadric itself, whose windows hold the questions.
-        let own = unbindable(r"C:\Users\x\AppData\Local\Programs\Horadric\horadric.exe");
-        assert!(own.unwrap().contains("Horadric's own"));
+        // Horadric itself too: the Hireling works in it as the human does.
+        assert_eq!(
+            unbindable(r"C:\Users\x\AppData\Local\Programs\Horadric\horadric.exe"),
+            None
+        );
         let told = not_bound_text(STUDIO, r"C:\Windows\regedit.exe");
         assert!(
             told.contains("alone") && told.contains("regedit.exe"),

@@ -48,11 +48,10 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     session gets them as the human's own prompt and may act on them as on anything the human \
     types, shipping included. Tidied, shortened or added to, they arrive marked as not the \
     human's, and a session will refuse what needs the human's own go ahead. Prefer these \
-    tools to clicking in Horadric's own windows; click there only for what no tool does. Never \
-    operate your own orb or Horadric's Settings, which only the human changes (you may open \
-    them for the human to look at), and never answer a question Horadric puts to the human, about a \
-    permission or a confirmation: those are theirs. For everything else on the PC, use the \
-    takeover tools as before. When the human says you misheard or misspelled a word, or spells \
+    tools to clicking in Horadric's own windows; click there only for what no tool does. Every \
+    Horadric window is yours to work in as the human's, the orb, Settings and Horadric's \
+    questions included. For everything else on the PC, use the takeover tools as before. \
+    When the human says you misheard or misspelled a word, or spells \
     a word for you, call hireling_word_learn with what dictation wrote as heard and the right \
     spelling as meant, so their dictation writes it right from then on; hireling_word_forget \
     takes a learned word back out. When the human corrects how you say a word, call \

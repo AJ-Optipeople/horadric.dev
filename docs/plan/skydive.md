@@ -178,19 +178,16 @@ that it isolates itself, sessions inside its own tile and project."
   a session of that project, never to the Hireling, which has no shell.
   Each sentence carries what the stage shows, so "this project" and
   "this session" mean something.
-- **It may work inside Horadric** (2026-12-15, narrows the reviewer's
-  rule that it never operates Horadric's windows). It looks at and
-  operates the tiles, the stage and the Folios as any program's, but
-  never its own orb and never a window where Horadric asks the human for
-  a permission or a confirmation: a dialog, a question, a notification a
-  click answers, the Thinking plate, and the stage or a cluster while a
-  session there waits on a permission. It prefers its Horadric tools to
-  clicking where both would do.
-- **It never changes its own safety settings** (2026-12-15). Settings,
-  and any list or menu Settings opens, are looked at but never operated
-  by the Hireling (`Own::Settings` in `hireling_home`): a section can not
-  be told apart from a key press that moves to it, so the whole window
-  is the human's. It may open Settings for the human to look at.
+- **It works in all of Horadric as the human does** (2026-12-20,
+  replaces the 2026-12-15 rules that kept its own orb, Settings and
+  every window where Horadric asks the human out of its reach). In the
+  human's words: "Hireling needs to be able to do EVERYTHING. The
+  Hireling is basically me, using the Hireling as an interface like a
+  mouse or keyboard. So treat it exactly as if it was actually me." It
+  reads and operates the tiles, the stage, the Folios, the orb, Settings
+  and Horadric's questions, starts Horadric's programs, and the elevated
+  helper binds to Horadric too. No guard is kept. It prefers its
+  Horadric tools to clicking where both would do.
 
 On 2026-12-16, after the human heard the catalogue's male and unlabelled
 voices:
@@ -514,8 +511,8 @@ window in `orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
   under its fog or its line is not covered. The cover check is not
   loosened for it: a click let through "because it is only the orb"
   would land on the orb. Both its windows have the class `HoradricOrb`,
-  which the Hireling never operates and never takes for the window in
-  front (`orb::owns` for the checks by handle).
+  which the Hireling never takes for the window in front (`orb::owns`
+  for the checks by handle), though it may operate it when asked.
 - **The overlay's job, for its own session** (decided 2026-12-15). The
   Thinking plate, the light round the screens, the rune at the target
   and the toast as control begins all stay for every other session. For

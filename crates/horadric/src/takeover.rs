@@ -2346,17 +2346,14 @@ unsafe extern "system" fn each(h: HWND, list: LPARAM) -> windows::core::BOOL {
 }
 
 /// The windows a person could see on the desktop, frontmost first,
-/// Horadric's own left out but for the Hireling, which may work in them
-/// (see [`horadric_core::hireling_home`]).
+/// Horadric's own left out but for the Hireling, which works in all of
+/// them as the human does (see [`horadric_core::hireling_home`]).
 pub fn list_windows() -> Vec<Window> {
     let mut all: Vec<isize> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
     }
-    // Never on a reflex's thread: that runs in the app's own process, where
-    // UI Automation into the app's windows would wait on the thread that
-    // draws them.
-    let home = serves_hireling() && !touch::in_reflex();
+    let home = serves_hireling();
     all.into_iter()
         .filter(|&id| unsafe {
             let h = hwnd(id);
@@ -2381,7 +2378,7 @@ pub fn list_windows() -> Vec<Window> {
             }
             let mut w = info(id);
             if is_horadric(&w.exe) {
-                if !home || !horadric_core::hireling_home::listed(&w.class) {
+                if !home {
                     return None;
                 }
                 w.title = horadric_core::hireling_home::title_for(&w.class, &w.title);
