@@ -354,6 +354,46 @@ pub fn helper_may_send(
     may_send(app, app_at, now)
 }
 
+/// A verdict of [`may_send`] for an action that sends no input and moves
+/// no pointer (a box ticked or a row picked through UI Automation): the
+/// human's touch does not hold it back. A touch hands the mouse and the
+/// keyboard back to the human, and such an action takes neither, so they
+/// go on working while it is done. Everything else still refuses: a stop
+/// (Esc twice, the talk chord) names itself even when a touch came with
+/// it, and so do a watch that is gone, no yes and a clock that does not
+/// line up.
+pub fn without_input(verdict: Result<(), Refusal>) -> Result<(), Refusal> {
+    match verdict {
+        Err(Refusal::Touched) => Ok(()),
+        other => other,
+    }
+}
+
+/// [`may_send`] for an action that sends no input and moves no pointer
+/// ([`without_input`]).
+pub fn may_act(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
+    without_input(may_send(flag, go_ahead, now))
+}
+
+/// [`helper_may_send`] for an action that sends no input and moves no
+/// pointer. Each side is asked on its own, so a stop the app heard is not
+/// hidden behind a touch the helper's own hooks heard first.
+pub fn helper_may_act(
+    own: &Flag,
+    app: Option<Flag>,
+    app_at: u64,
+    received: u64,
+    now: u64,
+) -> Result<(), Refusal> {
+    let own = Flag {
+        magic: MAGIC,
+        yes: 0,
+        ..*own
+    };
+    may_act(Some(own), helper_go_ahead(app_at, received), now)?;
+    may_act(app, app_at, now)
+}
+
 /// What is new in the helper's memory since the app last looked, `seen`
 /// being the touch and stop it looked at then: a touch, a stop, both or
 /// neither. The app pauses the Hireling for a touch and ends the turn for
@@ -682,6 +722,75 @@ mod tests {
             ..flag(heard - 10, 0, now).unwrap()
         });
         assert_eq!(may_send(later, heard, now), Ok(()));
+    }
+
+    #[test]
+    fn an_action_without_input_goes_on_through_a_touch_but_not_a_stop() {
+        let now = 10_000_000;
+        let yes = now - 2000;
+        // The human moved the mouse or typed: a click would wait, a box
+        // ticked through UI Automation does not.
+        assert_eq!(
+            may_send(flag(yes + 1, 0, now), yes, now),
+            Err(Refusal::Touched)
+        );
+        assert_eq!(may_act(flag(yes + 1, 0, now), yes, now), Ok(()));
+        assert_eq!(may_act(flag(0, 0, now), yes, now), Ok(()));
+        // Esc twice or the talk chord stops it all the same, with a touch
+        // beside it or not.
+        assert_eq!(
+            may_act(flag(0, yes + 1, now), yes, now),
+            Err(Refusal::Stopped)
+        );
+        assert_eq!(
+            may_act(flag(yes + 5, yes + 1, now), yes, now),
+            Err(Refusal::Stopped)
+        );
+        // And nothing is done without the watch, a yes or a clock.
+        assert_eq!(may_act(None, yes, now), Err(Refusal::NoFlag));
+        assert_eq!(
+            may_act(flag(yes + 1, 0, now - BEAT_STALE_US - 1), yes, now),
+            Err(Refusal::DeadHook)
+        );
+        assert_eq!(
+            may_act(flag(yes + 1, 0, now), 0, now),
+            Err(Refusal::NoGoAhead)
+        );
+        assert_eq!(
+            may_act(flag(yes + 1, 0, now), now + 5, now),
+            Err(Refusal::Clock)
+        );
+    }
+
+    #[test]
+    fn the_helper_s_action_without_input_hears_a_stop_from_either_side() {
+        let now = 10_000_000;
+        let yes = now - 2000;
+        let own = |touch, stop| flag(touch, stop, now).unwrap();
+        // A touch on either side holds a send and not an action without
+        // input.
+        assert_eq!(
+            helper_may_send(&own(yes + 1, 0), flag(0, 0, now), yes, yes, now),
+            Err(Refusal::Touched)
+        );
+        assert_eq!(
+            helper_may_act(&own(yes + 1, 0), flag(yes + 1, 0, now), yes, yes, now),
+            Ok(())
+        );
+        // A stop the app heard is not hidden by a touch the helper heard.
+        assert_eq!(
+            helper_may_act(&own(yes + 1, 0), flag(0, yes + 2, now), yes, yes, now),
+            Err(Refusal::Stopped)
+        );
+        assert_eq!(
+            helper_may_act(&own(0, yes + 2), flag(0, 0, now), yes, yes, now),
+            Err(Refusal::Stopped)
+        );
+        // The helper's own hooks must still be in.
+        assert_eq!(
+            helper_may_act(&own(0, 0), None, yes, yes, now),
+            Err(Refusal::NoFlag)
+        );
     }
 
     #[test]
