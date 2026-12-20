@@ -286,7 +286,12 @@ impl App {
         ))
     }
 
-    /// `hireling_send`: `text` to the session named, as typed there.
+    /// `hireling_send`: `text` to the session named, if it is what the
+    /// human said ([`reach::send_said`]). A Folio gets it marked as not
+    /// typed by the human, as every prompt of Horadric's is; a terminal
+    /// has no such mark and gets it as keys.
+    ///
+    /// [`reach::send_said`]: horadric_core::hireling_reach::send_said
     fn hireling_send_to(
         &mut self,
         session: &str,
@@ -309,6 +314,27 @@ impl App {
                 c.name, c.project
             ));
         }
+        // Only the human's own words go on: the talker has been seen to
+        // answer a session's question with a yes nobody said.
+        let waits = (self.shared.registry.lock().ok())
+            .and_then(|r| {
+                let s = r.all().find(|s| s.id == c.id)?;
+                let asked = s.last_turn.as_deref().is_some_and(reach::ends_asking);
+                Some(s.phase.asks() || asked)
+            })
+            .unwrap_or(false);
+        // The sentence both as heard and with the learned fixes made, so a
+        // word the human taught dictation counts as said either way.
+        let heard = super::sentence();
+        let fixed = (crate::dictate::words_file())
+            .map(|f| words::Words::load(&f, None).apply(&heard))
+            .unwrap_or_default();
+        reach::send_said(
+            &format!("{heard}\n{fixed}"),
+            text,
+            &[c.name.as_str(), c.project.as_str()],
+            waits,
+        )?;
         match self.send_prompt(&c.id, text) {
             true => Ok(format!("Sent to {} in {}.", c.name, c.project)),
             false => Err(format!("{} in {} did not take it.", c.name, c.project)),
