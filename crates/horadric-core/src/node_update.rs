@@ -79,12 +79,9 @@ pub fn offer(
     if !release::is_update(&manifest.version, current) || refused.contains(&manifest.version) {
         return Ok(None);
     }
-    let file = manifest.file(TARBALL).ok_or_else(|| {
-        format!(
-            "release {} has no signed {TARBALL} yet",
-            manifest.version
-        )
-    })?;
+    let file = manifest
+        .file(TARBALL)
+        .ok_or_else(|| format!("release {} has no signed {TARBALL} yet", manifest.version))?;
     Ok(Some(Offer {
         version: manifest.version.clone(),
         sha256: file.sha256.clone(),
@@ -216,9 +213,15 @@ pub fn under_systemd(invocation_id: Option<&str>) -> bool {
 /// What restarts the node's unit without waiting for the stop, which
 /// would be waiting on itself.
 pub fn restart_command() -> Vec<String> {
-    ["systemctl", "--user", "--no-block", "restart", crate::node::UNIT]
-        .map(String::from)
-        .to_vec()
+    [
+        "systemctl",
+        "--user",
+        "--no-block",
+        "restart",
+        crate::node::UNIT,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// What clears a unit systemd gave up on after the new build failed to
@@ -302,7 +305,11 @@ mod tests {
     fn work_in_progress_holds_the_restart() {
         let idle = [Phase::Idle, Phase::Done, Phase::Paused, Phase::Ended];
         assert!(quiet(&idle, &[], false));
-        assert!(quiet(&idle, &[State::Done, State::Failed, State::Stopped], false));
+        assert!(quiet(
+            &idle,
+            &[State::Done, State::Failed, State::Stopped],
+            false
+        ));
         assert!(!quiet(&[Phase::Idle, Phase::Working], &[], false));
         assert!(!quiet(
             &[Phase::Waiting(WaitReason::Permission)],

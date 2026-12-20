@@ -108,10 +108,7 @@ pub fn on_start() {
                 // taken it meanwhile.
                 if read_pending(&dir).is_some_and(|p| p.to == VERSION) {
                     let _ = fs::remove_file(dir.join(rules::PENDING_FILE));
-                    eprintln!(
-                        "horadric node: updated from {} to {VERSION}",
-                        pending.from
-                    );
+                    eprintln!("horadric node: updated from {} to {VERSION}", pending.from);
                 }
             });
         }
@@ -179,11 +176,11 @@ fn look(url: &str, dir: &Path) -> Result<Option<Offer>, String> {
         std::env::var("HORADRIC_UPDATE_KEY").ok().as_deref(),
     );
     let point = rules::public_point(&key).ok_or("the release key is not a P-256 point")?;
-    if !horadric_link::ecdsa::verify(&point, &signed.manifest.signed_bytes(), &signed.signature)
-    {
+    if !horadric_link::ecdsa::verify(&point, &signed.manifest.signed_bytes(), &signed.signature) {
         return Err(format!("{url} is not signed by the release key"));
     }
-    let refused = rules::refused(&fs::read_to_string(dir.join(rules::REFUSED_FILE)).unwrap_or_default());
+    let refused =
+        rules::refused(&fs::read_to_string(dir.join(rules::REFUSED_FILE)).unwrap_or_default());
     rules::offer(&signed.manifest, VERSION, &refused)
 }
 
@@ -288,7 +285,10 @@ fn swap(exe: &Path, new: &Path, offer: &Offer, dir: &Path) -> Result<(), String>
         .stdout(Stdio::null())
         .spawn();
     if let Err(e) = watching {
-        eprintln!("horadric node: update: no watch over {}: {e}", offer.version);
+        eprintln!(
+            "horadric node: update: no watch over {}: {e}",
+            offer.version
+        );
     }
     eprintln!(
         "horadric node: update: {VERSION} to {}, restarting",
@@ -347,8 +347,9 @@ pub fn command(args: &[String]) -> Result<(), String> {
         [] => {
             let state = if off.exists() { "off" } else { "on" };
             println!("horadric node {VERSION}, updating itself: {state}");
-            let refused =
-                rules::refused(&fs::read_to_string(dir.join(rules::REFUSED_FILE)).unwrap_or_default());
+            let refused = rules::refused(
+                &fs::read_to_string(dir.join(rules::REFUSED_FILE)).unwrap_or_default(),
+            );
             if !refused.is_empty() {
                 println!("  never taken again: {}", refused.join(", "));
             }
@@ -360,7 +361,9 @@ pub fn command(args: &[String]) -> Result<(), String> {
         [word] if word == "off" => {
             fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             fs::write(&off, b"").map_err(|e| format!("{}: {e}", off.display()))?;
-            println!("This node no longer updates itself. `horadric node update on` turns it back on.");
+            println!(
+                "This node no longer updates itself. `horadric node update on` turns it back on."
+            );
             Ok(())
         }
         [word] if word == "on" => {
