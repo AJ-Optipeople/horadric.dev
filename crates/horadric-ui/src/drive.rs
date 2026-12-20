@@ -64,6 +64,12 @@ impl App {
     }
 
     pub(super) fn browser_call(&mut self, call: BrowserCall) {
+        // A sentence sent to the talker while its pause still runs may not
+        // act yet. The held call comes back here once the pause is over,
+        // so it is still keyed and judged like any other.
+        let Some(call) = self.hireling_hold_call(call) else {
+            return;
+        };
         // A desktop program is no project's, so these ask nothing of it.
         // They do show the session's key like every other call, before
         // anything else: without it any local program could put questions
