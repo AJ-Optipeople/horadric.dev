@@ -604,6 +604,32 @@ pub(super) fn hireling_verdict(
     floor::verdict(ask, heard, &call_of(r), waivers)
 }
 
+/// A waiver counted off for an action the engine has not reported yet.
+struct Spent {
+    session: String,
+    /// The action as the call worded it, which its `desktop.done` repeats.
+    what: String,
+    effects: Vec<Effect>,
+    /// The words it was counted off, and whose count they are.
+    vouched: Vouched,
+    by: JudgedBy,
+}
+
+/// How many of them are kept. An action is reported within its call, so
+/// more than a few waiting are calls whose engine went away.
+const SPENT_MOST: usize = 16;
+
+/// Whether a waiver counted off under `spent` words can go back to a
+/// count that now follows `now`: the same sentence in the same turn, or
+/// that sentence with more said since, which the count carries on from.
+/// Given back to a count that began afresh it would be a waiver the new
+/// sentence never gave.
+pub(super) fn still_counted(spent: &Vouched, now: &Vouched) -> bool {
+    let more = (now.sentence.strip_prefix(spent.sentence.as_str()))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'));
+    !spent.sentence.is_empty() && more && spent.turn == now.turn
+}
+
 /// Whose words a call of the Hireling's is judged by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JudgedBy {
@@ -963,6 +989,9 @@ pub(super) struct Takeover {
     handed: Option<Vouched>,
     /// What those words have let the doer do unasked so far.
     handed_waived: Waivers,
+    /// The waivers counted off for actions not yet reported done, so one
+    /// that did not happen gets its waiver back.
+    spent: Vec<Spent>,
     /// The stops' word for the Hireling's last hard stop, as it was when
     /// the Hireling was last seen not paused, for [`stopped_hard`].
     stop_seen: u64,
@@ -1430,6 +1459,7 @@ impl App {
         }
         if op == Some("desktop.done") {
             let d = parse_done(&call.body);
+            self.takeover_settle(&call.session, &d.what, d.ok);
             let hireling = self.hireling_owns(&call.session);
             ghost::done(&self.shared, &d.what, d.ok, &d.outcome, hireling);
             return call.reply.send(json!({}));
@@ -1802,6 +1832,19 @@ impl App {
                 _ => &mut self.takeover.waived,
             };
             let verdict = hireling_verdict(ask, &heard, r, waived);
+            // Only this going counts a waiver off (`floor::verdict`).
+            if ask == Ask::Floor && verdict == Verdict::Goes(Some(floor::BY_SENTENCE)) {
+                if self.takeover.spent.len() >= SPENT_MOST {
+                    self.takeover.spent.remove(0);
+                }
+                self.takeover.spent.push(Spent {
+                    session: p.session.clone(),
+                    what: r.what.clone(),
+                    effects: call_of(r).effects(),
+                    vouched: vouched.clone(),
+                    by,
+                });
+            }
             if let Verdict::Goes(by) = verdict {
                 if let Some(by) = by {
                     let name = self.name_of(&p.session);
@@ -1836,6 +1879,36 @@ impl App {
         decision
     }
 
+    /// The action `what` of `session` is over: `happened` as the engine
+    /// reported it, or false for one refused after its verdict. A waiver
+    /// counted off for one that did not happen goes back, so "send it"
+    /// still covers the send once the Hireling tries again.
+    fn takeover_settle(&mut self, session: &str, what: &str, happened: bool) {
+        let spent = &mut self.takeover.spent;
+        let Some(i) = (spent.iter()).position(|s| s.session == session && s.what == what) else {
+            return;
+        };
+        let spent = spent.remove(i);
+        if happened {
+            return;
+        }
+        let now = match spent.by {
+            JudgedBy::Handed => self.takeover.handed.clone(),
+            JudgedBy::Talker => Some(super::hireling::vouched()),
+            JudgedBy::Nobody => None,
+        };
+        if !now.is_some_and(|now| still_counted(&spent.vouched, &now)) {
+            return;
+        }
+        let waived = match spent.by {
+            JudgedBy::Handed => &mut self.takeover.handed_waived,
+            _ => &mut self.takeover.waived,
+        };
+        for effect in spent.effects {
+            waived.give_back(effect);
+        }
+    }
+
     /// Lets a call go ahead. Operating is shown, so the human always knows
     /// a program is being driven; looking is not, since screenshots come
     /// many to a turn.
@@ -1863,6 +1936,7 @@ impl App {
             }
             let operate = p.request.action == Action::Operate;
             if operate && pause_refuses(paused, p.request.no_input, hard) {
+                self.takeover_settle(&p.session, &p.request.what, false);
                 return p.reply.send(json!({ "error": HIRELING_STOPPED }));
             }
         }
@@ -1871,9 +1945,10 @@ impl App {
             true => match crate::hireling_touch::act() {
                 Some(at) => Some(at),
                 None => {
+                    self.takeover_settle(&p.session, &p.request.what, false);
                     return p
                         .reply
-                        .send(json!({ "error": crate::hireling_touch::UNWATCHED }))
+                        .send(json!({ "error": crate::hireling_touch::UNWATCHED }));
                 }
             },
             false => None,
@@ -3214,6 +3289,24 @@ mod tests {
         assert_eq!(look(json!({ "kind": "numbers", "hwnd": 12, "items": [] })), Some(12));
         assert_eq!(look(json!({ "kind": "numbers", "items": [] })), None);
         assert_eq!(look(json!({ "kind": "numbers", "hwnd": "12", "items": [] })), None);
+    }
+
+    #[test]
+    fn a_waiver_goes_back_only_to_the_count_it_came_from() {
+        let v = |sentence: &str, turn: &str| Vouched {
+            sentence: sentence.into(),
+            said: Said::SpokenQuiet,
+            turn: Some(turn.into()),
+        };
+        let spent = v("send it", "t1");
+        assert!(still_counted(&spent, &v("send it", "t1")));
+        // More said while it worked joins the same count.
+        assert!(still_counted(&spent, &v("send it\nand close the window", "t1")));
+        // Another sentence, the same words in a new turn, or nobody's.
+        assert!(!still_counted(&spent, &v("send it now", "t1")));
+        assert!(!still_counted(&spent, &v("send it", "t2")));
+        assert!(!still_counted(&spent, &Vouched::nobody()));
+        assert!(!still_counted(&Vouched::nobody(), &Vouched::nobody()));
     }
 
     #[test]

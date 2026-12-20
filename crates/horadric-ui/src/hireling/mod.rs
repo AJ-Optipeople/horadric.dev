@@ -539,9 +539,9 @@ struct OrbReply {
 /// spoken in, none for typed words.
 fn answers_orb(app: &App, text: &str, turn: Option<&str>) -> Option<OrbReply> {
     let up = app.takeover_orb_up()?;
-    // SEAM: `yes_no_to(text, up.effect)` once it is in horadric-core, so
-    // the question's own words read back are no yes.
-    let yes = horadric_core::hireling_risk::yes_no(text)?;
+    // Against the effect asked about: "ok delete that" is no yes to
+    // "Send this?".
+    let yes = horadric_core::hireling_risk::yes_no_to(text, up.effect)?;
     let early = answered_early(up.asked, turn.and_then(turn_began), trace::now());
     Some(OrbReply {
         id: up.id,
