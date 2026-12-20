@@ -67,7 +67,13 @@
 //! the overlay shows only that session. Its touch and double Esc are its
 //! own hooks ([`crate::hireling_touch`]), in from its first yes whatever
 //! is shown here.
+//!
+//! One thing came back for it (2026-12-20): its rune alone, flashing at
+//! the point an action lands on ([`flash`]), since with nothing shown a
+//! wrong click was seen only by what it did. The call is answered before
+//! the rune is painted, so it costs the action no time.
 
+mod flash;
 mod frame;
 mod input;
 mod layer;
@@ -230,6 +236,9 @@ struct Glide {
     /// Drawn, by [`overlay_shows`]: the Hireling's goes unseen, still
     /// stopped by Esc held, the guard and Takeover Off.
     seen: bool,
+    /// Where the Hireling's rune flashes for it, by [`flash_at`], and
+    /// which rune.
+    flash: Option<((f32, f32), usize)>,
 }
 
 /// A click waiting for the one before it to land.
@@ -357,6 +366,9 @@ struct Overlay {
     ghost_stopped: bool,
     /// When the mark last landed, while its flourish plays.
     landed: Option<Instant>,
+    /// The Hireling's rune at the point of its action, a window of its
+    /// own, so another session's mark stays where it is.
+    flash: flash::Flash,
     glide: Option<Glide>,
     glides: u64,
     queue: VecDeque<Queued>,
@@ -488,6 +500,7 @@ fn with(shared: &Rc<Shared>, f: impl FnOnce(&mut Overlay)) {
                         ghost_acted: now,
                         ghost_stopped: false,
                         landed: None,
+                        flash: flash::Flash::new(),
                         glide: None,
                         glides: 0,
                         queue: VecDeque::new(),
@@ -885,6 +898,8 @@ impl Overlay {
                 self.watch = Some(guard::watch(self.clock, GUARD_MSG));
             }
             guard::aim(self.glides + 1, q.hwnd, q.to);
+            let flash = flash_at(q.hireling, q.to)
+                .map(|(x, y)| ((x as f32, y as f32), mark::rune_of(&q.name)));
             self.start_glide(
                 now,
                 from,
@@ -901,6 +916,11 @@ impl Overlay {
                 horadric_core::hireling_trace::mark(&q.trace, "glide.start", Some(ms), "ms");
                 g.trace = q.trace;
                 g.yes = q.yes;
+                g.flash = flash;
+            }
+            // A call that waits anyway shows its aim through the wait.
+            if let Some((at, rune)) = flash.filter(|_| flash_aims(takes)) {
+                self.flash.aim(&self.shared.gpu, at, rune);
             }
             // No glide: answered now, not at the next frame. Esc held this
             // moment still holds it, as it holds a glide that arrived.
@@ -926,6 +946,10 @@ impl Overlay {
                 note_unasked(&mut self.unasked, &g.what);
             }
             seen = g.seen;
+            // After the answer, never before: the rune holds nothing up.
+            if let Some((at, rune)) = g.flash {
+                self.flash.land(&self.shared.gpu, at, rune, g.serial, now);
+            }
         }
         // An unseen one flashes nothing, and leaves the mark of another
         // session where it was.
@@ -972,6 +996,7 @@ impl Overlay {
             trace: String::new(),
             yes: json!({ "allowed": true }),
             seen,
+            flash: None,
         });
         if seen {
             // The plate gets its bar and its word on Esc.
@@ -990,6 +1015,10 @@ impl Overlay {
         horadric_core::hireling_trace::mark(&g.trace, "glide.halted", None, "");
         if let Some(r) = &g.reply {
             r.send(json!({ "error": error }));
+        }
+        // Its aim stood for an action that is not made.
+        if g.flash.is_some() {
+            self.flash.hide();
         }
         // Stopped all the same, shown nowhere: no red mark, and no line
         // on another session's plate.
@@ -1053,6 +1082,7 @@ impl Overlay {
         self.ghost_at = None;
         self.ghost_stopped = false;
         self.landed = None;
+        self.flash.hide();
         if let Some(g) = self.ghost.as_mut() {
             g.hide();
         }
@@ -1487,13 +1517,19 @@ impl Overlay {
             self.ghost_stale = true;
         }
         self.paint_ghost(now);
+        // An aim whose call is gone some other way marks nothing.
+        if self.flash.aiming() && self.glide.as_ref().is_none_or(|g| g.flash.is_none()) {
+            self.flash.hide();
+        }
+        self.flash.tick(&self.shared.gpu, now);
 
         let runes = self.runes_due(now);
         self.paint_frame(now, active);
         self.paint_plate(now, active, runes);
 
         let ghost_seen = self.ghost.as_ref().is_some_and(|g| g.shown);
-        if may_rest(active, self.shown > 0.0 || ghost_seen, self.glide.is_some()) {
+        let lingering = self.shown > 0.0 || ghost_seen || self.flash.live();
+        if may_rest(active, lingering, self.glide.is_some()) {
             self.rest();
             return turned_on;
         }
@@ -1510,6 +1546,7 @@ impl Overlay {
             || fading
             || ghost_fading
             || self.landed.is_some()
+            || self.flash.flaring()
             || self.dragging
             || self.arming.is_some()
             || self.stale;

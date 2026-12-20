@@ -420,9 +420,9 @@ pub(crate) fn glide_at(
 
 /// How long a call's glide takes, `speed` being the slider's. The
 /// Hireling's takes none once `instant` (the `hireling_instant` setting)
-/// is on: its action goes at once (docs/plan/skydive.md, step 5), with no
-/// mark, see [`overlay_shows`]. One only bypass let through keeps its
-/// glide, since Esc on the way is all that stops it.
+/// is on: its action goes at once (docs/plan/skydive.md, step 5), and its
+/// mark only flashes where it landed, see [`flash_at`]. One only bypass
+/// let through keeps its glide, since Esc on the way is all that stops it.
 pub(crate) fn glide_for(speed: Duration, hireling: bool, instant: bool, unasked: bool) -> Duration {
     if hireling && instant && !unasked {
         Duration::ZERO
@@ -439,9 +439,43 @@ pub(crate) fn glide_for(speed: Duration, hireling: bool, instant: bool, unasked:
 /// any session could hide what it does. Only the showing goes: a call of
 /// the Hireling's still waits on the overlay's looks for Esc held, the
 /// guard and the tray's Off, and its own touch and double Esc are hooks
-/// of `touch.rs`, which the overlay never puts in or takes out.
+/// of `touch.rs`, which the overlay never puts in or takes out. Its rune
+/// alone came back at the target on 2026-12-20, see [`flash_at`].
 pub(crate) fn overlay_shows(hireling: bool) -> bool {
     !hireling
+}
+
+/// How long the Hireling's mark takes to fade out at the end of its
+/// flourish, so it does not blink off.
+pub(crate) const FLASH_FADE: Duration = Duration::from_millis(160);
+
+/// Where a call flashes a rune of its own, if anywhere: the Hireling's,
+/// at the point it acts on (decided 2026-12-20). With nothing shown the
+/// human saw no aim, so a wrong click was found late; the rune alone says
+/// where it landed, with no frame, plate or travel on top of the cube.
+/// A call without a point, a key press, shows nothing rather than a
+/// guess. Another session's call has the whole overlay and its own mark.
+pub(crate) fn flash_at(hireling: bool, point: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    point.filter(|_| hireling)
+}
+
+/// Whether the Hireling's mark stands at the target before the action:
+/// only when the call waits out a glide anyway (`hireling_instant` off).
+/// Then the wait is there to show the aim. An instant call is never held
+/// for its mark, which flares as the answer goes.
+pub(crate) fn flash_aims(takes: Duration) -> bool {
+    !takes.is_zero()
+}
+
+/// The alpha of the Hireling's mark `since` it landed, its flourish
+/// lasting `lasts`: whole, fading over the last [`FLASH_FADE`], and none
+/// once it is over, so it never stays on the control it marked.
+pub(crate) fn flash_alpha(since: Duration, lasts: Duration) -> Option<f32> {
+    if since >= lasts {
+        return None;
+    }
+    let fade = FLASH_FADE.min(lasts);
+    Some((lasts - since).as_secs_f32().min(fade.as_secs_f32()) / fade.as_secs_f32())
 }
 
 /// Whether the overlay is up for the human: control runs for a session it
@@ -610,4 +644,37 @@ pub(crate) fn body_height(reason_h: f32, rows: usize, bypass: bool) -> f32 {
         14.0 + 22.0 + rows as f32 * ROW
     };
     now + history
+}
+
+#[cfg(test)]
+mod flash_tests {
+    use super::*;
+
+    #[test]
+    fn the_hirelings_mark_flashes_only_where_it_acts_on_a_point() {
+        // A click or a typing into an element: the rune at that point.
+        assert_eq!(flash_at(true, Some((40, -900))), Some((40, -900)));
+        // A key press has no point: nothing, not a guess.
+        assert_eq!(flash_at(true, None), None);
+        // Another session has its own mark and the overlay round it.
+        assert_eq!(flash_at(false, Some((40, 60))), None);
+        assert_eq!(flash_at(false, None), None);
+
+        // Instant: no glide, so nothing stands before the act.
+        let speed = Duration::from_millis(1500);
+        assert!(!flash_aims(glide_for(speed, true, true, false)));
+        // Not instant: the call waits anyway, and the wait shows the aim.
+        assert!(flash_aims(glide_for(speed, true, false, false)));
+
+        // Whole through the flare, fading at its end, gone when it is over.
+        let lasts = Duration::from_millis(600);
+        assert_eq!(flash_alpha(Duration::ZERO, lasts), Some(1.0));
+        assert_eq!(flash_alpha(lasts - FLASH_FADE, lasts), Some(1.0));
+        let late = flash_alpha(lasts - FLASH_FADE / 2, lasts).unwrap();
+        assert!((late - 0.5).abs() < 0.01);
+        assert_eq!(flash_alpha(lasts, lasts), None);
+        assert_eq!(flash_alpha(lasts * 3, lasts), None);
+        // A flourish shorter than the fade still ends, and divides by no zero.
+        assert_eq!(flash_alpha(Duration::ZERO, Duration::ZERO), None);
+    }
 }

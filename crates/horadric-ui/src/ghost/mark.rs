@@ -29,6 +29,9 @@ use crate::theme::{self, Color};
 /// the point for the sparks and beside it for the name.
 pub(super) const SIZE: (f32, f32) = (236.0, 64.0);
 pub(super) const TIP: f32 = 22.0;
+/// The window of the Hireling's mark, which has no name beside it: the
+/// point, its sparks and the rune, and nothing more of the screen taken.
+pub(super) const FLASH_SIZE: (f32, f32) = (64.0, 64.0);
 /// The widest a name shows.
 pub(super) const NAME_MAX: f32 = 150.0;
 const RUNE_H: f32 = 22.0;
