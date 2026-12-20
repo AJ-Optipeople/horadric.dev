@@ -94,6 +94,7 @@ use crate::takeover_helper::{
 use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, verdict, Until};
 
 /// `takeover_open`, starting a program that is not open yet.
+mod hit;
 mod open;
 pub(crate) mod reflex;
 pub(crate) mod ride;
@@ -4566,7 +4567,7 @@ impl Takeover {
         // The click lands on whatever is on top at that point, which must
         // be the approved program and not something covering it. Horadric's
         // overlay lets the mouse through, so Windows does not name it here.
-        unsafe {
+        let top = unsafe {
             let under = WindowFromPoint(POINT { x, y });
             let top = GetAncestor(under, GA_ROOT);
             let mut pid = 0;
@@ -4579,6 +4580,14 @@ impl Takeover {
                     c.title, c.exe
                 ));
             }
+            top.0 as isize
+        };
+        // And on the element itself, not on a menu, a popup or an overlay
+        // of the same program over it, which the check above lets by.
+        if let Some(over) = self.hit_elsewhere(w, aim, (x, y)) {
+            let popup = (top != w.hwnd).then(|| info(top));
+            let popup = popup.as_ref().map(|p| (p.title.as_str(), p.hwnd));
+            return Err(hit::in_the_way(&thing, &over, popup));
         }
         // Taken now: a dialog the click closes has no place after it.
         let o = window_rect(w.hwnd);
@@ -4616,6 +4625,26 @@ impl Takeover {
                 ""
             }
         ))
+    }
+
+    /// What the program says is at `point` in place of `aim`, when that is
+    /// something else of its own: a menu, a popup or an overlay over the
+    /// element. None when the click lands where it was aimed, and when the
+    /// program did not say in time (see `hit` for why that lets the click
+    /// go on).
+    fn hit_elsewhere(&mut self, w: &Window, aim: &Aim, point: (i32, i32)) -> Option<String> {
+        if !hit::on() {
+            return None;
+        }
+        let begun = Instant::now();
+        let com = self.com().ok()?;
+        let seen = hit::look(&com.uia, &com.one, &aim.el, point, w.pid);
+        mark_here(
+            "click.hit",
+            Some(begun.elapsed().as_millis() as u64),
+            seen.as_ref().map_or("no answer", |h| h.under.word()),
+        );
+        seen.filter(|h| !hit::lands(h.under)).map(|h| h.what)
     }
 
     fn type_in(
