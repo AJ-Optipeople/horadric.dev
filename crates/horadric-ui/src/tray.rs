@@ -458,7 +458,7 @@ pub fn menu(m: Menu) -> Option<Choice> {
         })
         .collect();
     machines.push(Item::Submenu(
-        "Linux nodes".into(),
+        "The bot".into(),
         node_items(&lines, ADD_NODE),
     ));
     machines.push(Item::action(
@@ -773,7 +773,7 @@ fn keeping_items(keeping: &(Vec<(String, String)>, Option<String>, bool)) -> Vec
     items
 }
 
-/// The Linux nodes menu: each node joined, with how its link stands, the
+/// The bot menu: each bot node joined over ssh, with how its link stands, the
 /// way to join another, and the way to forget one. `lines` are (name,
 /// status, the relay brother it is too). A node that is a relay brother
 /// too is that brother's line under Brothers, not one here as well, and
@@ -787,7 +787,7 @@ fn node_items(lines: &[(String, String, Option<String>)], add: usize) -> Vec<Ite
     if !items.is_empty() {
         items.push(Item::Separator);
     }
-    items.push(Item::action(add, "Join a Linux node\u{2026}"));
+    items.push(Item::action(add, "Join the bot over ssh\u{2026}"));
     if !lines.is_empty() {
         let forget = lines
             .iter()

@@ -1883,12 +1883,12 @@ fn tray_menu(hwnd: HWND) {
                         Kind::Done,
                         &format!("Joined {name}"),
                         "Dialling it over ssh. Its sessions show here once it answers; \
-                         Other PCs, Linux nodes in the tray menu says how the link stands.",
+                         Other PCs, The bot in the tray menu says how the link stands.",
                     )
                 });
             }
             Some(Err(why)) => {
-                with_app(|app| app.toasts.show(Kind::Failed, "Cannot join that node", &why));
+                with_app(|app| app.toasts.show(Kind::Failed, "Cannot join that bot", &why));
             }
             None => {}
         },

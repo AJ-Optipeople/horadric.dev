@@ -302,7 +302,7 @@ impl App {
         }
         let Some(ssh) = crate::console::ssh_program() else {
             if !list.is_empty() {
-                eprintln!("horadric: no ssh found for the Linux nodes (install OpenSSH Client)");
+                eprintln!("horadric: no ssh found for the bot (install OpenSSH Client)");
             }
             return;
         };
@@ -1749,7 +1749,7 @@ fn far_items(name: &str, can: Can, open: usize, rename: usize) -> Vec<Item> {
     items
 }
 
-/// "Join a Linux node...": its SSH destination, picked from
+/// "Join the bot over ssh...": its SSH destination, picked from
 /// `~/.ssh/config` with the Fleets picker or typed. No login and no code:
 /// the trust is the SSH key. The link is dialled at the next check.
 /// Answers the node's name once joined, why not when it could not be, and
@@ -1779,10 +1779,10 @@ pub(super) fn ask_node() -> Option<Result<String, String>> {
         paths: false,
     };
     let question = crate::ask::Ask {
-        title: "Join a Linux node",
+        title: "Join the bot",
         prompt: "Its ssh destination: an alias from ~/.ssh/config, or user@address. \
-                 It needs `horadric node install` run there, and a key ssh can use \
-                 without asking.",
+                 It needs the bot set up there (bot/README.md), and a key ssh can \
+                 use without asking.",
         initial: "",
         placeholder: "user@address",
         verb: "join it",
@@ -1799,7 +1799,7 @@ pub(super) fn ask_node() -> Option<Result<String, String>> {
         )));
     };
     if let Err(e) = far_node::save(&dir, &list) {
-        return Some(Err(format!("Cannot keep the node list: {e}")));
+        return Some(Err(format!("Cannot keep the list of bots: {e}")));
     }
     list.last().map(|n| Ok(n.name.clone()))
 }
