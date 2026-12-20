@@ -79,8 +79,10 @@ mod input;
 mod layer;
 mod mark;
 mod plate;
+mod pointing;
 mod rules;
 mod shells;
+mod shown;
 mod stopword;
 #[cfg(test)]
 mod tests;
@@ -127,6 +129,8 @@ use crate::window::Shared;
 
 pub(super) use self::rules::{turn_ended, turn_of, Turn};
 pub(super) use self::shells::shell_heard;
+pub(super) use self::pointing::{numbered, numbers_wait, show, unshow};
+pub(super) use self::shown::{show_of, Aim, Kind as ShowKind, Numbered, Show as Shown};
 pub(super) use self::stopword::last_stop;
 
 const CLASS: PCWSTR = w!("HoradricGhost");
@@ -2241,6 +2245,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wparam.0 == pointing::TICK => {
+            pointing::tick();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == SHOW => {
             show_begin(hwnd);
             LRESULT(0)

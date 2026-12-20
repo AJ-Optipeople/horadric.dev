@@ -518,6 +518,10 @@ pub(super) struct Request {
     /// and all it buys is that a touch's pause does not refuse it, see
     /// [`pause_refuses`].
     pub no_input: bool,
+    /// What a look asks to have drawn over the window: a frame round what
+    /// it points at, or the numbers. Never read off an action, which
+    /// takes down what is drawn instead.
+    pub show: Option<ghost::Shown>,
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -718,6 +722,10 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         effect: (body.get("effect").and_then(Value::as_str)).and_then(Effect::parse),
         no_input: action == Action::Operate
             && body.get("no_input").and_then(Value::as_bool) == Some(true),
+        show: match action {
+            Action::See => ghost::show_of(body.get("show")),
+            Action::Operate => None,
+        },
     })
 }
 
@@ -1837,6 +1845,15 @@ impl App {
             // call: a key press has no point, and a look must not keep
             // bypass on.
             ghost::operated(&self.shared, &p.session);
+            // A frame or the numbers show the window as it was before
+            // this action.
+            ghost::unshow();
+        } else if let Some(show) = r.show {
+            // A number leads to a click made in the Hireling's name, so
+            // only the Hireling's own session puts numbers up.
+            if show.kind != ghost::ShowKind::Numbers || hireling {
+                ghost::show(&self.shared, r.hwnd, show, &name);
+            }
         }
         // The Hireling's orb, where the human looks, says what it does: a
         // toast beside it is one more thing on screen.
@@ -2761,6 +2778,7 @@ mod tests {
                 hireling: false,
                 effect: None,
                 no_input: false,
+                show: None,
             })
         );
     }
@@ -2808,6 +2826,27 @@ mod tests {
         let mut plain = body("operate");
         plain.as_object_mut().unwrap().remove("no_input");
         assert!(!parse(&plain).unwrap().no_input);
+    }
+
+    #[test]
+    fn only_a_look_asks_to_have_something_drawn() {
+        let body = |action: &str| {
+            json!({
+                "op": "desktop.allow",
+                "window": {"exe": "AcmeStudio.exe", "title": "Acme Studio"},
+                "action": action,
+                "what": "point at Button \"Export\"",
+                "show": {
+                    "kind": "point",
+                    "items": [{"rect": [10, 20, 90, 44], "name": "Export"}],
+                    "of": 1,
+                },
+            })
+        };
+        let seen = parse(&body("see")).unwrap().show.expect("a look's show");
+        assert_eq!(seen.kind, ghost::ShowKind::Point);
+        assert_eq!(seen.items.len(), 1);
+        assert!(parse(&body("operate")).unwrap().show.is_none());
     }
 
     #[test]

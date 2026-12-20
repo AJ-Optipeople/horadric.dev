@@ -55,6 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
+use super::super::ghost::{self, Aim, Numbered};
 use super::with;
 use crate::orb::{self, OrbState};
 use crate::reflex_engine::{self, WOULD_ASK};
@@ -101,6 +102,20 @@ static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 enum Work {
     Reflex(Job),
     Everyday(everyday::Job),
+    Number(NumberJob),
+}
+
+/// A number the human said while the numbers were up, for the reflexes'
+/// thread: a click on what the number stood beside.
+struct NumberJob {
+    text: String,
+    turn: String,
+    talker: String,
+    key: String,
+    n: u32,
+    hwnd: isize,
+    aim: Aim,
+    name: String,
 }
 
 static JOBS: OnceLock<Mutex<Sender<Work>>> = OnceLock::new();
@@ -150,6 +165,54 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
             return miss("given back");
         }
     }
+    // A number said while the numbers are up is one of them. Asked before
+    // the everyday grammar, which reads "press 7" as a key, and only then:
+    // with no numbers up "click 7" is the button called 7.
+    if let Some(n) = rx::point::number(text) {
+        match ghost::numbered(n) {
+            Numbered::NotUp => {}
+            Numbered::Missing => {
+                trace::mark(turn, "reflex.match", None, "no such number");
+                // They may say another.
+                ghost::numbers_wait();
+                trace::end_current(turn);
+                orb::set_state(OrbState::Idle);
+                orb::set_line(&rx::point::no_such_number(n));
+                return Some(Done {
+                    what: format!("number {n}"),
+                });
+            }
+            Numbered::Is { hwnd, aim, name } => {
+                let Some(talker) = with(|s| s.talker.clone()) else {
+                    return miss("no talker");
+                };
+                let Some(key) = crate::vault::run::key_of(&talker) else {
+                    return miss("no key");
+                };
+                if reflex_engine::engine().is_none() {
+                    return miss("no engine");
+                }
+                let what = number_said(n, &name);
+                let job = NumberJob {
+                    text: text.to_string(),
+                    turn: turn.to_string(),
+                    talker,
+                    key,
+                    n,
+                    hwnd,
+                    aim,
+                    name,
+                };
+                if !send(Work::Number(job)) {
+                    return miss("no reflex thread");
+                }
+                trace::mark(turn, "reflex.match", None, "number");
+                orb::set_state(OrbState::Acting);
+                orb::set_line(&what);
+                return Some(Done { what });
+            }
+        }
+    }
     if let Some(taken) = everyday::try_everyday(text, turn) {
         return taken;
     }
@@ -167,6 +230,19 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
         trace::end_current(turn);
         return Some(Done {
             what: "stop".into(),
+        });
+    }
+    if command == Command::Numbers(false) {
+        // Nothing of any program is touched: the numbers are Horadric's.
+        trace::mark(turn, "reflex.match", None, "numbers off");
+        ghost::unshow();
+        lock(&TOLD).push(rx::told(&Act::Numbers(false), &[], &[], ""));
+        trace::mark(turn, "reflex.done", None, "numbers off");
+        trace::end_current(turn);
+        orb::set_state(OrbState::Idle);
+        orb::set_line("Numbers hidden.");
+        return Some(Done {
+            what: said_as(&command),
         });
     }
     let Some(talker) = with(|s| s.talker.clone()) else {
@@ -261,6 +337,81 @@ fn said_as(c: &Command) -> String {
     }
 }
 
+/// A number as the orb says it: "7: Save".
+fn number_said(n: u32, name: &str) -> String {
+    match name.trim() {
+        "" => format!("click {n}"),
+        name => format!("click {n}: {name}"),
+    }
+}
+
+/// The click a number leads to, as the engine is asked for it: by the
+/// element's ref, or at a point for what only the window's picture
+/// showed, which the engine and the app judge as a click on nothing
+/// named.
+fn number_click(hwnd: isize, aim: &Aim, reason: &str) -> serde_json::Value {
+    let window = hwnd.to_string();
+    match aim {
+        Aim::Ref(r) => json!({ "window": window, "ref": r, "reason": reason }),
+        Aim::At(x, y) => json!({ "window": window, "at": [x, y], "reason": reason }),
+    }
+}
+
+/// Whether the engine's `error` says the ref a number held names nothing
+/// any more: the window drew itself again since the numbers went up.
+fn number_gone(error: &str) -> bool {
+    error.contains("names nothing")
+}
+
+fn run_number(job: NumberJob) {
+    let Some(engine) = reflex_engine::engine() else {
+        return give_back(&job.text);
+    };
+    let turn = job.turn.as_str();
+    let n = job.n;
+    let reason = format!("By reflex: you said {:?}, number {n} on screen", job.text);
+    let args = number_click(job.hwnd, &job.aim, &reason);
+    let program = shown_name(&program_of(job.hwnd));
+    let what = format!("number {n} ({}) in {program}", job.name.trim());
+    match (engine.act)(&job.talker, &job.key, "takeover_click", &args) {
+        Ok(_) => {
+            trace::mark(turn, "reflex.done", None, "number");
+            lock(&TOLD).push(format!("done by reflex: clicked {what}"));
+            finish(turn, format!("Clicked {n}."));
+        }
+        // The app would have asked: the talker asks instead, and is told
+        // what the number was, which only the screen said.
+        Err(e) if e.contains(WOULD_ASK) => {
+            trace::mark(turn, "reflex.done", None, "would ask");
+            let aim = match &job.aim {
+                Aim::Ref(r) => format!("ref {r}"),
+                Aim::At(x, y) => format!("screen point {x},{y}, with no ref"),
+            };
+            lock(&TOLD).push(format!(
+                "numbers were on screen and the human said {n}, which stood beside {} \
+                 ({aim}) in window {} of {program}; no reflex clicked it",
+                job.name.trim(),
+                job.hwnd
+            ));
+            give_back(&job.text);
+        }
+        Err(e) if number_gone(&e) => {
+            trace::mark(turn, "reflex.done", None, "number gone");
+            lock(&TOLD).push(format!(
+                "a reflex did not click {what}: the window changed since the numbers went up"
+            ));
+            finish(turn, "That number is not on screen any more.".into());
+        }
+        Err(e) => {
+            trace::mark(turn, "reflex.done", None, "failed");
+            lock(&TOLD).push(format!(
+                "a reflex tried and failed: click {what}: {e}"
+            ));
+            finish(turn, format!("That did not work: {e}"));
+        }
+    }
+}
+
 /// Starts the reflexes' thread, which keeps the engine's read of the
 /// window between the match and the act.
 fn start() -> Sender<Work> {
@@ -273,10 +424,12 @@ fn start() -> Sender<Work> {
                 let text = match &work {
                     Work::Reflex(job) => job.text.clone(),
                     Work::Everyday(job) => job.text.clone(),
+                    Work::Number(job) => job.text.clone(),
                 };
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
                     Work::Reflex(job) => run(job),
                     Work::Everyday(job) => everyday::run(job),
+                    Work::Number(job) => run_number(job),
                 }));
                 if ran.is_err() {
                     give_back(&text);
@@ -345,7 +498,8 @@ fn run(job: Job) {
         _ => Vec::new(),
     };
     let (items, front) = match job.command {
-        Command::SwitchTo(_) => (Vec::new(), Front::default()),
+        // The numbers come of the engine's own lean read.
+        Command::SwitchTo(_) | Command::Numbers(_) => (Vec::new(), Front::default()),
         _ => match (engine.read)(job.hwnd) {
             Ok(items) => {
                 let focus = items.iter().find(|i| i.focused);
@@ -421,7 +575,11 @@ fn run(job: Job) {
             "takeover_press",
             json!({ "window": window, "key": k, "reason": reason }),
         )),
-        Act::Switch(_) | Act::Stop | Act::Numbers(_) => None,
+        Act::Switch(_) | Act::Stop | Act::Numbers(false) => None,
+        Act::Numbers(true) => Some((
+            "takeover_numbers",
+            json!({ "window": window, "reason": reason }),
+        )),
         Act::Point { element } => Some((
             "takeover_point",
             json!({ "window": window, "ref": items[*element].key, "reason": reason }),
@@ -444,20 +602,32 @@ fn run(job: Job) {
         }
     }
     let done = match (&act, call) {
-        (Act::Switch(i), _) => switch_to(wins[*i].0),
-        (_, Some((tool, args))) => (engine.act)(&job.talker, &job.key, tool, &args).map(|_| ()),
-        (_, None) => Ok(()),
+        (Act::Switch(i), _) => switch_to(wins[*i].0).map(|()| String::new()),
+        (_, Some((tool, args))) => (engine.act)(&job.talker, &job.key, tool, &args),
+        (_, None) => Ok(String::new()),
     };
     match done {
-        Ok(()) => {
+        Ok(engine_said) => {
             trace::mark(turn, "reflex.done", None, act_word(&act));
             let line = rx::told(&act, &front.elements, &shown, &program);
-            lock(&TOLD).push(line.clone());
-            let shown_line = line.strip_prefix("done by reflex: ").unwrap_or(&line);
-            let mut said = shown_line.to_string();
-            if let Some(c) = said.get_mut(0..1) {
-                c.make_ascii_uppercase();
-            }
+            // What each number stands beside, so the talker can follow a
+            // sentence about them that is no bare number.
+            lock(&TOLD).push(match act {
+                Act::Numbers(true) => format!("{line}:\n{engine_said}"),
+                _ => line.clone(),
+            });
+            let said = match &act {
+                Act::Numbers(true) => "Say a number to click it.".to_string(),
+                Act::Point { element } => format!("Here: {}", items[*element].name.trim()),
+                _ => {
+                    let shown_line = line.strip_prefix("done by reflex: ").unwrap_or(&line);
+                    let mut said = shown_line.to_string();
+                    if let Some(c) = said.get_mut(0..1) {
+                        c.make_ascii_uppercase();
+                    }
+                    said
+                }
+            };
             finish(turn, said);
         }
         // The app would have asked: the talker asks instead.
@@ -634,6 +804,22 @@ mod tests {
         assert_eq!(said_as(&c), "click svar");
         let c = rx::parse("rul ned").unwrap();
         assert_eq!(said_as(&c), "scroll down");
+    }
+
+    #[test]
+    fn a_number_clicks_by_ref_or_at_a_bare_point() {
+        let by_ref = number_click(42, &Aim::Ref("e4k2".into()), "why");
+        assert_eq!(by_ref["window"], "42");
+        assert_eq!(by_ref["ref"], "e4k2");
+        assert!(by_ref.get("at").is_none());
+        let at = number_click(42, &Aim::At(300, 120), "why");
+        assert_eq!(at["at"], json!([300, 120]));
+        // No ref and no name: the engine takes it as a click on nothing named.
+        assert!(at.get("ref").is_none() && at.get("name").is_none());
+        assert_eq!(number_said(7, " Save "), "click 7: Save");
+        assert_eq!(number_said(7, ""), "click 7");
+        assert!(number_gone("e4k2 names nothing in \"Mail\" now: the element it named is gone"));
+        assert!(!number_gone("stopped by the human"));
     }
 
     #[test]
