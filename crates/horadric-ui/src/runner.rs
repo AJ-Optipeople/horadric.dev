@@ -217,6 +217,12 @@ impl Host for App {
         self.tick_errands();
         self.refresh_tomes();
     }
+    fn folio_refusal(&self, id: &str) -> Option<horadric_core::session::SafeguardRefusal> {
+        crate::folio::refusal(id)
+    }
+    fn open_article(&mut self, key: &str, id: &str, url: &str) {
+        self.open_web_for_agent(key, id, Some(url));
+    }
 }
 
 fn toast_kind(kind: Toast) -> crate::toast::Kind {
@@ -344,6 +350,7 @@ fn item_menu(key: &str, line: usize, title: &str) {
     const DELETE: usize = 10;
     const LOG: usize = 11;
     const RUN: usize = 12;
+    const RERUN: usize = 13;
     let Some((state, t, (first, last), unapproved)) = with_app(|app| {
         let t = app.task_at(key, line, title)?;
         let unapproved = app
@@ -379,6 +386,13 @@ fn item_menu(key: &str, line: usize, title: &str) {
     if unapproved.is_some() {
         items.push(Item::action(RUN, "Approve and run"));
     }
+    // A safeguard block is a false positive the human appeals, so offer the
+    // one guided re run that carries the reference not reproduce preamble.
+    let safeguarded = matches!(&t.wait, Some(tasks::Wait::Outside(o)) if o == tasks::SAFEGUARD_OUTSIDE)
+        || t.reason.as_deref() == Some(tasks::SAFEGUARD_REASON);
+    if safeguarded {
+        items.push(Item::action(RERUN, "Re-run with safer framing"));
+    }
     items.push(Item::Separator);
     items.push(Item::action(REWRITE, "Edit quest"));
     if !first {
@@ -413,6 +427,7 @@ fn item_menu(key: &str, line: usize, title: &str) {
         Some(SHOW) => app.show_quest(key, &t),
         Some(APPROVE | DONE) => app.set_task(key, line, title, Mark::Done),
         Some(BACK) => app.put_back(key, line, title),
+        Some(RERUN) => app.rerun_safer(key, line, title),
         Some(EDIT) => app.edit_list(key),
         Some(UP) => app.change_list(key, |text| tasks::shift(text, line, title, true)),
         Some(DOWN) => app.change_list(key, |text| tasks::shift(text, line, title, false)),

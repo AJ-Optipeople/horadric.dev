@@ -478,7 +478,12 @@ impl App {
     /// Opens the project's browser pane, without the stage or the keyboard
     /// (the user may be looking at another project), and gives `session`
     /// a tab of its own in it, at `url` when given. Says which tab.
-    fn open_web_for_agent(&mut self, key: &str, session: &str, url: Option<&str>) -> Option<u64> {
+    pub(super) fn open_web_for_agent(
+        &mut self,
+        key: &str,
+        session: &str,
+        url: Option<&str>,
+    ) -> Option<u64> {
         if !self.webs.contains_key(key) {
             let serial = self.next_serial;
             self.next_serial += 1;

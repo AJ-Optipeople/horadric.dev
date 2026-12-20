@@ -691,6 +691,13 @@ pub fn agents(id: &str) -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
+/// The cyber safeguard refusal kept on session `id`'s Folio, main loop or
+/// subagent. The subagent case reaches no core Session, so this is the
+/// only surface the runner has for it. None where no Folio runs here.
+pub fn refusal(id: &str) -> Option<horadric_core::session::SafeguardRefusal> {
+    with(id, |c| c.folio.safeguard_refusal().cloned()).flatten()
+}
+
 /// Starts session `id`'s claude.exe again on its conversation, so it
 /// reads a new login, saying `said` first. One that ended starts at once,
 /// one at rest once it has ended; one at work or asking is left alone.
