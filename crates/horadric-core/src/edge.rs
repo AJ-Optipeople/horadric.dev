@@ -68,20 +68,20 @@ pub fn taper(x: f32, width: f32) -> f32 {
 }
 
 /// The band at rest, in DIPs: thin enough to pass for the bezel.
-pub const REST: f32 = 4.0;
+pub const REST: f32 = 5.0;
 /// Muted, thinner still and never moving: the one sign it does not hear.
-pub const MUTED: f32 = 1.5;
+pub const MUTED: f32 = 2.0;
 /// How much further the black comes down while the Hireling speaks,
 /// before its waves.
-pub const SWELL: f32 = 12.0;
+pub const SWELL: f32 = 16.0;
 /// The Hireling's own waves at a full voice, on top of the swell.
-pub const OWN: f32 = 26.0;
+pub const OWN: f32 = 34.0;
 /// The human's ripples at a full voice.
-pub const HUMAN: f32 = 12.0;
+pub const HUMAN: f32 = 16.0;
 /// The humps that drift along while a task is being worked on.
-pub const BUSY: f32 = 7.0;
+pub const BUSY: f32 = 9.0;
 /// The slow breath while it waits on a yes or no.
-pub const ASK: f32 = 7.0;
+pub const ASK: f32 = 9.0;
 /// The deepest the black ever reaches, which is the Hireling speaking
 /// with a task out. The human's ripples are left out: the two voices
 /// only overlap for the moment one fades into the other, and the depth
