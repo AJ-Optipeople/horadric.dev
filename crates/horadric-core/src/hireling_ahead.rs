@@ -47,7 +47,11 @@ pub fn worth(text: &str, asked: bool) -> bool {
     };
     // A reflex is tried first for these and asks no model: a talker's
     // turn beside it would act twice.
-    let command = reflex::parse(text).is_some() || reflex::everyday::parse(text).is_some();
+    // A bare number is the reflex's too while the numbers are up, and it
+    // is in neither grammar.
+    let command = reflex::parse(text).is_some()
+        || reflex::everyday::parse(text).is_some()
+        || reflex::point::number(text).is_some();
     done >= GOES_ON && !command
 }
 
