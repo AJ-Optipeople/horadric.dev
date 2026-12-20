@@ -39,15 +39,15 @@ use std::time::Instant;
 
 use horadric_core::hireling_stops as stops;
 use horadric_core::talk_key::{
-    Act, Build, Built, Button, Combo, Input, Matcher, Mode, Presses, Release, TalkKey, ALT, CTRL,
-    SHIFT,
+    Act, Build, Built, Button, Combo, Input, Matcher, Mode, Presses, Release, Start, TalkKey, ALT,
+    CTRL, SHIFT,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
+    CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
     WINDOWS_HOOK_ID, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -294,6 +294,9 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static BORN: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_BEAT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The press under way while its grace runs: how it started, its trace
+    /// turn, whether the microphone opened, and the grace's timer.
+    static QUIET: RefCell<Option<(Start, String, bool, usize)>> = const { RefCell::new(None) };
 }
 
 /// Milliseconds on this thread's own clock.
@@ -326,6 +329,7 @@ fn run(ready: mpsc::Sender<u32>) {
                         handle(e);
                     }
                 }
+                WM_TIMER if quiet_timer(msg.wParam.0) => grace(),
                 WM_TIMER => beat(),
                 _ => {}
             }
@@ -346,7 +350,10 @@ fn settle() {
         let held = PRESSES.with(|p| p.borrow().holding());
         PRESSES.with(|p| p.borrow_mut().forget());
         MATCHER.set(Matcher::default());
-        if held {
+        // One still in its grace showed nothing, so nothing is taken back.
+        if held && quiet_end() {
+            crate::dictate::held::release(false);
+        } else if held {
             crate::dictate::held::release(false);
             tell(Heard::Up {
                 release: Release::Tap,
@@ -445,18 +452,23 @@ fn handle(e: Event) {
             HELD_SLOT.set(slot);
             let turn = horadric_core::hireling_trace::new_turn("app", horadric_core::hireling_trace::now());
             horadric_core::hireling_trace::mark(&turn, "talk.down", None, "");
-            let speaking = crate::voice::speaking();
-            if speaking {
-                // Holding the key over the voice cuts it: the human has the
-                // word, and no echo canceller is needed to know it.
-                crate::app::hireling::hush();
-            }
             let opened = LIVE.load(Ordering::Acquire) && crate::dictate::held::press(&turn);
-            tell(Heard::Down {
-                turn,
-                speaking,
-                opened,
-            });
+            let start = combos()[slot].map(|c| Start::of(c, now));
+            match start {
+                Some(s) if !s.shown() => {
+                    let timer = unsafe { SetTimer(None, 0, s.left(now) as u32, None) };
+                    quiet_end();
+                    QUIET.with(|q| *q.borrow_mut() = Some((s, turn, opened, timer)));
+                }
+                _ => shown_down(turn, opened),
+            }
+        }
+        Event::Up(slot) | Event::Cancel(slot) if quiet_end() => {
+            // Still in its grace: nothing was shown, so it goes unsaid.
+            if PRESSES.with(|p| p.borrow_mut().up(slot, now_ms())).is_some() {
+                HELD_SINCE.set(None);
+                crate::dictate::held::release(false);
+            }
         }
         Event::Up(slot) => {
             let Some((release, held_ms)) = PRESSES.with(|p| p.borrow_mut().up(slot, now_ms()))
@@ -492,6 +504,58 @@ fn handle(e: Event) {
             settle();
         }
     }
+}
+
+/// What shows of a press: the voice cut and the app told, which brings up
+/// the cube and the talker.
+fn shown_down(turn: String, opened: bool) {
+    let speaking = crate::voice::speaking();
+    if speaking {
+        // Holding the key over the voice cuts it: the human has the
+        // word, and no echo canceller is needed to know it.
+        crate::app::hireling::hush();
+    }
+    tell(Heard::Down {
+        turn,
+        speaking,
+        opened,
+    });
+}
+
+/// Whether `id` is the grace's timer.
+fn quiet_timer(id: usize) -> bool {
+    QUIET.with(|q| q.borrow().as_ref().is_some_and(|(_, _, _, t)| *t == id))
+}
+
+/// The grace's timer: shown now, unless the clock says a little more is
+/// left (a timer may fire early by a tick).
+fn grace() {
+    let now = now_ms();
+    let Some((mut s, turn, opened, timer)) = QUIET.with(|q| q.borrow_mut().take()) else {
+        return;
+    };
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    if s.tick(now) {
+        shown_down(turn, opened);
+    } else {
+        let timer = unsafe { SetTimer(None, 0, s.left(now).max(1) as u32, None) };
+        QUIET.with(|q| *q.borrow_mut() = Some((s, turn, opened, timer)));
+    }
+}
+
+/// Ends a press still in its grace, its timer killed: true when there was
+/// one.
+fn quiet_end() -> bool {
+    let Some((s, turn, _, timer)) = QUIET.with(|q| q.borrow_mut().take()) else {
+        return false;
+    };
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    horadric_core::hireling_trace::mark(&turn, "dropped", None, "talk key, within its grace");
+    s.silent_end()
 }
 
 /// Queues `e` for after the callback, and wakes the thread for it.

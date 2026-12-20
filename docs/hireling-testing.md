@@ -486,7 +486,12 @@ shows the stages named.
 9a. **Combos.** Click Talk key 2, hold Ctrl, then Shift: the row shows
    "Ctrl + Shift" as it grows; let go: taken. In Notepad hold Ctrl +
    Shift and speak: it talks, and Notepad saw no stuck Ctrl after. Hold
-   Ctrl + Shift and press T: no sentence sent, the shortcut works. Set
+   Ctrl + Shift and press T: no sentence sent, the shortcut works. While
+   the Hireling speaks, press its chord (Ctrl + Shift + Space on the
+   installed one): the voice is not cut and no talk starts; tap Ctrl +
+   Shift: nothing at all. Hold Ctrl + Shift, wait a moment, speak: the
+   cube comes up about a fifth of a second in and the first word is
+   whole. Set
    Talk key 2 to Ctrl + Mouse 4: Mouse 4 alone still goes back in a
    browser, Ctrl + Mouse 4 talks. Try Shift + A, Ctrl + C, Alt + Tab
    and the Hireling's chord: each refused with a short reason. Put it

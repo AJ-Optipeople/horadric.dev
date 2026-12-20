@@ -645,6 +645,15 @@ tried by a human.
   see a Ctrl stuck or missing; a combo of modifiers only, or a lone
   right modifier, swallows nothing, and another key pressed while it is
   held drops the talk (Ctrl + Shift, then T, is a shortcut).
+- **A grace for combos that swallow nothing** (decided 2026-12-20,
+  `talk_key::Start`, `GRACE_MS` 200). Such a combo opens the microphone
+  at once (the pre-roll keeps the first syllable) but shows nothing for
+  the grace: the voice is not cut, the cube not shown, the talker not
+  started. A key joining it within the grace, the Hireling's own chord
+  among them, or letting go within it, drops it without a trace: a
+  press that short holds no word and is no tap either (a tap to hush or
+  stop is made with a key that shows). Past the grace it is a talk like
+  any other. A combo with a swallowed key still starts at once.
 - **Watched everywhere.** A low level keyboard hook, and a low level
   mouse hook only while a mouse button is a talk key, on a thread of
   their own (`hireling-talk-key`) doing nothing but pump messages, so a

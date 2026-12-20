@@ -826,6 +826,60 @@ fn brief_refusal(key: TalkKey) -> Option<&'static str> {
     })
 }
 
+/// How long a combo that swallows nothing (modifiers only, or a lone
+/// right modifier) is held quietly before anything shows: the microphone
+/// opens at once, its pre-roll keeps the first syllable, but the voice is
+/// not cut, the cube not shown and the talker not started until then. A
+/// key joining it within this was a shortcut (the Hireling's own chord,
+/// Ctrl + Shift + Space, among them), dropped without a trace on screen.
+/// Long enough for a shortcut's key to follow its modifiers, short enough
+/// that the cube still comes up as the human starts to speak.
+pub const GRACE_MS: u64 = 200;
+
+/// A talk key's press as it starts: shown at once when its key is
+/// swallowed (nothing else can have meant it), else after [`GRACE_MS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    since: u64,
+    shown: bool,
+}
+
+impl Start {
+    pub fn of(combo: Combo, now_ms: u64) -> Start {
+        Start {
+            since: now_ms,
+            shown: combo.swallows(),
+        }
+    }
+
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// At `now_ms`: true the once the grace has run out and it shows now.
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.shown || now_ms.saturating_sub(self.since) < GRACE_MS {
+            return false;
+        }
+        self.shown = true;
+        true
+    }
+
+    /// The milliseconds of grace still to run.
+    pub fn left(&self, now_ms: u64) -> u64 {
+        GRACE_MS.saturating_sub(now_ms.saturating_sub(self.since))
+    }
+
+    /// Let go of, or joined by another key: silently dropped while still
+    /// quiet (nothing was shown, so nothing is taken back, and a press too
+    /// short to hold a word is no tap either: at rest a tap does nothing,
+    /// and one meant to hush or stop is made with a key that shows),
+    /// otherwise ended as any talk is.
+    pub fn silent_end(&self) -> bool {
+        !self.shown
+    }
+}
+
 /// What a press came to when it was let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Release {
@@ -1120,6 +1174,28 @@ mod tests {
         assert_eq!(m.event(rc, Input::Key(0xA3), true, 0), (false, Some(Act::Down(0))));
         assert_eq!(m.event(rc, Input::Key(0xA3), true, CTRL), (false, None));
         assert_eq!(m.event(rc, Input::Key(0xA3), false, CTRL), (false, Some(Act::Up(0))));
+    }
+
+    #[test]
+    fn a_combo_of_modifiers_shows_only_after_its_grace() {
+        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        // A key joining within the grace (the chord's Space): dropped,
+        // nothing was shown.
+        let mut s = Start::of(cs, 1000);
+        assert!(!s.shown());
+        assert!(!s.tick(1000 + GRACE_MS - 1));
+        assert_eq!(s.left(1050), GRACE_MS - 50);
+        assert!(s.silent_end());
+        // Held past it: a talk like any other, shown once.
+        assert!(s.tick(1000 + GRACE_MS));
+        assert!(!s.tick(1000 + GRACE_MS + 50));
+        assert!(!s.silent_end());
+        // Let go before it: nothing either.
+        let s = Start::of(Combo::single(TalkKey::Key(0xA3)), 0);
+        assert!(s.silent_end());
+        // A swallowed key shows at once.
+        let s = Start::of(Combo::single(TalkKey::Mouse(Button::Forward)), 0);
+        assert!(s.shown() && !s.silent_end());
     }
 
     #[test]
