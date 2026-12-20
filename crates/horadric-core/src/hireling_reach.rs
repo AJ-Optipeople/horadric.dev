@@ -10,8 +10,9 @@
 
 /// The `horadric mcp` tools the talker and the doer have beside takeover,
 /// listed only to a Hireling session. The first two only read; the rest
-/// change something. `hireling_clear` is about the talker itself, not a
-/// project: its session ends once its turn does, never under it.
+/// change something. `hireling_clear`, `hireling_fresh` and
+/// `hireling_back` are about the talker itself, not a project: its
+/// session ends once its turn does, never under it.
 pub const TOOLS: &[&str] = &[
     "hireling_projects",
     "hireling_sessions",
@@ -25,6 +26,8 @@ pub const TOOLS: &[&str] = &[
     "hireling_say_learn",
     "hireling_say_forget",
     "hireling_clear",
+    "hireling_fresh",
+    "hireling_back",
 ];
 
 /// What the talker is told of these tools, after its own prompt.
@@ -61,7 +64,16 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     start over, call hireling_clear: once this turn ends, your next sentence goes to a fresh \
     session with nothing of this conversation in front of it, so say anything you still have \
     to say in this turn. Nothing is deleted: what was said stays in your memory, and \
-    lore_recall still finds it when the human asks.";
+    lore_recall still finds it when the human asks. When what the human asks now has nothing \
+    to do with what you and they were on in this session, call hireling_fresh with a handoff, \
+    one line on what the thread so far was about and anything still open in it, and in the \
+    same turn do or answer what they asked, as always: the session after this one starts \
+    with that line and your last answers, so nothing is lost and they wait for nothing. Say \
+    nothing about it. Never on the first command of a session, and never for a follow up, a \
+    correction or the next step of the same thing, however short. When the human asks to go \
+    back to what you were on before (go back, back to what we were doing, as we were), call \
+    hireling_back and say in a few words that you are back at it: their next sentence goes \
+    to the session of the thread before this one. One step back is all there is.";
 
 /// What the stage shows as a sentence is sent: its project, by name and
 /// folder, and the session in front there, by name and id.

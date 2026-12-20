@@ -843,7 +843,7 @@ levers for later, they come with the session:
 context, and every turn gets slower and dearer. The app keeps the last
 ten commands and what came of each as plain lines (it has them for the
 orb). When the talker passes 40 percent of its context, or has been
-quiet for an hour, the next command goes to a fresh session started
+quiet for 20 minutes, the next command goes to a fresh session started
 with those lines, and the old one ends. No model is asked for a
 summary, so rotation spends nothing unasked. Grants pass to the new
 session as in step 6.
@@ -1228,7 +1228,7 @@ showed each hand over starting a fresh doer: 4.6 to 6 s of cold start,
 of 15k tokens. Now the doer starts without a prompt when the orb comes
 up (no model call), each task goes into it as a new prompt, and it
 keeps its context between tasks. It is rotated by the talker's rule
-(40 percent of its context or an hour quiet), ended after the orb has
+(40 percent of its context or 20 minutes quiet), ended after the orb has
 been away 10 minutes or when the PC locks, and never two run. A task
 handed over after the human spoke again stops the one on and takes its
 place; within one sentence a second is refused as before. Starts are

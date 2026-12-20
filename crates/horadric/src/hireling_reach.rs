@@ -2,7 +2,9 @@
 //! (docs/plan/skydive.md, decided 2026-12-15): it lists the projects and
 //! their sessions, shows one on the stage, starts a session in a project,
 //! tells a session something, adds a quest to a project's log or removes
-//! one, learns or forgets a word dictation mishears, and clears the Hireling's own session once its turn ends. Each is
+//! one, learns or forgets a word dictation mishears, and clears the
+//! Hireling's own session, starts it fresh for a new topic or takes it back
+//! to the thread before, once its turn ends. Each is
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
 
@@ -33,6 +35,8 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_say_learn" => "hireling.say_learn",
         "hireling_say_forget" => "hireling.say_forget",
         "hireling_clear" => "hireling.clear",
+        "hireling_fresh" => "hireling.fresh",
+        "hireling_back" => "hireling.back",
         _ => return None,
     })
 }
@@ -156,6 +160,25 @@ fn tools_for(hireling: bool) -> Vec<Value> {
             json!({}),
             &[],
         ),
+        tool(
+            "hireling_fresh",
+            "Marks a change of topic: what the human asks now has nothing to do with this \
+             session so far. Do or answer what they asked in this same turn; once it ends, \
+             their next sentence goes to a fresh session that starts with your handoff and \
+             your last answers. Never on a session's first command or for a follow up.",
+            json!({
+                "handoff": s("One line: what the thread so far was about and anything still open in it"),
+            }),
+            &["handoff"],
+        ),
+        tool(
+            "hireling_back",
+            "Goes back to the thread before this one: once this turn ends, the human's next \
+             sentence goes to the session that held it, with all it knew. One step back only. \
+             Only when the human asks to go back.",
+            json!({}),
+            &[],
+        ),
     ]
 }
 
@@ -184,7 +207,7 @@ fn answer(
         body.insert("op".into(), json!(op));
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
-            "written", "said",
+            "written", "said", "handoff",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));

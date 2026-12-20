@@ -72,6 +72,30 @@ use crate::orb::{self, OrbState};
 /// microphone is deaf while the voice speaks.
 const ON_IT: &str = "On it.";
 
+/// What the orb puts before [`ON_IT`] for the first sentence of a new
+/// thread: after a long quiet, or when the talker saw the topic change.
+const NEW_THREAD: &str = "New thread.";
+
+/// The same for the first sentence after going back.
+const BACK_THREAD: &str = "Back to the earlier thread.";
+
+/// What the orb says when the thread before could not be carried on: its
+/// transcript is gone, or the CLI would not resume it.
+const BACK_LOST: &str = "I could not go back to the earlier thread, so this is a new one.";
+
+/// What `hireling_fresh` is refused with before the talker has ended a
+/// turn: a fresh session that asked for a fresh one would do so on every
+/// sentence.
+const FRESH_ALREADY: &str = "This session is fresh already. Just do or answer what the human \
+    asked.";
+
+/// What `hireling_back` is refused with when no talker came before.
+const NO_BEFORE: &str = "There is no earlier thread to go back to. Say so in a few words.";
+
+/// Within this long of its start, a talker resumed for a way back that
+/// went away is taken as a resume the CLI refused.
+const BACK_FAILS_WITHIN: Duration = Duration::from_secs(60);
+
 /// How long a talker may take to come up before one that is not running
 /// is taken for one that died.
 const COMING_UP: Duration = Duration::from_secs(10);
@@ -186,6 +210,25 @@ struct State {
     /// The talker called `hireling_clear`: it ends once its turn does,
     /// and the next one starts with no memory carried ([`ask_clear`]).
     clear: bool,
+    /// The talker called `hireling_fresh`, with this handoff: it ends
+    /// once its turn does ([`ask_fresh`]).
+    fresh: Option<String>,
+    /// The talker called `hireling_back`: it ends once its turn does, and
+    /// the next one resumes the thread before ([`ask_back`]).
+    back: bool,
+    /// What the next talker's first prompt starts with, before the lines
+    /// carried: the thread before in a line, or that it is back in its
+    /// own.
+    handoff: Option<String>,
+    /// The conversation the next talker started carries on.
+    resume: Option<String>,
+    /// The talker now was started to carry on the thread before and has
+    /// not ended a turn yet: gone this early, its resume failed.
+    went_back: bool,
+    /// The talker before this one, which `hireling_back` goes back to.
+    before: Option<talk::Before>,
+    /// What the orb's next "On it." starts with: a new thread began.
+    mark: Option<&'static str>,
     /// The human went on speaking right after a sentence ([`resumed`]):
     /// what waits is not sent until the rest of it comes, or since when.
     held: Option<Instant>,
@@ -550,7 +593,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
         s.waiting.push(text);
     });
     orb::set_state(OrbState::Thinking);
-    orb::set_line(ON_IT);
+    orb::set_line(&on_it());
     // After "On it", so the line saying a limit is near is seen once.
     app.hireling_mark_limits();
     app.hireling_summon();
@@ -777,6 +820,8 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     talker::carry_save(&st.memory);
                 }
                 st.turn_out = false;
+                // It answered: the thread before was carried on.
+                st.went_back = false;
                 st.hushed = false;
                 st.last_turn = Some(Instant::now());
                 // The sentence does not outlive its turn: a later turn
@@ -822,6 +867,40 @@ pub(crate) fn live(id: &str) {
 /// cut the answer the human waits for.
 pub(super) fn ask_clear() {
     with(|s| s.clear = true);
+}
+
+/// The talker saw the topic change, from inside the turn that answers the
+/// new one: it is ended once that turn ends
+/// ([`App::hireling_fresh_if_asked`]), and the next one is told `handoff`.
+pub(super) fn ask_fresh(handoff: &str) -> Result<(), &'static str> {
+    with(|s| match s.last_turn {
+        None => Err(FRESH_ALREADY),
+        Some(_) => {
+            s.fresh = Some(handoff.to_string());
+            Ok(())
+        }
+    })
+}
+
+/// The human asked for the thread before: the talker is ended once its
+/// turn ends, and the next one carries that thread on.
+pub(super) fn ask_back() -> Result<(), &'static str> {
+    with(|s| match s.before {
+        None => Err(NO_BEFORE),
+        Some(_) => {
+            s.back = true;
+            Ok(())
+        }
+    })
+}
+
+/// The orb's line as a sentence goes to the talker, with the mark of a
+/// new thread before it the once.
+fn on_it() -> String {
+    match with(|s| s.mark.take()) {
+        Some(mark) => format!("{mark} {ON_IT}"),
+        None => ON_IT.to_string(),
+    }
 }
 
 /// A prompt of the app's own went to the talker (the doer's report): its
@@ -978,8 +1057,13 @@ impl App {
         // Before any talker is taken up or started: the lines the app
         // before this one left are this one's to carry.
         with(|s| {
-            if !std::mem::replace(&mut s.carry_read, true) && s.memory.is_empty() {
-                s.memory = talker::carry_load();
+            if !std::mem::replace(&mut s.carry_read, true) {
+                if s.memory.is_empty() {
+                    s.memory = talker::carry_load();
+                }
+                if s.before.is_none() {
+                    s.before = talker::before_load();
+                }
             }
         });
         let have = with(|s| s.talker.clone());
@@ -998,7 +1082,9 @@ impl App {
             });
             return;
         }
-        match self.hireling_start() {
+        let resume = with(|s| s.resume.take());
+        let back = resume.is_some();
+        match self.hireling_start(resume) {
             Ok(id) => {
                 // What the human allowed the old one is still allowed:
                 // rotating is the app's doing, not a new helper.
@@ -1009,7 +1095,9 @@ impl App {
                     s.talker = Some(id);
                     s.started = Some(Instant::now());
                     s.reply = Reply::default();
-                    s.carry = !s.memory.is_empty();
+                    // One that carries its own thread on has those lines.
+                    s.carry = !back && !s.memory.is_empty();
+                    s.went_back = back;
                     s.turn_out = false;
                     // The quiet that rotated the last one is not this
                     // one's: kept, every sentence before its first turn
@@ -1070,12 +1158,14 @@ impl App {
         if !told.is_empty() {
             prompt = format!("{}\n\n{prompt}", told.join("\n"));
         }
-        let carried = with(|s| match std::mem::take(&mut s.carry) {
-            true => s.memory.carried(),
+        let (handoff, carry) = with(|s| (s.handoff.take(), std::mem::take(&mut s.carry)));
+        let carried = match carry {
+            true => with(|s| s.memory.carried()),
             false => String::new(),
-        });
-        if !carried.is_empty() {
-            prompt = format!("{carried}\n\n{prompt}");
+        };
+        let first = talk::first_words(handoff.as_deref().unwrap_or_default(), &carried);
+        if !first.is_empty() {
+            prompt = format!("{first}\n\n{prompt}");
         }
         // First of all: the session holds words the human never finished.
         let cut = with(|s| std::mem::take(&mut s.cut_short));
@@ -1116,6 +1206,9 @@ impl App {
             with(|s| {
                 s.waiting.insert(0, words);
                 s.cut_short = cut;
+                // Still to be told: this prompt never reached it.
+                s.handoff = handoff;
+                s.carry = carry;
             });
             for line in told {
                 reflex::tell_again(line);
@@ -1276,6 +1369,7 @@ impl App {
         reflex::tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
+        self.hireling_fresh_if_asked();
         self.hireling_unstick();
         self.hireling_send();
         self.hireling_rest_if_idle();
@@ -1336,6 +1430,28 @@ impl App {
         }
         let up = with(|s| s.started.is_some_and(|t| t.elapsed() < COMING_UP));
         if up || crate::folio::running(&id) {
+            return;
+        }
+        // The CLI would not carry the thread before on: a fresh talker
+        // takes what waits, told the carried lines, and the human is told.
+        let no_way_back = with(|s| {
+            let early = s.started.is_some_and(|t| t.elapsed() < BACK_FAILS_WITHIN);
+            std::mem::take(&mut s.went_back) && early
+        });
+        if no_way_back {
+            self.hireling_end(&id);
+            with(|s| {
+                s.talker = None;
+                s.rotated = Some(id);
+                s.turn_out = false;
+                s.current = None;
+                s.front = None;
+                s.handoff = None;
+                s.mark = Some(NEW_THREAD);
+            });
+            orb::set_line(BACK_LOST);
+            speak(BACK_LOST);
+            self.hireling_summon();
             return;
         }
         let lost = with(|s| {
@@ -1455,6 +1571,7 @@ impl App {
         self.hireling_ahead_tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
+        self.hireling_fresh_if_asked();
         self.hireling_unstick();
         self.hireling_send();
         self.hireling_rest_if_idle();
@@ -1480,7 +1597,9 @@ impl App {
 
     /// Starts the next command in a fresh talker when this one is past
     /// the rotation rule. Nothing is summarized: the fresh one is told
-    /// the memory's plain lines.
+    /// the memory's plain lines. After a long quiet the one ended is the
+    /// thread before, to go back to, and the orb marks the new one; one
+    /// that was full goes on as the same thread.
     fn hireling_rotate(&mut self) {
         let Some(id) = with(|s| s.talker.clone()) else {
             return;
@@ -1490,14 +1609,82 @@ impl App {
             (s.reply.context_percent(), quiet, s.turn_out)
         });
         // Never under a turn: ending it would lose the command in flight.
-        if out || !talk::rotate(percent, quiet) || !crate::folio::ready(&id) {
+        let Some(why) = talk::rotated(percent, quiet) else {
+            return;
+        };
+        if out || !crate::folio::ready(&id) {
             return;
         }
+        let quiet = why == talk::Rotated::Quiet;
+        let before = (quiet.then(|| self.hireling_conversation(&id)).flatten())
+            .and_then(|c| talk::Before::of(&c));
         self.hireling_end(&id);
+        if quiet {
+            talker::before_save(before.as_ref());
+        }
         with(|s| {
             s.talker = None;
             s.rotated = Some(id);
+            if quiet {
+                s.before = before;
+                s.mark = Some(NEW_THREAD);
+            }
         });
+    }
+
+    /// Ends the talker that called `hireling_fresh` or `hireling_back`
+    /// once the turn it called from is over, as a rotation ends one, and
+    /// starts the next at once so it is warm for the human's next
+    /// sentence. After `hireling_fresh` the next one is told the handoff
+    /// and the lines carried: unlike a clear, nothing is dropped. After
+    /// `hireling_back` it carries on the conversation of the talker
+    /// before, or, when that transcript is gone, starts fresh with the
+    /// lines carried and the orb says so. Either way the one ended here
+    /// becomes the thread before, so going back twice comes back here.
+    /// The grants pass on as in a rotation.
+    fn hireling_fresh_if_asked(&mut self) {
+        let (asked, out, superseded) =
+            with(|s| (s.fresh.is_some() || s.back, s.turn_out, s.superseded));
+        if !horadric_core::hireling_reach::clear_now(asked, out, superseded) {
+            return;
+        }
+        let (handoff, back, to, talker) = with(|s| {
+            let back = std::mem::take(&mut s.back);
+            let to = back.then(|| s.before.take()).flatten();
+            (s.fresh.take(), back, to, s.talker.take())
+        });
+        // It went away by itself: there is no thread to leave.
+        let Some(id) = talker else {
+            with(|s| s.before = s.before.take().or(to));
+            return;
+        };
+        let held = self.hireling_conversation(&id);
+        self.hireling_end(&id);
+        let resume = to
+            .map(|b| b.session)
+            .filter(|c| talker::has_transcript(c));
+        let lost = back && resume.is_none();
+        let before = held.as_deref().and_then(talk::Before::of);
+        talker::before_save(before.as_ref());
+        with(|s| {
+            s.rotated = Some(id);
+            s.before = before;
+            s.handoff = match (back, lost) {
+                (true, false) => Some(talk::BACK.to_string()),
+                (true, true) => None,
+                (false, _) => handoff.map(|h| talk::handoff(&h)),
+            };
+            s.mark = Some(match back && !lost {
+                true => BACK_THREAD,
+                false => NEW_THREAD,
+            });
+            s.resume = resume;
+        });
+        if lost {
+            orb::set_line(BACK_LOST);
+            speak(BACK_LOST);
+        }
+        self.hireling_summon();
     }
 
     /// Ends the talker that called `hireling_clear` once the turn it called
@@ -1521,6 +1708,15 @@ impl App {
             s.memory = Memory::default();
             s.carry = false;
             talker::carry_save(&s.memory);
+            // A clear outdoes a new topic asked in the same turn, and
+            // leaves no thread to go back to.
+            s.fresh = None;
+            s.back = false;
+            s.handoff = None;
+            s.resume = None;
+            s.mark = None;
+            s.before = None;
+            talker::before_save(None);
             s.talker.take()
         });
         if let Some(id) = talker {

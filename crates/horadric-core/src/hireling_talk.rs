@@ -44,9 +44,25 @@ pub const MODEL: &str = "haiku";
 /// The talker goes to a fresh session past this much of its context.
 pub const ROTATE_AT_PERCENT: f32 = 40.0;
 
-/// Or after this long quiet: the prompt cache is long cold by then, so
-/// the old context is all cost.
-pub const ROTATE_QUIET_SECS: u64 = 60 * 60;
+/// Or after this long quiet: the prompt cache is cold by then, and what
+/// the human says next is seldom about what was said before it. Its
+/// memory holds everything said, so a fresh session loses little
+/// (decided 2026-12-21, an hour before).
+pub const ROTATE_QUIET_SECS: u64 = 20 * 60;
+
+/// The file in the Hireling's folder that holds the [`Before`], beside
+/// [`CARRY_FILE`], so going back works after a reload too.
+pub const BEFORE_FILE: &str = "before.json";
+
+/// How much of a handoff is told: it is asked for as one line, and a
+/// model that wrote a page would have it read by every turn after.
+const HANDOFF_MOST: usize = 400;
+
+/// What a talker resumed by `hireling_back` is told before its first
+/// command: its own context ends where the human left the thread.
+pub const BACK: &str = "The human asked to come back to this thread. They spoke of other \
+    things with another session of yours meanwhile; ask lore_recall when you need what was \
+    said there.";
 
 /// How many commands, and what came of each, a fresh talker is told.
 pub const KEPT: usize = 10;
@@ -359,11 +375,89 @@ impl Memory {
     }
 }
 
-/// Whether the next command goes to a fresh session: past
-/// [`ROTATE_AT_PERCENT`] of the context, or quiet for
-/// [`ROTATE_QUIET_SECS`].
+/// Why the next command goes to a fresh session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotated {
+    /// Quiet for [`ROTATE_QUIET_SECS`]: to the human a new thread.
+    Quiet,
+    /// Past [`ROTATE_AT_PERCENT`] of the context: the same thread goes
+    /// on, in a session with room.
+    Full,
+}
+
+/// Whether the next command goes to a fresh session, and why: quiet for
+/// [`ROTATE_QUIET_SECS`], or past [`ROTATE_AT_PERCENT`] of the context.
+/// The quiet is named first: it is what the human would call it.
+pub fn rotated(context_percent: f32, quiet_secs: u64) -> Option<Rotated> {
+    if quiet_secs >= ROTATE_QUIET_SECS {
+        Some(Rotated::Quiet)
+    } else if context_percent >= ROTATE_AT_PERCENT {
+        Some(Rotated::Full)
+    } else {
+        None
+    }
+}
+
+/// Whether the next command goes to a fresh session at all ([`rotated`]).
 pub fn rotate(context_percent: f32, quiet_secs: u64) -> bool {
-    context_percent >= ROTATE_AT_PERCENT || quiet_secs >= ROTATE_QUIET_SECS
+    rotated(context_percent, quiet_secs).is_some()
+}
+
+/// What the talker that follows a change of topic is told of the thread
+/// before, from the one line `about` the old talker gave. Empty for an
+/// empty line.
+pub fn handoff(about: &str) -> String {
+    let line = about.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return String::new();
+    }
+    let line: String = line.chars().take(HANDOFF_MOST).collect();
+    format!(
+        "The human went on to something new, so this is a fresh session. The thread before \
+         it, which they may come back to: {line}"
+    )
+}
+
+/// What goes in front of a fresh talker's first prompt: the `handoff`
+/// line when there is one ([`handoff`], [`BACK`]), then the lines
+/// `carried` ([`Memory::carried`]). Empty when both are.
+pub fn first_words(handoff: &str, carried: &str) -> String {
+    let parts = [handoff.trim(), carried.trim()];
+    let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+    parts.join("\n\n")
+}
+
+/// The talker before this one, by the Claude Code conversation it held:
+/// what "go back to what we were doing" resumes. One step back only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Before {
+    pub session: String,
+}
+
+impl Before {
+    /// The talker that held conversation `session`. None for an id that
+    /// is not one: it becomes an argument of the CLI and a file's name.
+    pub fn of(session: &str) -> Option<Before> {
+        let ok = !session.is_empty()
+            && session.len() <= 64
+            && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !session.starts_with('-');
+        ok.then(|| Before {
+            session: session.to_string(),
+        })
+    }
+
+    /// As [`BEFORE_FILE`] holds it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// What a [`BEFORE_FILE`]'s `text` holds. None for a file that does
+    /// not read or holds no id: then there is nothing to go back to.
+    pub fn from_json(text: &str) -> Option<Before> {
+        let b: Before = serde_json::from_str(text).ok()?;
+        Before::of(&b.session)
+    }
 }
 
 /// Whether the orb shows the limits' mark: any limit of the account at
@@ -776,10 +870,48 @@ mod tests {
     }
 
     #[test]
-    fn rotation_at_forty_percent_or_an_hour_quiet() {
-        assert!(!rotate(39.9, 3599));
+    fn rotation_at_forty_percent_or_twenty_minutes_quiet() {
+        assert!(!rotate(39.9, 1199));
         assert!(rotate(40.0, 0));
-        assert!(rotate(1.0, 3600));
+        assert!(rotate(1.0, 1200));
+        assert_eq!(rotated(39.9, 1199), None);
+        assert_eq!(rotated(40.0, 0), Some(Rotated::Full));
+        assert_eq!(rotated(1.0, 1200), Some(Rotated::Quiet));
+        // Both: the human was away, which is what they would call it.
+        assert_eq!(rotated(90.0, 5000), Some(Rotated::Quiet));
+    }
+
+    #[test]
+    fn a_fresh_talker_gets_the_handoff_before_the_carried_lines() {
+        let mut m = Memory::default();
+        m.remember("book the train", "Done, it is booked.");
+        let h = handoff("  the trip to Oslo;\n hotel still open ");
+        assert!(h.ends_with("the trip to Oslo; hotel still open"));
+        assert!(!h.contains('\n'));
+        let first = first_words(&h, &m.carried());
+        assert!(first.find("Oslo").unwrap() < first.find("book the train").unwrap());
+        // Either alone stands alone, and nothing is no words at all.
+        assert_eq!(first_words("", &m.carried()), m.carried());
+        assert_eq!(first_words(BACK, ""), BACK);
+        assert_eq!(first_words(" ", ""), "");
+        assert_eq!(handoff(" \n "), "");
+        // A page of handoff is cut to a line's worth.
+        assert!(handoff(&"word ".repeat(500)).chars().count() < HANDOFF_MOST + 200);
+    }
+
+    #[test]
+    fn the_talker_before_survives_a_file_and_is_an_id_only() {
+        let b = Before::of("0b5c1f0e-9d1c-4f6e-8f43-2a8d9b1c7e55").unwrap();
+        assert_eq!(Before::from_json(&b.to_json()), Some(b));
+        assert_eq!(Before::from_json(""), None);
+        assert_eq!(Before::from_json("not json"), None);
+        assert_eq!(Before::from_json(r#"{"session":""}"#), None);
+        // Never a flag, a path or a second argument.
+        for bad in ["--model=x", "../x", "a b", "a.jsonl", "a/b"] {
+            assert_eq!(Before::of(bad), None, "{bad}");
+            let file = serde_json::json!({ "session": bad }).to_string();
+            assert_eq!(Before::from_json(&file), None, "{bad}");
+        }
     }
 
     #[test]

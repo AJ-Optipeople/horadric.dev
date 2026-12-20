@@ -9,8 +9,9 @@
 //! `send_prompt`, and `horadric quest add` and `remove`. `word_learn` and
 //! `word_forget` edit dictation's word list, and `say_learn` and
 //! `say_forget` the list of how words are said, as the human's own edit of
-//! either does. `clear` only marks the talker to be ended once its turn does
-//! ([`super::ask_clear`]).
+//! either does. `clear`, `fresh` and `back` only mark the talker to be ended
+//! once its turn does ([`super::ask_clear`], [`super::ask_fresh`],
+//! [`super::ask_back`]).
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,15 @@ fn unvouched(op: &str, said: Said) -> bool {
 const CLEARED: &str = "Cleared. Once this turn ends, the human's next sentence goes to a fresh \
     session with nothing of this one in front of it. What was said stays in memory. Finish \
     what you were saying now.";
+
+/// What `hireling_fresh` answers: the turn it came in is still the old
+/// talker's, and the human waits for its answer.
+const FRESH: &str = "Noted. Now do or answer what the human asked, in this turn, and say \
+    nothing about the new session.";
+
+/// What `hireling_back` answers.
+const BACK: &str = "Once this turn ends, the human's next sentence goes to the thread before \
+    this one. Say in a few words that you are back at it, and nothing more.";
 
 /// How much of a session's last reply the listing tells.
 const SAID_CHARS: usize = 240;
@@ -133,6 +143,12 @@ impl App {
                 super::ask_clear();
                 Ok(CLEARED.to_string())
             }
+            "hireling.fresh" => super::ask_fresh(word(b, "handoff"))
+                .map(|()| FRESH.to_string())
+                .map_err(str::to_string),
+            "hireling.back" => super::ask_back()
+                .map(|()| BACK.to_string())
+                .map_err(str::to_string),
             _ => Err("unknown Hireling call".to_string()),
         };
         match answer {
@@ -550,7 +566,13 @@ mod tests {
             assert!(!unvouched(op, Said::Typed), "{op}");
         }
         // Showing a session and learning a word put no words into one.
-        for op in ["hireling.show", "hireling.word_learn", "hireling.clear"] {
+        for op in [
+            "hireling.show",
+            "hireling.word_learn",
+            "hireling.clear",
+            "hireling.fresh",
+            "hireling.back",
+        ] {
             assert!(!unvouched(op, Said::SpokenOverOutput), "{op}");
         }
     }

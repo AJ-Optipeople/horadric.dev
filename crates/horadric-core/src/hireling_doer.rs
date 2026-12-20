@@ -260,8 +260,8 @@ mod tests {
         assert_eq!(between(None, short, None, false), Between::Keep);
         let full = talk::ROTATE_AT_PERCENT;
         assert_eq!(between(Some(full), short, None, false), Between::Rotate);
-        let hour = Duration::from_secs(talk::ROTATE_QUIET_SECS);
-        assert_eq!(between(Some(1.0), hour, None, false), Between::Rotate);
+        let quiet = Duration::from_secs(talk::ROTATE_QUIET_SECS);
+        assert_eq!(between(Some(1.0), quiet, None, false), Between::Rotate);
         // The orb away a while is kept; away long, or locked, ends it.
         let away = Some(ORB_AWAY - Duration::from_secs(1));
         assert_eq!(between(Some(1.0), short, away, false), Between::Keep);
@@ -270,7 +270,7 @@ mod tests {
             Between::End
         );
         assert_eq!(between(Some(1.0), short, None, true), Between::End);
-        assert_eq!(between(Some(full), hour, None, true), Between::End);
+        assert_eq!(between(Some(full), quiet, None, true), Between::End);
     }
 
     #[test]

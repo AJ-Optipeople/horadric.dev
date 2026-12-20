@@ -38,7 +38,7 @@ use horadric_hooks::listener::BrowserCall;
 use serde_json::{json, Value};
 
 use super::super::App;
-use super::{guard, inbox, reflex, with, ON_IT};
+use super::{guard, inbox, on_it, reflex, with};
 use crate::orb::{self, OrbState};
 
 /// A sentence the talker has before its pause is over.
@@ -329,7 +329,7 @@ impl App {
         orb::set_heard(text);
         if a.kept.is_empty() {
             orb::set_state(OrbState::Thinking);
-            orb::set_line(ON_IT);
+            orb::set_line(&on_it());
         }
         self.hireling_mark_limits();
         for (h, failed) in a.kept {

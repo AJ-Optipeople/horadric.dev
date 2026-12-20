@@ -66,19 +66,57 @@ pub(super) fn carry_load() -> talk::Memory {
     talk::Memory::from_json(text.as_deref().unwrap_or(""))
 }
 
-/// Keeps the lines for the next app. Through a new file, so a crash
-/// leaves the old one whole. A write that fails loses only the carry:
-/// what was said is in the lore.
+/// Keeps the lines for the next app. A write that fails loses only the
+/// carry: what was said is in the lore.
 pub(super) fn carry_save(memory: &talk::Memory) {
-    let Some(dir) = folder() else {
-        return;
-    };
-    let new = dir.join(format!("{}.new", talk::CARRY_FILE));
-    let done = std::fs::write(&new, memory.to_json())
-        .and_then(|_| std::fs::rename(&new, dir.join(talk::CARRY_FILE)));
-    if let Err(e) = done {
+    if let Err(e) = keep_file(talk::CARRY_FILE, &memory.to_json()) {
         eprintln!("horadric: the Hireling's carried lines were not kept: {e}");
     }
+}
+
+/// Writes `text` as file `name` of the Hireling's folder. Through a new
+/// file, so a crash leaves the old one whole.
+fn keep_file(name: &str, text: &str) -> std::io::Result<()> {
+    let dir = folder().ok_or(std::io::ErrorKind::NotFound)?;
+    let new = dir.join(format!("{name}.new"));
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, dir.join(name))
+}
+
+/// The talker before the one now, as the app that ran before left it.
+/// None when there is none to go back to.
+pub(super) fn before_load() -> Option<talk::Before> {
+    let file = horadric_hooks::state_dir()?
+        .join(talk::FOLDER)
+        .join(talk::BEFORE_FILE);
+    talk::Before::from_json(&std::fs::read_to_string(file).ok()?)
+}
+
+/// Keeps which talker came before, or with None that none did: a file
+/// left behind would take the human back to a thread they cleared.
+pub(super) fn before_save(before: Option<&talk::Before>) {
+    let done = match before {
+        Some(b) => keep_file(talk::BEFORE_FILE, &b.to_json()),
+        None => match folder() {
+            Some(dir) => match std::fs::remove_file(dir.join(talk::BEFORE_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        },
+    };
+    if let Err(e) = done {
+        eprintln!("horadric: the Hireling's earlier thread was not kept: {e}");
+    }
+}
+
+/// Whether the transcript of conversation `session` of the Hireling's is
+/// still on disk, so the CLI can carry it on.
+pub(super) fn has_transcript(session: &str) -> bool {
+    horadric_hooks::state_dir().is_some_and(|d| {
+        let dir = d.join(talk::FOLDER);
+        horadric_hooks::transcript::path(&dir.to_string_lossy(), session).is_some()
+    })
 }
 
 impl App {
@@ -104,6 +142,15 @@ impl App {
         self.end(id);
     }
 
+    /// The Claude Code conversation Hireling session `id` holds, once it
+    /// is known: what going back to it resumes.
+    pub(super) fn hireling_conversation(&self, id: &str) -> Option<String> {
+        crate::folio::conversation(id).or_else(|| {
+            let r = self.shared.registry.lock().ok()?;
+            r.get(id)?.claude_session_id.clone()
+        })
+    }
+
     /// Whether session `id` is one of the Hireling's, the talker or the
     /// doer: its project is the Hireling's folder.
     pub(crate) fn hireling_owns(&self, id: &str) -> bool {
@@ -113,8 +160,9 @@ impl App {
     }
 
     /// Starts the talker: hidden, quiet, a Folio with only the takeover
-    /// tools, in the Hireling's folder, traced in the rolling turn.
-    pub(super) fn hireling_start(&mut self) -> Result<String, String> {
+    /// tools, in the Hireling's folder, traced in the rolling turn. With
+    /// `resume` it carries on that conversation of an earlier talker.
+    pub(super) fn hireling_start(&mut self, resume: Option<String>) -> Result<String, String> {
         let dir = folder().ok_or("it has no folder to work in")?;
         // A folder nobody was asked about would stop the session at
         // Claude Code's question, unseen.
@@ -127,6 +175,7 @@ impl App {
         self.start_session(SessionSpec {
             id: Some(id),
             name: Some(NAME.into()),
+            resume,
             // The talker's fence on its setting's model, with the hand
             // over to the doer allowed.
             args: horadric_core::hireling_models::talker_args(
