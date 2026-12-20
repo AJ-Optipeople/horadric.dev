@@ -140,9 +140,11 @@ thread_local! {
     static TABS: RefCell<HashMap<u64, TabState>> = RefCell::new(HashMap::new());
     /// The origins the agent's own code ran on, in any tab of any project.
     static TAINTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// The documents (site, loader id) that showed a site when the app
-    /// cleared its storage, which a fill on that site waits out.
-    static STALE: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
+    /// The documents (loader ids) that showed each site at its last clear,
+    /// which a fill on that site waits out (`is_stale`). Replaced at each
+    /// clear: a document from an older clear still open was open at the
+    /// newer one too, so it is named again, and closed ones drop out.
+    static STALE: RefCell<HashMap<String, HashSet<String>>> = RefCell::new(HashMap::new());
     /// The sites the app cleared since the agent's code last ran on them,
     /// each with the documents that showed it at the clear (`since_clear`).
     static CLEARED: RefCell<HashMap<String, HashSet<String>>> = RefCell::new(HashMap::new());
@@ -858,21 +860,6 @@ fn checked(
                     }
                 }
             }
-            // A page of a tainted site open in any tab could carry the
-            // agent's code and write its storage back after the clear, so
-            // those documents are named stale, and a fill anywhere waits
-            // until none of them shows any more. A site cleared only for a
-            // worker (its own, as a PWA registers on every load) has no
-            // such page, and holding every fill on another session's tab
-            // left the agent nothing it could do.
-            if tainted {
-                STALE.with(|s| {
-                    let mut s = s.borrow_mut();
-                    for l in &showing {
-                        s.insert((site.clone(), l.clone()));
-                    }
-                });
-            }
             clear_site(job, showing, seen);
         });
     });
@@ -950,7 +937,7 @@ fn hold_bypass(job: Job) {
                 .iter()
                 .filter(|(url, _)| origin(url).as_deref() == Some(site.as_str()))
                 .any(|(_, loader)| {
-                    tainted || STALE.with(|s| s.borrow().contains(&(site.clone(), loader.clone())))
+                    tainted || is_stale(&site, loader)
                 })
                 .then(|| p.url.clone())
         });
@@ -1017,13 +1004,27 @@ fn taint_origin(url: &str) {
 /// is sent and answered while other tabs go on, so that code may have run
 /// after it and left storage the clear never saw. False then, and the
 /// site stays tainted.
+///
+/// The documents `showing` are also named stale, whatever caused the
+/// clear: a worker planted before a restart (which forgets `TAINTED`) can
+/// control a page in another tab and write storage back after the clear,
+/// and the tab's worker bypass covers only the sign in request. This does
+/// not loop as issue #37 did: the site is cleared again only when tainted
+/// again, so each stale page needs one reload, and a page loaded after the
+/// clear has a loader id no clear named.
 fn cleared(site: &str, showing: HashSet<String>, seen: u64) -> bool {
     if taints_of(site) != seen {
         return false;
     }
     TAINTED.with(|t| t.borrow_mut().remove(site));
+    STALE.with(|s| s.borrow_mut().insert(site.to_string(), showing.clone()));
     CLEARED.with(|c| c.borrow_mut().insert(site.to_string(), showing));
     true
+}
+
+/// Whether the document `loader` showed `site` when the app last cleared it.
+fn is_stale(site: &str, loader: &str) -> bool {
+    STALE.with(|s| s.borrow().get(site).is_some_and(|d| d.contains(loader)))
 }
 
 /// Asks the human, unless the login is allowed here for good, and fills.
@@ -1424,6 +1425,37 @@ mod tests {
         assert_eq!(since_clear(site, "OTHER"), Since::Reload);
         assert_eq!(since_clear(site, "L2"), Since::Go);
         assert_eq!(since_clear(site, "FROM_ANOTHER_TAB"), Since::Go);
+    }
+
+    #[test]
+    fn a_worker_only_clear_holds_other_open_pages_once() {
+        let site = "https://worker.example";
+        // Not tainted: cleared only for a worker, as after a restart.
+        assert!(!TAINTED.with(|t| t.borrow().contains(site)));
+        let showing = HashSet::from(["MINE".to_string(), "OTHER_TAB".to_string()]);
+        assert!(cleared(site, showing, taints_of(site)));
+        assert!(is_stale(site, "MINE"));
+        assert!(is_stale(site, "OTHER_TAB"));
+        // Both tabs reload. The site registers its worker again, but no
+        // new clear comes, and the reloaded pages are not stale.
+        for loader in ["MINE_RELOADED", "OTHER_RELOADED"] {
+            assert_eq!(since_clear(site, loader), Since::Go);
+            assert!(!is_stale(site, loader));
+        }
+        assert_eq!(since_clear(site, "MINE"), Since::Reload);
+    }
+
+    #[test]
+    fn a_new_clear_names_only_the_pages_open_at_it() {
+        let site = "https://reclear.example";
+        let first = HashSet::from(["OLD".to_string(), "CLOSED".to_string()]);
+        assert!(cleared(site, first, taints_of(site)));
+        taint_origin("https://reclear.example/");
+        let second = HashSet::from(["OLD".to_string(), "NEW".to_string()]);
+        assert!(cleared(site, second, taints_of(site)));
+        assert!(is_stale(site, "OLD"));
+        assert!(is_stale(site, "NEW"));
+        assert!(!is_stale(site, "CLOSED"));
     }
 
     #[test]
