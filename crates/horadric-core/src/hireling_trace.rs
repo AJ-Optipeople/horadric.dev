@@ -190,7 +190,54 @@ pub fn table(turns: &[Turn]) -> String {
             secs(total)
         ));
     }
+    let ahead = Ahead::of(turns);
+    if ahead.sent > 0 {
+        out.push_str(&format!(
+            "thinking ahead: {} sent, {} confirmed, {} wasted\n",
+            ahead.sent, ahead.confirmed, ahead.wasted
+        ));
+    }
     out
+}
+
+/// The stage marked when a sentence goes to the talker before its pause
+/// is over (see [`crate::hireling_ahead`]), `n` the words' length.
+pub const AHEAD_SENT: &str = "ahead.sent";
+
+/// The talker's first word or tool of such a turn, kept unseen: `n` the
+/// ms since it went, which is the round trip the pause covered.
+pub const AHEAD_FIRST: &str = "ahead.first";
+
+/// The pause ended on the same words and the turn went live: `n` the ms
+/// it had run by then, which is what thinking ahead saved.
+pub const AHEAD_CONFIRMED: &str = "ahead.confirmed";
+
+/// The human went on and the turn was cut: `n` the ms it ran for nothing,
+/// the note why and how many were cut this run.
+pub const AHEAD_WASTED: &str = "ahead.wasted";
+
+/// How the turns sent ahead of their pause ended, over `turns`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ahead {
+    pub sent: u64,
+    pub confirmed: u64,
+    /// Turns of the talker that were cut: tokens and a stop for nothing.
+    pub wasted: u64,
+}
+
+impl Ahead {
+    pub fn of(turns: &[Turn]) -> Ahead {
+        let count = |stage: &str| {
+            (turns.iter().flat_map(|t| &t.marks))
+                .filter(|m| m.stage == stage)
+                .count() as u64
+        };
+        Ahead {
+            sent: count(AHEAD_SENT),
+            confirmed: count(AHEAD_CONFIRMED),
+            wasted: count(AHEAD_WASTED),
+        }
+    }
 }
 
 /// The lines of `text` no older than [`KEEP`] before `now`, None when
@@ -438,6 +485,28 @@ mod tests {
             n: None,
             note: String::new(),
         })
+    }
+
+    #[test]
+    fn hireling_trace_counts_the_turns_sent_ahead_and_the_wasted_ones() {
+        // One sentence cut once and then confirmed, one confirmed at once.
+        let text = [
+            m(1_000_000, "a", "app", AHEAD_SENT),
+            m(1_400_000, "a", "app", AHEAD_WASTED),
+            m(2_000_000, "a", "app", AHEAD_SENT),
+            m(2_900_000, "a", "app", AHEAD_FIRST),
+            m(3_000_000, "a", "app", AHEAD_CONFIRMED),
+            m(9_000_000, "b", "app", AHEAD_SENT),
+            m(9_800_000, "b", "app", AHEAD_CONFIRMED),
+        ]
+        .join("\n");
+        let all = turns(&text, 10);
+        let ahead = Ahead::of(&all);
+        assert_eq!((ahead.sent, ahead.confirmed, ahead.wasted), (3, 2, 1));
+        assert!(table(&all).contains("thinking ahead: 3 sent, 2 confirmed, 1 wasted"));
+        // No line for a trace with no such turn.
+        let plain = turns(&m(1, "c", "app", "chord.down"), 10);
+        assert!(!table(&plain).contains("thinking ahead"));
     }
 
     #[test]
