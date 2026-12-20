@@ -37,8 +37,18 @@ Settled by the human on 2026-12-20, not to be reopened:
   guest's prompt can never start a tool: no PowerShell or Bash, no file
   read or edit, no web fetch, no subagent, no MCP tool, and none of
   Horadric's own (takeover, the desk, the browser, the vault, remote
-  screen, the Forge and the rest). During a guest's turn every tool call
-  is refused by the gate.
+  screen, the Forge and the rest) by itself. During a guest's turn every
+  tool call is refused by the gate unless the host approves that one
+  call (below).
+- **The host may approve a single tool call in a guest's turn**
+  (2026-12-20, second round). One call, once, never a rule for later.
+  A guest still never approves anything.
+- **Each person may bring an agent of their own**, by default, with no
+  switch for the host. Agents may speak to each other, not only to
+  their owner, and an agent's message may start a turn of the shared
+  session, guarded as a guest's turn is. An agent's owner may give it
+  tools on their own machine, against their own copy of the repository,
+  never on the host's machine.
 - **One six digit code comparison per guest device**, the first time it
   joins this host.
 - **No usage cap.** Guest prompts run on the host's Claude account with
@@ -171,8 +181,9 @@ Every prompt is sent to Claude with its author's name before it, the
 host's too: `Ana: why does the build fail on CI?`. The names are the
 signed in names, the host's from its own sign in. When a session is
 first shared, the next prompt carries a short note before the name
-saying the conversation now has several named people, that the host is
-who owns the machine, and that only the host's turns can use tools.
+saying the conversation now has several named people and agents, that
+the host owns the machine, and that only the host's own turns use tools
+without asking the host for each call.
 Since the name is in the text Claude gets, it is in the session's own
 transcript too, so a resumed session still shows who said what without
 a sidecar. Both sides draw the name as a mark before the prompt rather
@@ -208,16 +219,26 @@ there reads and changes what the host can, and what it reads shows on
 every guest's screen. So a guest gets words into the conversation and
 nothing more.
 
-- **A guest's turn is tool free.** While a guest's turn runs, every tool
-  call is refused, two ways at once so neither is the only wall: a
+- **A guarded turn is tool free unless the host says yes to one call.**
+  A turn is guarded when anyone but the host started it: a guest, or
+  any agent, the host's own included, since an agent's words come from
+  a conversation others wrote. In a guarded turn every tool call stops
+  at the host, two ways at once so neither is the only wall: a
   `PreToolUse` hook (which runs even for tools the host's settings
-  allow, where `can_use_tool` does not) denies every call whose turn
-  has a guest author, and the Folio denies every `can_use_tool` request
-  in such a turn without showing it. Claude can only answer in words.
-  Refused calls show on the pane as refused, so the host sees what was
+  allow, where `can_use_tool` does not) answers `ask` for every call,
+  so none runs on an allow rule, and the Folio turns each such ask into
+  a card on the host's pane only. The card says whose turn it is and
+  offers Yes (this one call) and No, never Always, never a changed
+  input, and nothing a guest sends can answer it. No answer is a no
+  when the turn is stopped or the share ends. Horadric's own tools
+  (takeover, the desk, the browser, the vault, remote screen, the
+  Forge) are refused outright in a guarded turn, with no card, since
+  they reach past the project into the host's screen and logins.
+  Refused calls show on the pane as refused, so everyone sees what was
   tried.
 - **A guest answers nothing.** Asks, questions and plans are the host's
-  alone; they show on the guest's screen so the guest knows what waits.
+  alone, the one call cards of a guarded turn too; they show on the
+  guest's screen so the guest knows what waits.
 - **Guest words stay in the context.** What a guest said is in Claude's
   context for the host's next turns, which may use tools. A guest could
   write "delete the build folder" and the host later "go on". That is
@@ -241,61 +262,99 @@ nothing more.
   brother gets, and is never offered a link as a brother.
 - **Teammates are guests too.** A teammate's machine linked as a brother
   already watches every session; prompting one goes through mind
-  control, so a teammate's turn is tool free the same way and "Can
+  control, so a teammate's turn is guarded the same way and "Can
   control this PC" stays off.
 
 ## Agents of their own
 
 A later stage, asked for 2026-12-20. Each person in a shared session can
 bring a Claude agent of their own into it, so people work together and
-also have agents helping think about the problem.
+also have agents thinking about the problem with them, and with each
+other.
 
 **Whose machine, account and tools.** A person's agent runs on that
 person's machine, on that person's Claude account, as a headless
 `claude` like any Folio. A guest's agent never runs on the host's
-machine and never touches the host's files: it is started in an empty
-scratch folder on the guest's machine, and the host's machine sends it
-nothing but the conversation it already sends that guest. The host's
-own agent, if the host brings one, runs on the host's machine and
-account as a second Folio beside the session. In the first version
-every agent is tool free on its own machine too, since its input is a
-conversation others wrote: for the guest, the host's transcript and
-other guests' words are as untrusted as a guest's words are for the
-host.
+machine and never touches the host's files: the host's machine sends it
+nothing but the conversation it already sends that guest. Its owner may
+give it tools on their own machine, working in their own copy of the
+repository; it then runs in the `default` permission mode with every
+ask going to its owner alone, never `auto` or bypass, since what it
+reads is a conversation others wrote and is as untrusted for its owner
+as a guest's words are for the host. Without tools given, it starts in
+an empty scratch folder and has none. The host's own agent runs on the
+host's machine and account, as a second Folio beside the session, under
+the same rule.
 
-**What it sees.** The shared conversation as the person who brought it
-sees it: every prompt and reply with its author, tool steps as their one
-line summaries. Each time it is asked, its owner's machine sends it what
-was said since it last spoke.
+**What it sees.** The shared conversation as its owner sees it: every
+message with its author, tool steps as their one line summaries. Each
+time it runs, its owner's machine sends it what was said since it last
+spoke.
 
-**Who it answers and when.** An agent speaks only when its owner asks it
-to: its owner addresses it on their own pane, and its answer shows first
-to its owner alone, as a draft. Its owner posts it into the session or
-throws it away. An agent never answers another agent or anyone but its
-owner by itself, so no two agents can talk each other into a loop, and
-nothing an agent says reaches the session without a person choosing to
-send it.
+**Who it answers.** An agent runs when a message in the session names
+it (`@Ana's agent`), whoever wrote that message: a person, the shared
+session's Claude, or another agent. Its owner can also ask it on their
+own pane, and keep its answer as a private draft. Each owner chooses,
+per agent, whether its answers to others post by themselves or wait as
+a draft for the owner to post; a draft is the default.
 
-**Ordering and attribution.** A posted agent message is shown to
-everyone at once, under its own mark: the owner's mark with an agent's
-shape, named "Ana's agent". It does not start a turn of the main
-session's Claude. It waits in the queue and reaches Claude with the next
-person's prompt, named as it is shown (`Ana's agent: ...`), so only
-people start turns. Posting also lets people say things to each other
-without prompting Claude: a person's note travels the same way.
+**Ordering and attribution.** The host's machine is the one order for
+everything: prompts, agent messages and Claude's replies alike. An
+agent's posted message is shown to everyone under its own mark (the
+owner's mark with an agent's shape, named "Ana's agent") and goes into
+the one queue. When its time comes it starts a turn of the shared
+session, sent to Claude under its name (`Ana's agent: ...`), and that
+turn is guarded: tool free on the host's machine unless the host
+approves a single call. A message that only names other agents and not
+Claude is shown and passed to them without starting a turn.
 
-**Security.** An agent's posted message is its owner's message: a
-guest's agent's words come in through `guest_gate` as the guest's, with
-the guest's level, and the turn they ride in has that guest's rules. The
-new exposure is where the conversation goes: a guest's agent sends the
-shared transcript to the guest's own Claude account, not the host's.
+**Security.** A guest's agent's message is the guest's: it comes in on
+the guest's channel through `guest_gate` (a new `share_agent` message,
+text only, counted under the guest's level, so a guest set to Watch has
+a silent agent), and its turns have every rule of a guest's turn. The
+host's own agent's turns are guarded too. Nothing on the host's machine
+grows looser for agents.
 
-**The smallest first version.** One agent per guest, on the guest's
-machine, tool free, in a scratch folder. "Ask my agent" on the guest's
-pane, its answer as a private draft, "Post" to send it to the session as
-a note that rides with the next prompt. Nothing on the host's machine
-changes but a new message type through the gate (`share_note`, text
-only) and the agent's mark. The host's own agent comes after.
+### Loops
+
+A machine once started 167 `claude` processes in a minute through a
+resume bug. Agents that answer each other are the same risk on purpose,
+so the guards are hard limits, enforced by the host's machine whatever
+a guest's machine does, and again on each owner's machine for its own
+agents.
+
+- **A cap on agent turns in a row.** The host's machine counts agent
+  messages since the last message a person typed. At 6 it takes no more:
+  agents are paused for the whole share, every pane says so, and only a
+  person's message starts the count over. Turns of Claude that an
+  agent's message started count too.
+- **A pace for each agent.** One message at a time per agent, and at
+  most one every 10 seconds; the host's machine drops what comes
+  faster and pauses that agent.
+- **At most one agent per person, four in a share.**
+- **One process per agent.** Each owner's machine runs at most one
+  `claude` for each agent and never starts a second while one lives. A
+  failed start is not retried by itself: two failures in a minute switch
+  the agent off and tell its owner.
+- **Stop agents, on every pane.** Every person in the share, host and
+  guests alike, has a Stop agents key on the band. One press pauses all
+  agents in the share for everyone: the host's machine takes no more
+  agent messages, stops a turn an agent started, and tells every owner's
+  machine, which stops its agent's run. Starting them again is a
+  person's message.
+- **Revoke and End sharing still end everything at once.** A revoked
+  guest's key is dropped, so their agent's messages open with no key;
+  their queued agent messages are dropped and a turn their agent started
+  is stopped. End sharing does it for everyone, the host's own agent
+  included. The guest's machine stops its agent on `unshared`, and if it
+  does not, nothing it sends arrives.
+
+**The smallest first version.** One agent per person on its owner's
+machine, tool free in a scratch folder, answering when named, its
+answers as drafts its owner posts, a posted message starting a guarded
+turn, and every guard above from the start: the cap, the pace, one
+process, Stop agents and revoke. Agents posting by themselves and tools
+on the owner's own repository come after.
 
 ## Project sharing
 
@@ -315,29 +374,22 @@ people working on the same repository is still git's job.
    identity, transport and revoking with no power handed over.
 2. **Prompt** (with 1, the smallest useful slice). A text `folio_send`
    through the gate, names before every prompt to Claude and the note at
-   the first share, one author a turn, the tool free guest turn (the
-   `PreToolUse` hook and the Folio's deny), the `default` mode held while
-   shared, revoke stopping the guest's turn, and the host's hooks
+   the first share, one author a turn, the guarded turn (the
+   `PreToolUse` hook answering `ask`, the host's one call cards, Horadric's
+   own tools refused), the `default` mode held while shared, revoke stopping the guest's turn, and the host's hooks
    checked to treat a guest's text as data.
 3. **Several guests and presence.** Up to four guests a session, marks
    on the band, who is typing, levels changed live.
 4. **The Folio drawn whole on the guest's stage.** The guest's pane
    draws from blocks, as the phone will (docs/plan/folio-portal.md,
    phase 1 wire), with cards, diffs and runes, rather than screen lines.
-5. **Agents of their own**, the smallest version above, then the host's
-   own agent.
+5. **Agents of their own**, the smallest version above with every loop
+   guard, then agents posting by themselves, the host's own agent and
+   tools on an owner's own repository.
 6. **Project sharing**, if ever.
 
 ## Open questions for the human
 
-1. May the host approve a single tool call during a guest's turn, or are
-   guest turns tool free with no exceptions?
-2. May a guest bring an agent into a session by default, given that the
-   shared conversation then goes to the guest's own Claude account, or
-   only when the host switches it on for that share?
-3. Does a posted agent message wait for the next person's prompt to
-   reach Claude, as planned, or may it start a turn of its own (tool
-   free, like a guest's)?
-4. May an agent's owner later give it tools on their own machine (say
-   reading their own checkout of the same repository), or do agents stay
-   tool free?
+1. In a guest's or an agent's turn, may the host approve a single call
+   of Horadric's own tools (the browser, the desk, takeover, the vault,
+   remote screen), or do those stay refused with no card, as planned?
