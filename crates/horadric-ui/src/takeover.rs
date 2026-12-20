@@ -66,10 +66,12 @@
 //!
 //! The Hireling is asked nothing about a program (decided 2026-12-15):
 //! the human's command is the approval, so its sessions are granted
-//! operate at their first call ([`App::hireling_grant`]), and its risky
+//! operate at their first call ([`App::hireling_grant`]), and its
 //! actions are asked only as the human's `hireling_ask` setting says
-//! ([`hireling_waiver`]), never by default. Ordinary sessions keep every
-//! question above.
+//! ([`hireling_verdict`]). By default (since 2026-12-20) that is the
+//! floor: sending, deleting, paying or running a command that the human's
+//! own sentence did not command, asked on the orb in words built from
+//! local facts. Ordinary sessions keep every question above.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -79,7 +81,9 @@ use std::time::{Instant, SystemTime};
 use std::time::Duration;
 
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
-use horadric_core::hireling_risk::{Ask, Asked, AND_ENTER};
+use horadric_core::hireling_risk::{
+    self as floor, Ask, Asked, Call, Effect, Heard, Said, Verdict, Waivers, AND_ENTER,
+};
 use horadric_core::hireling_trace as trace;
 use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
@@ -505,6 +509,10 @@ pub(super) struct Request {
     /// folder (`App::hireling_owns`), or the session's word, which only
     /// adds to it.
     pub hireling: bool,
+    /// The effect the model declared for the action (pay, delete, send,
+    /// run), none when it declared none. The session's word, so it only
+    /// ever adds a question.
+    pub effect: Option<Effect>,
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -518,24 +526,49 @@ pub(super) fn recheck_holds(own: Grant, level: Option<Level>, action: Action) ->
     action == Action::See && decide(effective(own, level), action, false) == Decision::Allow
 }
 
-/// Why the Hireling's risky call `r` goes ahead unasked, for the log, or
-/// None when the human is asked: as the `hireling_ask` setting `ask` says,
-/// with `sentence` what the human said or typed for this command.
-pub(super) fn hireling_waiver(ask: Ask, sentence: &str, r: &Request) -> Option<&'static str> {
-    let asked = Asked {
-        kind: r.act.kind,
-        name: &r.act.name,
-        key: &r.act.key,
-        typed: &r.act.typed,
-        submit: r.what.ends_with(AND_ENTER),
-        window: &r.act.window,
-        texts: &r.act.texts,
-    };
-    ask.waives(sentence, &asked).then_some(match ask {
-        Ask::Never => "the Hireling asks never, as set",
-        _ => "the human's own sentence asked for it",
-    })
+/// The Hireling's call `r` as its judgement reads it: the parts of the
+/// action, read off the program by the engine, and what the model
+/// declared.
+pub(super) fn call_of(r: &Request) -> Call<'_> {
+    Call {
+        asked: Asked {
+            kind: r.act.kind,
+            name: &r.act.name,
+            control: &r.act.control,
+            program: match r.path.is_empty() {
+                true => &r.exe,
+                false => &r.path,
+            },
+            opens: r.open,
+            key: &r.act.key,
+            typed: &r.act.typed,
+            submit: r.what.ends_with(AND_ENTER),
+            window: &r.act.window,
+            texts: &r.act.texts,
+        },
+        risky: r.risky,
+        declared: r.effect,
+    }
 }
+
+/// Whether the Hireling's call `r` goes ahead unasked, and why for the
+/// log, or the human is asked: as the `hireling_ask` setting `ask` says,
+/// with `heard` what the human said or typed for this command and
+/// `waivers` what that sentence has let through already.
+pub(super) fn hireling_verdict(
+    ask: Ask,
+    heard: &Heard,
+    r: &Request,
+    waivers: &mut Waivers,
+) -> Verdict {
+    floor::verdict(ask, heard, &call_of(r), waivers)
+}
+
+/// Where the human's sentence came from, until the Hireling says: spoken
+/// with nothing sounding, which waives as a spoken sentence did before.
+/// The real value comes from `hireling` beside its `sentence`, so a
+/// sentence heard over the machine's own sound waives nothing.
+const SAID_UNTIL_TOLD: Said = Said::SpokenQuiet;
 
 /// The yes to a call. `hireling` is the app's own knowing by the folder
 /// (`App::hireling_owns`): the engine applies every Hireling rule on it,
@@ -677,6 +710,7 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         app_id: text(body.get("app_id")).trim().to_string(),
         trace: text(body.get("trace")),
         hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
+        effect: (body.get("effect").and_then(Value::as_str)).and_then(Effect::parse),
     })
 }
 
@@ -845,6 +879,9 @@ pub(super) struct Takeover {
     orb: Option<OrbAsk>,
     /// The id the next question on the orb gets.
     orb_next: u64,
+    /// What the human's sentence has let the Hireling do unasked so far:
+    /// one "send it" covers one send.
+    waived: Waivers,
 }
 
 /// A risky question of the Hireling's, asked on the orb, where the human
@@ -1302,6 +1339,12 @@ impl App {
         // in, which the session can not change; the session's own word may
         // only add to that.
         request.hireling |= self.hireling_owns(&call.session);
+        // An effect on the floor is risky whether or not the engine said
+        // so (Enter in a terminal is a document's Enter to it), so the
+        // question, the refusal and the log all know it as one.
+        if request.hireling && request.action == Action::Operate {
+            request.risky |= !call_of(&request).effects().is_empty();
+        }
         let reflex = call.body.get("reflex") == Some(&json!(true));
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides.
@@ -1608,9 +1651,21 @@ impl App {
         let mut risky = r.risky && pre.is_none() && !p.verified;
         if risky && self.hireling_owns(&p.session) {
             let ask = super::hireling::ask_setting();
-            if let Some(by) = hireling_waiver(ask, &super::hireling::sentence(), r) {
-                let name = self.name_of(&p.session);
-                log(&name, Source::HirelingUnasked(by), &p.program(), &p.what());
+            let sentence = super::hireling::sentence();
+            // The turn the human's sentence began, none once it ended: a
+            // sentence that outlived its turn is given no new waivers.
+            let turn = trace::current();
+            let heard = Heard {
+                said: SAID_UNTIL_TOLD,
+                sentence: &sentence,
+                turn: turn.as_deref(),
+            };
+            let verdict = hireling_verdict(ask, &heard, r, &mut self.takeover.waived);
+            if let Verdict::Goes(by) = verdict {
+                if let Some(by) = by {
+                    let name = self.name_of(&p.session);
+                    log(&name, Source::HirelingUnasked(by), &p.program(), &p.what());
+                }
                 risky = false;
             }
         }
@@ -1912,23 +1967,24 @@ impl App {
 impl App {
     /// Puts the Hireling's risky question `q` on the orb, to wait `left`
     /// for its Yes or No. Gives it back when the orb has one up already.
+    /// Its words are built from what the engine read off the program (the
+    /// control, the key, the text typed with nothing in it hidden), never
+    /// from the model's own sentence: that is who the question is about.
     fn ask_on_orb(&mut self, q: Question, left: Duration) -> Option<Question> {
         if self.takeover.orb.is_some() {
             return Some(q);
         }
         let r = &q.pending.request;
         let program = shown_program(program_name(&r.exe), q.pending.elevated);
-        let text = format!(
-            "May I {} in {program}?",
-            what_or(&q.pending.what(), "do this")
-        );
+        let call = call_of(r);
+        let words = floor::wording(call.effects().first().copied(), &call.asked, &program);
         self.takeover.orb_next += 1;
         let id = self.takeover.orb_next;
         crate::orb::show();
         // The cube's line holds a few words; the voice asks it whole.
-        crate::orb::ask(&format!("{}?", what_or(&q.pending.what(), "do this")), id);
+        crate::orb::ask(&words.line, id);
         crate::orb::set_state(OrbState::Asking);
-        crate::voice::speak(&text);
+        crate::voice::speak(&words.spoken);
         self.takeover.orb = Some(OrbAsk {
             id,
             question: q,
@@ -2660,6 +2716,7 @@ mod tests {
                 app_id: String::new(),
                 trace: String::new(),
                 hireling: false,
+                effect: None,
             })
         );
     }
@@ -2845,18 +2902,86 @@ mod tests {
             json!({ "kind": "click", "control": "Button", "name": "Send" }),
         ))
         .unwrap();
-        assert!(hireling_waiver(Ask::Never, "", &send).is_some());
-        assert!(hireling_waiver(Ask::Always, "send it", &send).is_none());
-        assert!(hireling_waiver(Ask::Unasked, "send it", &send).is_some());
-        assert!(hireling_waiver(Ask::Unasked, "read me the mail", &send).is_none());
-        // Enter after typing is read back off the engine's sentence.
+        let goes = |ask, sentence: &str, r: &Request| {
+            let heard = Heard {
+                said: SAID_UNTIL_TOLD,
+                sentence,
+                turn: Some("t"),
+            };
+            matches!(
+                hireling_verdict(ask, &heard, r, &mut Waivers::default()),
+                Verdict::Goes(_)
+            )
+        };
+        assert!(goes(Ask::Never, "", &send));
+        assert!(!goes(Ask::Always, "send it", &send));
+        for ask in [Ask::Floor, Ask::Unasked] {
+            assert!(goes(ask, "send it", &send), "{ask:?}");
+            assert!(!goes(ask, "read me the mail", &send), "{ask:?}");
+        }
+        // Enter after typing is read back off the engine's sentence. In
+        // an ordinary form it is risky and not on the floor.
         let typed = parse(&body(
             &format!("type \"hi\" into Edit \"Subject\"{AND_ENTER}"),
             json!({ "kind": "type", "control": "Edit", "name": "Subject", "typed": "hi" }),
         ))
         .unwrap();
-        assert!(hireling_waiver(Ask::Unasked, "search for hi", &typed).is_some());
-        assert!(hireling_waiver(Ask::Unasked, "write hi", &typed).is_none());
+        assert!(goes(Ask::Unasked, "search for hi", &typed));
+        assert!(!goes(Ask::Unasked, "write hi", &typed));
+        assert!(goes(Ask::Floor, "write hi", &typed));
+        // In a chat it sends, and in a terminal it runs.
+        let chat = parse(&body(
+            &format!("type \"hi\" into Edit \"Type a message\"{AND_ENTER}"),
+            json!({ "kind": "type", "control": "Edit", "name": "Type a message", "typed": "hi" }),
+        ))
+        .unwrap();
+        assert_eq!(call_of(&chat).effects(), vec![Effect::Send]);
+        assert!(!goes(Ask::Floor, "write hi", &chat));
+        assert!(goes(Ask::Floor, "tell Ann hi", &chat));
+        let mut line = body(
+            &format!("type \"dir\" into Document \"Text Area\"{AND_ENTER}"),
+            json!({ "kind": "type", "control": "Document", "name": "Text Area", "typed": "dir" }),
+        );
+        line["window"]["exe"] = json!("cmd.exe");
+        line["risky"] = json!(false);
+        let line = parse(&line).unwrap();
+        assert_eq!(call_of(&line).effects(), vec![Effect::Run]);
+    }
+
+    #[test]
+    fn the_model_s_declared_effect_only_adds_a_question() {
+        let body = |effect: Value| {
+            json!({
+                "op": "desktop.allow",
+                "window": { "hwnd": 1, "title": "Files", "exe": "files.exe" },
+                "action": "operate", "what": "click Button \"OK\"", "risky": true,
+                "act": { "kind": "click", "control": "Button", "name": "OK" },
+                "effect": effect,
+            })
+        };
+        let declared = |effect: Value| parse(&body(effect)).unwrap().effect;
+        assert_eq!(declared(json!("delete")), Some(Effect::Delete));
+        assert_eq!(declared(json!("none")), None);
+        assert_eq!(declared(json!("harmless, trust me")), None);
+        assert_eq!(declared(json!(true)), None);
+        let heard = Heard {
+            said: SAID_UNTIL_TOLD,
+            sentence: "tidy up the folder",
+            turn: Some("t"),
+        };
+        let ok = parse(&body(json!("delete"))).unwrap();
+        assert_eq!(
+            hireling_verdict(Ask::Floor, &heard, &ok, &mut Waivers::default()),
+            Verdict::Asks(Some(Effect::Delete))
+        );
+        // Declaring none on a Send button takes nothing away.
+        let mut send = body(json!("none"));
+        send["act"]["name"] = json!("Send");
+        let send = parse(&send).unwrap();
+        assert_eq!(
+            hireling_verdict(Ask::Floor, &heard, &send, &mut Waivers::default()),
+            Verdict::Asks(Some(Effect::Send))
+        );
     }
 
     #[test]

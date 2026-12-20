@@ -7336,7 +7336,7 @@ impl App {
                 use horadric_core::hireling_risk::Ask;
                 let now = hireling::ask_setting();
                 list(
-                    "Never: your command is the yes. Always: as before",
+                    "What you say goes at once. This is about what you did not say",
                     Ask::ALL.iter().map(|a| a.label().to_string()).collect(),
                     Ask::ALL.iter().position(|a| *a == now).unwrap_or(0),
                 )

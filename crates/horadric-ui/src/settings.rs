@@ -272,7 +272,7 @@ impl Field {
             Field::HirelingSimpleCube => {
                 "The flat cube in place of the carved stone; it is also used while saving battery"
             }
-            Field::HirelingAsk => "Your command is your yes; this asks before sending, deleting and the like",
+            Field::HirelingAsk => "What you say goes at once; this is when it asks about what you did not say",
             Field::HirelingPause => "How long a pause it takes for done; it waits longer when you trail off",
             Field::SwitchAccounts => "At a usage limit, go on with the account most left",
             Field::TerminalSessions => "The Claude CLI in place of a chat window",
