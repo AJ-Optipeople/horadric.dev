@@ -80,6 +80,7 @@ pub mod merge;
 pub mod mesh;
 pub mod naming;
 pub mod node;
+pub mod node_update;
 pub mod nodes;
 pub mod old_bridge;
 pub mod overlap;
