@@ -252,6 +252,30 @@ pub fn login(project_key: &str, identity: Option<&str>, name: &str) -> Option<We
     .cloned()
 }
 
+/// Every web login a session of `project_key` with `identity` can use, one
+/// per name, the winner of each: what `browser_fill_login` picks from when
+/// it is given a site rather than a name.
+pub fn logins_for(project_key: &str, identity: Option<&str>) -> Vec<WebLogin> {
+    let v = read();
+    let mut out: Vec<WebLogin> = Vec::new();
+    for l in &v.logins {
+        if out.iter().any(|o| o.name == l.name) {
+            continue;
+        }
+        if let Some(w) = winner(
+            &v.logins,
+            |l| &l.owner,
+            |l| &l.name,
+            project_key,
+            identity,
+            &l.name,
+        ) {
+            out.push(w.clone());
+        }
+    }
+    out
+}
+
 /// Whether a secret or a web login is kept by this name, for a quest
 /// blocked `--on-secret`.
 pub fn kept(project_key: &str, identity: Option<&str>, name: &str) -> bool {

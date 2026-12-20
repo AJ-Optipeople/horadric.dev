@@ -715,7 +715,10 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        let mut said = format!("Filled the {} of {name}", filled.join(" and "));
+        // The app names the login it found, which differs from `name` when
+        // the agent named the site instead.
+        let login = answer["login"].as_str().unwrap_or(name);
+        let mut said = format!("Filled the {} of {login}", filled.join(" and "));
         if let Some(user) = answer["as"].as_str() {
             said.push_str(&format!(" (signing in as {user})"));
         }
@@ -1142,7 +1145,7 @@ fn tools() -> Vec<Value> {
              keeps a seed. Fill in a fresh tab where you ran none of your own scripts: a tab \
              that ran your own code is never filled.",
             json!({
-                "name": { "type": "string", "description": "The login's name, like EXAMPLE" },
+                "name": { "type": "string", "description": "The web login's name, like EXAMPLE, or its site, like app.example.com (not a secret's name)" },
                 "user": { "type": "string", "description": "Ref of the user name or email field" },
                 "password": { "type": "string", "description": "Ref of the password field" },
                 "code": { "type": "string", "description": "Ref of a one time code field" },

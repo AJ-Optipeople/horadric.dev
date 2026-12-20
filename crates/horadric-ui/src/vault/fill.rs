@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use horadric_core::vault::secret::{log_line, missing_line, Mask, Owner};
+use horadric_core::vault::secret::{log_line, Mask, Owner};
 use horadric_core::vault::web::{is_loopback, matches, origin, totp};
 use horadric_hooks::listener::Reply;
 use serde_json::{json, Value};
@@ -128,9 +128,6 @@ struct TabState {
     tainted: bool,
     /// Runtime reports the tab's contexts to the app (`web::context_of`).
     tracked: bool,
-    /// The origins whose storage the app cleared before a fill, each with
-    /// the document it was cleared under: a fill goes ahead in a later one.
-    cleared: Vec<(String, String)>,
     /// Service workers are kept out of the tab's requests.
     bypass: bool,
     /// The TOTP seeds a code was filled from, by login name, so the codes
@@ -146,6 +143,9 @@ thread_local! {
     /// The documents (site, loader id) that showed a site when the app
     /// cleared its storage, which a fill on that site waits out.
     static STALE: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
+    /// The sites the app cleared since the agent's code last ran on them,
+    /// each with the documents that showed it at the clear (`since_clear`).
+    static CLEARED: RefCell<HashMap<String, HashSet<String>>> = RefCell::new(HashMap::new());
 }
 
 fn with_tab<T>(tab: u64, f: impl FnOnce(&mut TabState) -> T) -> T {
@@ -590,16 +590,6 @@ pub fn fill(req: Request, tab: u64, reply: Reply) {
              fill a login",
         ));
     }
-    let Some(login) = store::login(&req.project, req.identity.as_deref(), &req.name) else {
-        return reply.send(error(&missing_line(&req.name)));
-    };
-    if req.code.is_some() && login.totp.is_none() {
-        return reply.send(error(&format!(
-            "{} keeps no one time code seed, so the code must come from the human: block \
-             the quest on them (horadric quest blocked --you), saying which site wants one",
-            req.name
-        )));
-    }
     if web::tied_to_popup(&req.project, tab) {
         return reply.send(error(
             "this tab was opened by another page, or opened one, and a page so tied can read \
@@ -626,16 +616,142 @@ pub fn fill(req: Request, tab: u64, reply: Reply) {
     // the agent's scripts can be pinned to the page they were checked on.
     let tracked = with_tab(tab, |s| std::mem::replace(&mut s.tracked, true));
     let pane = key.clone();
-    let start = move || {
-        page_of(&k, tab, move |page| {
-            checked(req, login, key, tab, busy, page, reply)
-        })
-    };
+    let start = move || page_of(&k, tab, move |page| found(req, key, tab, busy, page, reply));
     if tracked {
         start();
     } else {
         web::track_contexts(&pane, tab, start);
     }
+}
+
+/// Finds the login a fill names once the page is known, since an agent
+/// often names the site, or a secret it saw in `horadric secret list`,
+/// rather than the login, and the page's site settles which one it means.
+fn found(
+    mut req: Request,
+    key: String,
+    tab: u64,
+    busy: Busy,
+    page: Option<Page>,
+    reply: Reply,
+) {
+    let logins = store::logins_for(&req.project, req.identity.as_deref());
+    let url = page.as_ref().map(|p| p.url.as_str());
+    let login = match pick(&logins, &req.name, url) {
+        Pick::One(i) => logins[i].clone(),
+        Pick::Many(at) => {
+            let names: Vec<&str> = at.iter().map(|&i| logins[i].name.as_str()).collect();
+            return reply.send(error(&format!(
+                "several web logins are kept for that site: {}; name the one to use",
+                names.join(", ")
+            )));
+        }
+        Pick::None => {
+            let secret =
+                store::secret(&req.project, req.identity.as_deref(), &req.name).is_some();
+            return reply.send(error(&not_found(&req.name, secret, &logins, url)));
+        }
+    };
+    // Said by its own name from here on, in the question, the log and the
+    // answer, whatever the agent called it.
+    req.name = login.name.clone();
+    if req.code.is_some() && login.totp.is_none() {
+        return reply.send(error(&format!(
+            "{} keeps no one time code seed, so the code must come from the human: block \
+             the quest on them (horadric quest blocked --you), saying which site wants one",
+            req.name
+        )));
+    }
+    checked(req, login, key, tab, busy, page, reply)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    One(usize),
+    Many(Vec<usize>),
+    None,
+}
+
+/// The host and port a site name or an address is about, in lower case,
+/// or None when `s` does not read as a site. A login's name never has a
+/// dot or a colon in it, so it is never taken for one.
+fn site_host(s: &str) -> Option<String> {
+    let s = s.trim();
+    let o = if s.contains("://") {
+        origin(s)?
+    } else if s.contains('.') || s.contains(':') || s.eq_ignore_ascii_case("localhost") {
+        origin(&format!("https://{s}"))?
+    } else {
+        return None;
+    };
+    Some(o.split_once("://")?.1.to_ascii_lowercase())
+}
+
+/// Which of the usable `logins` a fill named `name` means on the page at
+/// `page`: the login of that name, in any case; else the logins kept for
+/// the site the name is; else, when the name is no site, the logins kept
+/// for the page's site. Filling stays held to the login's own origins
+/// afterwards, so a guess here can never send a login to another site.
+fn pick(logins: &[WebLogin], name: &str, page: Option<&str>) -> Pick {
+    if let Some(i) = logins.iter().position(|l| l.name == name) {
+        return Pick::One(i);
+    }
+    let same: Vec<usize> = (0..logins.len())
+        .filter(|&i| logins[i].name.eq_ignore_ascii_case(name))
+        .collect();
+    if same.len() == 1 {
+        return Pick::One(same[0]);
+    }
+    let Some(host) = site_host(name).or_else(|| page.and_then(site_host)) else {
+        return Pick::None;
+    };
+    let on: Vec<usize> = (0..logins.len())
+        .filter(|&i| {
+            logins[i]
+                .origins
+                .iter()
+                .any(|o| site_host(o).as_deref() == Some(host.as_str()))
+        })
+        .collect();
+    match on.len() {
+        0 => Pick::None,
+        1 => Pick::One(on[0]),
+        _ => Pick::Many(on),
+    }
+}
+
+/// Why no login was found, with the names the agent can use, so it is not
+/// sent to ask the human for something already kept.
+fn not_found(name: &str, secret: bool, logins: &[WebLogin], page: Option<&str>) -> String {
+    let mut out = if secret {
+        format!(
+            "{name} is a secret, which only horadric secret run can use; browser_fill_login \
+             takes a web login."
+        )
+    } else {
+        format!("{name} is not a web login kept for this project.")
+    };
+    if let Some(host) = page.and_then(site_host) {
+        out.push_str(&format!(" No web login is kept for {host}."));
+    }
+    if logins.is_empty() {
+        out.push_str(
+            " This project can use no web login: ask the human to add one for this site in \
+             Settings > Secrets (a web login, not a secret), or block the quest with \
+             --on-secret and the login's name.",
+        );
+    } else {
+        let names: Vec<String> = logins
+            .iter()
+            .map(|l| format!("{} ({})", l.name, l.origins.join(", ")))
+            .collect();
+        out.push_str(&format!(
+            " The web logins this project can use: {}. Name one of them, or ask the human \
+             to add one for this site in Settings > Secrets.",
+            names.join(", ")
+        ));
+    }
+    out
 }
 
 /// Goes on with a fill once the page it would go into is known.
@@ -691,24 +807,18 @@ fn checked(
     // site anywhere may have left storage the site's own scripts trust, or
     // a service worker that would see the sign in request. Such a site has
     // its storage (all but cookies) cleared by the app, and the page must
-    // be loaded afresh before the fill; in this tab that holds until the
+    // be loaded afresh before the fill; in every tab that holds until the
     // site is tainted again. Workers are found from the browser's own
     // count, never by asking the page, which a worker could answer for.
-    let cleared = with_tab(tab, |s| {
-        s.cleared
-            .iter()
-            .find(|(o, _)| *o == job.origin)
-            .map(|(_, l)| l.clone())
-    });
-    match cleared {
-        Some(l) if l != job.loader => return hold_bypass(job),
-        Some(_) => {
+    match since_clear(&job.origin, &job.loader) {
+        Since::Go => return hold_bypass(job),
+        Since::Reload => {
             return job.reply.send(error(
                 "Horadric cleared this site's storage before filling: reload the page \
                  (browser_history reload) and fill again",
             ))
         }
-        None => {}
+        Since::Look => {}
     }
     let tainted = TAINTED.with(|t| t.borrow().contains(&job.origin));
     let params = json!({ "origin": job.origin }).to_string();
@@ -730,28 +840,64 @@ fn checked(
         if !tainted && !workers {
             return hold_bypass(job);
         }
-        // A page of the site already open in any tab could write its storage
-        // back after the clear, so the documents showing it now are named
-        // stale, and a fill waits until none of them shows any more.
         everywhere(move |pages| {
             let site = job.origin.clone();
-            STALE.with(|s| {
-                let mut s = s.borrow_mut();
-                for (_, p) in &pages {
-                    for (url, loader) in &p.frames {
-                        if origin(url).as_deref() == Some(site.as_str()) {
-                            s.insert((site.clone(), loader.clone()));
-                        }
+            let mut showing: HashSet<String> = HashSet::from([job.loader.clone()]);
+            for (_, p) in &pages {
+                for (url, loader) in &p.frames {
+                    if origin(url).as_deref() == Some(site.as_str()) {
+                        showing.insert(loader.clone());
                     }
                 }
-            });
-            clear_site(job);
+            }
+            // A page of a tainted site open in any tab could carry the
+            // agent's code and write its storage back after the clear, so
+            // those documents are named stale, and a fill anywhere waits
+            // until none of them shows any more. A site cleared only for a
+            // worker (its own, as a PWA registers on every load) has no
+            // such page, and holding every fill on another session's tab
+            // left the agent nothing it could do.
+            if tainted {
+                STALE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    for l in &showing {
+                        s.insert((site.clone(), l.clone()));
+                    }
+                });
+            }
+            clear_site(job, showing);
         });
     });
 }
 
-/// Clears the site's storage but cookies, and asks for a reload.
-fn clear_site(job: Job) {
+/// Where a site stands since the app last cleared it.
+#[derive(Debug, PartialEq, Eq)]
+enum Since {
+    /// Never cleared, or tainted since: look at it, and clear it if need be.
+    Look,
+    /// The document was loaded before the clear, so it must load afresh.
+    Reload,
+    /// Loaded after the clear, with no code of the agent's run there since.
+    Go,
+}
+
+/// Whether a fill of the document `loader` on `site` goes ahead, waits for
+/// a reload, or must look at the site first. Kept per site, not per tab:
+/// the profile and its storage are shared, so one clear serves every tab
+/// and session, and the worker a site registers again for itself on the
+/// reload does not clear it again.
+fn since_clear(site: &str, loader: &str) -> Since {
+    CLEARED.with(|c| match c.borrow().get(site) {
+        None => Since::Look,
+        Some(docs) if docs.contains(loader) => Since::Reload,
+        Some(_) => Since::Go,
+    })
+}
+
+/// Clears the site's storage but cookies, and asks for a reload. `showing`
+/// are the documents of the site open anywhere now, which a fill must not
+/// go into: they were loaded before the clear.
+fn clear_site(job: Job, showing: HashSet<String>) {
     let tab = job.tab;
     let params = json!({ "origin": job.origin, "storageTypes": CLEARED_TYPES }).to_string();
     let k = job.key.clone();
@@ -759,8 +905,7 @@ fn clear_site(job: Job) {
         if r.is_err() {
             return job.fail("this site's storage could not be cleared");
         }
-        let (o, l) = (job.origin.clone(), job.loader.clone());
-        with_tab(tab, |s| s.cleared.push((o, l)));
+        cleared(&job.origin, showing);
         log(&job.req, &job.origin, "fill stopped: site storage cleared");
         job.reply.send(error(
             "Horadric cleared this site's storage and service workers (not its cookies), \
@@ -842,17 +987,20 @@ fn taint_page(p: &Page) {
 }
 
 /// Records that the agent's own code ran on `origin`: storage there may
-/// be poisoned for every tab, so every tab's clearing of it is undone.
+/// be poisoned for every tab, so the last clear of it no longer counts.
 fn taint_origin(url: &str) {
     let Some(o) = origin(url) else {
         return;
     };
-    TABS.with(|t| {
-        for s in t.borrow_mut().values_mut() {
-            s.cleared.retain(|(c, _)| *c != o);
-        }
-    });
+    CLEARED.with(|c| c.borrow_mut().remove(&o));
     TAINTED.with(|t| t.borrow_mut().insert(o));
+}
+
+/// Records that `site` was cleared with the documents `showing` open: its
+/// storage is clean again, until the agent's code runs on it once more.
+fn cleared(site: &str, showing: HashSet<String>) {
+    TAINTED.with(|t| t.borrow_mut().remove(site));
+    CLEARED.with(|c| c.borrow_mut().insert(site.to_string(), showing));
 }
 
 /// Asks the human, unless the login is allowed here for good, and fills.
@@ -1133,7 +1281,8 @@ fn finish(job: Job) {
         .done
         .contains(&Kind::User)
         .then(|| job.login.user.clone());
-    job.reply.send(json!({ "filled": filled, "as": user }));
+    job.reply
+        .send(json!({ "filled": filled, "as": user, "login": job.login.name }));
 }
 
 type Then = Box<dyn FnOnce(Option<Answer>)>;
@@ -1221,14 +1370,79 @@ mod tests {
 
     #[test]
     fn a_site_tainted_again_is_cleared_again_in_every_tab() {
-        let (a, b) = (9_000_003, 9_000_004);
-        let site = "https://taint.example".to_string();
-        with_tab(a, |s| s.cleared.push((site.clone(), "L1".into())));
-        with_tab(b, |s| s.cleared.push((site.clone(), "L2".into())));
+        let site = "https://taint.example";
+        cleared(site, HashSet::from(["L1".to_string()]));
+        assert_eq!(since_clear(site, "L2"), Since::Go);
         taint_origin("https://taint.example/login");
-        assert!(TAINTED.with(|t| t.borrow().contains(&site)));
-        assert!(with_tab(a, |s| s.cleared.is_empty()));
-        assert!(with_tab(b, |s| s.cleared.is_empty()));
+        assert!(TAINTED.with(|t| t.borrow().contains(site)));
+        assert_eq!(since_clear(site, "L2"), Since::Look);
+    }
+
+    #[test]
+    fn a_site_cleared_once_fills_after_a_reload_in_any_tab() {
+        let site = "https://pwa.example";
+        assert_eq!(since_clear(site, "L1"), Since::Look);
+        taint_origin("https://pwa.example/x");
+        cleared(site, HashSet::from(["L1".to_string(), "OTHER".to_string()]));
+        assert!(!TAINTED.with(|t| t.borrow().contains(site)));
+        // Every page open at the clear reloads first, whichever tab or
+        // session it is in; any page loaded since fills without a new
+        // clear, though the site registered its worker again.
+        assert_eq!(since_clear(site, "L1"), Since::Reload);
+        assert_eq!(since_clear(site, "OTHER"), Since::Reload);
+        assert_eq!(since_clear(site, "L2"), Since::Go);
+        assert_eq!(since_clear(site, "FROM_ANOTHER_TAB"), Since::Go);
+    }
+
+    fn login(name: &str, origins: &[&str]) -> WebLogin {
+        WebLogin {
+            name: name.into(),
+            owner: Owner::Everywhere,
+            origins: origins.iter().map(|o| o.to_string()).collect(),
+            user: "u".into(),
+            password: "p".into(),
+            totp: None,
+            allowed: Vec::new(),
+            last_used: None,
+        }
+    }
+
+    #[test]
+    fn a_fill_finds_its_login_by_name_site_or_page() {
+        let logins = [
+            login("ACME", &["https://platform.acme.example"]),
+            login("GLOBEX", &["https://app.globex.example", "http://localhost:3000"]),
+        ];
+        let page = Some("https://platform.acme.example/authentication/signin");
+        assert_eq!(pick(&logins, "GLOBEX", page), Pick::One(1));
+        assert_eq!(pick(&logins, "acme", None), Pick::One(0));
+        assert_eq!(pick(&logins, "platform.acme.example", None), Pick::One(0));
+        assert_eq!(pick(&logins, "Platform.Acme.example", None), Pick::One(0));
+        assert_eq!(pick(&logins, "https://app.globex.example/x", None), Pick::One(1));
+        assert_eq!(pick(&logins, "localhost:3000", None), Pick::One(1));
+        // A secret's name, or any other, falls back on the page's site.
+        assert_eq!(pick(&logins, "PLATFORM_USER", page), Pick::One(0));
+        assert_eq!(pick(&logins, "PLATFORM_USER", None), Pick::None);
+        assert_eq!(pick(&logins, "PLATFORM_USER", Some("https://other.example/")), Pick::None);
+        // A site named is never swapped for the page's.
+        assert_eq!(pick(&logins, "other.example", page), Pick::None);
+        let two = [
+            login("A", &["https://x.example"]),
+            login("B", &["https://x.example"]),
+        ];
+        assert_eq!(pick(&two, "x.example", None), Pick::Many(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_login_not_found_lists_the_usable_ones() {
+        let logins = [login("ACME", &["https://platform.acme.example"])];
+        let page = Some("https://other.example/login");
+        let said = not_found("PLATFORM_USER", true, &logins, page);
+        assert!(said.contains("PLATFORM_USER is a secret"));
+        assert!(said.contains("other.example"));
+        assert!(said.contains("ACME (https://platform.acme.example)"));
+        let said = not_found("X", false, &[], None);
+        assert!(said.contains("can use no web login"));
     }
 
     #[test]
