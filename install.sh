@@ -1,5 +1,7 @@
 #!/bin/sh
-# Installs a Horadric node on Linux, for this user, with no admin rights:
+# Installs the bot's node on Linux, the one thing Horadric offers there,
+# for this user (`botnode` on a machine set up by bot/setup.sh), with no
+# admin rights:
 #
 #   curl -fsSL https://horadric.dev/install.sh | sh
 #
@@ -8,8 +10,9 @@
 # hooks. Then, with a terminal to answer in, `horadric node signin`: a
 # code to confirm in any browser, and a brother of yours that lets this
 # node in, so it joins the brotherhood as a PC does. Without one, run
-# that later yourself. A Windows Horadric can also reach the node over
-# ssh.
+# that later yourself. A Windows Horadric can also reach it over ssh.
+# It starts no session until it is the bot: `horadric node bot on`
+# (docs/plan/bot.md).
 set -eu
 
 releases="https://github.com/Mopra/horadric.dev/releases/latest/download"
@@ -20,12 +23,12 @@ linux() {
 	case "$(uname -m)" in
 	x86_64 | amd64) ;;
 	*)
-		echo "The Horadric node is built for x86_64 Linux only so far."
+		echo "The Horadric bot is built for x86_64 Linux only so far."
 		exit 1
 		;;
 	esac
 	url="${HORADRIC_DOWNLOAD:-$releases/Horadric-linux-x86_64.tar.gz}"
-	echo "Downloading the Horadric node..."
+	echo "Downloading the Horadric bot..."
 	curl -fsSL "$url" -o "$tmp/horadric.tar.gz"
 	tar -xzf "$tmp/horadric.tar.gz" -C "$tmp"
 	bin="$HOME/.local/bin"
@@ -47,12 +50,16 @@ linux() {
 	else
 		echo "To join your brotherhood, run \`horadric node signin\` in a terminal."
 	fi
+	# Only said where it is needed: run again on the bot, it stays quiet.
+	if "$bin/horadric" node bot 2>/dev/null | grep -q "not a bot"; then
+		echo "It runs sessions only as the bot: \`horadric node bot on\`, then \`systemctl --user restart horadric\`."
+	fi
 }
 
 case "$(uname -s)" in
 Linux) linux ;;
 *)
-	echo "Horadric is for Windows (https://horadric.dev), with this Linux node for linked machines. There is no build for this system."
+	echo "Horadric is for Windows (https://horadric.dev), with the bot on Linux. There is no build for this system."
 	exit 1
 	;;
 esac
