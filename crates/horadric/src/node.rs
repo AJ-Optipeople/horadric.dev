@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -65,6 +65,8 @@ mod kin;
 mod relay;
 #[path = "node_signin.rs"]
 mod signin;
+#[path = "node_update.rs"]
+mod update;
 
 /// What a session keeps of its output for a viewer that attaches: the
 /// last MB, as docs/PORTAL.md promises.
@@ -91,7 +93,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: horadric node [install | --stdio | signin [--to <name>] | signout | \
                      let-in | brothers | cast-out <name> | leave | view-only <name> [on|off] | \
                      keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task|project] | \
-                     push-test [<text>]]";
+                     push-test [<text>] | update [on|off]]";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     place_sockets();
@@ -110,6 +112,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("keeper") => control::keeper_command(rest),
         Some("bot") => bot_command(rest),
         Some("push-test") => push_test(rest),
+        Some("update") => update::command(rest),
+        Some(update::WATCH) => update::watch_command(rest),
         Some(other) => Err(format!("unknown `node {other}`\n{USAGE}")),
     }
 }
@@ -132,6 +136,31 @@ fn push_test(args: &[String]) -> Result<(), String> {
 
 /// Set by SIGTERM: the node tells its brothers it is leaving, then goes.
 static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// What the node exits with once it has left: 0 for a stop, a failure
+/// when an update needs `Restart=on-failure` to start it again.
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// Leaves as SIGTERM does, exiting with `code`.
+fn leave(code: i32) {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+    LEAVING.store(true, Ordering::SeqCst);
+}
+
+/// Whether a restart now cuts no work off, see
+/// [`horadric_core::node_update::quiet`].
+fn quiet(node: &Shared) -> bool {
+    let phases: Vec<Phase> = lock(node).registry.all().map(|s| s.phase.clone()).collect();
+    let (states, held) = match BOT.get() {
+        Some(b) => {
+            let tasks = b.tasks();
+            let states: Vec<bot::State> = tasks.list.iter().map(|e| e.state).collect();
+            (states, tasks.hold || tasks.usage)
+        }
+        None => (Vec::new(), false),
+    };
+    horadric_core::node_update::quiet(&phases, &states, held)
+}
 
 extern "C" fn on_term(_: libc::c_int) {
     LEAVING.store(true, Ordering::SeqCst);
@@ -1142,6 +1171,13 @@ fn serve() -> Result<(), String> {
         "horadric node: hooks on 127.0.0.1:{port}, viewers on {}",
         socket_name()
     );
+    // Last, so a build an update swapped in confirms only once all of
+    // the above came up.
+    update::on_start();
+    {
+        let node = Arc::clone(&node);
+        thread::spawn(move || update::run(node));
+    }
     for t in rx {
         // What a lore tool showed lights the app's sanctuary, which a node
         // has none of, and is no news of the session itself.
@@ -1230,7 +1266,7 @@ fn leave_on_term(node: &Shared) {
         thread::sleep(Duration::from_millis(1500));
         lock(&node).dirty = true;
         save(&node);
-        std::process::exit(0);
+        std::process::exit(EXIT_CODE.load(Ordering::SeqCst));
     });
 }
 
