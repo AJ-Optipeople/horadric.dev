@@ -103,8 +103,9 @@ const TAIL: usize = ms(250);
 /// Quiet before a phrase is kept up to this, so its first word is whole.
 const LEAD: usize = ms(400);
 
-/// A phrase spoken without a pause is cut here anyway: Whisper reads 30
-/// seconds at most, and the draft is written again from its start.
+/// In dictation a phrase spoken without a pause is cut here anyway: its
+/// live draft is written again from the phrase's start, and past this it
+/// falls too far behind the voice. The model reads longer speech fine.
 const LONGEST_PHRASE: usize = ms(20_000);
 
 /// No word for this long ends the dictation, as Claude Code's does.
@@ -1186,6 +1187,9 @@ struct Ear {
     /// asks: the open ear raises it over what an echo canceller leaves of
     /// the Hireling's voice.
     least: f32,
+    /// A phrase is cut this long anyway, pause or not; `None` for never,
+    /// as the open ear wants: its turn ends only on a real pause.
+    longest: Option<usize>,
 }
 
 impl Default for Ear {
@@ -1209,6 +1213,7 @@ impl Ear {
             voiced_len: 0,
             cut_speech: (0, 0),
             least: 0.0,
+            longest: Some(LONGEST_PHRASE),
         }
     }
 
@@ -1236,7 +1241,7 @@ impl Ear {
             self.voiced = true;
             self.spoke = true;
             self.last_voice = end;
-            if end - self.start >= LONGEST_PHRASE {
+            if self.longest.is_some_and(|longest| end - self.start >= longest) {
                 return Some(self.cut(end));
             }
             return None;

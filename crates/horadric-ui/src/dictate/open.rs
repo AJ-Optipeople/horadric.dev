@@ -75,7 +75,7 @@ use horadric_core::reflex::early;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use super::output::{Kind, Output};
-use super::{ms, Ear, Job, TAIL};
+use super::{ms, Ear, Job, LONGEST_PHRASE, TAIL};
 
 pub mod phone;
 
@@ -995,8 +995,14 @@ impl Level {
 
 impl OpenEar {
     fn new() -> Self {
+        // A sentence ends only on a pause: one cut in the middle sent half
+        // of what the human said as a turn of its own.
+        let ear = Ear {
+            longest: None,
+            ..Ear::with_pause(ms(Pace::default().ceiling_ms() as usize))
+        };
         OpenEar {
-            ear: Ear::with_pause(ms(Pace::default().ceiling_ms() as usize)),
+            ear,
             pcm: Vec::new(),
             base: 0,
             end: 0,
@@ -1169,8 +1175,8 @@ impl OpenEar {
         out
     }
 
-    /// The ear cut `phrase` itself, at the long pause or the longest
-    /// phrase: said with its writing if one holds it all, else written.
+    /// The ear cut `phrase` itself, at the long pause: said with its
+    /// writing if one holds it all, else written.
     fn finish(&mut self, phrase: std::ops::Range<usize>, out: &mut Vec<Out>) {
         let (speech, span) = self.ear.cut_speech;
         let quiet = self.end - self.ear.last_voice;
@@ -1267,14 +1273,18 @@ impl OpenEar {
             return;
         }
         let since = self.end - self.asked_at;
+        // Each writing is of the whole phrase, which has no longest: past
+        // dictation's longest the model rests longer between them, so it
+        // is mostly free when the pause comes and the last one is due.
+        let rest = self.took * (2 + (self.end - self.ear.start) / LONGEST_PHRASE);
         let (ask, early) = if quiet >= EARLY_QUIET {
             // The first early writing of a phrase goes at once. One after
             // a breath waits as drafts do, so long speech with many breaths
             // keeps the model busy half the time at most.
-            let due = !self.early || since >= 2 * self.took;
+            let due = !self.early || since >= rest;
             (due && speech >= MIN_SPEECH, true)
         } else {
-            let due = since >= every.max(2 * self.took) && voice > self.drafted;
+            let due = since >= every.max(rest) && voice > self.drafted;
             (due && speech >= DRAFT_SPEECH, false)
         };
         if !ask {
@@ -1605,6 +1615,24 @@ mod tests {
             on_time(at - ms(5000), pause("Open the settings and")),
             "{at}"
         );
+    }
+
+    #[test]
+    fn a_long_sentence_without_a_pause_is_never_cut() {
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(5, &|_| "Open the settings and".to_string());
+        // Syllables with the short dips between them a voice has, so the
+        // room's noise is not learned as the voice itself.
+        let mut parts = vec![(0.001, 1.0)];
+        parts.extend([(0.1, 0.5), (0.001, 0.04)].repeat(83));
+        parts.push((0.001, 3.5));
+        let came = w.hear(&mut ear, &parts);
+        let [Came::Said(at, _)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        assert!(*at > ms(45_000), "{at}");
+        // Fewer writings than a steady pace of one every 2 took would ask.
+        assert!(w.writings < 45_000 / (2 * 5 * 20), "{}", w.writings);
     }
 
     #[test]
