@@ -168,13 +168,19 @@ pub fn forget_old_browser_bridge() -> io::Result<Vec<String>> {
         let Some((after, gone)) = horadric_core::old_bridge::forget(text, &ports) else {
             return Ok(Vec::new());
         };
-        let tmp = path.with_extension("json.horadric-tmp");
+        // Not trust's temp name: this runs on its own thread at start while
+        // resumed sessions call trust, and one writing the shared temp file
+        // as the other renames it would put half a file in place.
+        let tmp = path.with_extension("json.horadric-bridge-tmp");
         fs::write(&tmp, after)?;
         if fs::read(&path).ok().as_deref() != Some(before.as_slice()) {
             let _ = fs::remove_file(&tmp);
             continue;
         }
-        fs::rename(&tmp, &path)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         return Ok(gone);
     }
     Err(io::Error::other("Claude Code kept writing its settings"))

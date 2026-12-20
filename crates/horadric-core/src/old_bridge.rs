@@ -353,6 +353,25 @@ mod tests {
     }
 
     #[test]
+    fn crlf_one_line_and_tricky_strings_cut_cleanly() {
+        let crlf = CONFIG.replace('\n', "\r\n");
+        let (out, _) = forget(&crlf, &[57835]).unwrap();
+        assert_eq!(out, WITHOUT.replace('\n', "\r\n"));
+
+        let line = r#"{"a":"}\"{[","mcpServers":{"horadric-browser":{"command":"node","args":["x/horadric-browser-mcp.js"]}},"z":[1,{"b":"]"}]}"#;
+        let (out, _) = forget(line, &[]).unwrap();
+        assert_eq!(out, r#"{"a":"}\"{[","mcpServers":{},"z":[1,{"b":"]"}]}"#);
+
+        let escaped = r#"{"mcpServers":{"x":1,"horadric-browser":{"command":"npx","args":["chrome-devtools-mcp"]}}}"#;
+        let (out, said) = forget(escaped, &[]).unwrap();
+        assert_eq!(out, r#"{"mcpServers":{"x":1}}"#);
+        assert_eq!(said, ["horadric-browser"]);
+
+        let bom = format!("\u{feff}{CONFIG}");
+        assert!(forget(&bom, &[57835]).is_none());
+    }
+
+    #[test]
     fn a_file_without_the_bridge_is_left_alone() {
         assert!(forget(WITHOUT, &[57835]).is_none());
         assert!(forget("not json", &[]).is_none());
