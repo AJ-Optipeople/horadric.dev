@@ -28,6 +28,15 @@ pub const MESSAGES_PROBE: &str = "{}";
 /// start without one, and a server that checks none takes any.
 pub const NO_TOKEN: &str = "local";
 
+/// Where a server says what context its loaded models run with: Ollama's
+/// running models, then LM Studio's richer list. Both only read, so
+/// asking loads no model.
+pub const CONTEXT_PATHS: [&str; 2] = ["/api/ps", "/api/v0/models"];
+
+/// The smallest window `CLAUDE_CODE_AUTO_COMPACT_WINDOW` takes as given:
+/// Claude Code raises a smaller one to this.
+pub const AUTO_COMPACT_MIN: u64 = 100_000;
+
 /// The kinds of server the guide knows, each with where it usually is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
@@ -97,6 +106,12 @@ pub struct LocalLlm {
     pub url: String,
     #[serde(default)]
     pub model: String,
+    /// The context the server runs the model with, in tokens, when known.
+    /// Claude Code cannot ask a server for it and assumes 200k for a model
+    /// it does not know, so without it a session would run into the
+    /// server's limit before compacting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
 }
 
 impl LocalLlm {
@@ -123,6 +138,11 @@ impl LocalLlm {
     /// does not know a beta field answers 400, and the nonessential
     /// traffic is off because it goes to Anthropic. An empty API key
     /// hides one from the user's own environment, which would win.
+    ///
+    /// A known context sets the window Claude Code assumes for the model,
+    /// which it compacts at, whatever its size. The auto-compact window is
+    /// set too where it can be, at 100k or more, so a window saved with
+    /// `/autocompact` cannot outgrow the server.
     pub fn env(&self, token: Option<&str>) -> Vec<(String, String)> {
         let token = token.map(str::trim).filter(|t| !t.is_empty());
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
@@ -140,6 +160,12 @@ impl LocalLlm {
         }
         env.push(pair("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"));
         env.push(pair("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
+        if let Some(n) = self.context {
+            env.push(pair("CLAUDE_CODE_MAX_CONTEXT_TOKENS", &n.to_string()));
+            if n >= AUTO_COMPACT_MIN {
+                env.push(pair("CLAUDE_CODE_AUTO_COMPACT_WINDOW", &n.to_string()));
+            }
+        }
         env
     }
 }
@@ -309,6 +335,78 @@ pub struct Found {
     /// How many embedding models were left out.
     pub hidden: usize,
     pub messages: Messages,
+    /// The context each loaded model runs with, as [`parse_contexts`]
+    /// read it. A model not loaded is not here.
+    pub contexts: Vec<(String, u64)>,
+}
+
+impl Found {
+    /// The context `model` runs with, when the server said.
+    pub fn context_of(&self, model: &str) -> Option<u64> {
+        self.contexts
+            .iter()
+            .find(|(name, _)| name == model)
+            .map(|(_, n)| *n)
+    }
+}
+
+/// The context each loaded model runs with, from Ollama's `/api/ps`
+/// (`context_length`) or LM Studio's `/api/v0/models`
+/// (`loaded_context_length` of a loaded model). Not the largest context
+/// a model was trained for, which both also report: a server runs it with
+/// less, and that is the limit a session meets.
+pub fn parse_contexts(body: &[u8]) -> Vec<(String, u64)> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let ollama = v.get("models").and_then(|m| m.as_array());
+    let lm_studio = v.get("data").and_then(|m| m.as_array());
+    let mut found = Vec::new();
+    for m in ollama.into_iter().flatten() {
+        let name = m.get("name").or_else(|| m.get("model"));
+        let n = m.get("context_length").and_then(|n| n.as_u64());
+        if let (Some(name), Some(n)) = (name.and_then(|x| x.as_str()), n) {
+            found.push((name.to_string(), n));
+        }
+    }
+    for m in lm_studio.into_iter().flatten() {
+        if m.get("state").and_then(|s| s.as_str()) != Some("loaded") {
+            continue;
+        }
+        let name = m.get("id").and_then(|x| x.as_str());
+        let n = m.get("loaded_context_length").and_then(|n| n.as_u64());
+        if let (Some(name), Some(n)) = (name, n) {
+            found.push((name.to_string(), n));
+        }
+    }
+    found.retain(|(_, n)| *n > 0);
+    found
+}
+
+/// A context length as typed: a token count, or thousands with `k` as in
+/// `128k`, as Claude Code reads it. A `k` meant as 1024 comes out a little
+/// under the server's limit, which is the safe side. Empty is none.
+pub fn parse_context(typed: &str) -> Result<Option<u64>, String> {
+    let t = typed.trim().replace(['_', ',', '.', ' '], "");
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let (digits, times) = match t.strip_suffix(['k', 'K']) {
+        Some(d) => (d, 1000),
+        None => (t.as_str(), 1),
+    };
+    let n = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(times))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            format!(
+                "`{}` is not a number of tokens, such as 131072 or 128k.",
+                typed.trim()
+            )
+        })?;
+    Ok(Some(n))
 }
 
 /// How the server took the empty request to [`MESSAGES_PATH`]. A 4xx in
@@ -393,6 +491,7 @@ pub fn verdict(url: &str, lists: &[Reply], messages: Option<&Reply>) -> Result<F
         models,
         hidden,
         messages: messages.map_or(Messages::Unclear, messages_of),
+        contexts: Vec::new(),
     })
 }
 
@@ -708,6 +807,91 @@ mod tests {
             enabled: true,
             url: "http://localhost:1235".into(),
             model: "meta/muse-glimmer-1.5".into(),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn a_known_context_sets_the_window_and_compaction_where_allowed() {
+        let get = |context: Option<u64>, k: &str| {
+            let l = LocalLlm { context, ..on() };
+            l.env(None)
+                .into_iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v)
+        };
+        let big = Some(131_072);
+        assert_eq!(
+            get(big, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
+            Some("131072")
+        );
+        assert_eq!(
+            get(big, "CLAUDE_CODE_AUTO_COMPACT_WINDOW").as_deref(),
+            Some("131072")
+        );
+        let small = Some(65_536);
+        assert_eq!(
+            get(small, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
+            Some("65536")
+        );
+        assert_eq!(get(small, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+        assert_eq!(get(None, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+        assert_eq!(get(None, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+    }
+
+    #[test]
+    fn ollamas_running_models_give_their_context() {
+        let ps = br#"{"models":[{"name":"qwen3.5:9b","model":"qwen3.5:9b","size":6014380276,"context_length":16384}]}"#;
+        assert_eq!(parse_contexts(ps), [("qwen3.5:9b".to_string(), 16384)]);
+        assert!(parse_contexts(br#"{"models":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn lm_studio_gives_the_loaded_context_not_the_trained_one() {
+        let list = br#"{"data":[
+            {"id":"meta/muse-glimmer-1.5","state":"loaded","max_context_length":1048576,"loaded_context_length":131072},
+            {"id":"text-embedding-nomic-embed-text-v1.5","state":"not-loaded","max_context_length":2048}
+        ],"object":"list"}"#;
+        assert_eq!(
+            parse_contexts(list),
+            [("meta/muse-glimmer-1.5".to_string(), 131_072)]
+        );
+    }
+
+    #[test]
+    fn a_reply_without_contexts_gives_none() {
+        for body in [
+            &b"not json"[..],
+            b"{}",
+            br#"{"error":"not found"}"#,
+            br#"{"data":[{"id":"m"}]}"#,
+        ] {
+            assert!(parse_contexts(body).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_found_model_has_its_context_and_another_has_none() {
+        let f = Found {
+            models: Vec::new(),
+            hidden: 0,
+            messages: Messages::Native,
+            contexts: vec![("qwen3.5:9b".into(), 16384)],
+        };
+        assert_eq!(f.context_of("qwen3.5:9b"), Some(16384));
+        assert_eq!(f.context_of("llama3"), None);
+    }
+
+    #[test]
+    fn a_typed_context_takes_counts_and_thousands() {
+        assert_eq!(parse_context(""), Ok(None));
+        assert_eq!(parse_context("  "), Ok(None));
+        assert_eq!(parse_context("131072"), Ok(Some(131_072)));
+        assert_eq!(parse_context("131,072"), Ok(Some(131_072)));
+        assert_eq!(parse_context("128k"), Ok(Some(128_000)));
+        assert_eq!(parse_context("64K"), Ok(Some(64_000)));
+        for bad in ["0", "lots", "-5", "k", "12m"] {
+            assert!(parse_context(bad).is_err(), "{bad}");
         }
     }
 
@@ -787,6 +971,18 @@ mod tests {
         assert_eq!(kept.permission_mode.as_deref(), Some("plan"));
         assert!(kept.flags(&[]).iter().all(|f| f != "--model"));
         assert!(kept.env().is_empty());
+    }
+
+    #[test]
+    fn a_context_is_kept_and_an_old_file_has_none() {
+        let l = LocalLlm {
+            context: Some(131_072),
+            ..on()
+        };
+        assert_eq!(parse(&to_text(&l)), l);
+        assert!(!to_text(&on()).contains("context"));
+        let old = r#"{"enabled":true,"url":"http://localhost:1235","model":"m"}"#;
+        assert_eq!(parse(old).context, None);
     }
 
     #[test]

@@ -140,7 +140,16 @@ fn probe(url: &str, token: &str) -> Result<Found, String> {
         ],
         local_llm::MESSAGES_PROBE.as_bytes(),
     );
-    local_llm::verdict(url, &lists, Some(&messages))
+    let mut found = local_llm::verdict(url, &lists, Some(&messages))?;
+    for path in local_llm::CONTEXT_PATHS {
+        if let Ok((200, body)) = ask("GET", path, &[], &[]) {
+            found.contexts = local_llm::parse_contexts(&body);
+        }
+        if !found.contexts.is_empty() {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 /// What the test thread and the dialog waiting on it share: the dialog's
@@ -216,6 +225,7 @@ enum Step {
     Token,
     Test,
     Model,
+    Context,
     Confirm,
 }
 
@@ -244,6 +254,26 @@ fn ask_token(question: &ask::Ask) -> Option<ask::Answer> {
         }
         ask::Reply::Cancelled => None,
     }
+}
+
+/// The context question's prompt, with what the server said about
+/// `model` if it did.
+fn context_prompt(model: &str, reported: Option<u64>) -> String {
+    let said = match reported {
+        Some(n) if n < 64_000 => format!(
+            "The server runs {model} with {n} tokens, too few for Claude Code: \
+             give it 64k to 128k on the server, then put that here. "
+        ),
+        Some(n) => format!("The server runs {model} with {n} tokens. "),
+        None => format!(
+            "The server does not say what {model} runs with until it is loaded: \
+             LM Studio shows it when loading the model, Ollama in ollama ps. "
+        ),
+    };
+    format!(
+        "{said}Sessions compact before they reach it. Leave it empty if you \
+         do not know, and Claude Code assumes 200k."
+    )
 }
 
 /// The address question's prompt for `preset`.
@@ -276,6 +306,7 @@ pub(super) fn setup() {
     let mut secret = token().unwrap_or_default();
     let mut found: Option<Found> = None;
     let mut model = saved.model.clone();
+    let mut context = saved.context;
     let mut step = Step::Preset;
     loop {
         step = match step {
@@ -381,8 +412,44 @@ pub(super) fn setup() {
                 let Some(picked) = pick_model(&url, f, &models) else {
                     return;
                 };
+                if picked != model {
+                    context = None;
+                }
                 model = picked;
-                Step::Confirm
+                Step::Context
+            }
+            Step::Context => {
+                let reported = found.as_ref().and_then(|f| f.context_of(&model));
+                let Some(a) = super::ask_beside(
+                    None,
+                    &ask::Ask {
+                        title: "Local LLM: context length",
+                        prompt: &context_prompt(&model, reported),
+                        initial: &reported
+                            .or(context)
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                        placeholder: "131072",
+                        verb: "go on",
+                        notes: false,
+                        secret: false,
+                        pick: None,
+                    },
+                ) else {
+                    return;
+                };
+                match local_llm::parse_context(&a.text) {
+                    Ok(n) => {
+                        context = n;
+                        Step::Confirm
+                    }
+                    Err(why) => {
+                        if !retry("Not a context length", &why, "Change it") {
+                            return;
+                        }
+                        Step::Context
+                    }
+                }
             }
             Step::Confirm => {
                 let host = local_llm::host_of(&url);
@@ -411,7 +478,7 @@ pub(super) fn setup() {
                 });
                 match pressed {
                     Some(0) => break,
-                    Some(1) => Step::Model,
+                    Some(1) => Step::Context,
                     _ => return,
                 }
             }
@@ -421,6 +488,7 @@ pub(super) fn setup() {
         enabled: true,
         url,
         model,
+        context,
     };
     let done = keep_token(&secret).and_then(|()| save(&l));
     super::with_app(|app| {
@@ -545,5 +613,17 @@ mod tests {
             assert!(!address_prompt(p).is_empty());
         }
         assert!(address_prompt(Preset::Ollama).contains("11434"));
+    }
+
+    #[test]
+    fn the_context_prompt_says_what_the_server_runs_and_warns_when_small() {
+        let small = context_prompt("qwen3.5:9b", Some(16384));
+        assert!(small.contains("16384 tokens, too few"), "{small}");
+        let fine = context_prompt("m", Some(131_072));
+        assert!(fine.contains("131072 tokens. Sessions"), "{fine}");
+        assert!(context_prompt("m", None).contains("ollama ps"));
+        for p in [small, fine] {
+            assert!(!p.contains("  "), "{p}");
+        }
     }
 }
