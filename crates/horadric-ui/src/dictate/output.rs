@@ -7,14 +7,21 @@
 //! not hear it, and its peak meter how loud the mix of every program is,
 //! the Hireling's own voice with them. The meter needs no stream of ours.
 //!
+//! While the voice speaks through speakers the open microphone hears
+//! through an echo canceller, and what else plays is read off each
+//! program's own meter on the device ([`Output::others`]): the Hireling's
+//! voice is this process's sound, everything else is another's.
+//!
 //! Lives on the thread that made it, with COM set up there.
 
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_said::Sample;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, Headphones, Headset, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eRender, AudioSessionStateActive, Headphones, Headset, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     PKEY_AudioEndpoint_FormFactor,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt32;
@@ -51,6 +58,9 @@ struct Endpoint {
     kind: Kind,
     /// None when Windows would not give its meter.
     meter: Option<IAudioMeterInformation>,
+    /// Its sessions, one per program playing on it. None when Windows
+    /// would not give them.
+    sessions: Option<IAudioSessionManager2>,
 }
 
 /// The PC's output, followed as the default device moves.
@@ -58,6 +68,10 @@ pub(super) struct Output {
     devices: IMMDeviceEnumerator,
     now: Option<Endpoint>,
     checked: Option<Instant>,
+    /// The meters of the other programs playing, as last listed, and when
+    /// that was. None when they could not be listed.
+    others: Option<Vec<IAudioMeterInformation>>,
+    others_checked: Option<Instant>,
 }
 
 impl Output {
@@ -70,6 +84,8 @@ impl Output {
             devices,
             now: None,
             checked: None,
+            others: None,
+            others_checked: None,
         })
     }
 
@@ -91,6 +107,27 @@ impl Output {
                 Sample::Unknown
             }
         }
+    }
+
+    /// The loudest any other program plays on the output this moment, the
+    /// Hireling's own voice left out, 0 to 1. None when the programs
+    /// could not be told apart.
+    pub(super) fn others(&mut self) -> Option<f32> {
+        self.follow();
+        let due = self.others_checked.is_none_or(|at| at.elapsed() >= RECHECK);
+        if due {
+            self.others_checked = Some(Instant::now());
+            let sessions = self.now.as_ref().and_then(|e| e.sessions.as_ref());
+            // SAFETY: a live COM pointer made on this thread.
+            self.others = sessions.and_then(|s| unsafe { other_meters(s) });
+        }
+        let meters = self.others.as_ref()?;
+        let mut loudest = 0.0f32;
+        for m in meters {
+            // SAFETY: as above. A session that ended reads as quiet.
+            loudest = loudest.max(unsafe { m.GetPeakValue() }.unwrap_or(0.0));
+        }
+        Some(loudest)
     }
 
     /// Where the sound goes now, None with no output device.
@@ -118,9 +155,48 @@ impl Output {
             return;
         }
         // SAFETY: as above.
-        let (kind, meter) = unsafe { (kind(&device), device.Activate(CLSCTX_ALL, None).ok()) };
-        self.now = Some(Endpoint { id, kind, meter });
+        let (kind, meter, sessions) = unsafe {
+            (
+                kind(&device),
+                device.Activate(CLSCTX_ALL, None).ok(),
+                device.Activate(CLSCTX_ALL, None).ok(),
+            )
+        };
+        self.now = Some(Endpoint {
+            id,
+            kind,
+            meter,
+            sessions,
+        });
+        // The other programs are listed again on the new device.
+        self.others_checked = None;
     }
+}
+
+/// The meters of the sessions playing on the device of `sessions` that
+/// are not this process's own: the voice plays in this process, a video
+/// in a browser's, a call in its program's.
+unsafe fn other_meters(sessions: &IAudioSessionManager2) -> Option<Vec<IAudioMeterInformation>> {
+    let all = sessions.GetSessionEnumerator().ok()?;
+    let me = std::process::id();
+    let mut meters = Vec::new();
+    for i in 0..all.GetCount().ok()? {
+        let Ok(session) = all.GetSession(i) else {
+            continue;
+        };
+        if session.GetState().ok() != Some(AudioSessionStateActive) {
+            continue;
+        }
+        let pid = session.cast::<IAudioSessionControl2>().ok().and_then(|s| s.GetProcessId().ok());
+        if pid == Some(me) {
+            continue;
+        }
+        // Each session's own meter is had from its control.
+        if let Ok(m) = session.cast::<IAudioMeterInformation>() {
+            meters.push(m);
+        }
+    }
+    Some(meters)
 }
 
 /// The form factor Windows knows `device` by. One it does not say is

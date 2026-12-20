@@ -61,7 +61,11 @@ In `horadric-ui`, one more the same day: `Win32_Media_Audio_Endpoints`,
 for `dictate/output.rs`, which reads the default output's peak meter
 (`IAudioMeterInformation`) to tell whether the PC sounded under a
 sentence the Hireling heard, beside the output's kind (headset or
-speakers).
+speakers). And one more for barge in through speakers:
+`Win32_Media_DxMediaObjects`, for Windows' Voice Capture DSP
+(`CLSID_CWMAudioAEC`, the echo canceller every Windows has) in
+`dictate/echo.rs`, used when the microphone's communications stream has
+no echo cancelling of its own.
 
 `libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 

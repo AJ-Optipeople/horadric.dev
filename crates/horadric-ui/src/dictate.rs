@@ -33,6 +33,7 @@
 
 mod ahead;
 pub mod anywhere;
+mod echo;
 pub mod open;
 mod output;
 mod plate;
@@ -48,7 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use horadric_core::hireling_trace::mark_here;
+use horadric_core::hireling_trace::{self as trace, mark_here};
 use horadric_memory::ears::{self, Ears, Engine, Which};
 use horadric_memory::speech::{self, words::Words, Model};
 
@@ -1157,6 +1158,10 @@ struct Ear {
     /// Of the phrase cut last: its samples of speech, and how far apart
     /// its first and last speech were.
     cut_speech: (usize, usize),
+    /// Speech is at least this loud as well, 0 for no more than the room
+    /// asks: the open ear raises it over what an echo canceller leaves of
+    /// the Hireling's voice.
+    least: f32,
 }
 
 impl Default for Ear {
@@ -1179,6 +1184,7 @@ impl Ear {
             first_voice: 0,
             voiced_len: 0,
             cut_speech: (0, 0),
+            least: 0.0,
         }
     }
 
@@ -1198,7 +1204,7 @@ impl Ear {
         };
         self.floor = Some(floor);
         let end = at + chunk.len();
-        if rms > VOICE.max(floor * OVER_FLOOR) {
+        if rms > VOICE.max(floor * OVER_FLOOR).max(self.least) {
             if !self.voiced {
                 self.first_voice = at;
             }
@@ -1594,13 +1600,55 @@ fn load(pane: isize, model: Which) -> Result<Ears, String> {
 /// stretch of samples handed to `heard` at [`RATE`], mono. The
 /// microphone's name when it ends.
 fn record(stop: &AtomicBool, heard: &mut dyn FnMut(&[f32]) -> bool) -> Result<String, String> {
+    record_both(stop, false, &mut |plain, _| heard(plain))
+}
+
+/// [`record`], and with `cancel` the same microphone through an echo
+/// canceller beside it ([`echo`]), handed over as the second stretch: None
+/// when there is no canceller, so the PC's own sound is not taken out.
+fn record_both(
+    stop: &AtomicBool,
+    cancel: bool,
+    heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
+) -> Result<String, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mic =
-            capture(stop, heard).map_err(|e| format!("The microphone could not be read: {e}"));
+        let mic = capture(stop, cancel, heard)
+            .map_err(|e| format!("The microphone could not be read: {e}"));
         CoUninitialize();
         mic
     }
+}
+
+/// The echo canceller on `mic`, if it is wanted and Windows gives one.
+/// What came of it is traced, once each time it changes: the microphone
+/// is opened again every few minutes.
+unsafe fn open_echo(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Option<echo::Cancelled> {
+    let (cancelled, note) = match echo::wanted() {
+        false => (None, "off, HORADRIC_HIRELING_AEC=0: deaf to the voice through speakers".to_string()),
+        true => match echo::Cancelled::open(mic, devices) {
+            Ok(c) => {
+                let note = format!("on, {}", c.route.word());
+                (Some(c), note)
+            }
+            Err(why) => (None, format!("none, deaf to the voice through speakers: {why}")),
+        },
+    };
+    echo_traced(&note);
+    cancelled
+}
+
+/// Marks the canceller's state in a turn of its own, unless it is what was
+/// marked last.
+fn echo_traced(note: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let Ok(mut last) = LAST.lock() else { return };
+    if *last == note {
+        return;
+    }
+    *last = note.to_string();
+    let turn = trace::new_turn("app", trace::now());
+    trace::mark(&turn, trace::ECHO, None, note);
 }
 
 /// A stream that hands over no packets this long is dead: shared mode
@@ -1677,7 +1725,8 @@ fn reopened(why: &str, mic: &str) {
 /// the headset was restarted.
 unsafe fn capture(
     stop: &AtomicBool,
-    heard: &mut dyn FnMut(&[f32]) -> bool,
+    cancel: bool,
+    heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
 ) -> windows::core::Result<String> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let began = Instant::now();
@@ -1718,14 +1767,28 @@ unsafe fn capture(
         let mut checked = Instant::now();
         let mut last = Instant::now();
         let mut why = None;
+        let mut echo = if cancel { open_echo(&mic, &devices) } else { None };
+        let mut cancelled = Vec::with_capacity(RATE as usize / 10);
         while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
             thread::sleep(Duration::from_millis(20));
             chunk.clear();
             let read = drain(&capture, &mut chunk);
+            cancelled.clear();
+            if let Some(Err(e)) = echo.as_mut().map(|c| c.read(&mut cancelled)) {
+                echo = None;
+                echo_traced(&format!("failed, deaf to the voice through speakers again: {e}"));
+            }
+            // The DSP holds what the microphone heard while nothing
+            // played and hands it all over once something does: that is
+            // the past, heard already on the plain stream.
+            let keep = chunk.len() + ms(40);
+            if cancelled.len() > keep {
+                cancelled.drain(..cancelled.len() - keep);
+            }
             // What came is heard before the stream is given up on: when
             // the default moves mid word, this chunk is real speech.
             if !chunk.is_empty() {
-                done = heard(&chunk);
+                done = heard(&chunk, echo.as_ref().map(|_| cancelled.as_slice()));
             }
             if let Err(e) = read {
                 why = Some(format!("reading failed: {e}"));
@@ -1743,6 +1806,7 @@ unsafe fn capture(
             }
         }
         let _ = client.Stop();
+        drop(echo);
         let Some(why) = why.filter(|_| !done) else {
             return Ok(name);
         };

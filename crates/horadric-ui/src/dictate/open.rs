@@ -16,12 +16,17 @@
 //! headphones the microphone does not hear the voice, so it stays open,
 //! and the human speaking over the voice cuts it at once
 //! ([`Out::Barge`], decided 2026-12-20): what they say is a sentence like
-//! any other, "stop" too. Through speakers it would hear itself, and
-//! nothing cancels that echo here, so it is deaf until the voice is done.
+//! any other, "stop" too. Through speakers it would hear itself, so while
+//! the voice speaks there it hears through Windows' echo canceller
+//! ([`super::echo`], decided 2026-12-20), which takes the PC's sound back
+//! out, and speech must stand clear of what the canceller leaves of the
+//! voice ([`Residual`]). With no canceller it is deaf until the voice is
+//! done, as before.
 //!
 //! Each sentence is also told apart from what the PC itself played: the
 //! output's loudness is measured under its speech, and the sentence goes
-//! on with where it came from ([`horadric_core::hireling_said`]).
+//! on with where it came from ([`horadric_core::hireling_said`]). Under
+//! the voice that is what plays besides it ([`said::apart`]).
 //!
 //! And the end of a sentence comes as soon as the human is done, and not
 //! before. A quarter second after speech stops, what was said so far is
@@ -104,6 +109,22 @@ const DRAFT_SPEECH: usize = ms(200);
 /// share must be speech, in tenths. Speech fills most of it; typing is
 /// short loud clicks with quiet between, a fifth or so.
 const SPEECH_SHARE: usize = 4;
+
+/// The first this long of each time the voice speaks through the echo
+/// canceller, the ear only learns what the canceller leaves of it
+/// ([`Residual`]) and hears no speech: no one cuts in before the voice has
+/// said a word, and the leftover is loudest before the canceller has
+/// learned the room.
+const SETTLE: usize = ms(400);
+
+/// Speech through the canceller is at least this many times as loud as
+/// its leftover of the voice: 6 dB, which the human's voice close to the
+/// microphone clears and the leftover's own peaks do not.
+const MARGIN: f32 = 2.0;
+
+/// The leftover's loudness learned falls to half in this long without a
+/// chunk as loud, so one loud moment does not raise the bar for good.
+const RESIDUAL_HALF: usize = ms(2000);
 
 /// After the microphone fails, how long before it is tried again.
 const RETRY: Duration = Duration::from_secs(3);
@@ -332,7 +353,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
     let mut failed = false;
     super::tick(true);
     while !stop.load(Ordering::Acquire) {
-        let heard = super::record(stop, &mut |chunk: &[f32]| {
+        let heard = super::record_both(stop, true, &mut |chunk: &[f32], cancelled: Option<&[f32]>| {
             let written = WRITTEN
                 .lock()
                 .map(|mut w| std::mem::take(&mut *w))
@@ -347,24 +368,37 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 ACTING.load(Ordering::Relaxed),
             );
             // Speakers nobody could ask about may sound: deaf to the voice.
-            let sample = output.as_mut().map_or(Sample::Unknown, Output::sample);
+            let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
             let speaking = crate::voice::speaking();
-            ear.set_output(sample, speaking);
-            // The voice through speakers is heard by the microphone, and
-            // nothing here cancels that echo: it would command itself.
-            let echo = speaking && !sample.echo_free();
-            if echo || super::recording() || LOCKED.load(Ordering::Acquire) {
+            // The voice through speakers is heard by the microphone: only
+            // through the canceller, or it would command itself.
+            let echo = speaking && !mix.echo_free();
+            let through = echo && cancelled.is_some();
+            let sample = match through {
+                true => said::apart(mix, output.as_mut().and_then(Output::others)),
+                false => mix,
+            };
+            ear.set_output(sample, speaking, through);
+            if (echo && !through) || super::recording() || LOCKED.load(Ordering::Acquire) {
                 outs.extend(ear.deaf());
                 HEARING.store(false, Ordering::Release);
                 LEVEL.store(0, Ordering::Relaxed);
             } else {
-                outs.extend(ear.hear(chunk, ms(super::draft_every().as_millis() as usize)));
+                let heard = match (through, cancelled) {
+                    (true, Some(c)) => c,
+                    _ => chunk,
+                };
+                // The canceller hands over in its own frames, now and then
+                // none in a turn.
+                if !heard.is_empty() {
+                    outs.extend(ear.hear(heard, ms(super::draft_every().as_millis() as usize)));
+                    LEVEL.store(loudness(heard).to_bits(), Ordering::Relaxed);
+                }
                 HEARING.store(ear.voiced(), Ordering::Release);
-                LEVEL.store(loudness(chunk).to_bits(), Ordering::Relaxed);
             }
             let kind = output.as_ref().and_then(Output::kind);
             for out in outs {
-                act(gen, out, &mut turns, kind);
+                act(gen, out, &mut turns, kind, through);
             }
             false
         });
@@ -395,13 +429,15 @@ fn listen(gen: u64, stop: &AtomicBool) {
 }
 
 /// Marks where the sentence traced in `turn` came from, and keeps it for
-/// when its words are said. `kind` is where the PC's sound goes.
-fn mark_said(turn: &str, over: Over, kind: Option<Kind>) {
+/// when its words are said. `kind` is where the PC's sound goes, and
+/// `through` whether the microphone heard through the echo canceller.
+fn mark_said(turn: &str, over: Over, kind: Option<Kind>, through: bool) {
     let from = over.said();
     let device = kind.map_or("no output", Kind::word);
-    let voice = match crate::voice::speaking() {
-        true => ", the voice speaking",
-        false => "",
+    let voice = match (crate::voice::speaking(), through) {
+        (true, true) => ", the voice speaking, through the echo canceller",
+        (true, false) => ", the voice speaking",
+        (false, _) => "",
     };
     let note = format!("{}, {device}{voice}", said::word(from));
     trace::mark(turn, trace::SAID, Some(over.percent()), &note);
@@ -439,7 +475,7 @@ impl Turns {
     }
 }
 
-fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>) {
+fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool) {
     match out {
         Out::Write {
             seq,
@@ -478,7 +514,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>) {
             let turn = turns.done(phrase);
             let note = format!("open early, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", None, &note);
-            mark_said(&turn, over, kind);
+            mark_said(&turn, over, kind, through);
             heard(gen, Ok(text), Some(turn));
         }
         Out::Sentence {
@@ -490,7 +526,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>) {
             let turn = turns.done(phrase);
             let note = format!("open, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", Some(pcm.len() as u64), &note);
-            mark_said(&turn, over, kind);
+            mark_said(&turn, over, kind, through);
             let _ = super::writer().send(Job::Sentence {
                 gen,
                 pcm,
@@ -511,7 +547,11 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>) {
             // talking over it now.
             crate::voice::stop();
             let heard = (speech * 1000 / ms(1000)) as u64;
-            trace::mark(&turns.of(phrase), trace::BARGE, Some(heard), "voice stopped");
+            let note = match through {
+                true => "voice stopped, through the echo canceller",
+                false => "voice stopped",
+            };
+            trace::mark(&turns.of(phrase), trace::BARGE, Some(heard), note);
         }
     }
 }
@@ -658,6 +698,44 @@ struct OpenEar {
     over: Over,
     /// This phrase cut the voice already.
     barged: bool,
+    /// This chunk comes through the echo canceller, the voice speaking
+    /// through speakers.
+    through: bool,
+    residual: Residual,
+}
+
+/// What the echo canceller leaves of the Hireling's voice: learned while
+/// the voice speaks and nobody does, so speech over it is told from it.
+/// Kept from one time the voice speaks to the next, since the room and the
+/// canceller stay the same.
+#[derive(Default)]
+struct Residual {
+    /// The leftover's loudness, a peak that falls slowly.
+    peak: f32,
+    /// How much has been heard through the canceller this time the voice
+    /// speaks, for [`SETTLE`].
+    heard: usize,
+}
+
+impl Residual {
+    /// How loud speech through the canceller must be as the next chunk
+    /// comes in: nothing can be while it settles.
+    fn least(&self) -> f32 {
+        match self.heard < SETTLE {
+            true => f32::INFINITY,
+            false => self.peak * MARGIN,
+        }
+    }
+
+    /// A chunk `rms` loud and `len` long came through the canceller, and
+    /// was `speech` or not. Speech teaches nothing of the leftover.
+    fn heard(&mut self, rms: f32, len: usize, speech: bool) {
+        self.heard += len;
+        if !speech {
+            let fall = 0.5f32.powf(len as f32 / RESIDUAL_HALF as f32);
+            self.peak = rms.max(self.peak * fall);
+        }
+    }
 }
 
 /// How loud this phrase's speech was, for how its end fell.
@@ -719,13 +797,25 @@ impl OpenEar {
             speaking: false,
             over: Over::default(),
             barged: false,
+            through: false,
+            residual: Residual::default(),
         }
     }
 
-    /// What the PC plays as the next chunk is heard, and whether the
-    /// Hireling's voice speaks then.
-    fn set_output(&mut self, output: Sample, speaking: bool) {
+    /// What the PC plays as the next chunk is heard, whether the
+    /// Hireling's voice speaks then, and whether the chunk comes through
+    /// the echo canceller.
+    fn set_output(&mut self, output: Sample, speaking: bool, through: bool) {
         (self.output, self.speaking) = (output, speaking);
+        if !through {
+            // The next time the voice speaks settles anew.
+            self.residual.heard = 0;
+        }
+        self.through = through;
+        self.ear.least = match through {
+            true => self.residual.least(),
+            false => 0.0,
+        };
     }
 
     fn set_turn(&mut self, pace: Pace, asked: bool, acting: bool) {
@@ -793,7 +883,13 @@ impl OpenEar {
         // words could want.
         self.ear.pause = ms(self.pace.ceiling_ms() as usize);
         let mut out = Vec::new();
-        if let Some(phrase) = self.ear.hear(at, chunk) {
+        let cut = self.ear.hear(at, chunk);
+        if self.through {
+            let speech = self.ear.voiced && self.ear.last_voice == self.end;
+            let rms = super::speech::loudness(chunk);
+            self.residual.heard(rms, chunk.len(), speech);
+        }
+        if let Some(phrase) = cut {
             self.finish(phrase, &mut out);
         } else if self.ear.voiced {
             if self.ear.last_voice == self.end {
@@ -1154,6 +1250,9 @@ mod tests {
         barges: Vec<usize>,
         /// Where each sentence that came out came from.
         from: Vec<Said>,
+        /// The voice speaks through speakers the whole time, heard
+        /// through the echo canceller, the PC playing this besides it.
+        voice: Option<Sample>,
     }
 
     impl<'a> Writer<'a> {
@@ -1171,6 +1270,7 @@ mod tests {
                 unsaid: 0,
                 barges: Vec::new(),
                 from: Vec::new(),
+                voice: None,
             }
         }
 
@@ -1186,6 +1286,9 @@ mod tests {
                     self.due = later;
                     for (_, seq, text) in now {
                         outs.extend(ear.written(seq, Ok(text), self.late * ms(20)));
+                    }
+                    if let Some(besides) = self.voice {
+                        ear.set_output(besides, true, true);
                     }
                     outs.extend(ear.hear(&c, EVERY));
                     for o in outs {
@@ -1768,7 +1871,7 @@ mod tests {
         // The voice speaks into a headset; the human says "Stop." over it.
         let parts = [(0.001, 1.0), (0.1, 0.5), (0.001, 1.5)];
         let mut ear = OpenEar::new();
-        ear.set_output(Sample::Private, true);
+        ear.set_output(Sample::Private, true, false);
         let says = said("Stop.");
         let mut w = Writer::new(4, &says);
         let came = w.hear(&mut ear, &parts);
@@ -1792,7 +1895,7 @@ mod tests {
     #[test]
     fn a_cough_or_typing_over_the_voice_does_not_cut_it() {
         let mut ear = OpenEar::new();
-        ear.set_output(Sample::Private, true);
+        ear.set_output(Sample::Private, true, false);
         let says = said("Stop.");
         let mut w = Writer::new(4, &says);
         w.hear(&mut ear, &[(0.001, 1.0), (0.2, 0.2), (0.001, 3.5)]);
@@ -1801,12 +1904,72 @@ mod tests {
         assert!(w.barges.is_empty(), "{:?}", w.barges);
     }
 
+    /// What the echo canceller leaves of the voice for `secs`: syllables
+    /// at `loud` with softer stretches between, loud enough on their own
+    /// to pass for speech in a quiet room.
+    fn leftover(loud: f32, secs: f32) -> Vec<(f32, f32)> {
+        let n = (secs / 0.25) as usize;
+        (0..n).flat_map(|_| [(loud, 0.15), (loud / 4.0, 0.1)]).collect()
+    }
+
+    #[test]
+    fn the_voices_leftover_through_the_canceller_does_not_cut_it() {
+        let mut ear = OpenEar::new();
+        let says = said("Stop.");
+        let mut w = Writer::new(4, &says);
+        w.voice = Some(Sample::Speakers(0.0));
+        assert!(leftover(0.015, 1.0)[0].0 > super::super::VOICE);
+        let came = w.hear(&mut ear, &leftover(0.015, 6.0));
+        assert!(w.barges.is_empty(), "{:?}", w.barges);
+        assert!(came.is_empty(), "{came:?}");
+        // And the plain ear, which nothing protects, would have been cut.
+        let mut plain = OpenEar::new();
+        let mut w = Writer::new(4, &says);
+        plain.set_output(Sample::Private, true, false);
+        w.hear(&mut plain, &leftover(0.015, 6.0));
+        assert!(!w.barges.is_empty());
+    }
+
+    #[test]
+    fn stop_through_the_canceller_cuts_the_voice_within_half_a_second() {
+        let mut ear = OpenEar::new();
+        let says = said("Stop.");
+        let mut w = Writer::new(4, &says);
+        // Nothing else plays: the sentence is the human's own.
+        w.voice = Some(Sample::Speakers(0.0));
+        let mut parts = leftover(0.015, 2.0);
+        parts.extend([(0.1, 0.5), (0.005, 1.5)]);
+        let came = w.hear(&mut ear, &parts);
+        let [at] = w.barges.as_slice() else {
+            panic!("{:?}", w.barges)
+        };
+        let into = at - ms(2000);
+        assert!((MIN_SPEECH..ms(500)).contains(&into), "{into}");
+        let [Came::Said(_, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        assert_eq!(text, "Stop.");
+        assert_eq!(w.from, [Said::SpokenQuiet]);
+    }
+
+    #[test]
+    fn speech_over_the_voice_and_a_video_is_over_output() {
+        let mut ear = OpenEar::new();
+        let says = said("Send it.");
+        let mut w = Writer::new(4, &says);
+        w.voice = Some(Sample::Speakers(0.2));
+        let mut parts = leftover(0.015, 2.0);
+        parts.extend([(0.1, 1.0), (0.005, 2.5)]);
+        w.hear(&mut ear, &parts);
+        assert_eq!(w.from, [Said::SpokenOverOutput]);
+    }
+
     #[test]
     fn a_sentence_goes_on_with_what_the_pc_played_under_it() {
         let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 2.5)];
         let from = |output: Sample| {
             let mut ear = OpenEar::new();
-            ear.set_output(output, false);
+            ear.set_output(output, false, false);
             let says = said("Send it.");
             let mut w = Writer::new(5, &says);
             w.hear(&mut ear, &parts);
@@ -1819,9 +1982,9 @@ mod tests {
         let mut ear = OpenEar::new();
         let says = said("Send it.");
         let mut w = Writer::new(5, &says);
-        ear.set_output(Sample::Speakers(0.3), false);
+        ear.set_output(Sample::Speakers(0.3), false, false);
         w.hear(&mut ear, &parts);
-        ear.set_output(Sample::Speakers(0.0), false);
+        ear.set_output(Sample::Speakers(0.0), false, false);
         w.hear(&mut ear, &[(0.001, 3.0), (0.1, 1.2), (0.001, 2.5)]);
         assert_eq!(w.from, [Said::SpokenOverOutput, Said::SpokenQuiet]);
     }
