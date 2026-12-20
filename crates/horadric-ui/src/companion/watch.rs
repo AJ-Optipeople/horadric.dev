@@ -644,14 +644,9 @@ fn peek() -> Result<(), String> {
     let title = title_of(hwnd);
     println!("program: {program}");
     println!("title:   {title}");
-    // Horadric's own windows are read here though the watcher never
-    // does: how much the stage gives is one of the things to measure.
-    if !never::own(&program) && never::never(&program, &title) {
+    if never::never(&program, &title) {
         println!("never watched, so nothing was read");
         return Ok(());
-    }
-    if never::own(&program) {
-        println!("note:    Horadric's own window, which the watcher never reads");
     }
     if away() {
         println!("note:    the screen is locked or saved, the watcher would not read now");

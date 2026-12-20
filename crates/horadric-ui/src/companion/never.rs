@@ -1,6 +1,8 @@
-//! What the companion never watches: Horadric itself, password
-//! managers, private browser windows, and whatever the human adds to
-//! `companion-never.txt` in the state folder.
+//! What the companion never watches: password managers, private browser
+//! windows, and whatever the human adds to `companion-never.txt` in the
+//! state folder. Horadric's own windows are watched and read like any
+//! other program's (decided 2026-12-20): the human builds Horadric with
+//! the Hireling, which has to see what is in a session.
 //!
 //! A window that is never watched leaves nothing in the trail, not even
 //! its title.
@@ -52,7 +54,7 @@ const PRIVATE_TITLES: [&str; 8] = [
 
 const HEADER: &str = "\
 # What Horadric's companion never watches, beside what it never does
-# anyway: Horadric itself, password managers and private browser windows.
+# anyway: password managers and private browser windows.
 #
 # One per line: a program's name (signal.exe) or a piece of a window's
 # title (Online banking). Upper and lower case are the same. A window
@@ -68,12 +70,7 @@ pub fn never(program: &str, title: &str) -> bool {
 
 /// The rules that need no file.
 pub fn builtin(program: &str, title: &str) -> bool {
-    own(program) || keeps_passwords(program) || private_window(title)
-}
-
-/// Horadric's own windows: what its sessions do is already known.
-pub fn own(program: &str) -> bool {
-    stem(program).starts_with("horadric")
+    keeps_passwords(program) || private_window(title)
 }
 
 /// A password manager, or Windows asking for a password.
@@ -168,12 +165,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn horadric_is_never_watched() {
-        assert!(own("horadric.exe"));
-        assert!(own("Horadric-Host-3.exe"));
-        assert!(own("horadricw.exe"));
-        assert!(!own("msedge.exe"));
-        assert!(builtin("HORADRIC.EXE", "anything"));
+    fn horadric_is_watched_like_any_program() {
+        for program in ["horadric.exe", "Horadric-Host-3.exe", "horadricw.exe"] {
+            assert!(!builtin(program, "Horadric stage"), "{program}");
+        }
     }
 
     #[test]

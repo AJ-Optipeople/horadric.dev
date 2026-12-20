@@ -25,8 +25,10 @@ Since 2026-11-27, off until switched on in Settings, General,
   `horadric companion show [MINUTES]` prints it, and
   `horadric companion peek` is step 0's measuring tool.
 - **Never watched** is `companion-never.txt` in the state folder plus the
-  built in list (password managers, Horadric itself, private windows by
-  their title).
+  built in list (password managers, private windows by their title).
+  Horadric's own windows are watched like any other program's (decided
+  2026-12-20): the human builds Horadric with the Hireling, which has to
+  see what is in a session.
 - **Ask it.** `trail_recall` answers a session the human sits at. Quest,
   Warriv and errand sessions and the companion's own are refused, and
   every asking is in `trail\asked.log`. It finds by words, not yet by
@@ -130,8 +132,9 @@ Seen:
   since the last reading is written.
 - Windows' own OCR (`Windows.Media.Ocr`) as the fallback for programs
   that expose no text, run only on a settled window, never on a timer.
-- Horadric's own stage is not read from the screen. What its sessions
-  do is already known.
+- Horadric's own stage is read from the screen like any other window
+  (decided 2026-12-20, it was left out before since what its sessions
+  do is already known).
 
 Heard (decided 2026-11-26: everything, the microphone too):
 

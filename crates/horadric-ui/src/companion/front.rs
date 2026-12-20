@@ -61,9 +61,10 @@ pub fn set_reader(read: Reader) {
     let _ = READER.set(read);
 }
 
-/// Whether the companion never reads window `hwnd`: Horadric's own, a
-/// password manager, a private browser window, one the human listed, or
-/// a packaged app not known yet (which might be one of those).
+/// Whether the companion never reads window `hwnd`: a password manager, a
+/// private browser window, one the human listed, or a packaged app not
+/// known yet (which might be one of those). Horadric's own windows are
+/// read like any other's.
 pub fn never_read(hwnd: isize) -> bool {
     let h = HWND(hwnd as *mut _);
     let (_, program) = watch::program_of(h);
