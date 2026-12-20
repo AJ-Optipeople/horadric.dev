@@ -127,9 +127,9 @@ use crate::render;
 use crate::theme::{self, Color};
 use crate::window::Shared;
 
+pub(super) use self::pointing::{numbered, numbers_wait, show, unshow};
 pub(super) use self::rules::{turn_ended, turn_of, Turn};
 pub(super) use self::shells::shell_heard;
-pub(super) use self::pointing::{numbered, numbers_wait, show, unshow};
 pub(super) use self::shown::{show_of, Aim, Kind as ShowKind, Numbered, Show as Shown};
 pub(super) use self::stopword::last_stop;
 

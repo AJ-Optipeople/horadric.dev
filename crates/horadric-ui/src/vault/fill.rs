@@ -636,14 +636,7 @@ pub fn fill(req: Request, tab: u64, reply: Reply) {
 /// Finds the login a fill names once the page is known, since an agent
 /// often names the site, or a secret it saw in `horadric secret list`,
 /// rather than the login, and the page's site settles which one it means.
-fn found(
-    mut req: Request,
-    key: String,
-    tab: u64,
-    busy: Busy,
-    page: Option<Page>,
-    reply: Reply,
-) {
+fn found(mut req: Request, key: String, tab: u64, busy: Busy, page: Option<Page>, reply: Reply) {
     let logins = store::logins_for(&req.project, req.identity.as_deref());
     let url = page.as_ref().map(|p| p.url.as_str());
     let login = match pick(&logins, &req.name, url) {
@@ -656,8 +649,7 @@ fn found(
             )));
         }
         Pick::None => {
-            let secret =
-                store::secret(&req.project, req.identity.as_deref(), &req.name).is_some();
+            let secret = store::secret(&req.project, req.identity.as_deref(), &req.name).is_some();
             return reply.send(error(&not_found(&req.name, secret, &logins, url)));
         }
     };
@@ -936,9 +928,7 @@ fn hold_bypass(job: Job) {
             p.frames
                 .iter()
                 .filter(|(url, _)| origin(url).as_deref() == Some(site.as_str()))
-                .any(|(_, loader)| {
-                    tainted || is_stale(&site, loader)
-                })
+                .any(|(_, loader)| tainted || is_stale(&site, loader))
                 .then(|| p.url.clone())
         });
         match held {
@@ -1403,7 +1393,11 @@ mod tests {
     #[test]
     fn a_site_tainted_again_is_cleared_again_in_every_tab() {
         let site = "https://taint.example";
-        assert!(cleared(site, HashSet::from(["L1".to_string()]), taints_of(site)));
+        assert!(cleared(
+            site,
+            HashSet::from(["L1".to_string()]),
+            taints_of(site)
+        ));
         assert_eq!(since_clear(site, "L2"), Since::Go);
         taint_origin("https://taint.example/login");
         assert!(TAINTED.with(|t| t.borrow().contains(site)));
@@ -1486,19 +1480,28 @@ mod tests {
     fn a_fill_finds_its_login_by_name_site_or_page() {
         let logins = [
             login("ACME", &["https://platform.acme.example"]),
-            login("GLOBEX", &["https://app.globex.example", "http://localhost:3000"]),
+            login(
+                "GLOBEX",
+                &["https://app.globex.example", "http://localhost:3000"],
+            ),
         ];
         let page = Some("https://platform.acme.example/authentication/signin");
         assert_eq!(pick(&logins, "GLOBEX", page), Pick::One(1));
         assert_eq!(pick(&logins, "acme", None), Pick::One(0));
         assert_eq!(pick(&logins, "platform.acme.example", None), Pick::One(0));
         assert_eq!(pick(&logins, "Platform.Acme.example", None), Pick::One(0));
-        assert_eq!(pick(&logins, "https://app.globex.example/x", None), Pick::One(1));
+        assert_eq!(
+            pick(&logins, "https://app.globex.example/x", None),
+            Pick::One(1)
+        );
         assert_eq!(pick(&logins, "localhost:3000", None), Pick::One(1));
         // A secret's name, or any other, falls back on the page's site.
         assert_eq!(pick(&logins, "PLATFORM_USER", page), Pick::One(0));
         assert_eq!(pick(&logins, "PLATFORM_USER", None), Pick::None);
-        assert_eq!(pick(&logins, "PLATFORM_USER", Some("https://other.example/")), Pick::None);
+        assert_eq!(
+            pick(&logins, "PLATFORM_USER", Some("https://other.example/")),
+            Pick::None
+        );
         // A site named is never swapped for the page's.
         assert_eq!(pick(&logins, "other.example", page), Pick::None);
         let two = [

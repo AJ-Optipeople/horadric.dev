@@ -271,7 +271,11 @@ impl<E: Embed> Keeper<E> {
     /// Every project the store keeps anything of. A lore file's name is a
     /// hash of its key, so the store's own tags are how the keys are known.
     pub fn projects(&self) -> Vec<String> {
-        let all: HashSet<&str> = self.store.chunks().map(|(_, c)| c.project.as_str()).collect();
+        let all: HashSet<&str> = self
+            .store
+            .chunks()
+            .map(|(_, c)| c.project.as_str())
+            .collect();
         all.into_iter().map(str::to_string).collect()
     }
 

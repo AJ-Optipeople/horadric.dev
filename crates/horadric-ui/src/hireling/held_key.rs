@@ -29,9 +29,9 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_trace as trace;
 use horadric_core::saved::SavedState;
 use horadric_core::talk_key::{self as keys, Combo, Mode, Pick, Release, TalkKey, TapDoes};
-use horadric_core::hireling_trace as trace;
 use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -165,7 +165,9 @@ impl App {
                     watch::set_note(Some((slot, combo.name())));
                     self.refresh_settings();
                 }
-                Heard::Captured { got, cube: true, .. } => self.pick_captured(got),
+                Heard::Captured {
+                    got, cube: true, ..
+                } => self.pick_captured(got),
                 Heard::Captured { slot, got, .. } => self.talk_captured(slot, got),
             }
         }
@@ -261,7 +263,9 @@ impl App {
             }
             Captured::Key(k) => match k.refused(self.summon_combo()) {
                 Some(why) => Some(why.to_string()),
-                None if other == Some(k) => Some(format!("{} is the other talk key already", k.name())),
+                None if other == Some(k) => {
+                    Some(format!("{} is the other talk key already", k.name()))
+                }
                 None => {
                     keys[slot] = Some(k);
                     None
@@ -346,10 +350,14 @@ impl App {
         if c.mods.win {
             return None;
         }
-        let mods = [(c.mods.ctrl, keys::CTRL), (c.mods.shift, keys::SHIFT), (c.mods.alt, keys::ALT)]
-            .iter()
-            .filter(|(on, _)| *on)
-            .fold(0, |m, (_, b)| m | b);
+        let mods = [
+            (c.mods.ctrl, keys::CTRL),
+            (c.mods.shift, keys::SHIFT),
+            (c.mods.alt, keys::ALT),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |m, (_, b)| m | b);
         Some(Combo {
             mods,
             key: Some(TalkKey::Key(c.key)),
@@ -412,7 +420,12 @@ impl App {
         }
         with(|t| t.told.push(pid));
         let turn = trace::new_turn("app", trace::now());
-        trace::mark(&turn, "talk.elevated", None, "administrator window in front");
+        trace::mark(
+            &turn,
+            "talk.elevated",
+            None,
+            "administrator window in front",
+        );
         if full_screen_game() {
             return;
         }

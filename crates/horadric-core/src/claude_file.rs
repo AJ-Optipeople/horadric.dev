@@ -34,11 +34,7 @@ fn temp_beside(path: &Path) -> PathBuf {
 /// Writes `bytes` beside `path` and renames them over it, but only if
 /// `unchanged` still says yes once they are written; Ok(false) when it did
 /// not. The temp file is never left behind.
-pub fn replace_if(
-    path: &Path,
-    bytes: &[u8],
-    unchanged: impl FnOnce() -> bool,
-) -> io::Result<bool> {
+pub fn replace_if(path: &Path, bytes: &[u8], unchanged: impl FnOnce() -> bool) -> io::Result<bool> {
     let tmp = temp_beside(path);
     let done = fs::write(&tmp, bytes).and_then(|()| {
         if !unchanged() {

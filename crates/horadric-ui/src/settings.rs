@@ -853,7 +853,12 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 }
             };
             vec![
-                line(Field::HirelingTalkMode, "Talk with", &h.talk_mode, Control::List),
+                line(
+                    Field::HirelingTalkMode,
+                    "Talk with",
+                    &h.talk_mode,
+                    Control::List,
+                ),
                 talk_key(0, "Talk key 1"),
                 talk_key(1, "Talk key 2"),
                 line(

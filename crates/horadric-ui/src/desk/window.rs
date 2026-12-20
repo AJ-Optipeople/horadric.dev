@@ -37,9 +37,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSEnableChildSessions, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSDomainName, WTSGetChildSessionId, WTSIsChildSessionsEnabled, WTSLogoffSession,
-    WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION, WTS_INFO_CLASS,
+    ProcessIdToSessionId, WTSDomainName, WTSEnableChildSessions, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSGetChildSessionId, WTSIsChildSessionsEnabled,
+    WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION,
+    WTS_INFO_CLASS,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -993,8 +994,8 @@ fn connect(hwnd: HWND, mut ready: Ready) {
             with(|d| {
                 d.rdp = Some(Rc::new(rdp));
                 d.stored = stored;
-                d.typed = (!stored && ready.keep)
-                    .then(|| (user, std::mem::take(&mut ready.secret)));
+                d.typed =
+                    (!stored && ready.keep).then(|| (user, std::mem::take(&mut ready.secret)));
                 d.armed = armed;
                 d.returning = ready.returning;
                 d.polls = 0;
@@ -1152,8 +1153,7 @@ fn joined_email() -> Option<String> {
     let join = "SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo";
     let first = first_subkey(HKEY_LOCAL_MACHINE, &HSTRING::from(join))?;
     let path = HSTRING::from(format!("{join}\\{first}"));
-    reg_text(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), w!("UserEmail"))
-    .filter(|e| e.contains('@'))
+    reg_text(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), w!("UserEmail")).filter(|e| e.contains('@'))
 }
 
 fn first_subkey(root: HKEY, path: &HSTRING) -> Option<String> {
@@ -1849,7 +1849,10 @@ mod tests {
     fn an_entra_account_signs_in_as_azuread_and_its_upn_never_an_added_microsoft_account() {
         let upn = Some("ada@acme.com");
         let personal = Some("ada.home@example.com");
-        assert_eq!(account(&who("AzureAD", upn, personal)), r"AzureAD\ada@acme.com");
+        assert_eq!(
+            account(&who("AzureAD", upn, personal)),
+            r"AzureAD\ada@acme.com"
+        );
         assert_eq!(account(&who("AZUREAD", None, personal)), r"AzureAD\ada");
         assert_eq!(account(&who("ACME", upn, personal)), r"ACME\ada");
     }

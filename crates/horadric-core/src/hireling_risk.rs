@@ -646,7 +646,9 @@ const YES_COURTESY: &[&str] = &["please", "thanks", "thank you", "tak", "mange t
 const YES_ECHO: &[(Effect, &[&str])] = &[
     (
         Effect::Send,
-        &["send", "post", "publish", "share", "reply", "del", "udgiv", "svar"],
+        &[
+            "send", "post", "publish", "share", "reply", "del", "udgiv", "svar",
+        ],
     ),
     (Effect::Delete, &["delete", "remove", "slet", "fjern"]),
     (Effect::Pay, &["pay", "buy", "betal", "køb"]),
@@ -1355,14 +1357,23 @@ mod tests {
     #[test]
     fn a_yes_must_answer_the_question_that_was_asked() {
         // The question said back, as its own effect.
-        for yes in ["yes send it", "Yes, send it", "ja send den tak", "ok post it", "ja del den"] {
+        for yes in [
+            "yes send it",
+            "Yes, send it",
+            "ja send den tak",
+            "ok post it",
+            "ja del den",
+        ] {
             assert_eq!(yes_no_to(yes, Some(Effect::Send)), Some(true), "{yes:?}");
         }
         // Another effect's words are some other question's yes.
         for other in ["ok delete that", "ja, slet den", "yes pay", "yes run it"] {
             assert_eq!(yes_no_to(other, Some(Effect::Send)), None, "{other:?}");
         }
-        assert_eq!(yes_no_to("ok delete that", Some(Effect::Delete)), Some(true));
+        assert_eq!(
+            yes_no_to("ok delete that", Some(Effect::Delete)),
+            Some(true)
+        );
         assert_eq!(yes_no_to("ja, slet den", Some(Effect::Delete)), Some(true));
         assert_eq!(yes_no_to("yes send it", Some(Effect::Delete)), None);
         assert_eq!(yes_no_to("ja betal", Some(Effect::Pay)), Some(true));
@@ -1380,16 +1391,33 @@ mod tests {
             ] {
                 assert_eq!(yes_no_to(yes, asked), Some(true), "{yes:?} {asked:?}");
             }
-            for no in ["no", "nej", "don't delete that", "no, delete it instead", "wait"] {
+            for no in [
+                "no",
+                "nej",
+                "don't delete that",
+                "no, delete it instead",
+                "wait",
+            ] {
                 assert_eq!(yes_no_to(no, asked), Some(false), "{no:?} {asked:?}");
             }
-            for neither in ["okay so then", "ok and now the next one", "yes and", "ja men ikke endnu"] {
+            for neither in [
+                "okay so then",
+                "ok and now the next one",
+                "yes and",
+                "ja men ikke endnu",
+            ] {
                 assert_eq!(yes_no_to(neither, asked), None, "{neither:?} {asked:?}");
             }
         }
-        assert_eq!(yes_no_to("yes go ahead and send it", Some(Effect::Send)), Some(true));
+        assert_eq!(
+            yes_no_to("yes go ahead and send it", Some(Effect::Send)),
+            Some(true)
+        );
         assert_eq!(yes_no_to("yes go ahead and send it", None), Some(true));
-        assert_eq!(yes_no_to("yes go ahead and delete it", Some(Effect::Send)), None);
+        assert_eq!(
+            yes_no_to("yes go ahead and delete it", Some(Effect::Send)),
+            None
+        );
         // With no effect asked about, any question said back is a yes.
         assert_eq!(yes_no("ok delete that"), Some(true));
         assert_eq!(yes_no("yes go ahead and send it"), Some(true));

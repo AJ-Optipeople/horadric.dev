@@ -535,7 +535,11 @@ pub(super) struct Request {
 /// `hwnd` the look was allowed for, else `hwnd`. The look was judged for
 /// that program, so the session's word puts nothing over another's, where
 /// a number would lead a click.
-pub(super) fn shown_in(hwnd: isize, own: Option<isize>, same: impl Fn(isize, isize) -> bool) -> isize {
+pub(super) fn shown_in(
+    hwnd: isize,
+    own: Option<isize>,
+    same: impl Fn(isize, isize) -> bool,
+) -> isize {
     own.filter(|o| *o != hwnd && same(hwnd, *o)).unwrap_or(hwnd)
 }
 
@@ -1496,7 +1500,10 @@ impl App {
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides. The
         // Hireling starts Horadric as the human would (decided 2026-12-20).
-        if request.open && !request.hireling && listed::is_horadric(listed_name(&request.exe, &request.path)) {
+        if request.open
+            && !request.hireling
+            && listed::is_horadric(listed_name(&request.exe, &request.path))
+        {
             return call
                 .reply
                 .send(json!({ "error": "Horadric's own programs are not started by takeover" }));
@@ -3264,9 +3271,15 @@ mod tests {
             .unwrap()
             .show_hwnd
         };
-        assert_eq!(look(json!({ "kind": "numbers", "hwnd": 12, "items": [] })), Some(12));
+        assert_eq!(
+            look(json!({ "kind": "numbers", "hwnd": 12, "items": [] })),
+            Some(12)
+        );
         assert_eq!(look(json!({ "kind": "numbers", "items": [] })), None);
-        assert_eq!(look(json!({ "kind": "numbers", "hwnd": "12", "items": [] })), None);
+        assert_eq!(
+            look(json!({ "kind": "numbers", "hwnd": "12", "items": [] })),
+            None
+        );
     }
 
     #[test]
@@ -3279,7 +3292,10 @@ mod tests {
         let spent = v("send it", "t1");
         assert!(still_counted(&spent, &v("send it", "t1")));
         // More said while it worked joins the same count.
-        assert!(still_counted(&spent, &v("send it\nand close the window", "t1")));
+        assert!(still_counted(
+            &spent,
+            &v("send it\nand close the window", "t1")
+        ));
         // Another sentence, the same words in a new turn, or nobody's.
         assert!(!still_counted(&spent, &v("send it now", "t1")));
         assert!(!still_counted(&spent, &v("send it", "t2")));

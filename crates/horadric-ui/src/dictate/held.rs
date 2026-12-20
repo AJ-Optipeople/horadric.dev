@@ -227,7 +227,12 @@ fn listen(stop: &AtomicBool) {
             if let Some((n, turn, at)) = press {
                 let opened = at.elapsed().as_millis() as u64;
                 let pre = ring.len();
-                trace::mark(&turn, "talk.mic", Some(opened), &format!("{} ms before", pre * 1000 / ms(1000)));
+                trace::mark(
+                    &turn,
+                    "talk.mic",
+                    Some(opened),
+                    &format!("{} ms before", pre * 1000 / ms(1000)),
+                );
                 take = Some(Take {
                     n,
                     turn,
@@ -256,7 +261,10 @@ fn listen(stop: &AtomicBool) {
                 t.speech += chunk.len();
                 let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
                 let others = output.as_mut().and_then(Output::others);
-                t.over.add(said::apart(mix, others), (chunk.len() * 1000 / ms(1000)) as u64);
+                t.over.add(
+                    said::apart(mix, others),
+                    (chunk.len() * 1000 / ms(1000)) as u64,
+                );
             }
             HEARING.store(voiced, Ordering::Release);
             LEVEL.store(super::open::loudness(chunk).to_bits(), Ordering::Relaxed);
@@ -282,7 +290,9 @@ fn listen(stop: &AtomicBool) {
         // Gone quiet past the linger, or closed: the thread ends, unless a
         // press came meanwhile. Decided under the lock `press` starts a
         // thread under, so a press never finds a thread that is leaving.
-        let Ok(mut running) = RUNNING.lock() else { break };
+        let Ok(mut running) = RUNNING.lock() else {
+            break;
+        };
         let pending = CTL.lock().is_ok_and(|c| c.press.is_some());
         if stop.load(Ordering::Acquire) || (!pending && take.is_none()) {
             if !stop.load(Ordering::Acquire) {

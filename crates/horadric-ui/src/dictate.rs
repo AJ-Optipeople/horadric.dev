@@ -1671,13 +1671,19 @@ fn record_both(
 /// is opened again every few minutes.
 unsafe fn open_echo(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Option<echo::Cancelled> {
     let (cancelled, note) = match echo::wanted() {
-        false => (None, "off, HORADRIC_HIRELING_AEC=0: deaf to the voice through speakers".to_string()),
+        false => (
+            None,
+            "off, HORADRIC_HIRELING_AEC=0: deaf to the voice through speakers".to_string(),
+        ),
         true => match echo::Cancelled::open(mic, devices) {
             Ok(c) => {
                 let note = format!("on, {}", c.route.word());
                 (Some(c), note)
             }
-            Err(why) => (None, format!("none, deaf to the voice through speakers: {why}")),
+            Err(why) => (
+                None,
+                format!("none, deaf to the voice through speakers: {why}"),
+            ),
         },
     };
     echo_traced(&note);
@@ -1813,7 +1819,11 @@ unsafe fn capture(
         let mut checked = Instant::now();
         let mut last = Instant::now();
         let mut why = None;
-        let mut echo = if cancel { open_echo(&mic, &devices) } else { None };
+        let mut echo = if cancel {
+            open_echo(&mic, &devices)
+        } else {
+            None
+        };
         let mut cancelled = Vec::with_capacity(RATE as usize / 10);
         while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
             thread::sleep(Duration::from_millis(20));
@@ -1822,7 +1832,9 @@ unsafe fn capture(
             cancelled.clear();
             if let Some(Err(e)) = echo.as_mut().map(|c| c.read(&mut cancelled)) {
                 echo = None;
-                echo_traced(&format!("failed, deaf to the voice through speakers again: {e}"));
+                echo_traced(&format!(
+                    "failed, deaf to the voice through speakers again: {e}"
+                ));
             }
             // The DSP holds what the microphone heard while nothing
             // played and hands it all over once something does: that is

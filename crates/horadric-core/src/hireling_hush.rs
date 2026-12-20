@@ -415,8 +415,7 @@ fn holds(words: &[String]) -> bool {
 /// Whether `text` is written as going on: a comma, a dash or dots at its
 /// end.
 fn trails_off(text: &str) -> bool {
-    text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}'])
-        || text.ends_with("..")
+    text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}']) || text.ends_with("..")
 }
 
 /// How finished `text` is when it stops where a sentence goes on, None

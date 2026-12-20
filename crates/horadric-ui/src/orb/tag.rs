@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_NONE,
 };
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, IDWriteTextLayout, DWRITE_TEXT_METRICS};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, IDWriteTextLayout, DWRITE_TEXT_METRICS,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, EndPaint, GetStockObject, SetWindowRgn, BLACK_BRUSH, HBRUSH,
     PAINTSTRUCT,
@@ -28,12 +30,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -163,9 +164,16 @@ impl Tag {
         unsafe { &*self.gpu }
     }
 
-    unsafe fn layout(&self, text: &str, format: &IDWriteTextFormat) -> Result<(IDWriteTextLayout, f32, f32)> {
+    unsafe fn layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+    ) -> Result<(IDWriteTextLayout, f32, f32)> {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let layout = self.gpu().dw.CreateTextLayout(&wide, format, 2000.0, 100.0)?;
+        let layout = self
+            .gpu()
+            .dw
+            .CreateTextLayout(&wide, format, 2000.0, 100.0)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut m)?;
         Ok((layout, m.widthIncludingTrailingWhitespace, m.height))

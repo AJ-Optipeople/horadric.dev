@@ -47,11 +47,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    WINDOWS_HOOK_ID, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer,
+    PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
+    HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOWS_HOOK_ID, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 /// The two talk keys, packed ([`Combo::pack`]), for the hooks to read
@@ -146,7 +146,9 @@ static OUT: Mutex<Vec<Heard>> = Mutex::new(Vec::new());
 
 /// What the hooks heard since last time, on the app's thread.
 pub(crate) fn take() -> Vec<Heard> {
-    OUT.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default()
+    OUT.lock()
+        .map(|mut o| std::mem::take(&mut *o))
+        .unwrap_or_default()
 }
 
 fn tell(h: Heard) {
@@ -450,7 +452,10 @@ fn handle(e: Event) {
             }
             HELD_SINCE.set(Some(now));
             HELD_SLOT.set(slot);
-            let turn = horadric_core::hireling_trace::new_turn("app", horadric_core::hireling_trace::now());
+            let turn = horadric_core::hireling_trace::new_turn(
+                "app",
+                horadric_core::hireling_trace::now(),
+            );
             horadric_core::hireling_trace::mark(&turn, "talk.down", None, "");
             let opened = LIVE.load(Ordering::Acquire) && crate::dictate::held::press(&turn);
             let start = combos()[slot].map(|c| Start::of(c, now));
@@ -465,7 +470,10 @@ fn handle(e: Event) {
         }
         Event::Up(slot) | Event::Cancel(slot) if quiet_end() => {
             // Still in its grace: nothing was shown, so it goes unsaid.
-            if PRESSES.with(|p| p.borrow_mut().up(slot, now_ms())).is_some() {
+            if PRESSES
+                .with(|p| p.borrow_mut().up(slot, now_ms()))
+                .is_some()
+            {
                 HELD_SINCE.set(None);
                 crate::dictate::held::release(false);
             }
@@ -609,7 +617,10 @@ fn talking_past(input: Input, mods: u8) -> bool {
         return false;
     }
     let mut probe = MATCHER.get();
-    matches!(probe.event(combos(), input, true, mods).1, Some(Act::Down(_)))
+    matches!(
+        probe.event(combos(), input, true, mods).1,
+        Some(Act::Down(_))
+    )
 }
 
 /// What the capture does with `input`, while one waits: true when it
@@ -626,7 +637,12 @@ fn captured(input: Input, down: bool, front: bool, fresh: bool, mods: u8) -> boo
     }
     if down && !fresh {
         // A repeat of the key being held is swallowed as its down was.
-        return BUILD.with(|b| b.borrow().combo().key.is_some_and(|k| Input::from(k) == input));
+        return BUILD.with(|b| {
+            b.borrow()
+                .combo()
+                .key
+                .is_some_and(|k| Input::from(k) == input)
+        });
     }
     let (swallow, built) = BUILD.with(|b| b.borrow_mut().event(input, down));
     let key = TalkKey::pack(Some(input.key()));

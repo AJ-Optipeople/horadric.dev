@@ -199,7 +199,11 @@ impl Edge {
         let mut settled = true;
         let mut ease = |v: &mut f32, goal: f32, over: f32, near: f32| {
             let next = *v + (goal - *v) * (1.0 - (-dt / over).exp());
-            *v = if (goal - next).abs() < near { goal } else { next };
+            *v = if (goal - next).abs() < near {
+                goal
+            } else {
+                next
+            };
             settled &= *v == goal;
         };
         let base = if drive.muted { MUTED } else { REST };
@@ -218,11 +222,7 @@ impl Edge {
     /// Whether the next frame would differ from this one: false at rest,
     /// so a still band costs nothing.
     pub fn moving(&self) -> bool {
-        !self.settled
-            || self.human > 0.0
-            || self.own > 0.0
-            || self.busy > 0.0
-            || self.asking > 0.0
+        !self.settled || self.human > 0.0 || self.own > 0.0 || self.busy > 0.0 || self.asking > 0.0
     }
 
     /// How far down the black reaches at `x` along an edge `width` wide,
@@ -330,7 +330,12 @@ mod tests {
         let own = after(Drive::of(Mood::Speaking, 1.0, false));
         assert!(human.moving() && own.moving());
         // Many small quick ripples against a few large round waves.
-        assert!(crests(&human) > 4 * crests(&own), "{} {}", crests(&human), crests(&own));
+        assert!(
+            crests(&human) > 4 * crests(&own),
+            "{} {}",
+            crests(&human),
+            crests(&own)
+        );
         let deepest = |e: &Edge| e.outline(W, 2.0).iter().map(|p| p[1]).fold(0.0, f32::max);
         assert!(deepest(&own) > deepest(&human) + SWELL);
         assert!(deepest(&human) <= REST + HUMAN + 0.01);

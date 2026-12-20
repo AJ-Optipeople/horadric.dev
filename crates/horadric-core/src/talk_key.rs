@@ -149,7 +149,10 @@ impl TalkKey {
         if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
             return (1..=24).contains(&n).then_some(TalkKey::Key(0x6F + n));
         }
-        if let Some(n) = lower.strip_prefix("num ").and_then(|n| n.parse::<u16>().ok()) {
+        if let Some(n) = lower
+            .strip_prefix("num ")
+            .and_then(|n| n.parse::<u16>().ok())
+        {
             return (n <= 9).then_some(TalkKey::Key(0x60 + n));
         }
         if let Some(hex) = lower.strip_prefix("key 0x") {
@@ -178,9 +181,7 @@ impl TalkKey {
         match vk {
             0x1B => Some("Esc stops the Hireling, so it can not be the talk key"),
             0x08 | 0x09 | 0x0D | 0x20 => Some("That key types, so it can not be the talk key"),
-            0x30..=0x39 | 0x41..=0x5A => {
-                Some("That key types, so it can not be the talk key")
-            }
+            0x30..=0x39 | 0x41..=0x5A => Some("That key types, so it can not be the talk key"),
             0x5B | 0x5C => Some("The Windows key is Windows' own"),
             0xA0 | 0xA2 | 0xA4 | 0x10..=0x12 => {
                 Some("Shortcuts are made with that key; try a right hand one, or F13 to F24")
@@ -650,10 +651,7 @@ pub enum Pick {
     /// the step it is for.
     Holding { combo: Combo, then: Step },
     /// Both steps done: the line says how to talk until the first talk.
-    Done {
-        first: Combo,
-        second: Option<Combo>,
-    },
+    Done { first: Combo, second: Option<Combo> },
     /// Esc before key 1: nothing chosen, and the line says a click picks
     /// one, right there, until the cube goes (asked again next start).
     Later,
@@ -674,7 +672,10 @@ impl Pick {
     /// The slot a press is taken for now, None once done.
     pub fn slot(&self) -> Option<usize> {
         match self {
-            Pick::First { .. } | Pick::Holding { then: Step::First, .. } => Some(0),
+            Pick::First { .. }
+            | Pick::Holding {
+                then: Step::First, ..
+            } => Some(0),
             Pick::Second { .. } | Pick::Holding { .. } => Some(1),
             Pick::Done { .. } | Pick::Later => None,
         }
@@ -769,7 +770,11 @@ impl Pick {
     pub fn keys(&self, now: [Option<Combo>; 2]) -> [Option<Combo>; 2] {
         let (first, second) = match *self {
             Pick::First { .. } | Pick::Later | Pick::Holding { .. } => return now,
-            Pick::Second { first, .. } | Pick::Done { first, second: None } => (first, None),
+            Pick::Second { first, .. }
+            | Pick::Done {
+                first,
+                second: None,
+            } => (first, None),
             Pick::Done { first, second } => (first, second),
         };
         let kept = second.or(now[1].filter(|k| *k != first));
@@ -784,10 +789,15 @@ impl Pick {
         };
         match *self {
             Pick::First { refused: None } => "Press your talk key".to_string(),
-            Pick::First { refused: Some(why) } | Pick::Second { refused: Some(why), .. } => {
-                why.to_string()
-            }
-            Pick::Second { first, .. } | Pick::Done { first, second: None } => fit(
+            Pick::First { refused: Some(why) }
+            | Pick::Second {
+                refused: Some(why), ..
+            } => why.to_string(),
+            Pick::Second { first, .. }
+            | Pick::Done {
+                first,
+                second: None,
+            } => fit(
                 format!("Hold {} to talk", first.name()),
                 &fit(first.name(), "Hold it to talk"),
             ),
@@ -996,11 +1006,28 @@ mod tests {
 
     #[test]
     fn keys_that_type_or_stop_are_refused() {
-        for name in ["Esc", "A", "7", "Space", "Enter", "Tab", "Left Ctrl", "Left Alt", "Left Win"] {
+        for name in [
+            "Esc",
+            "A",
+            "7",
+            "Space",
+            "Enter",
+            "Tab",
+            "Left Ctrl",
+            "Left Alt",
+            "Left Win",
+        ] {
             let k = TalkKey::parse(name).unwrap();
             assert!(k.refused().is_some(), "{name}");
         }
-        for name in ["F13", "Caps Lock", "Right Ctrl", "Right Alt", "Scroll Lock", "Mouse 4"] {
+        for name in [
+            "F13",
+            "Caps Lock",
+            "Right Ctrl",
+            "Right Alt",
+            "Scroll Lock",
+            "Mouse 4",
+        ] {
             let k = TalkKey::parse(name).unwrap();
             assert_eq!(k.refused(), None, "{name}");
         }
@@ -1018,8 +1045,14 @@ mod tests {
         assert_eq!(to_save(None, d), Some(String::new()));
         assert_eq!(to_save(Some(f13), d).as_deref(), Some("F13"));
         // Old single key values read unchanged; a combo round trips.
-        assert_eq!(saved(Some("Right Ctrl"), d), Some(Combo::single(TalkKey::Key(0xA3))));
-        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        assert_eq!(
+            saved(Some("Right Ctrl"), d),
+            Some(Combo::single(TalkKey::Key(0xA3)))
+        );
+        let cs = Combo {
+            mods: CTRL | SHIFT,
+            key: None,
+        };
         assert_eq!(to_save(Some(cs), d).as_deref(), Some("Ctrl + Shift"));
         assert_eq!(saved(Some("Ctrl + Shift"), d), Some(cs));
     }
@@ -1079,7 +1112,12 @@ mod tests {
         assert_eq!(Pick::Later.keys([None, None]), [None, None]);
         // A typing key is refused, said why, and listened past.
         let p = p.pressed(Combo::single(TalkKey::Key(0x41)), None);
-        assert_eq!(p, Pick::First { refused: Some("That key types") });
+        assert_eq!(
+            p,
+            Pick::First {
+                refused: Some("That key types")
+            }
+        );
         // Held, it shows as it grows, and is for the same step.
         let held = p.holding(m5);
         assert_eq!(held.slot(), Some(0));
@@ -1091,7 +1129,13 @@ mod tests {
         // Key 2 may not be key 1 again.
         assert_eq!(p.pressed(m5, None).line(), "That is key 1 already");
         let done = p.holding(f13).pressed(f13, None);
-        assert_eq!(done, Pick::Done { first: m5, second: Some(f13) });
+        assert_eq!(
+            done,
+            Pick::Done {
+                first: m5,
+                second: Some(f13)
+            }
+        );
         assert_eq!(done.keys([None, None]), [Some(m5), Some(f13)]);
         assert_eq!(done.line(), "F13 talks too");
         // Skipped, key 2 keeps what it had, unless that is key 1 now.
@@ -1099,8 +1143,20 @@ mod tests {
         assert_eq!(skipped.slot(), None);
         assert_eq!(skipped.keys([None, Some(f13)]), [Some(m5), Some(f13)]);
         assert_eq!(skipped.keys([None, Some(m5)]), [Some(m5), None]);
-        for p in [Pick::start(), Pick::Later, p, done, Pick::First { refused: Some("Shortcuts need that key") }] {
-            assert!(p.line().chars().count() <= crate::cube::LINE_CHARS, "{}", p.line());
+        for p in [
+            Pick::start(),
+            Pick::Later,
+            p,
+            done,
+            Pick::First {
+                refused: Some("Shortcuts need that key"),
+            },
+        ] {
+            assert!(
+                p.line().chars().count() <= crate::cube::LINE_CHARS,
+                "{}",
+                p.line()
+            );
         }
         let long = Pick::start().pressed(Combo::single(TalkKey::Mouse(Button::Middle)), None);
         // "Hold Middle mouse to talk" would not fit the line: the name does.
@@ -1109,9 +1165,23 @@ mod tests {
 
     #[test]
     fn combos_name_parse_and_pack_in_one_form() {
-        let cs = Combo { mods: CTRL | SHIFT, key: None };
-        let c_m5 = Combo { mods: CTRL, key: Some(TalkKey::Mouse(Button::Forward)) };
-        for c in [cs, c_m5, Combo::single(TalkKey::Key(0xA3)), Combo { mods: ALT | SHIFT, key: Some(TalkKey::Key(0x7C)) }] {
+        let cs = Combo {
+            mods: CTRL | SHIFT,
+            key: None,
+        };
+        let c_m5 = Combo {
+            mods: CTRL,
+            key: Some(TalkKey::Mouse(Button::Forward)),
+        };
+        for c in [
+            cs,
+            c_m5,
+            Combo::single(TalkKey::Key(0xA3)),
+            Combo {
+                mods: ALT | SHIFT,
+                key: Some(TalkKey::Key(0x7C)),
+            },
+        ] {
             assert_eq!(Combo::parse(&c.name()), Some(c), "{}", c.name());
             assert_eq!(Combo::unpack(Combo::pack(Some(c))), Some(c));
         }
@@ -1126,11 +1196,27 @@ mod tests {
 
     #[test]
     fn combos_that_type_are_shortcuts_or_hold_the_chord_are_refused() {
-        let chord = Combo { mods: CTRL | SHIFT, key: Some(TalkKey::Key(0x20)) };
-        let k = |mods, vk| Combo { mods, key: Some(TalkKey::Key(vk)) };
-        assert_eq!(Combo { mods: CTRL | SHIFT, key: None }.refused(Some(chord)), None);
+        let chord = Combo {
+            mods: CTRL | SHIFT,
+            key: Some(TalkKey::Key(0x20)),
+        };
+        let k = |mods, vk| Combo {
+            mods,
+            key: Some(TalkKey::Key(vk)),
+        };
+        assert_eq!(
+            Combo {
+                mods: CTRL | SHIFT,
+                key: None
+            }
+            .refused(Some(chord)),
+            None
+        );
         assert_eq!(chord.refused(Some(chord)), Some(OWN_CHORD));
-        assert_eq!(k(CTRL | SHIFT | ALT, 0x20).refused(Some(chord)), Some(OWN_CHORD));
+        assert_eq!(
+            k(CTRL | SHIFT | ALT, 0x20).refused(Some(chord)),
+            Some(OWN_CHORD)
+        );
         assert_eq!(k(SHIFT, 0x41).refused(None), Some(TYPES));
         assert_eq!(k(CTRL, 0x43).refused(None), Some(SHORTCUT));
         assert_eq!(k(CTRL, 0x56).refused(None), Some(SHORTCUT));
@@ -1146,8 +1232,14 @@ mod tests {
 
     #[test]
     fn a_combo_talks_while_whole_and_swallows_only_its_key() {
-        let c_m5 = Combo { mods: CTRL, key: Some(TalkKey::Mouse(Button::Forward)) };
-        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        let c_m5 = Combo {
+            mods: CTRL,
+            key: Some(TalkKey::Mouse(Button::Forward)),
+        };
+        let cs = Combo {
+            mods: CTRL | SHIFT,
+            key: None,
+        };
         let m5 = Input::Button(Button::Forward);
         let mut m = Matcher::default();
         // Mouse 5 alone is the browser's, not swallowed.
@@ -1155,30 +1247,63 @@ mod tests {
         assert_eq!(m.event([Some(c_m5), None], m5, false, 0), (false, None));
         // Ctrl held, Mouse 5 talks and is swallowed; Ctrl up ends it but
         // passes, and the button's later up is still swallowed.
-        assert_eq!(m.event([Some(c_m5), None], Input::Key(0xA2), true, 0), (false, None));
-        assert_eq!(m.event([Some(c_m5), None], m5, true, CTRL), (true, Some(Act::Down(0))));
-        assert_eq!(m.event([Some(c_m5), None], Input::Key(0xA2), false, CTRL), (false, Some(Act::Up(0))));
+        assert_eq!(
+            m.event([Some(c_m5), None], Input::Key(0xA2), true, 0),
+            (false, None)
+        );
+        assert_eq!(
+            m.event([Some(c_m5), None], m5, true, CTRL),
+            (true, Some(Act::Down(0)))
+        );
+        assert_eq!(
+            m.event([Some(c_m5), None], Input::Key(0xA2), false, CTRL),
+            (false, Some(Act::Up(0)))
+        );
         assert_eq!(m.event([Some(c_m5), None], m5, false, 0), (true, None));
         // Ctrl + Shift: down as the second goes down, nothing swallowed.
         let both = [None, Some(cs)];
         assert_eq!(m.event(both, Input::Key(0xA2), true, 0), (false, None));
-        assert_eq!(m.event(both, Input::Key(0xA0), true, CTRL), (false, Some(Act::Down(1))));
-        assert_eq!(m.event(both, Input::Key(0xA0), false, CTRL | SHIFT), (false, Some(Act::Up(1))));
+        assert_eq!(
+            m.event(both, Input::Key(0xA0), true, CTRL),
+            (false, Some(Act::Down(1)))
+        );
+        assert_eq!(
+            m.event(both, Input::Key(0xA0), false, CTRL | SHIFT),
+            (false, Some(Act::Up(1)))
+        );
         // Ctrl + Shift, then T: a shortcut, cancelled, T passes.
-        assert_eq!(m.event(both, Input::Key(0xA0), true, CTRL), (false, Some(Act::Down(1))));
-        assert_eq!(m.event(both, Input::Key(0x54), true, CTRL | SHIFT), (false, Some(Act::Cancel(1))));
-        assert_eq!(m.event(both, Input::Key(0xA0), false, CTRL | SHIFT), (false, None));
+        assert_eq!(
+            m.event(both, Input::Key(0xA0), true, CTRL),
+            (false, Some(Act::Down(1)))
+        );
+        assert_eq!(
+            m.event(both, Input::Key(0x54), true, CTRL | SHIFT),
+            (false, Some(Act::Cancel(1)))
+        );
+        assert_eq!(
+            m.event(both, Input::Key(0xA0), false, CTRL | SHIFT),
+            (false, None)
+        );
         // Right Ctrl alone talks and is never swallowed.
         let rc = [Some(Combo::single(TalkKey::Key(0xA3))), None];
         let mut m = Matcher::default();
-        assert_eq!(m.event(rc, Input::Key(0xA3), true, 0), (false, Some(Act::Down(0))));
+        assert_eq!(
+            m.event(rc, Input::Key(0xA3), true, 0),
+            (false, Some(Act::Down(0)))
+        );
         assert_eq!(m.event(rc, Input::Key(0xA3), true, CTRL), (false, None));
-        assert_eq!(m.event(rc, Input::Key(0xA3), false, CTRL), (false, Some(Act::Up(0))));
+        assert_eq!(
+            m.event(rc, Input::Key(0xA3), false, CTRL),
+            (false, Some(Act::Up(0)))
+        );
     }
 
     #[test]
     fn a_combo_of_modifiers_shows_only_after_its_grace() {
-        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        let cs = Combo {
+            mods: CTRL | SHIFT,
+            key: None,
+        };
         // A key joining within the grace (the chord's Space): dropped,
         // nothing was shown.
         let mut s = Start::of(cs, 1000);
@@ -1201,17 +1326,29 @@ mod tests {
     #[test]
     fn a_combo_is_picked_as_its_first_part_is_let_go() {
         let mut b = Build::default();
-        assert_eq!(b.event(Input::Key(0xA2), true), (false, Built::Growing(Combo::single(TalkKey::Key(0xA2)))));
-        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        assert_eq!(
+            b.event(Input::Key(0xA2), true),
+            (false, Built::Growing(Combo::single(TalkKey::Key(0xA2))))
+        );
+        let cs = Combo {
+            mods: CTRL | SHIFT,
+            key: None,
+        };
         assert_eq!(b.event(Input::Key(0xA0), true), (false, Built::Growing(cs)));
         // An up of something not held (the chord's Space) changes nothing.
         assert_eq!(b.event(Input::Key(0x20), false), (false, Built::Nothing));
         assert_eq!(b.event(Input::Key(0xA0), false), (false, Built::Took(cs)));
         assert_eq!(b, Build::default());
         // A key is swallowed, down and up.
-        let c_f13 = Combo { mods: CTRL, key: Some(TalkKey::Key(0x7C)) };
+        let c_f13 = Combo {
+            mods: CTRL,
+            key: Some(TalkKey::Key(0x7C)),
+        };
         b.event(Input::Key(0xA3), true);
-        assert_eq!(b.event(Input::Key(0x7C), true), (true, Built::Growing(c_f13)));
+        assert_eq!(
+            b.event(Input::Key(0x7C), true),
+            (true, Built::Growing(c_f13))
+        );
         assert_eq!(b.event(Input::Key(0x7C), false), (true, Built::Took(c_f13)));
         // Esc or Backspace alone keep or clear.
         assert_eq!(b.event(Input::Key(0x1B), true), (true, Built::Keep));
@@ -1221,6 +1358,9 @@ mod tests {
     #[test]
     fn push_to_talk_is_the_default_and_written_as_a_word() {
         assert_eq!(Mode::default(), Mode::PushToTalk);
-        assert_eq!(serde_json::to_string(&Mode::OpenMic).unwrap(), "\"open_mic\"");
+        assert_eq!(
+            serde_json::to_string(&Mode::OpenMic).unwrap(),
+            "\"open_mic\""
+        );
     }
 }

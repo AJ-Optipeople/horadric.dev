@@ -17,8 +17,8 @@
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_said::Sample;
-use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::core::Interface;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, AudioSessionStateActive, Headphones, Headset, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -187,7 +187,10 @@ unsafe fn other_meters(sessions: &IAudioSessionManager2) -> Option<Vec<IAudioMet
         if session.GetState().ok() != Some(AudioSessionStateActive) {
             continue;
         }
-        let pid = session.cast::<IAudioSessionControl2>().ok().and_then(|s| s.GetProcessId().ok());
+        let pid = session
+            .cast::<IAudioSessionControl2>()
+            .ok()
+            .and_then(|s| s.GetProcessId().ok());
         if pid == Some(me) {
             continue;
         }

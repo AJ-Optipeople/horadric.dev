@@ -40,9 +40,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -237,7 +236,9 @@ pub unsafe fn hardware_device() -> Result<ID3D11Device> {
 /// A device context on the graphics card (else WARP, on a remote
 /// desktop) and the composition device beside it, and the Direct3D device
 /// under both.
-pub(super) unsafe fn devices(gpu: &Gpu) -> Result<(ID3D11Device, IDCompositionDevice, ID2D1DeviceContext)> {
+pub(super) unsafe fn devices(
+    gpu: &Gpu,
+) -> Result<(ID3D11Device, IDCompositionDevice, ID2D1DeviceContext)> {
     let d3d = d3d(true).or_else(|_| d3d(false))?;
     let dxgi: IDXGIDevice = d3d.cast()?;
     let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;

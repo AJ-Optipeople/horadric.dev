@@ -353,55 +353,59 @@ fn listen(gen: u64, stop: &AtomicBool) {
     let mut failed = false;
     super::tick(true);
     while !stop.load(Ordering::Acquire) {
-        let heard = super::record_both(stop, true, &mut |chunk: &[f32], cancelled: Option<&[f32]>| {
-            let written = WRITTEN
-                .lock()
-                .map(|mut w| std::mem::take(&mut *w))
-                .unwrap_or_default();
-            let mut outs = Vec::new();
-            for w in written.into_iter().filter(|w| w.gen == gen) {
-                outs.extend(ear.written(w.seq, w.text, ms(w.took.as_millis() as usize)));
-            }
-            ear.set_turn(
-                pace(),
-                ASKED.load(Ordering::Relaxed),
-                ACTING.load(Ordering::Relaxed),
-            );
-            // Speakers nobody could ask about may sound: deaf to the voice.
-            let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
-            let speaking = crate::voice::speaking();
-            // The voice through speakers is heard by the microphone: only
-            // through the canceller, or it would command itself.
-            let echo = speaking && !mix.echo_free();
-            let through = echo && cancelled.is_some();
-            let sample = match through {
-                true => said::apart(mix, output.as_mut().and_then(Output::others)),
-                false => mix,
-            };
-            ear.set_output(sample, speaking, through);
-            if (echo && !through) || super::recording() || LOCKED.load(Ordering::Acquire) {
-                outs.extend(ear.deaf());
-                HEARING.store(false, Ordering::Release);
-                LEVEL.store(0, Ordering::Relaxed);
-            } else {
-                let heard = match (through, cancelled) {
-                    (true, Some(c)) => c,
-                    _ => chunk,
-                };
-                // The canceller hands over in its own frames, now and then
-                // none in a turn.
-                if !heard.is_empty() {
-                    outs.extend(ear.hear(heard, ms(super::draft_every().as_millis() as usize)));
-                    LEVEL.store(loudness(heard).to_bits(), Ordering::Relaxed);
+        let heard = super::record_both(
+            stop,
+            true,
+            &mut |chunk: &[f32], cancelled: Option<&[f32]>| {
+                let written = WRITTEN
+                    .lock()
+                    .map(|mut w| std::mem::take(&mut *w))
+                    .unwrap_or_default();
+                let mut outs = Vec::new();
+                for w in written.into_iter().filter(|w| w.gen == gen) {
+                    outs.extend(ear.written(w.seq, w.text, ms(w.took.as_millis() as usize)));
                 }
-                HEARING.store(ear.voiced(), Ordering::Release);
-            }
-            let kind = output.as_ref().and_then(Output::kind);
-            for out in outs {
-                act(gen, out, &mut turns, kind, through);
-            }
-            false
-        });
+                ear.set_turn(
+                    pace(),
+                    ASKED.load(Ordering::Relaxed),
+                    ACTING.load(Ordering::Relaxed),
+                );
+                // Speakers nobody could ask about may sound: deaf to the voice.
+                let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
+                let speaking = crate::voice::speaking();
+                // The voice through speakers is heard by the microphone: only
+                // through the canceller, or it would command itself.
+                let echo = speaking && !mix.echo_free();
+                let through = echo && cancelled.is_some();
+                let sample = match through {
+                    true => said::apart(mix, output.as_mut().and_then(Output::others)),
+                    false => mix,
+                };
+                ear.set_output(sample, speaking, through);
+                if (echo && !through) || super::recording() || LOCKED.load(Ordering::Acquire) {
+                    outs.extend(ear.deaf());
+                    HEARING.store(false, Ordering::Release);
+                    LEVEL.store(0, Ordering::Relaxed);
+                } else {
+                    let heard = match (through, cancelled) {
+                        (true, Some(c)) => c,
+                        _ => chunk,
+                    };
+                    // The canceller hands over in its own frames, now and then
+                    // none in a turn.
+                    if !heard.is_empty() {
+                        outs.extend(ear.hear(heard, ms(super::draft_every().as_millis() as usize)));
+                        LEVEL.store(loudness(heard).to_bits(), Ordering::Relaxed);
+                    }
+                    HEARING.store(ear.voiced(), Ordering::Release);
+                }
+                let kind = output.as_ref().and_then(Output::kind);
+                for out in outs {
+                    act(gen, out, &mut turns, kind, through);
+                }
+                false
+            },
+        );
         match heard {
             Ok(_) => failed = false,
             Err(e) => {
@@ -1781,7 +1785,10 @@ mod tests {
         let told: Vec<&str> = w.ahead.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(
             told,
-            ["What is on the screen?", "What is on the screen? I see no inbox."]
+            [
+                "What is on the screen?",
+                "What is on the screen? I see no inbox."
+            ]
         );
         // Taken back once, as soon as the human went on: well before the
         // second half is over.
@@ -1909,7 +1916,9 @@ mod tests {
     /// to pass for speech in a quiet room.
     fn leftover(loud: f32, secs: f32) -> Vec<(f32, f32)> {
         let n = (secs / 0.25) as usize;
-        (0..n).flat_map(|_| [(loud, 0.15), (loud / 4.0, 0.1)]).collect()
+        (0..n)
+            .flat_map(|_| [(loud, 0.15), (loud / 4.0, 0.1)])
+            .collect()
     }
 
     #[test]

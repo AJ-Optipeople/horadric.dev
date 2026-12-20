@@ -56,10 +56,7 @@ fn harmless(m: &Meant) -> bool {
         // The numbers name nothing and the other word takes them away.
         // Asking where something is names it, and the name may go on, so
         // pointing waits out the pause.
-        Meant::Plain(c) => matches!(
-            c,
-            Command::Scroll(_) | Command::Back | Command::Numbers(_)
-        ),
+        Meant::Plain(c) => matches!(c, Command::Scroll(_) | Command::Back | Command::Numbers(_)),
         Meant::Everyday(everyday::Command::Window(d)) => matches!(
             d,
             Deed::NextTab
@@ -101,7 +98,11 @@ fn phrasings() -> impl Iterator<Item = &'static [&'static str]> {
     plain
         .into_iter()
         .flat_map(|list| list.iter().copied())
-        .chain(everyday::DEEDS.iter().flat_map(|(_, said)| said.iter().copied()))
+        .chain(
+            everyday::DEEDS
+                .iter()
+                .flat_map(|(_, said)| said.iter().copied()),
+        )
         .chain(everyday::SITE_VERBS.iter().map(|(p, _)| *p))
 }
 
@@ -226,7 +227,13 @@ mod tests {
 
     #[test]
     fn the_numbers_go_up_and_down_at_a_breath() {
-        for text in ["show numbers", "Show the numbers.", "vis tal", "Vis numre.", "hide numbers"] {
+        for text in [
+            "show numbers",
+            "Show the numbers.",
+            "vis tal",
+            "Vis numre.",
+            "hide numbers",
+        ] {
             assert!(complete(text), "{text}");
         }
         // A number itself is a click, and waits like one.
@@ -259,7 +266,9 @@ mod tests {
     fn one_word_waits_and_so_does_the_start_of_a_longer_phrasing() {
         // "Next" is the button and begins "next tab"; "back" begins too
         // many sentences to be a command at a breath.
-        for text in ["next", "Next.", "back", "louder", "frem", "previous", "stop"] {
+        for text in [
+            "next", "Next.", "back", "louder", "frem", "previous", "stop",
+        ] {
             assert!(!complete(text), "{text}");
         }
         let next = meant("next").expect("a command");
@@ -286,7 +295,14 @@ mod tests {
 
     #[test]
     fn nothing_the_risk_rules_name_runs_early() {
-        for text in ["send", "click Send", "delete it", "submit", "turn off", "pay now"] {
+        for text in [
+            "send",
+            "click Send",
+            "delete it",
+            "submit",
+            "turn off",
+            "pay now",
+        ] {
             assert!(!complete(text), "{text}");
         }
         // Every phrasing that does run early is clear of both lists.

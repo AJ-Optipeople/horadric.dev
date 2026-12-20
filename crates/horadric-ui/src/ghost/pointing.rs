@@ -275,7 +275,8 @@ impl Pointing {
                 if up.show.kind != Kind::Point || text.is_empty() {
                     return None;
                 }
-                let wide = render::line_width(gpu, &gpu.chip, &text).ceil() + 8.0 + LABEL_RUNE + 14.0;
+                let wide =
+                    render::line_width(gpu, &gpu.chip, &text).ceil() + 8.0 + LABEL_RUNE + 14.0;
                 let size = (px(wide.min(360.0)), px(LABEL_H));
                 let frame = grown(up.show.items[i].rect, px(OFF));
                 let (x, y) = shown::label_place(frame, size, px(LABEL_GAP), screen);
@@ -286,7 +287,12 @@ impl Pointing {
         let mut all: Option<Rect> = None;
         let mut take = |r: Rect| {
             all = Some(match all {
-                Some(a) => [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])],
+                Some(a) => [
+                    a[0].min(r[0]),
+                    a[1].min(r[1]),
+                    a[2].max(r[2]),
+                    a[3].max(r[3]),
+                ],
                 None => r,
             });
         };
@@ -372,8 +378,19 @@ unsafe fn frame(p: &Pen, (x, y, w, h): Dip, tint: theme::Color) {
 
 /// The name beside a frame, on a small dark plate, the session's rune
 /// before it: the same plate the mark carries a session's name on.
-unsafe fn label(p: &Pen, gpu: &render::Gpu, (x, y, w, h): Dip, text: &str, rune: usize, tint: theme::Color) {
-    p.fill_rounded(d2rect(x, y, w, h), 4.0, theme::plate_bottom().with_alpha(0.94));
+unsafe fn label(
+    p: &Pen,
+    gpu: &render::Gpu,
+    (x, y, w, h): Dip,
+    text: &str,
+    rune: usize,
+    tint: theme::Color,
+) {
+    p.fill_rounded(
+        d2rect(x, y, w, h),
+        4.0,
+        theme::plate_bottom().with_alpha(0.94),
+    );
     p.stroke_rounded(
         d2rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0),
         4.0,
@@ -383,17 +400,31 @@ unsafe fn label(p: &Pen, gpu: &render::Gpu, (x, y, w, h): Dip, text: &str, rune:
     let at = (x + 7.0 + LABEL_RUNE / 2.0, y + h / 2.0);
     p.rune(rune, Pose::upright(at, LABEL_RUNE), tint, 1.3, 1.0);
     let left = x + 7.0 + LABEL_RUNE + 4.0;
-    p.text(&gpu.chip, theme::text(), text, d2rect(left, y, x + w - 6.0 - left, h));
+    p.text(
+        &gpu.chip,
+        theme::text(),
+        text,
+        d2rect(left, y, x + w - 6.0 - left, h),
+    );
 }
 
 /// One number, on the same plate, small enough to stand beside a button.
 unsafe fn badge(p: &Pen, gpu: &render::Gpu, (x, y, w, h): Dip, n: u32, tint: theme::Color) {
-    p.fill_rounded(d2rect(x, y, w, h), 3.0, theme::plate_bottom().with_alpha(0.96));
+    p.fill_rounded(
+        d2rect(x, y, w, h),
+        3.0,
+        theme::plate_bottom().with_alpha(0.96),
+    );
     p.stroke_rounded(
         d2rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0),
         3.0,
         tint.with_alpha(0.85),
         1.0,
     );
-    p.text(&gpu.small_centre, theme::text(), &n.to_string(), d2rect(x, y, w, h));
+    p.text(
+        &gpu.small_centre,
+        theme::text(),
+        &n.to_string(),
+        d2rect(x, y, w, h),
+    );
 }

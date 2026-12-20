@@ -139,11 +139,9 @@ pub fn pattern_for(offers: Offers, control: &str, expanded: bool, invoke_on: boo
         return Some(Way::Select);
     }
     if offers.expand {
-        return offers.invoke.then_some(if expanded {
-            Way::Collapse
-        } else {
-            Way::Expand
-        });
+        return offers
+            .invoke
+            .then_some(if expanded { Way::Collapse } else { Way::Expand });
     }
     (offers.invoke && invoke_on).then_some(Way::Invoke)
 }
@@ -474,17 +472,38 @@ mod tests {
     fn a_click_goes_by_exactly_one_pattern_or_none() {
         let way = |o, control| pattern_for(o, control, false, false);
         // Toggle, then select, then expand, then invoke.
-        assert_eq!(way(offers(true, true, true, true), "CheckBox"), Some(Way::Toggle));
-        assert_eq!(way(offers(false, true, true, true), "TabItem"), Some(Way::Select));
-        assert_eq!(way(offers(false, true, false, false), "RadioButton"), Some(Way::Select));
-        assert_eq!(way(offers(false, false, true, true), "Button"), Some(Way::Expand));
+        assert_eq!(
+            way(offers(true, true, true, true), "CheckBox"),
+            Some(Way::Toggle)
+        );
+        assert_eq!(
+            way(offers(false, true, true, true), "TabItem"),
+            Some(Way::Select)
+        );
+        assert_eq!(
+            way(offers(false, true, false, false), "RadioButton"),
+            Some(Way::Select)
+        );
+        assert_eq!(
+            way(offers(false, false, true, true), "Button"),
+            Some(Way::Expand)
+        );
         let open = pattern_for(offers(false, false, true, true), "Button", true, false);
         assert_eq!(open, Some(Way::Collapse));
         // A row is selected even where it can be ticked: a click at its
         // middle selects it. A file in a folder is selected, never opened.
-        assert_eq!(way(offers(true, true, false, false), "ListItem"), Some(Way::Select));
-        assert_eq!(way(offers(false, true, false, true), "ListItem"), Some(Way::Select));
-        assert_eq!(way(offers(false, true, true, true), "TreeItem"), Some(Way::Select));
+        assert_eq!(
+            way(offers(true, true, false, false), "ListItem"),
+            Some(Way::Select)
+        );
+        assert_eq!(
+            way(offers(false, true, false, true), "ListItem"),
+            Some(Way::Select)
+        );
+        assert_eq!(
+            way(offers(false, true, true, true), "TreeItem"),
+            Some(Way::Select)
+        );
         // What only expands stays with the engine, and nothing to offer is
         // a real click.
         assert_eq!(way(offers(false, false, true, false), "ComboBox"), None);
@@ -495,8 +514,14 @@ mod tests {
     fn invoke_is_only_picked_with_its_switch_on() {
         let button = offers(false, false, false, true);
         assert_eq!(pattern_for(button, "Button", false, false), None);
-        assert_eq!(pattern_for(button, "Button", false, true), Some(Way::Invoke));
-        assert_eq!(pattern_for(button, "Hyperlink", false, true), Some(Way::Invoke));
+        assert_eq!(
+            pattern_for(button, "Button", false, true),
+            Some(Way::Invoke)
+        );
+        assert_eq!(
+            pattern_for(button, "Hyperlink", false, true),
+            Some(Way::Invoke)
+        );
         assert!(!invoke_by(None));
         assert!(!invoke_by(Some("")));
         assert!(!invoke_by(Some("0")));
@@ -648,25 +673,50 @@ mod tests {
 
         let done = Came::Done;
         // A tab picked, or one that was picked already.
-        assert_eq!(reflex_came(Way::Select, &done, Some(0), Some(1)), Reflex::Took);
-        assert_eq!(reflex_came(Way::Select, &done, Some(1), Some(1)), Reflex::Took);
+        assert_eq!(
+            reflex_came(Way::Select, &done, Some(0), Some(1)),
+            Reflex::Took
+        );
+        assert_eq!(
+            reflex_came(Way::Select, &done, Some(1), Some(1)),
+            Reflex::Took
+        );
         // The pattern did nothing: a real click picks it, and picking
         // twice is picking once.
-        assert_eq!(reflex_came(Way::Select, &done, Some(0), Some(0)), Reflex::Real);
+        assert_eq!(
+            reflex_came(Way::Select, &done, Some(0), Some(0)),
+            Reflex::Real
+        );
         assert_eq!(
             reflex_came(Way::Select, &Came::Failed("no".into()), Some(0), None),
             Reflex::Real
         );
         // A box that reads as before may only be slow: never unticked by
         // a real click on the engine's own account.
-        assert_eq!(reflex_came(Way::Toggle, &done, Some(0), Some(1)), Reflex::Took);
-        assert_eq!(reflex_came(Way::Toggle, &done, Some(0), Some(0)), Reflex::Unsure);
-        assert_eq!(reflex_came(Way::Expand, &done, Some(0), Some(0)), Reflex::Unsure);
-        assert_eq!(reflex_came(Way::Expand, &done, Some(0), Some(1)), Reflex::Took);
+        assert_eq!(
+            reflex_came(Way::Toggle, &done, Some(0), Some(1)),
+            Reflex::Took
+        );
+        assert_eq!(
+            reflex_came(Way::Toggle, &done, Some(0), Some(0)),
+            Reflex::Unsure
+        );
+        assert_eq!(
+            reflex_came(Way::Expand, &done, Some(0), Some(0)),
+            Reflex::Unsure
+        );
+        assert_eq!(
+            reflex_came(Way::Expand, &done, Some(0), Some(1)),
+            Reflex::Took
+        );
         // An unknown outcome is never followed by a real click.
         for came in [Came::Unconfirmed, Came::Broke("no".into()), Came::Gone] {
             for way in [Way::Select, Way::Toggle, Way::Expand] {
-                assert_eq!(reflex_came(way, &came, Some(0), None), Reflex::Unsure, "{came:?}");
+                assert_eq!(
+                    reflex_came(way, &came, Some(0), None),
+                    Reflex::Unsure,
+                    "{came:?}"
+                );
             }
         }
         // A pattern never called did nothing: the real click is the first.

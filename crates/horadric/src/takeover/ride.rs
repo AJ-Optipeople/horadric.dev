@@ -258,13 +258,7 @@ pub struct Unchanged {
 /// third time has been told and gets its way.
 pub fn repeated(last: Option<Unchanged>, key: &str) -> (bool, Option<Unchanged>) {
     match last {
-        Some(u) if u.key == key && !u.refused => (
-            true,
-            Some(Unchanged {
-                refused: true,
-                ..u
-            }),
-        ),
+        Some(u) if u.key == key && !u.refused => (true, Some(Unchanged { refused: true, ..u })),
         _ => (false, None),
     }
 }
@@ -550,11 +544,8 @@ impl Takeover {
         };
         // The watcher is asked only when the reads found nothing, which is
         // seldom: the flush waits for its thread to come round.
-        let watched = done.is_empty()
-            && alive
-            && same
-            && watch::following(pid)
-            && watch::stalled().is_none();
+        let watched =
+            done.is_empty() && alive && same && watch::following(pid) && watch::stalled().is_none();
         let changes: Vec<What> = if watched {
             watch::flush();
             let (list, lost, _) = watch::peek(acted.mark, Some(pid));
@@ -730,9 +721,23 @@ mod tests {
         // watcher saw only the window come to the front, as a real click
         // makes it.
         assert!(nothing_changed(false, false, true, true, true, &[]));
-        assert!(nothing_changed(false, false, true, true, true, &[What::Front]));
+        assert!(nothing_changed(
+            false,
+            false,
+            true,
+            true,
+            true,
+            &[What::Front]
+        ));
         // A value that changed is in no read of what can be acted on.
-        assert!(!nothing_changed(false, false, true, true, true, &[What::Value]));
+        assert!(!nothing_changed(
+            false,
+            false,
+            true,
+            true,
+            true,
+            &[What::Value]
+        ));
         assert!(!nothing_changed(
             false,
             false,
@@ -759,7 +764,9 @@ mod tests {
         for control in ["", "Document", "Pane", "Image", "Text", "Custom", "Window"] {
             assert!(surface(control), "{control}");
         }
-        for control in ["Button", "CheckBox", "ListItem", "TabItem", "Edit", "MenuItem"] {
+        for control in [
+            "Button", "CheckBox", "ListItem", "TabItem", "Edit", "MenuItem",
+        ] {
             assert!(!surface(control), "{control}");
         }
         // A window of which UI Automation shows the title bar and no more.

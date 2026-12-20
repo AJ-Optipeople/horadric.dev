@@ -414,8 +414,14 @@ mod tests {
 
     #[test]
     fn a_click_lands_on_the_aim_inside_it_or_on_what_it_sits_in() {
-        let (aim, text, button, pane, window, desk) =
-            (vec![7, 2], vec![7, 3], vec![7, 1], vec![7, 9], vec![7], vec![1]);
+        let (aim, text, button, pane, window, desk) = (
+            vec![7, 2],
+            vec![7, 3],
+            vec![7, 1],
+            vec![7, 9],
+            vec![7],
+            vec![1],
+        );
         // The aimed element itself.
         let up = [aim.clone(), pane.clone(), window.clone(), desk.clone()];
         assert_eq!(under(&aim, &up, &[], true), Under::Aim);
@@ -436,8 +442,14 @@ mod tests {
 
     #[test]
     fn a_menu_of_the_same_program_over_the_aim_refuses_the_click() {
-        let (aim, item, menu, pane, window, desk) =
-            (vec![7, 2], vec![8, 5], vec![8], vec![7, 9], vec![7], vec![1]);
+        let (aim, item, menu, pane, window, desk) = (
+            vec![7, 2],
+            vec![8, 5],
+            vec![8],
+            vec![7, 9],
+            vec![7],
+            vec![1],
+        );
         let hit_up = [item.clone(), menu.clone(), desk.clone()];
         let aim_up = [pane.clone(), window.clone(), desk.clone()];
         assert_eq!(under(&aim, &hit_up, &aim_up, true), Under::Elsewhere);
@@ -453,7 +465,11 @@ mod tests {
 
     #[test]
     fn the_refusal_names_what_is_in_the_way_and_where_to_read_it() {
-        let no = in_the_way("Button \"Save\"", "MenuItem \"Delete\" [e1]", Some(("", 77)));
+        let no = in_the_way(
+            "Button \"Save\"",
+            "MenuItem \"Delete\" [e1]",
+            Some(("", 77)),
+        );
         assert!(no.contains("Button \"Save\" is covered there by MenuItem \"Delete\" [e1]"));
         assert!(no.contains("id=77"), "{no}");
         assert!(no.contains("nothing was clicked"), "{no}");
@@ -485,7 +501,15 @@ mod tests {
     #[test]
     fn a_pressable_thing_or_a_popup_in_the_way_refuses_every_time() {
         let id = [7, 2];
-        for control in ["Button", "MenuItem", "Hyperlink", "ListItem", "CheckBox", "Edit", ""] {
+        for control in [
+            "Button",
+            "MenuItem",
+            "Hyperlink",
+            "ListItem",
+            "CheckBox",
+            "Edit",
+            "",
+        ] {
             assert_eq!(Covered::of(5, &id, control, false), None, "{control}");
             assert!(!passive(control), "{control}");
         }
@@ -517,13 +541,19 @@ mod tests {
         let link = up(&[("Image", ""), ("Hyperlink", "Pay now"), ("Group", "")]);
         assert_eq!(belongs_to(&link), spot("Hyperlink", "Pay now"));
         // A word of a mail's subject is its row, which only selects.
-        let row = up(&[("Text", "Delete the old backups"), ("ListItem", "Mail from Ann")]);
+        let row = up(&[
+            ("Text", "Delete the old backups"),
+            ("ListItem", "Mail from Ann"),
+        ]);
         assert_eq!(belongs_to(&row), spot("ListItem", "Mail from Ann"));
         // Nothing that acts: the nearest thing with a name.
         let label = up(&[("Image", ""), ("Custom", "Send"), ("Pane", "Toolbar")]);
         assert_eq!(belongs_to(&label), spot("Custom", "Send"));
         // Nothing named either: what is there.
-        assert_eq!(belongs_to(&up(&[("Pane", ""), ("Pane", "")])), spot("Pane", ""));
+        assert_eq!(
+            belongs_to(&up(&[("Pane", ""), ("Pane", "")])),
+            spot("Pane", "")
+        );
         assert_eq!(belongs_to(&[]), None);
     }
 

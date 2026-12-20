@@ -32,8 +32,8 @@ use std::sync::OnceLock;
 use windows::core::{Interface, GUID};
 use windows::Win32::Media::Audio::{
     AudioCategory_Communications, AudioClientProperties, IAudioCaptureClient, IAudioClient,
-    IAudioClient2, IAudioEffectsManager, IAudioSessionControl, IAudioSessionControl2,
-    IMMDevice, IMMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioClient2, IAudioEffectsManager, IAudioSessionControl, IAudioSessionControl2, IMMDevice,
+    IMMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_NONE, AUDIO_EFFECT,
     AUDIO_EFFECT_STATE_ON, WAVEFORMATEX,
 };
@@ -89,7 +89,10 @@ impl Cancelled {
     ///
     /// # Safety
     /// COM is set up on this thread.
-    pub(super) unsafe fn open(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Result<Self, String> {
+    pub(super) unsafe fn open(
+        mic: &IMMDevice,
+        devices: &IMMDeviceEnumerator,
+    ) -> Result<Self, String> {
         let why_stream = match communications(mic) {
             Ok((client, capture)) => {
                 return Ok(Cancelled {
@@ -170,7 +173,9 @@ unsafe fn communications(mic: &IMMDevice) -> Result<(IAudioClient, IAudioCapture
     let capture: IAudioCaptureClient = client
         .GetService()
         .map_err(|e| format!("no capture client: {e}"))?;
-    client.Start().map_err(|e| format!("would not start: {e}"))?;
+    client
+        .Start()
+        .map_err(|e| format!("would not start: {e}"))?;
     Ok((client.cast().map_err(|e| e.to_string())?, capture))
 }
 
@@ -194,7 +199,9 @@ unsafe fn echo_cancelled(client: &IAudioClient2) -> Result<bool, String> {
     match found {
         None => Ok(false),
         Some(e) if e.state == AUDIO_EFFECT_STATE_ON => Ok(true),
-        Some(e) if e.canSetState.as_bool() => Ok(effects.SetAudioEffectState(AEC, AUDIO_EFFECT_STATE_ON).is_ok()),
+        Some(e) if e.canSetState.as_bool() => Ok(effects
+            .SetAudioEffectState(AEC, AUDIO_EFFECT_STATE_ON)
+            .is_ok()),
         Some(_) => Ok(false),
     }
 }
@@ -221,14 +228,17 @@ mod dsp {
 
     use windows::core::{Interface, GUID, HRESULT};
     use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, PROPERTYKEY, S_OK};
-    use windows::Win32::Media::Audio::{eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator, DEVICE_STATE_ACTIVE, WAVEFORMATEX};
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator,
+        DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+    };
     use windows::Win32::Media::DxMediaObjects::{
         IMediaBuffer, IMediaObject, MoFreeMediaType, MoInitMediaType, DMO_MEDIA_TYPE,
         DMO_OUTPUT_DATA_BUFFER, DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CWMAudioAEC, FORMAT_WaveFormatEx, MEDIASUBTYPE_IEEE_FLOAT, MEDIASUBTYPE_PCM,
-        MEDIATYPE_Audio, SINGLE_CHANNEL_AEC,
+        CWMAudioAEC, FORMAT_WaveFormatEx, MEDIATYPE_Audio, MEDIASUBTYPE_IEEE_FLOAT,
+        MEDIASUBTYPE_PCM, SINGLE_CHANNEL_AEC,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -268,7 +278,10 @@ mod dsp {
     impl Dsp {
         /// # Safety
         /// COM is set up on this thread.
-        pub(super) unsafe fn open(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Result<Self, String> {
+        pub(super) unsafe fn open(
+            mic: &IMMDevice,
+            devices: &IMMDeviceEnumerator,
+        ) -> Result<Self, String> {
             let capture = index(devices, eCapture, &device_id(mic).unwrap_or_default())
                 .ok_or("the microphone is not in Windows' list")?;
             let output = devices
@@ -279,10 +292,17 @@ mod dsp {
             let dmo: IMediaObject = CoCreateInstance(&CWMAudioAEC, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("not on this Windows: {e}"))?;
             let props: IPropertyStore = dmo.cast().map_err(|e| e.to_string())?;
-            let set = |k: &PROPERTYKEY, v: PROPVARIANT| props.SetValue(k, &v).map_err(|e| format!("setting refused: {e}"));
+            let set = |k: &PROPERTYKEY, v: PROPVARIANT| {
+                props
+                    .SetValue(k, &v)
+                    .map_err(|e| format!("setting refused: {e}"))
+            };
             set(&SYSTEM_MODE, PROPVARIANT::from(SINGLE_CHANNEL_AEC.0))?;
             set(&SOURCE_MODE, PROPVARIANT::from(true))?;
-            set(&DEVICE_INDEXES, PROPVARIANT::from(((render << 16) | capture) as i32))?;
+            set(
+                &DEVICE_INDEXES,
+                PROPVARIANT::from(((render << 16) | capture) as i32),
+            )?;
             let pcm16 = match output_type(&dmo, false) {
                 Ok(()) => false,
                 Err(_) => {
@@ -325,9 +345,17 @@ mod dsp {
                 if !data.is_null() {
                     let bytes = std::slice::from_raw_parts(data, len as usize);
                     if self.pcm16 {
-                        chunk.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
+                        chunk.extend(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+                        );
                     } else {
-                        chunk.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                        chunk.extend(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                        );
                     }
                 }
                 if !more {
@@ -348,7 +376,8 @@ mod dsp {
     /// `flow`, which is how the DSP is told its devices.
     unsafe fn index(devices: &IMMDeviceEnumerator, flow: EDataFlow, id: &str) -> Option<u32> {
         let all = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).ok()?;
-        (0..all.GetCount().ok()?).find(|i| all.Item(*i).ok().and_then(|d| device_id(&d)).as_deref() == Some(id))
+        (0..all.GetCount().ok()?)
+            .find(|i| all.Item(*i).ok().and_then(|d| device_id(&d)).as_deref() == Some(id))
     }
 
     /// Asks the DSP for [`RATE`] mono, in floats or 16 bit samples.
@@ -367,7 +396,11 @@ mod dsp {
         let mut mt = DMO_MEDIA_TYPE::default();
         MoInitMediaType(&mut mt, size_of::<WAVEFORMATEX>() as u32)?;
         mt.majortype = MEDIATYPE_Audio;
-        mt.subtype = if pcm16 { MEDIASUBTYPE_PCM } else { MEDIASUBTYPE_IEEE_FLOAT };
+        mt.subtype = if pcm16 {
+            MEDIASUBTYPE_PCM
+        } else {
+            MEDIASUBTYPE_IEEE_FLOAT
+        };
         mt.lSampleSize = 0;
         mt.bFixedSizeSamples = true.into();
         mt.bTemporalCompression = false.into();
@@ -396,7 +429,8 @@ mod dsp {
         release: unsafe extern "system" fn(*mut Buffer) -> u32,
         set_length: unsafe extern "system" fn(*mut Buffer, u32) -> HRESULT,
         max_length: unsafe extern "system" fn(*mut Buffer, *mut u32) -> HRESULT,
-        buffer_and_length: unsafe extern "system" fn(*mut Buffer, *mut *mut u8, *mut u32) -> HRESULT,
+        buffer_and_length:
+            unsafe extern "system" fn(*mut Buffer, *mut *mut u8, *mut u32) -> HRESULT,
     }
 
     static VTABLE: BufferVtable = BufferVtable {
@@ -421,7 +455,11 @@ mod dsp {
             unsafe { IMediaBuffer::from_raw(Box::into_raw(b).cast()) }
         }
 
-        unsafe extern "system" fn query(this: *mut Buffer, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        unsafe extern "system" fn query(
+            this: *mut Buffer,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
             if iid.is_null() || out.is_null() {
                 return E_POINTER;
             }
@@ -462,7 +500,11 @@ mod dsp {
             S_OK
         }
 
-        unsafe extern "system" fn buffer_and_length(this: *mut Buffer, data: *mut *mut u8, len: *mut u32) -> HRESULT {
+        unsafe extern "system" fn buffer_and_length(
+            this: *mut Buffer,
+            data: *mut *mut u8,
+            len: *mut u32,
+        ) -> HRESULT {
             if !data.is_null() {
                 *data = (*this).data.as_mut_ptr();
             }
@@ -478,9 +520,7 @@ mod dsp {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioRenderClient, MMDeviceEnumerator,
-    };
+    use windows::Win32::Media::Audio::{eConsole, eRender, IAudioRenderClient, MMDeviceEnumerator};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, COINIT_MULTITHREADED};
 
     use super::*;
@@ -495,7 +535,10 @@ mod tests {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
             let mic = super::super::microphone(&devices).unwrap();
-            println!("communications stream: {:?}", communications(&mic).map(|_| "echo cancelling on"));
+            println!(
+                "communications stream: {:?}",
+                communications(&mic).map(|_| "echo cancelling on")
+            );
             match dsp::Dsp::open(&mic, &devices) {
                 Ok(mut d) => {
                     // A second of it, to see it hands sound over, the
@@ -506,7 +549,10 @@ mod tests {
                     for i in 0..100 {
                         std::thread::sleep(Duration::from_millis(20));
                         if i == 50 {
-                            println!("voice capture dsp: {} samples with nothing playing", got.len());
+                            println!(
+                                "voice capture dsp: {} samples with nothing playing",
+                                got.len()
+                            );
                             hush.start();
                         }
                         hush.feed();
@@ -645,8 +691,16 @@ mod tests {
             let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
             let top = |v: &[f32]| v.iter().copied().fold(0.0f32, f32::max);
             println!("room, plain stream: mean {:.5}", mean(&room));
-            println!("tone, plain stream: mean {:.5} peak {:.5}", mean(&raw), top(&raw));
-            println!("tone, cancelled:    mean {:.5} peak {:.5}", mean(&left), top(&left));
+            println!(
+                "tone, plain stream: mean {:.5} peak {:.5}",
+                mean(&raw),
+                top(&raw)
+            );
+            println!(
+                "tone, cancelled:    mean {:.5} peak {:.5}",
+                mean(&left),
+                top(&left)
+            );
             println!(
                 "speech counts from {:.5} (dictate::VOICE); the residual's peak should sit under it",
                 super::super::VOICE

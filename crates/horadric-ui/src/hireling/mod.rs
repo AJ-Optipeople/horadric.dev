@@ -42,9 +42,9 @@
 mod ahead;
 pub(crate) mod doer;
 mod guard;
+pub(crate) mod held_key;
 mod reach;
 pub(crate) mod reflex;
-pub(crate) mod held_key;
 mod talker;
 
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
@@ -1592,7 +1592,10 @@ mod tests {
         assert_eq!(given_back(&mut kept, "click send"), Said::SpokenOverOutput);
         assert_eq!(given_back(&mut kept, "open the mail"), Said::Typed);
         // Given back once: a second time nobody vouches for it.
-        assert_eq!(given_back(&mut kept, "open the mail"), Said::SpokenOverOutput);
+        assert_eq!(
+            given_back(&mut kept, "open the mail"),
+            Said::SpokenOverOutput
+        );
         // One never taken on is never taken for typed.
         assert!(!given_back(&mut kept, "delete it").may_waive());
         for n in 0..REFLEXED_MOST + 3 {
@@ -1605,9 +1608,21 @@ mod tests {
     fn a_yes_from_before_the_question_is_no_answer() {
         let asked = 10_000_000;
         // Its phrase began before the question went up, or with it.
-        assert!(answered_early(asked, Some(asked - 800_000), asked + 900_000));
-        assert!(answered_early(asked, Some(asked + 100_000), asked + 900_000));
-        assert!(!answered_early(asked, Some(asked + ANSWER_AFTER), asked + 900_000));
+        assert!(answered_early(
+            asked,
+            Some(asked - 800_000),
+            asked + 900_000
+        ));
+        assert!(answered_early(
+            asked,
+            Some(asked + 100_000),
+            asked + 900_000
+        ));
+        assert!(!answered_early(
+            asked,
+            Some(asked + ANSWER_AFTER),
+            asked + 900_000
+        ));
         // Typed words have no phrase and go by when they came.
         assert!(answered_early(asked, None, asked + 50_000));
         assert!(!answered_early(asked, None, asked + 2_000_000));

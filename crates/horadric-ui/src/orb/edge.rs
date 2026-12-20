@@ -246,7 +246,8 @@ impl Gfx {
         // from wide to narrow, crowded toward the line so it fades fast
         // and ends softly.
         if let Some(e) = &edge {
-            self.light.SetColor(&ink(rim.alpha * RIM_GLOW / FALL_STEPS as f32));
+            self.light
+                .SetColor(&ink(rim.alpha * RIM_GLOW / FALL_STEPS as f32));
             for i in (1..=FALL_STEPS).rev() {
                 let k = i as f32 / FALL_STEPS as f32;
                 let reach = RIM_LINE * 0.5 + RIM_FALL * k * k;

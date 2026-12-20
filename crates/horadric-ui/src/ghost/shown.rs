@@ -290,7 +290,10 @@ mod tests {
         assert_eq!(show_of(None), None);
         assert_eq!(show_of(Some(&json!({}))), None);
         assert_eq!(show_of(Some(&json!({ "kind": "glow", "items": [] }))), None);
-        assert_eq!(show_of(Some(&json!({ "kind": "point", "items": [] }))), None);
+        assert_eq!(
+            show_of(Some(&json!({ "kind": "point", "items": [] }))),
+            None
+        );
         assert_eq!(show_of(Some(&json!({ "kind": "point" }))), None);
     }
 
@@ -324,12 +327,16 @@ mod tests {
     #[test]
     fn no_more_is_drawn_than_the_most() {
         let items: Vec<_> = (1..=80)
-            .map(|n| json!({ "n": n, "rect": [0, n * 10, 50, n * 10 + 8],
-                             "badge": [60, n * 10, 77, n * 10 + 8], "ref": "e1" }))
+            .map(|n| {
+                json!({ "n": n, "rect": [0, n * 10, 50, n * 10 + 8],
+                             "badge": [60, n * 10, 77, n * 10 + 8], "ref": "e1" })
+            })
             .collect();
         let show = show_of(Some(&json!({ "kind": "numbers", "items": items }))).unwrap();
         assert_eq!(show.items.len(), 48);
-        let frames: Vec<_> = (0..20).map(|n| json!({ "rect": [0, n * 10, 50, n * 10 + 8] })).collect();
+        let frames: Vec<_> = (0..20)
+            .map(|n| json!({ "rect": [0, n * 10, 50, n * 10 + 8] }))
+            .collect();
         let show = show_of(Some(&json!({ "kind": "point", "items": frames }))).unwrap();
         assert_eq!(show.items.len(), 8);
     }
@@ -351,7 +358,10 @@ mod tests {
             }],
             of: 1,
         };
-        assert_eq!(kept_in(half.clone(), window).unwrap().items[0].rect, [80, 90, 150, 150]);
+        assert_eq!(
+            kept_in(half.clone(), window).unwrap().items[0].rect,
+            [80, 90, 150, 150]
+        );
         // One wholly elsewhere is not drawn at all.
         assert_eq!(kept_in(half, [500, 500, 900, 900]), None);
         // A badge or a click point outside the window drops its number.
@@ -363,11 +373,23 @@ mod tests {
     #[test]
     fn a_label_goes_above_its_frame_or_below_when_there_is_no_room() {
         let bounds = [0, 0, 1000, 800];
-        assert_eq!(label_place([100, 100, 200, 130], (80, 20), 4, bounds), (100, 76));
-        assert_eq!(label_place([100, 10, 200, 40], (80, 20), 4, bounds), (100, 44));
+        assert_eq!(
+            label_place([100, 100, 200, 130], (80, 20), 4, bounds),
+            (100, 76)
+        );
+        assert_eq!(
+            label_place([100, 10, 200, 40], (80, 20), 4, bounds),
+            (100, 44)
+        );
         // Pulled in from the right edge, and never past the bottom.
-        assert_eq!(label_place([960, 100, 990, 130], (80, 20), 4, bounds), (920, 76));
-        assert_eq!(label_place([100, 0, 200, 790], (80, 20), 4, bounds), (100, 780));
+        assert_eq!(
+            label_place([960, 100, 990, 130], (80, 20), 4, bounds),
+            (920, 76)
+        );
+        assert_eq!(
+            label_place([100, 0, 200, 790], (80, 20), 4, bounds),
+            (100, 780)
+        );
     }
 
     #[test]

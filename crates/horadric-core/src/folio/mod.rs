@@ -4642,7 +4642,10 @@ mod tests {
                     && text.contains("req_abc")
                     && text.contains("msg_xyz")
         ));
-        assert_eq!(api_error_title("safeguard"), "Refused by the cyber safeguard");
+        assert_eq!(
+            api_error_title("safeguard"),
+            "Refused by the cyber safeguard"
+        );
         // The runner reads it off the Folio, since no other core object
         // sees a subagent refusal.
         let kept = f.safeguard_refusal().expect("refusal kept for the runner");

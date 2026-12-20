@@ -204,7 +204,11 @@ impl App {
             }
         }
         let longest = Duration::from_millis(rules::LONGEST_MS);
-        if with(|s| s.ahead.as_ref().is_some_and(|a| a.since.elapsed() >= longest)) {
+        if with(|s| {
+            s.ahead
+                .as_ref()
+                .is_some_and(|a| a.since.elapsed() >= longest)
+        }) {
             self.hireling_ahead_cut("no pause came");
         }
     }
@@ -282,10 +286,17 @@ impl App {
         text: &str,
         from: horadric_core::hireling_risk::Said,
     ) -> bool {
-        let fits = with(|s| s.ahead.as_ref().is_some_and(|a| rules::same(&a.words, text)));
+        let fits = with(|s| {
+            s.ahead
+                .as_ref()
+                .is_some_and(|a| rules::same(&a.words, text))
+        });
         // An answer to the orb's question and a window the Hireling does
         // nothing in are `say`'s to tell.
-        if !fits || super::answers_orb(self, text, None).is_some() || guard::front_refused().is_some() {
+        if !fits
+            || super::answers_orb(self, text, None).is_some()
+            || guard::front_refused().is_some()
+        {
             return false;
         }
         let Some(a) = with(|s| s.ahead.take()) else {

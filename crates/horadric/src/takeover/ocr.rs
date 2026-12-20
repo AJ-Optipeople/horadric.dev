@@ -136,7 +136,10 @@ fn recognise(
 ) -> Result<(Vec<(String, (f32, f32, f32, f32))>, (u32, u32)), String> {
     let engine = engine()?;
     let failed = |e: windows::core::Error| {
-        format!("Windows' OCR could not read the picture: {}", super::win_err(e))
+        format!(
+            "Windows' OCR could not read the picture: {}",
+            super::win_err(e)
+        )
     };
     let most = OcrEngine::MaxImageDimension().map_err(failed)?;
     let (w, h) = fitted(width, height, most);
@@ -210,7 +213,10 @@ fn shrunk(pixels: &[u8], width: u32, height: u32, w: u32, h: u32) -> Vec<u8> {
     let (width, height, w, h) = (width as usize, height as usize, w as usize, h as usize);
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
-        let (top, bottom) = (y * height / h, ((y + 1) * height / h).max(y * height / h + 1));
+        let (top, bottom) = (
+            y * height / h,
+            ((y + 1) * height / h).max(y * height / h + 1),
+        );
         for x in 0..w {
             let (left, right) = (x * width / w, ((x + 1) * width / w).max(x * width / w + 1));
             let mut sum = [0u32; 4];
@@ -511,11 +517,7 @@ mod tests {
 
     #[test]
     fn find_answers_in_reading_order() {
-        let words = vec![
-            word("OK", 200, 80),
-            word("OK", 300, 12),
-            word("OK", 20, 10),
-        ];
+        let words = vec![word("OK", 200, 80), word("OK", 300, 12), word("OK", 20, 10)];
         let at = find(&words, "ok");
         assert_eq!(at, vec![words[2].rect, words[1].rect, words[0].rect]);
     }
@@ -524,7 +526,11 @@ mod tests {
     fn pressable_keeps_short_phrases_and_drops_running_text() {
         let words = [
             // A menu bar: three items a wide gap apart.
-            vec![word("File", 10, 10), word("Edit", 70, 10), word("View", 130, 10)],
+            vec![
+                word("File", 10, 10),
+                word("Edit", 70, 10),
+                word("View", 130, 10),
+            ],
             line("This is a long line of running text that says", 10, 40),
             // Its short last line, which is no button.
             line("nothing much.", 10, 54),
@@ -587,7 +593,11 @@ mod tests {
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
         let began = std::time::Instant::now();
         let words = words(front, Duration::from_secs(20)).expect("the window is read");
-        println!("{} words in {} ms", words.len(), began.elapsed().as_millis());
+        println!(
+            "{} words in {} ms",
+            words.len(),
+            began.elapsed().as_millis()
+        );
         for (text, at) in pressable(&words) {
             println!("{at:?} {text}");
         }

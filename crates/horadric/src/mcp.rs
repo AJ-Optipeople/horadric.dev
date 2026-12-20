@@ -1298,7 +1298,10 @@ impl Declared {
     fn of(name: &str, args: &Value) -> (Value, Declared) {
         let effect = |v: &mut Value| {
             let word = v.as_object_mut().and_then(|o| o.remove("effect"));
-            let declared = word.as_ref().and_then(Value::as_str).and_then(Effect::parse);
+            let declared = word
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(Effect::parse);
             if declared.is_some() {
                 v["risky"] = json!(true);
             }
@@ -1334,9 +1337,8 @@ impl Declared {
     /// click's effect. An effect the engine gave itself stays: it is read
     /// off the machine, and the model's word only ever adds.
     fn mark(&mut self, body: &mut Value) {
-        let asks = body["op"] == "desktop.allow"
-            && body["action"] == "operate"
-            && body["recheck"] != true;
+        let asks =
+            body["op"] == "desktop.allow" && body["action"] == "operate" && body["recheck"] != true;
         let acts = body["act"]["kind"].is_string();
         if !asks || !(acts || body["open"] == true) {
             return;
@@ -1934,9 +1936,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_declared_effect_is_risky_to_the_engine_and_told_to_the_app() {
-        let allow = |kind: &str| {
-            json!({ "op": "desktop.allow", "action": "operate", "act": { "kind": kind } })
-        };
+        let allow = |kind: &str| json!({ "op": "desktop.allow", "action": "operate", "act": { "kind": kind } });
         let (args, mut d) = Declared::of(
             "takeover_click",
             &json!({ "window": "Mail", "name": "OK", "effect": "send" }),
@@ -1980,7 +1980,10 @@ mod tests {
             .collect();
         assert_eq!(risky, [false, false, true, true]);
         let script = horadric_core::takeover_script::parse(&args);
-        assert!(script.is_ok() || !format!("{script:?}").contains("effect"), "{script:?}");
+        assert!(
+            script.is_ok() || !format!("{script:?}").contains("effect"),
+            "{script:?}"
+        );
         let told: Vec<Value> = ["click", "type", "click", "press"]
             .iter()
             .map(|kind| {
@@ -1989,7 +1992,10 @@ mod tests {
                 body["effect"].clone()
             })
             .collect();
-        assert_eq!(told, [Value::Null, Value::Null, json!("send"), json!("delete")]);
+        assert_eq!(
+            told,
+            [Value::Null, Value::Null, json!("send"), json!("delete")]
+        );
     }
 
     #[cfg(windows)]
@@ -2045,7 +2051,10 @@ mod tests {
                 body["effect"].clone()
             })
             .collect();
-        assert_eq!(told, [Value::Null, json!("send"), json!("delete"), Value::Null]);
+        assert_eq!(
+            told,
+            [Value::Null, json!("send"), json!("delete"), Value::Null]
+        );
     }
 
     /// The Hireling's sessions run in `dontAsk`, which denies without a

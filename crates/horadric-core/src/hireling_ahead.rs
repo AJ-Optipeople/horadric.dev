@@ -207,14 +207,38 @@ mod tests {
         assert!(may_begin(&idle));
         assert_eq!(why_not(&Standing::default()), Some("calls not held"));
         for busy in [
-            Standing { wired: false, ..idle },
-            Standing { ready: false, ..idle },
-            Standing { turn_out: true, ..idle },
-            Standing { waiting: true, ..idle },
-            Standing { acting: true, ..idle },
-            Standing { asking: true, ..idle },
-            Standing { refused: true, ..idle },
-            Standing { rotates: true, ..idle },
+            Standing {
+                wired: false,
+                ..idle
+            },
+            Standing {
+                ready: false,
+                ..idle
+            },
+            Standing {
+                turn_out: true,
+                ..idle
+            },
+            Standing {
+                waiting: true,
+                ..idle
+            },
+            Standing {
+                acting: true,
+                ..idle
+            },
+            Standing {
+                asking: true,
+                ..idle
+            },
+            Standing {
+                refused: true,
+                ..idle
+            },
+            Standing {
+                rotates: true,
+                ..idle
+            },
         ] {
             assert!(!may_begin(&busy), "{busy:?}");
         }
@@ -242,7 +266,10 @@ mod tests {
     #[test]
     fn the_note_names_every_cut_sentence_and_says_it_is_replaced() {
         let note = cut_note(&["Open the".into(), " Open the mail ".into()]);
-        assert!(note.contains("\"Open the\" and \"Open the mail\""), "{note}");
+        assert!(
+            note.contains("\"Open the\" and \"Open the mail\""),
+            "{note}"
+        );
         assert!(note.contains("cut short"));
         assert!(note.contains("replaces them"));
         assert!(note.starts_with("Note from Horadric, not from the human"));

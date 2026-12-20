@@ -247,9 +247,7 @@ pub fn no_such_number(n: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        decide, parse as parse_text, told, Act, Element, Front, Refused, RoleHint,
-    };
+    use super::super::{decide, parse as parse_text, told, Act, Element, Front, Refused, RoleHint};
     use super::*;
 
     fn el(name: &str, role: &str) -> Element {
@@ -354,7 +352,10 @@ mod tests {
         let point = |text: &str| decide(&parse_text(text).unwrap(), &f, &[]);
         // Disabled and called a risky word: it is only shown.
         assert_eq!(point("where is save"), Ok(Act::Point { element: 1 }));
-        assert_eq!(point("point to the search field"), Ok(Act::Point { element: 0 }));
+        assert_eq!(
+            point("point to the search field"),
+            Ok(Act::Point { element: 0 })
+        );
         // A part of a name is enough to point by, when one name holds it.
         assert_eq!(point("where is export"), Ok(Act::Point { element: 2 }));
         assert_eq!(point("where is print"), Err(Refused::NoTarget));
@@ -370,7 +371,10 @@ mod tests {
         ]);
         let point = |text: &str| decide(&parse_text(text).unwrap(), &f, &[]);
         assert_eq!(point("where is export"), Err(Refused::Ambiguous(2)));
-        assert_eq!(point("where is the export button"), Ok(Act::Point { element: 0 }));
+        assert_eq!(
+            point("where is the export button"),
+            Ok(Act::Point { element: 0 })
+        );
         assert_eq!(point("where is open"), Err(Refused::Ambiguous(2)));
     }
 
@@ -432,7 +436,12 @@ mod tests {
         ] {
             assert_eq!(parse_text(text), Some(Command::Numbers(true)), "{text}");
         }
-        for text in ["hide numbers", "Hide the numbers.", "skjul tal", "fjern numrene"] {
+        for text in [
+            "hide numbers",
+            "Hide the numbers.",
+            "skjul tal",
+            "fjern numrene",
+        ] {
             assert_eq!(parse_text(text), Some(Command::Numbers(false)), "{text}");
         }
         assert_eq!(

@@ -624,8 +624,11 @@ fn sync_code(keeper: &mut Keeper<Embedder>, dir: &str) -> Result<(), String> {
 }
 
 fn copy_notes(keeper: &mut Keeper<Embedder>, project: &str) {
-    let done = horadric_hooks::lore::of_key(project)
-        .and_then(|lore| keeper.copy_notes(project, &lore, now()).map_err(|e| e.to_string()));
+    let done = horadric_hooks::lore::of_key(project).and_then(|lore| {
+        keeper
+            .copy_notes(project, &lore, now())
+            .map_err(|e| e.to_string())
+    });
     if let Err(e) = done {
         eprintln!("horadric: memory could not copy the notes of {project}: {e}");
     }

@@ -144,7 +144,9 @@ impl Order {
     /// Read back from the arguments after `takeover-helper act`.
     pub fn parse(args: &[String]) -> Result<Order, String> {
         let [way, hwnd, at, id] = args else {
-            return Err("usage: horadric takeover-helper act <way> <window> <x,y or -> <id>".into());
+            return Err(
+                "usage: horadric takeover-helper act <way> <window> <x,y or -> <id>".into(),
+            );
         };
         let way = Way::from_word(way).ok_or(format!("{way:?} is no pattern"))?;
         let hwnd = hwnd.parse::<isize>().map_err(|e| e.to_string())?;

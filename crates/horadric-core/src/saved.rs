@@ -979,7 +979,10 @@ mod tests {
         };
         let kept = serde_json::to_string(&never).unwrap();
         assert!(kept.contains(r#""hireling_ask":"never""#));
-        assert_eq!(SavedState::from_json(kept.as_bytes()).hireling_ask, Ask::Never);
+        assert_eq!(
+            SavedState::from_json(kept.as_bytes()).hireling_ask,
+            Ask::Never
+        );
         let on = SavedState::from_json(br#"{"version":1,"hireling_instant":true}"#);
         assert_eq!(on.hireling_instant, Some(true));
         let set = SavedState {

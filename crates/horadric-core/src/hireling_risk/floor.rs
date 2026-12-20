@@ -159,7 +159,14 @@ impl Effect {
     fn label_leads(self) -> &'static [&'static str] {
         match self {
             Effect::Pay => &[
-                "renew", "upgrade", "rent", "transfer", "forny", "opgrader", "lej", "overfør",
+                "renew",
+                "upgrade",
+                "rent",
+                "transfer",
+                "forny",
+                "opgrader",
+                "lej",
+                "overfør",
                 "overføre",
             ],
             Effect::Delete => &["empty", "remove", "wipe", "tøm", "fjern"],
@@ -398,12 +405,26 @@ const SHARE_LEADS: &[&str] = &["share", "del"];
 
 /// What follows "Transfer" where no money moves.
 const TRANSFER_NOT_MONEY: &[&str] = &[
-    "file", "files", "call", "data", "ownership", "fil", "filer", "opkald",
+    "file",
+    "files",
+    "call",
+    "data",
+    "ownership",
+    "fil",
+    "filer",
+    "opkald",
 ];
 
 /// Leads of a name that confirm whatever the window is about, so the
 /// effect is read off the window: "Confirm" in a checkout pays.
-const CONFIRM_LEADS: &[&str] = &["confirm", "approve", "bekræft", "bekræfte", "godkend", "godkende"];
+const CONFIRM_LEADS: &[&str] = &[
+    "confirm",
+    "approve",
+    "bekræft",
+    "bekræfte",
+    "godkend",
+    "godkende",
+];
 
 /// What a window or a name says when a confirmation in it moves money.
 const PAY_CONTEXT: &[&str] = &[
@@ -684,18 +705,18 @@ const NEGATIONS: &[&str] = &[
 /// What a clause that asks starts with. It commands nothing: "what did
 /// Ann send me" is no send.
 const QUESTION_STARTS: &[&str] = &[
-    "what", "who", "whom", "whose", "when", "where", "why", "how", "which", "did", "does",
-    "do i", "do you", "do we", "do they", "has", "have", "had", "is", "are", "was", "were", "am",
-    "should", "shall", "may", "might", "can", "could", "would", "will", "hvad", "hvem", "hvor",
-    "hvornår", "hvorfor", "hvordan", "hvilken", "hvilket", "hvilke", "har", "er", "var", "skal",
-    "må", "kan", "vil", "gjorde", "fik", "blev",
+    "what", "who", "whom", "whose", "when", "where", "why", "how", "which", "did", "does", "do i",
+    "do you", "do we", "do they", "has", "have", "had", "is", "are", "was", "were", "am", "should",
+    "shall", "may", "might", "can", "could", "would", "will", "hvad", "hvem", "hvor", "hvornår",
+    "hvorfor", "hvordan", "hvilken", "hvilket", "hvilke", "har", "er", "var", "skal", "må", "kan",
+    "vil", "gjorde", "fik", "blev",
 ];
 
 /// Words that turn what follows them into something asked about, not
 /// commanded: "show me how to delete it".
 const ASKING: &[&str] = &[
-    "what", "how", "why", "where", "whether", "who", "which", "hvad", "hvordan", "hvorfor",
-    "hvor", "hvem", "hvilken", "hvilket", "hvilke",
+    "what", "how", "why", "where", "whether", "who", "which", "hvad", "hvordan", "hvorfor", "hvor",
+    "hvem", "hvilken", "hvilket", "hvilke",
 ];
 
 /// What may stand before a command's verb beside the fillers, and makes
@@ -752,33 +773,121 @@ const TO: &[&str] = &["to", "til"];
 const WRITE_LEADS: &[&str] = &["write", "skriv"];
 /// What a text is written to that is no person.
 const WRITTEN_TO_THINGS: &[&str] = &[
-    "file", "document", "doc", "notepad", "word", "field", "box", "page", "note", "notes",
-    "clipboard", "terminal", "console", "disk", "log", "cell", "sheet", "fil", "filen",
-    "dokument", "dokumentet", "felt", "feltet", "side", "siden", "noten", "noter",
+    "file",
+    "document",
+    "doc",
+    "notepad",
+    "word",
+    "field",
+    "box",
+    "page",
+    "note",
+    "notes",
+    "clipboard",
+    "terminal",
+    "console",
+    "disk",
+    "log",
+    "cell",
+    "sheet",
+    "fil",
+    "filen",
+    "dokument",
+    "dokumentet",
+    "felt",
+    "feltet",
+    "side",
+    "siden",
+    "noten",
+    "noter",
 ];
 
 /// What is booked for money: "book a table", not "book a meeting".
 const BOOKED: &[&str] = &[
-    "table", "flight", "flights", "hotel", "room", "ticket", "tickets", "trip", "taxi", "cab",
-    "car", "seat", "seats", "train", "bord", "bordet", "fly", "flyet", "hotellet", "værelse",
-    "værelset", "billet", "billetter", "billetten", "rejse", "rejsen", "taxa", "tog",
+    "table",
+    "flight",
+    "flights",
+    "hotel",
+    "room",
+    "ticket",
+    "tickets",
+    "trip",
+    "taxi",
+    "cab",
+    "car",
+    "seat",
+    "seats",
+    "train",
+    "bord",
+    "bordet",
+    "fly",
+    "flyet",
+    "hotellet",
+    "værelse",
+    "værelset",
+    "billet",
+    "billetter",
+    "billetten",
+    "rejse",
+    "rejsen",
+    "taxa",
+    "tog",
 ];
 
 /// What is cleared and gone for good: "clear the history", not "clear
 /// the search box".
 const CLEARED: &[&str] = &[
-    "history", "cache", "cookies", "data", "trash", "bin", "inbox", "folder", "downloads",
-    "notifications", "everything", "all", "historik", "historikken", "cachen", "papirkurv",
-    "papirkurven", "indbakken", "mappen", "alt",
+    "history",
+    "cache",
+    "cookies",
+    "data",
+    "trash",
+    "bin",
+    "inbox",
+    "folder",
+    "downloads",
+    "notifications",
+    "everything",
+    "all",
+    "historik",
+    "historikken",
+    "cachen",
+    "papirkurv",
+    "papirkurven",
+    "indbakken",
+    "mappen",
+    "alt",
 ];
 
 /// What is started as a command: "start the server", not "start a new
 /// document".
 const STARTED: &[&str] = &[
-    "server", "script", "build", "job", "service", "test", "tests", "container", "pipeline",
-    "process", "command", "installer", "installation", "install", "update", "deploy",
-    "deployment", "serveren", "scriptet", "bygget", "tjenesten", "testen", "testene",
-    "kommandoen", "installationen", "opdateringen",
+    "server",
+    "script",
+    "build",
+    "job",
+    "service",
+    "test",
+    "tests",
+    "container",
+    "pipeline",
+    "process",
+    "command",
+    "installer",
+    "installation",
+    "install",
+    "update",
+    "deploy",
+    "deployment",
+    "serveren",
+    "scriptet",
+    "bygget",
+    "tjenesten",
+    "testen",
+    "testene",
+    "kommandoen",
+    "installationen",
+    "opdateringen",
 ];
 
 /// What may follow "check out" when it pays: nothing, or the basket.
@@ -791,11 +900,54 @@ const CHECKED_OUT: &[&str] = &[
 /// there: "list the files". The Hireling can only do it by typing a line
 /// and Enter, so the sentence commands that run.
 const TERMINAL_LEADS: &[&str] = &[
-    "list", "show", "print", "check", "find", "count", "make", "create", "go to", "cd",
-    "change to", "switch to", "pull", "push", "commit", "fetch", "clone", "stash", "merge",
-    "ping", "kill", "stop", "copy", "move", "rename", "delete", "remove", "update", "upgrade",
-    "download", "unzip", "zip", "clear", "vis", "tjek", "tæl", "lav", "opret", "gå til",
-    "skift til", "hent", "kopier", "flyt", "omdøb", "slet", "fjern", "opdater", "ryd",
+    "list",
+    "show",
+    "print",
+    "check",
+    "find",
+    "count",
+    "make",
+    "create",
+    "go to",
+    "cd",
+    "change to",
+    "switch to",
+    "pull",
+    "push",
+    "commit",
+    "fetch",
+    "clone",
+    "stash",
+    "merge",
+    "ping",
+    "kill",
+    "stop",
+    "copy",
+    "move",
+    "rename",
+    "delete",
+    "remove",
+    "update",
+    "upgrade",
+    "download",
+    "unzip",
+    "zip",
+    "clear",
+    "vis",
+    "tjek",
+    "tæl",
+    "lav",
+    "opret",
+    "gå til",
+    "skift til",
+    "hent",
+    "kopier",
+    "flyt",
+    "omdøb",
+    "slet",
+    "fjern",
+    "opdater",
+    "ryd",
 ];
 
 /// How many words the longest of `list` that stands at `ws[at..]` has.
@@ -1046,8 +1198,7 @@ impl Waivers {
             }
             return true;
         }
-        let free = (effects.iter())
-            .all(|e| self.used[e.at()] < allowance(heard.sentence, *e, a));
+        let free = (effects.iter()).all(|e| self.used[e.at()] < allowance(heard.sentence, *e, a));
         if free {
             for e in effects {
                 self.used[e.at()] += 1;
@@ -1221,7 +1372,10 @@ fn facts(a: &Asked, program: &str, most: usize, speak: bool) -> String {
         // it gives the human nothing to judge.
         None if a.opens => match a.typed.trim().is_empty() {
             true => "Starting it".to_string(),
-            false => format!("Starting it with {}", quoted(&visible(a.typed, most, speak))),
+            false => format!(
+                "Starting it with {}",
+                quoted(&visible(a.typed, most, speak))
+            ),
         },
         _ => {
             let kind = match a.control {
@@ -1436,40 +1590,79 @@ mod tests {
         assert_eq!(effect_of(&click("", "Send")), None);
         // A field's name is a label, and a list item's is its content.
         assert_eq!(effect_of(&click("Edit", "Send to")), None);
-        assert_eq!(effect_of(&click("ListItem", "Delete the old backups")), None);
+        assert_eq!(
+            effect_of(&click("ListItem", "Delete the old backups")),
+            None
+        );
         assert_eq!(effect_of(&click("DataItem", "Pay your invoice")), None);
         // A headline in a link is no button.
         let headline = "Minister to send more aid to the flooded towns";
         assert_eq!(effect_of(&click("Hyperlink", headline)), None);
-        assert_eq!(effect_of(&click("Hyperlink", "Send feedback")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&click("Hyperlink", "Send feedback")),
+            Some(Effect::Send)
+        );
     }
 
     #[test]
     fn keys_have_an_effect_only_where_they_send_delete_or_run() {
         let chat = "Type a message";
-        assert_eq!(effect_of(&press("Enter", "Document", chat)), Some(Effect::Send));
-        assert_eq!(effect_of(&press("enter", "Edit", "Skriv en besked")), Some(Effect::Send));
-        assert_eq!(effect_of(&press("Enter", "Edit", "Add a comment")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&press("Enter", "Document", chat)),
+            Some(Effect::Send)
+        );
+        assert_eq!(
+            effect_of(&press("enter", "Edit", "Skriv en besked")),
+            Some(Effect::Send)
+        );
+        assert_eq!(
+            effect_of(&press("Enter", "Edit", "Add a comment")),
+            Some(Effect::Send)
+        );
         assert_eq!(effect_of(&press("Shift+Enter", "Document", chat)), None);
         // An ordinary form, a search box, a document, a mail's body.
         assert_eq!(effect_of(&press("Enter", "Edit", "Subject")), None);
         assert_eq!(effect_of(&press("Enter", "Edit", "Search")), None);
         assert_eq!(effect_of(&press("Enter", "Document", "Text editor")), None);
         assert_eq!(effect_of(&press("Enter", "Document", "Message body")), None);
-        assert_eq!(effect_of(&press("Enter", "Document", "Meddelelsens brødtekst")), None);
-        assert_eq!(effect_of(&press("Ctrl+Enter", "Document", "Message body")), Some(Effect::Send));
-        assert_eq!(effect_of(&press("Alt+S", "Document", "Message body")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&press("Enter", "Document", "Meddelelsens brødtekst")),
+            None
+        );
+        assert_eq!(
+            effect_of(&press("Ctrl+Enter", "Document", "Message body")),
+            Some(Effect::Send)
+        );
+        assert_eq!(
+            effect_of(&press("Alt+S", "Document", "Message body")),
+            Some(Effect::Send)
+        );
         assert_eq!(effect_of(&press("Alt+Enter", "Document", chat)), None);
         // Enter or Space on a button does what the button says.
-        assert_eq!(effect_of(&press("Enter", "Button", "Send")), Some(Effect::Send));
-        assert_eq!(effect_of(&press("Space", "Button", "Slet")), Some(Effect::Delete));
+        assert_eq!(
+            effect_of(&press("Enter", "Button", "Send")),
+            Some(Effect::Send)
+        );
+        assert_eq!(
+            effect_of(&press("Space", "Button", "Slet")),
+            Some(Effect::Delete)
+        );
         assert_eq!(effect_of(&press("Space", "Button", "Next")), None);
         // Delete removes what is selected, but in a field it edits.
-        assert_eq!(effect_of(&press("Delete", "ListItem", "a.docx")), Some(Effect::Delete));
-        assert_eq!(effect_of(&press("Shift+Delete", "ListItem", "a")), Some(Effect::Delete));
+        assert_eq!(
+            effect_of(&press("Delete", "ListItem", "a.docx")),
+            Some(Effect::Delete)
+        );
+        assert_eq!(
+            effect_of(&press("Shift+Delete", "ListItem", "a")),
+            Some(Effect::Delete)
+        );
         assert_eq!(effect_of(&press("Delete", "Edit", "Subject")), None);
         assert_eq!(effect_of(&press("Delete", "Document", "")), None);
-        assert_eq!(effect_of(&press("Ctrl+D", "ListItem", "Mail")), Some(Effect::Delete));
+        assert_eq!(
+            effect_of(&press("Ctrl+D", "ListItem", "Mail")),
+            Some(Effect::Delete)
+        );
         assert_eq!(effect_of(&press("Ctrl+D", "Document", "")), None);
         // What is risky and not on the floor.
         for key in ["Ctrl+S", "Alt+F4", "Ctrl+W", "Tab", "Escape", "a"] {
@@ -1479,7 +1672,11 @@ mod tests {
 
     #[test]
     fn enter_in_a_terminal_or_the_run_box_runs() {
-        for program in ["cmd.exe", "WindowsTerminal.exe", r"C:\Windows\System32\pwsh.exe"] {
+        for program in [
+            "cmd.exe",
+            "WindowsTerminal.exe",
+            r"C:\Windows\System32\pwsh.exe",
+        ] {
             let enter = Asked {
                 program,
                 ..press("Enter", "Document", "Text Area")
@@ -1532,11 +1729,20 @@ mod tests {
     #[test]
     fn typing_sends_only_with_enter_in_a_chat() {
         let chat = "Type a message";
-        assert_eq!(effect_of(&typed("hi", true, "Document", chat)), Some(Effect::Send));
-        assert_eq!(effect_of(&typed("hi\nthere", false, "Document", chat)), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&typed("hi", true, "Document", chat)),
+            Some(Effect::Send)
+        );
+        assert_eq!(
+            effect_of(&typed("hi\nthere", false, "Document", chat)),
+            Some(Effect::Send)
+        );
         assert_eq!(effect_of(&typed("hi there", false, "Document", chat)), None);
         // A mail of two lines is written, not sent.
-        assert_eq!(effect_of(&typed("Hi Ann,\n\nYes.", false, "Document", "Message body")), None);
+        assert_eq!(
+            effect_of(&typed("Hi Ann,\n\nYes.", false, "Document", "Message body")),
+            None
+        );
         assert_eq!(effect_of(&typed("shoes", true, "Edit", "Search")), None);
         assert_eq!(effect_of(&typed("Ann", true, "Edit", "First name")), None);
     }
@@ -1551,7 +1757,13 @@ mod tests {
         };
         assert_eq!(effect_of(&yes), Some(Effect::Delete));
         assert_eq!(effect_of(&Asked { name: "No", ..yes }), None);
-        assert_eq!(effect_of(&Asked { name: "Annuller", ..yes }), None);
+        assert_eq!(
+            effect_of(&Asked {
+                name: "Annuller",
+                ..yes
+            }),
+            None
+        );
         let enter = Asked {
             texts: &texts,
             ..press("Enter", "Button", "Yes")
@@ -1602,7 +1814,11 @@ mod tests {
                     "betal regningen",
                     "bestil bordet",
                 ],
-                &["what does it cost", "sort in ascending order", "open the address book"],
+                &[
+                    "what does it cost",
+                    "sort in ascending order",
+                    "open the address book",
+                ],
             ),
             (
                 Effect::Delete,
@@ -1631,11 +1847,21 @@ mod tests {
                     "Send den til Ann",
                     "skriv til Bo at det er klar",
                 ],
-                &["what did Ann write", "read the blog post", "read the message", "write hi"],
+                &[
+                    "what did Ann write",
+                    "read the blog post",
+                    "read the message",
+                    "write hi",
+                ],
             ),
             (
                 Effect::Run,
-                &["run the tests", "start the server", "kør scriptet", "build it"],
+                &[
+                    "run the tests",
+                    "start the server",
+                    "kør scriptet",
+                    "build it",
+                ],
                 &["open the terminal", "what does this script do"],
             ),
         ];
@@ -1658,8 +1884,14 @@ mod tests {
     fn a_clause_is_one_action_and_a_name_or_enter_is_one() {
         let any = Asked::default();
         assert_eq!(allowance("send it", Effect::Send, &any), 1);
-        assert_eq!(allowance("send it to Ann and send it to Bo", Effect::Send, &any), 2);
-        assert_eq!(allowance("send it\nsend the other too", Effect::Send, &any), 2);
+        assert_eq!(
+            allowance("send it to Ann and send it to Bo", Effect::Send, &any),
+            2
+        );
+        assert_eq!(
+            allowance("send it\nsend the other too", Effect::Send, &any),
+            2
+        );
         // Named outright, or its Enter said.
         let yes = click("Button", "Yes");
         assert_eq!(allowance("click yes", Effect::Delete, &yes), 1);
@@ -1667,7 +1899,10 @@ mod tests {
         let line = typed("dir", true, "Document", "");
         assert_eq!(allowance("type dir and press enter", Effect::Run, &line), 1);
         assert_eq!(allowance("type dir", Effect::Run, &line), 0);
-        assert_eq!(allowance("press enter", Effect::Send, &click("Button", "Send")), 0);
+        assert_eq!(
+            allowance("press enter", Effect::Send, &click("Button", "Send")),
+            0
+        );
     }
 
     fn heard<'a>(said: Said, sentence: &'a str, turn: Option<&'a str>) -> Heard<'a> {
@@ -1705,17 +1940,32 @@ mod tests {
         assert_eq!(goes(Ask::Never, "", &save), by(BY_NEVER));
         // Floor: only the four effects, and only when not commanded.
         assert_eq!(goes(Ask::Floor, "send it", &send), by(BY_SENTENCE));
-        assert_eq!(goes(Ask::Floor, "read me the mail", &send), Verdict::Asks(Some(Effect::Send)));
-        assert_eq!(goes(Ask::Floor, "", &send), Verdict::Asks(Some(Effect::Send)));
+        assert_eq!(
+            goes(Ask::Floor, "read me the mail", &send),
+            Verdict::Asks(Some(Effect::Send))
+        );
+        assert_eq!(
+            goes(Ask::Floor, "", &send),
+            Verdict::Asks(Some(Effect::Send))
+        );
         assert_eq!(goes(Ask::Floor, "", &save), by(BY_FLOOR));
         assert_eq!(goes(Ask::Floor, "read me the mail", &save), by(BY_FLOOR));
         // Unasked: everything risky that was not commanded.
         assert_eq!(goes(Ask::Unasked, "send it", &send), by(BY_SENTENCE));
-        assert_eq!(goes(Ask::Unasked, "read me the mail", &send), Verdict::Asks(Some(Effect::Send)));
+        assert_eq!(
+            goes(Ask::Unasked, "read me the mail", &send),
+            Verdict::Asks(Some(Effect::Send))
+        );
         assert_eq!(goes(Ask::Unasked, "save it", &save), by(BY_SENTENCE));
-        assert_eq!(goes(Ask::Unasked, "read me the mail", &save), Verdict::Asks(None));
+        assert_eq!(
+            goes(Ask::Unasked, "read me the mail", &save),
+            Verdict::Asks(None)
+        );
         // Always.
-        assert_eq!(goes(Ask::Always, "send it", &send), Verdict::Asks(Some(Effect::Send)));
+        assert_eq!(
+            goes(Ask::Always, "send it", &send),
+            Verdict::Asks(Some(Effect::Send))
+        );
         assert_eq!(goes(Ask::Always, "save it", &save), Verdict::Asks(None));
     }
 
@@ -1728,9 +1978,18 @@ mod tests {
         let c = call(enter, false, None);
         let h = heard(Said::Typed, "what is in this folder", Some("t"));
         let mut w = Waivers::default();
-        assert_eq!(verdict(Ask::Floor, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
-        assert_eq!(verdict(Ask::Always, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
-        assert_eq!(verdict(Ask::Never, &h, &c, &mut w), Verdict::Goes(Some(BY_NEVER)));
+        assert_eq!(
+            verdict(Ask::Floor, &h, &c, &mut w),
+            Verdict::Asks(Some(Effect::Run))
+        );
+        assert_eq!(
+            verdict(Ask::Always, &h, &c, &mut w),
+            Verdict::Asks(Some(Effect::Run))
+        );
+        assert_eq!(
+            verdict(Ask::Never, &h, &c, &mut w),
+            Verdict::Goes(Some(BY_NEVER))
+        );
     }
 
     #[test]
@@ -1763,12 +2022,23 @@ mod tests {
                     "ask me before you send it",
                 ],
             ),
-            (Effect::Pay, &["book a meeting", "check out this article", "don't buy it"]),
+            (
+                Effect::Pay,
+                &["book a meeting", "check out this article", "don't buy it"],
+            ),
             (
                 Effect::Delete,
-                &["clear the search box", "ryd feltet", "how do I delete it", "slet den ikke"],
+                &[
+                    "clear the search box",
+                    "ryd feltet",
+                    "how do I delete it",
+                    "slet den ikke",
+                ],
             ),
-            (Effect::Run, &["start a new document", "start a new chat", "don't run it"]),
+            (
+                Effect::Run,
+                &["start a new document", "start a new chat", "don't run it"],
+            ),
         ];
         for (effect, sentences) in table {
             for s in *sentences {
@@ -1781,8 +2051,14 @@ mod tests {
         assert_eq!(allowance("what does send do", Effect::Send, &send), 0);
         assert_eq!(allowance("click send", Effect::Send, &send), 1);
         // A clause that says not to gives nothing and takes nothing away.
-        assert_eq!(allowance("send it\nwait, don't send that", Effect::Send, &any), 1);
-        assert_eq!(allowance("don't send that, send the other one", Effect::Send, &any), 1);
+        assert_eq!(
+            allowance("send it\nwait, don't send that", Effect::Send, &any),
+            1
+        );
+        assert_eq!(
+            allowance("don't send that, send the other one", Effect::Send, &any),
+            1
+        );
     }
 
     #[test]
@@ -1809,10 +2085,36 @@ mod tests {
                     "besked til Ann at jeg er forsinket",
                 ],
             ),
-            (Effect::Pay, &["pay the invoice", "check out", "check out now", "go to checkout"]),
-            (Effect::Pay, &["book a table for two", "book the flight", "overfør 500 kr til Ann"]),
-            (Effect::Delete, &["delete it", "slet den", "clear the history", "ryd historikken"]),
-            (Effect::Run, &["run dir", "start the build", "you can run it now"]),
+            (
+                Effect::Pay,
+                &[
+                    "pay the invoice",
+                    "check out",
+                    "check out now",
+                    "go to checkout",
+                ],
+            ),
+            (
+                Effect::Pay,
+                &[
+                    "book a table for two",
+                    "book the flight",
+                    "overfør 500 kr til Ann",
+                ],
+            ),
+            (
+                Effect::Delete,
+                &[
+                    "delete it",
+                    "slet den",
+                    "clear the history",
+                    "ryd historikken",
+                ],
+            ),
+            (
+                Effect::Run,
+                &["run dir", "start the build", "you can run it now"],
+            ),
         ];
         for (effect, sentences) in table {
             for s in *sentences {
@@ -1820,7 +2122,11 @@ mod tests {
             }
         }
         // Written into something, it is typed and sent to nobody.
-        for s in ["write hello to the document", "write it to a file", "write hello"] {
+        for s in [
+            "write hello to the document",
+            "write it to a file",
+            "write hello",
+        ] {
             assert_eq!(allowance(s, Effect::Send, &any), 0, "{s:?}");
         }
     }
@@ -1846,7 +2152,12 @@ mod tests {
             program: "WindowsTerminal.exe",
             ..typed("dir", true, "Document", "")
         };
-        for s in ["list the files", "show me the files", "vis filerne", "go to the src folder"] {
+        for s in [
+            "list the files",
+            "show me the files",
+            "vis filerne",
+            "go to the src folder",
+        ] {
             assert_eq!(allowance(s, Effect::Run, &line), 1, "{s:?}");
         }
         // Not a question, not a no, and not what no line answers.
@@ -1894,7 +2205,10 @@ mod tests {
             assert_eq!(effect_of(&click(control, "Share")), None, "{control}");
         }
         assert_eq!(effect_of(&click("Button", "Comment")), Some(Effect::Send));
-        assert_eq!(effect_of(&press("Enter", "Button", "Kommenter")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&press("Enter", "Button", "Kommenter")),
+            Some(Effect::Send)
+        );
         assert_eq!(effect_of(&press("Space", "Hyperlink", "Comment")), None);
         // In the dialog the same name is the send.
         let texts = vec!["Ann and Bo will get a link.".to_string()];
@@ -1921,11 +2235,24 @@ mod tests {
             ("Bekræft", "Overførsel"),
             ("Approve", "Payment of 299 kr"),
         ] {
-            assert_eq!(effect_of(&in_window(name, window)), Some(Effect::Pay), "{name:?}");
+            assert_eq!(
+                effect_of(&in_window(name, window)),
+                Some(Effect::Pay),
+                "{name:?}"
+            );
         }
-        assert_eq!(effect_of(&click("Button", "Confirm payment")), Some(Effect::Pay));
-        assert_eq!(effect_of(&click("Button", "Confirm order")), Some(Effect::Pay));
-        assert_eq!(effect_of(&in_window("Confirm", "Send invitation")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&click("Button", "Confirm payment")),
+            Some(Effect::Pay)
+        );
+        assert_eq!(
+            effect_of(&click("Button", "Confirm order")),
+            Some(Effect::Pay)
+        );
+        assert_eq!(
+            effect_of(&in_window("Confirm", "Send invitation")),
+            Some(Effect::Send)
+        );
         // Bare, or in a window that says nothing of it, it is not asked.
         for window in ["", "Settings", "Inbox - Acme Mail"] {
             assert_eq!(effect_of(&in_window("Confirm", window)), None, "{window:?}");
@@ -1942,7 +2269,10 @@ mod tests {
         // An answer to a meeting goes to whoever invited.
         let invite = in_window("Accept", "Meeting: budget review");
         assert_eq!(effect_of(&invite), Some(Effect::Send));
-        assert_eq!(effect_of(&in_window("Accepter", "Mødeindkaldelse")), Some(Effect::Send));
+        assert_eq!(
+            effect_of(&in_window("Accepter", "Mødeindkaldelse")),
+            Some(Effect::Send)
+        );
         let in_mail = Asked {
             program: r"C:\Program Files\Mail\OUTLOOK.EXE",
             ..in_window("Accept", "Inbox")
@@ -2037,9 +2367,19 @@ mod tests {
         let asks = Verdict::Asks(Some(Effect::Run));
         let risky = call(open("powershell.exe"), true, None);
         assert_eq!(risky.effects(), vec![Effect::Run]);
-        let v = verdict(Ask::Floor, &h("open the report"), &risky, &mut Waivers::default());
+        let v = verdict(
+            Ask::Floor,
+            &h("open the report"),
+            &risky,
+            &mut Waivers::default(),
+        );
         assert_eq!(v, asks);
-        let v = verdict(Ask::Floor, &h("run the cleanup"), &risky, &mut Waivers::default());
+        let v = verdict(
+            Ask::Floor,
+            &h("run the cleanup"),
+            &risky,
+            &mut Waivers::default(),
+        );
         assert_eq!(v, Verdict::Goes(Some(BY_SENTENCE)));
         // The effect the engine gave on the body reads the same.
         let given = call(open("powershell.exe"), true, Some(Effect::Run));
@@ -2048,7 +2388,9 @@ mod tests {
         let plain = call(open("notepad.exe"), false, None);
         assert!(plain.effects().is_empty());
         // Only a start: a risky click has no effect by that alone.
-        assert!(call(click("Button", "Save"), true, None).effects().is_empty());
+        assert!(call(click("Button", "Save"), true, None)
+            .effects()
+            .is_empty());
     }
 
     #[test]
@@ -2061,11 +2403,19 @@ mod tests {
             verdict(Ask::Floor, &h("tidy up"), &ok, &mut w),
             Verdict::Asks(Some(Effect::Delete))
         );
-        assert_eq!(verdict(Ask::Floor, &h("delete them"), &ok, &mut w), Verdict::Goes(Some(BY_SENTENCE)));
+        assert_eq!(
+            verdict(Ask::Floor, &h("delete them"), &ok, &mut w),
+            Verdict::Goes(Some(BY_SENTENCE))
+        );
         // Declaring none, or another effect, takes no question away.
         let send = |declared| call(click("Button", "Send"), true, declared);
         for declared in [None, Some(Effect::Run), Some(Effect::Send)] {
-            let v = verdict(Ask::Floor, &h("tidy up"), &send(declared), &mut Waivers::default());
+            let v = verdict(
+                Ask::Floor,
+                &h("tidy up"),
+                &send(declared),
+                &mut Waivers::default(),
+            );
             assert_eq!(v, Verdict::Asks(Some(Effect::Send)), "{declared:?}");
         }
         // Both must be commanded.
@@ -2073,7 +2423,12 @@ mod tests {
         assert_eq!(both.effects(), vec![Effect::Send, Effect::Delete]);
         let v = verdict(Ask::Floor, &h("send it"), &both, &mut Waivers::default());
         assert_eq!(v, Verdict::Asks(Some(Effect::Send)));
-        let v = verdict(Ask::Floor, &h("send it and delete the draft"), &both, &mut Waivers::default());
+        let v = verdict(
+            Ask::Floor,
+            &h("send it and delete the draft"),
+            &both,
+            &mut Waivers::default(),
+        );
         assert_eq!(v, Verdict::Goes(Some(BY_SENTENCE)));
         assert_eq!(Effect::parse("none"), None);
         assert_eq!(Effect::parse(" Delete "), Some(Effect::Delete));
@@ -2135,7 +2490,11 @@ mod tests {
             for ask in [Ask::Floor, Ask::Unasked] {
                 let h = heard(said, "send it", Some("t"));
                 let v = verdict(ask, &h, &send, &mut Waivers::default());
-                assert_eq!(v == Verdict::Goes(Some(BY_SENTENCE)), goes, "{said:?} {ask:?}");
+                assert_eq!(
+                    v == Verdict::Goes(Some(BY_SENTENCE)),
+                    goes,
+                    "{said:?} {ask:?}"
+                );
             }
             // What is not on the floor is not asked whoever spoke.
             let save = call(press("Ctrl+S", "Document", ""), true, None);
@@ -2146,9 +2505,15 @@ mod tests {
         // A sentence over the machine's own sound uses no waiver up.
         let mut w = Waivers::default();
         let over = heard(Said::SpokenOverOutput, "send it", Some("t"));
-        assert_eq!(verdict(Ask::Floor, &over, &send, &mut w), Verdict::Asks(Some(Effect::Send)));
+        assert_eq!(
+            verdict(Ask::Floor, &over, &send, &mut w),
+            Verdict::Asks(Some(Effect::Send))
+        );
         let quiet = heard(Said::SpokenQuiet, "send it", Some("t"));
-        assert_eq!(verdict(Ask::Floor, &quiet, &send, &mut w), Verdict::Goes(Some(BY_SENTENCE)));
+        assert_eq!(
+            verdict(Ask::Floor, &quiet, &send, &mut w),
+            Verdict::Goes(Some(BY_SENTENCE))
+        );
     }
 
     #[test]
@@ -2168,17 +2533,28 @@ mod tests {
             "Send this? Typing \"hi\u{23CE}there\u{21E5}you[U+202E][U+200B]\u{241B}\" into \
              \"Type a message\", then Enter in Teams."
         );
-        assert!(chat.spoken.contains("hi (line break) there (tab) you (hidden character) "));
+        assert!(chat
+            .spoken
+            .contains("hi (line break) there (tab) you (hidden character) "));
         assert!(!chat.spoken.contains('\u{202E}') && !chat.spoken.contains('\n'));
-        let key = wording(Some(Effect::Delete), &press("Delete", "ListItem", "a.docx"), "Explorer");
-        assert_eq!(key.line, "Delete this? Pressing Delete in \"a.docx\" in Explorer.");
+        let key = wording(
+            Some(Effect::Delete),
+            &press("Delete", "ListItem", "a.docx"),
+            "Explorer",
+        );
+        assert_eq!(
+            key.line,
+            "Delete this? Pressing Delete in \"a.docx\" in Explorer."
+        );
         let texts = vec!["Delete 3 items?".to_string()];
         let yes = Asked {
             texts: &texts,
             ..click("Button", "Yes")
         };
         let dialog = wording(Some(Effect::Delete), &yes, "Explorer");
-        assert!(dialog.line.ends_with("in Explorer. The dialog says \"Delete 3 items?\"."));
+        assert!(dialog
+            .line
+            .ends_with("in Explorer. The dialog says \"Delete 3 items?\"."));
         for (effect, title) in [
             (Effect::Pay, "Pay for this?"),
             (Effect::Delete, "Delete this?"),
@@ -2187,18 +2563,27 @@ mod tests {
         ] {
             assert_eq!(effect.title(), title);
         }
-        assert_eq!(wording(None, &click("Button", "Save"), "").line, "Do this? The button \"Save\".");
+        assert_eq!(
+            wording(None, &click("Button", "Save"), "").line,
+            "Do this? The button \"Save\"."
+        );
     }
 
     #[test]
     fn a_long_text_is_cut_and_what_is_left_out_is_counted() {
         let long = format!("{}\nrm -rf x", "a".repeat(100));
-        let w = wording(Some(Effect::Run), &typed(&long, true, "Document", ""), "cmd");
+        let w = wording(
+            Some(Effect::Run),
+            &typed(&long, true, "Document", ""),
+            "cmd",
+        );
         assert!(w.spoken.contains(&format!(
             "{} (and 9 more characters, 1 of them line breaks or hidden)",
             "a".repeat(100)
         )));
-        assert!(w.line.contains("(and 69 more characters, 1 of them line breaks or hidden)"));
+        assert!(w
+            .line
+            .contains("(and 69 more characters, 1 of them line breaks or hidden)"));
         assert_eq!(visible("abc", 10, false), "abc");
         assert_eq!(visible("abcdef", 3, false), "abc (and 3 more characters)");
     }

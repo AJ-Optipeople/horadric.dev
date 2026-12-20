@@ -44,10 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     absolute, act_of, actionable, after_action, allow_act_with, allow_body, allowed, cached_bool,
-    came_of, centre, covered, front_before, has_place, hwnd, info, is_dialog, list_windows,
-    looked, mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, same_window, send,
-    session_risk, short, text, told_late, touch, tree_diff, wanted, watch, window_rect, Aim,
-    Doing, Kind, Node, Scene, Takeover, Target, Window, BLOCKED, TREE_WAIT,
+    came_of, centre, covered, front_before, has_place, hwnd, info, is_dialog, list_windows, looked,
+    mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, same_window, send,
+    session_risk, short, text, told_late, touch, tree_diff, wanted, watch, window_rect, Aim, Doing,
+    Kind, Node, Scene, Takeover, Target, Window, BLOCKED, TREE_WAIT,
 };
 
 /// The screen point a click names in place of an element: `at` as
@@ -310,7 +310,12 @@ pub fn pressable(nodes: &[Node], refs: &[String], window: Rect) -> Vec<Mark> {
     let mut out: Vec<Mark> = Vec::new();
     for (n, r) in nodes.iter().zip(refs) {
         let [x, y, w, h] = n.rect;
-        let rect = [window[0] + x, window[1] + y, window[0] + x + w, window[1] + y + h];
+        let rect = [
+            window[0] + x,
+            window[1] + y,
+            window[0] + x + w,
+            window[1] + y + h,
+        ];
         let fits = w >= 6 && h >= 6 && inside(rect, window) && area(rect) * 2 < area(window);
         if !actionable(n) || !n.enabled || n.control == "Document" || !fits {
             continue;
@@ -374,7 +379,12 @@ pub fn badge_size(n: usize, scale: f32) -> (i32, i32) {
 /// its own top left corner, half over it, when no other badge is there,
 /// and none otherwise. At most `most` are placed, numbered from 1 in the
 /// order given; each is (the control's index, the badge's rectangle).
-pub fn place_badges(controls: &[Rect], window: Rect, scale: f32, most: usize) -> Vec<(usize, Rect)> {
+pub fn place_badges(
+    controls: &[Rect],
+    window: Rect,
+    scale: f32,
+    most: usize,
+) -> Vec<(usize, Rect)> {
     let gap = (2.0 * scale).round() as i32;
     let mut placed: Vec<(usize, Rect)> = Vec::new();
     for (i, c) in controls.iter().enumerate() {
@@ -432,14 +442,18 @@ pub fn point_said(title: &str, asked: &str, marks: &[Mark], of: usize, by_text: 
             "{of} elements of {title:?} answer to {asked}. Framed the first {}: {names}.",
             marks.len()
         ),
-        (false, _) => format!("{of} elements of {title:?} answer to {asked}. Framed them: {names}."),
+        (false, _) => {
+            format!("{of} elements of {title:?} answer to {asked}. Framed them: {names}.")
+        }
     };
     said.push_str(
         " The human sees the frame for a few seconds; nothing was clicked. Say in a few words \
          where it is.",
     );
     if by_text {
-        said.push_str(" What a picture shows has no ref: act on it by takeover_screenshot's points.");
+        said.push_str(
+            " What a picture shows has no ref: act on it by takeover_screenshot's points.",
+        );
     }
     said
 }
@@ -471,7 +485,13 @@ impl Takeover {
             .iter()
             .map(|m| json!({ "rect": m.rect, "name": m.name }))
             .collect();
-        let answer = show(app, root, &what, reason, show_json("point", w.hwnd, items, of));
+        let answer = show(
+            app,
+            root,
+            &what,
+            reason,
+            show_json("point", w.hwnd, items, of),
+        );
         self.heard(w, false, answer)?;
         let said = point_said(&w.title, &asked_for, &marks, of, by_text);
         let result = Ok((vec![text(said)], "Framed it on screen.".to_string()));
@@ -593,7 +613,13 @@ impl Takeover {
             .collect();
         let what = format!("number the controls of {:?} for the human", w.title);
         let of = marks.len();
-        let answer = show(app, root, &what, reason, show_json("numbers", w.hwnd, items, of));
+        let answer = show(
+            app,
+            root,
+            &what,
+            reason,
+            show_json("numbers", w.hwnd, items, of),
+        );
         self.heard(w, false, answer)?;
         let listed = placed
             .iter()
@@ -725,7 +751,17 @@ impl Takeover {
         let risky = risky || session_risk(Doing::Click, &scene).is_some();
         let act = act_of(Kind::Click, w, &said, &on.control, &on.name, "");
         let with = [("by", json!(on.by))];
-        let answer = allow_act_with(app, root, &what, risky, &act, Some(at), reason, false, &with);
+        let answer = allow_act_with(
+            app,
+            root,
+            &what,
+            risky,
+            &act,
+            Some(at),
+            reason,
+            false,
+            &with,
+        );
         self.heard(w, true, answer)?;
         watch::follow(root);
         let (before, mark, front) = (list_windows(), watch::mark(), front_before());
@@ -914,9 +950,15 @@ mod tests {
         let names = strings(&["Save", "Save", "Save as"]);
         let ids = strings(&["", "", ""]);
         // The whole match off screen leaves the one on screen.
-        assert_eq!(pick_all(&names, &ids, &[false, true, true], "save"), vec![1]);
+        assert_eq!(
+            pick_all(&names, &ids, &[false, true, true], "save"),
+            vec![1]
+        );
         // None on screen by the whole name: the part on screen answers.
-        assert_eq!(pick_all(&names, &ids, &[false, false, true], "save"), vec![2]);
+        assert_eq!(
+            pick_all(&names, &ids, &[false, false, true], "save"),
+            vec![2]
+        );
     }
 
     fn node(control: &'static str, name: &str, rect: [i32; 4]) -> Node {
@@ -934,18 +976,30 @@ mod tests {
     fn a_point_is_told_by_the_word_there_then_the_program_then_as_bare() {
         // A number on the words "Pay now", which only the picture showed.
         let pay = under(Some("Pay now"), Some(("Pane", "Shop")));
-        assert_eq!((pay.control.as_str(), pay.name.as_str(), pay.by), ("Text", "Pay now", "ocr"));
+        assert_eq!(
+            (pay.control.as_str(), pay.name.as_str(), pay.by),
+            ("Text", "Pay now", "ocr")
+        );
         assert_eq!(pay.said(), " (on the words \"Pay now\")");
         // What the program says is there.
         let send = under(None, Some(("Button", "Send")));
-        assert_eq!((send.control.as_str(), send.name.as_str(), send.by), ("Button", "Send", "hit"));
+        assert_eq!(
+            (send.control.as_str(), send.name.as_str(), send.by),
+            ("Button", "Send", "hit")
+        );
         assert_eq!(send.said(), " (on Button \"Send\")");
         assert_eq!(under(Some("  "), Some(("Pane", ""))).said(), " (on a Pane)");
         // Nothing told: a bare point, as before.
         let bare = under(None, None);
-        assert_eq!((bare.control.as_str(), bare.name.as_str(), bare.by), ("", "", "bare"));
+        assert_eq!(
+            (bare.control.as_str(), bare.name.as_str(), bare.by),
+            ("", "", "bare")
+        );
         assert_eq!(bare.said(), "");
-        assert_eq!(send.json(), json!({ "control": "Button", "name": "Send", "by": "hit" }));
+        assert_eq!(
+            send.json(),
+            json!({ "control": "Button", "name": "Send", "by": "hit" })
+        );
     }
 
     #[test]
@@ -960,14 +1014,21 @@ mod tests {
         assert!(under(Some("Pay now"), None).still(&under(None, None)));
         assert!(under(None, None).still(&under(None, Some(("Button", "Send")))));
         let no = moved_under(&send, &under(None, Some(("Button", "Delete"))));
-        assert!(no.contains("Button \"Send\"") && no.contains("Button \"Delete\""), "{no}");
+        assert!(
+            no.contains("Button \"Send\"") && no.contains("Button \"Delete\""),
+            "{no}"
+        );
         assert!(no.contains("nothing was sent"));
     }
 
     #[test]
     fn a_drag_is_told_by_the_end_that_calls_for_a_question() {
         // Each stroke's first and last point, a tiny stroke's once.
-        let strokes = vec![vec![(1, 1), (5, 5), (9, 9)], vec![(9, 9), (9, 9)], vec![(3, 3)]];
+        let strokes = vec![
+            vec![(1, 1), (5, 5), (9, 9)],
+            vec![(9, 9), (9, 9)],
+            vec![(3, 3)],
+        ];
         assert_eq!(stroke_ends(&strokes), [(1, 1), (9, 9), (3, 3)]);
         assert!(stroke_ends(&[]).is_empty());
         let canvas = under(None, Some(("Pane", "Canvas")));
@@ -990,7 +1051,10 @@ mod tests {
         let at = Instant::now();
         let kept = Pictured {
             hwnd: 5,
-            words: vec![([10, 10, 90, 30], "Pay now".into()), ([10, 40, 90, 60], "Back".into())],
+            words: vec![
+                ([10, 10, 90, 30], "Pay now".into()),
+                ([10, 40, 90, 60], "Back".into()),
+            ],
             at,
         };
         assert_eq!(kept.word_at(5, (50, 20), at), Some("Pay now"));
@@ -998,20 +1062,29 @@ mod tests {
         assert_eq!(kept.word_at(5, (50, 35), at), None);
         // Another window, or long after the numbers went down.
         assert_eq!(kept.word_at(6, (50, 20), at), None);
-        assert_eq!(kept.word_at(5, (50, 20), at + PICTURED_FOR + Duration::from_secs(1)), None);
+        assert_eq!(
+            kept.word_at(5, (50, 20), at + PICTURED_FOR + Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]
     fn the_numbers_and_a_click_at_a_point_are_the_reflexes_alone() {
         assert_eq!(reflex_only(true, "takeover_numbers"), Ok(()));
         let no = reflex_only(false, "takeover_numbers").unwrap_err();
-        assert!(no.starts_with("takeover_numbers is not for a session to call"), "{no}");
+        assert!(
+            no.starts_with("takeover_numbers is not for a session to call"),
+            "{no}"
+        );
     }
 
     #[test]
     fn what_is_shown_names_the_window_it_was_read_from() {
         let show = show_json("numbers", 77, vec![json!({ "n": 1 })], 3);
-        assert_eq!(show, json!({ "kind": "numbers", "hwnd": 77, "items": [{ "n": 1 }], "of": 3 }));
+        assert_eq!(
+            show,
+            json!({ "kind": "numbers", "hwnd": 77, "items": [{ "n": 1 }], "of": 3 })
+        );
     }
 
     #[test]
@@ -1043,7 +1116,11 @@ mod tests {
         let said: Vec<String> = marks.iter().map(Mark::said).collect();
         assert_eq!(
             said,
-            ["Button [e1]", "Button \"Second\" [e0]", "Hyperlink \"Below\" [e2]"]
+            [
+                "Button [e1]",
+                "Button \"Second\" [e0]",
+                "Hyperlink \"Below\" [e2]"
+            ]
         );
         assert_eq!(marks[0].rect, [110, 110, 134, 134]);
     }
@@ -1086,7 +1163,10 @@ mod tests {
         let placed = place_badges(&grid, window, 1.0, 48);
         // Only the cells whose corner is inside the window have room, and
         // every badge is clear of every other.
-        assert_eq!(placed.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [4, 5, 7, 8]);
+        assert_eq!(
+            placed.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [4, 5, 7, 8]
+        );
         for (a, (_, x)) in placed.iter().enumerate() {
             for (_, y) in &placed[a + 1..] {
                 assert!(!overlap(*x, *y));
@@ -1097,7 +1177,9 @@ mod tests {
     #[test]
     fn no_more_numbers_than_asked_and_two_digits_are_wider() {
         let window = [0, 0, 2000, 2000];
-        let many: Vec<Rect> = (0..60).map(|i| [100, 10 + i * 30, 180, 30 + i * 30]).collect();
+        let many: Vec<Rect> = (0..60)
+            .map(|i| [100, 10 + i * 30, 180, 30 + i * 30])
+            .collect();
         let placed = place_badges(&many, window, 1.0, 48);
         assert_eq!(placed.len(), 48);
         let width = |b: Rect| b[2] - b[0];
@@ -1112,7 +1194,13 @@ mod tests {
             name: "Button \"Save\"".into(),
             r: Some("e4k2m9q".into()),
         };
-        let one = point_said("Report", "the element named \"save\"", &[save.clone()], 1, false);
+        let one = point_said(
+            "Report",
+            "the element named \"save\"",
+            &[save.clone()],
+            1,
+            false,
+        );
         assert!(one.starts_with("Framed Button \"Save\" [e4k2m9q] on screen in \"Report\"."));
         assert!(one.contains("nothing was clicked"));
         let many = point_said(
@@ -1122,7 +1210,10 @@ mod tests {
             7,
             false,
         );
-        assert!(many.starts_with("7 elements of \"Report\" answer to"), "{many}");
+        assert!(
+            many.starts_with("7 elements of \"Report\" answer to"),
+            "{many}"
+        );
         assert!(many.contains("Framed the first 2"));
         let read = point_said("Report", "save", &[save], 1, true);
         assert!(read.contains("picture was read") && read.contains("no ref"));

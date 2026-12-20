@@ -528,7 +528,13 @@ mod tests {
         assert!(SYSTEM.contains("without asking them to confirm"));
         assert!(!SYSTEM.contains("the app asks the human"));
         // The floor: the four effects, declared, and a question not worked round.
-        for word in ["pay (", "delete (", "send (", "run (", "Declare it as effect"] {
+        for word in [
+            "pay (",
+            "delete (",
+            "send (",
+            "run (",
+            "Declare it as effect",
+        ] {
             assert!(SYSTEM.contains(word), "{word}");
         }
         assert!(SYSTEM.contains("never reach the same end another way"));

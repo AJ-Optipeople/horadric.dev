@@ -406,9 +406,7 @@ fn run_number(job: NumberJob) {
         }
         Err(e) => {
             trace::mark(turn, "reflex.done", None, "failed");
-            lock(&TOLD).push(format!(
-                "a reflex tried and failed: click {what}: {e}"
-            ));
+            lock(&TOLD).push(format!("a reflex tried and failed: click {what}: {e}"));
             finish(turn, format!("That did not work: {e}"));
         }
     }
@@ -820,7 +818,9 @@ mod tests {
         assert!(at.get("ref").is_none() && at.get("name").is_none());
         assert_eq!(number_said(7, " Save "), "click 7: Save");
         assert_eq!(number_said(7, ""), "click 7");
-        assert!(number_gone("e4k2 names nothing in \"Mail\" now: the element it named is gone"));
+        assert!(number_gone(
+            "e4k2 names nothing in \"Mail\" now: the element it named is gone"
+        ));
         assert!(!number_gone("stopped by the human"));
     }
 

@@ -38,8 +38,8 @@ use windows::Win32::UI::Shell::{
 };
 
 use super::{
-    act_json, allow_body, allowed, list_windows, reach_of, report, short, window_json, windows_text,
-    Takeover, Window,
+    act_json, allow_body, allowed, list_windows, reach_of, report, short, window_json,
+    windows_text, Takeover, Window,
 };
 use crate::mcp::text;
 use crate::takeover_watch as watch;
@@ -954,7 +954,10 @@ mod tests {
         assert_eq!(effect, "run");
         // Not cut as the sentence is: the question shows all of it.
         let typed = act["typed"].as_str().unwrap();
-        assert!(typed.starts_with("-Command") && typed.contains(&long), "{typed}");
+        assert!(
+            typed.starts_with("-Command") && typed.contains(&long),
+            "{typed}"
+        );
         assert!(act["kind"].is_null());
         // A program that only opens what its arguments name says nothing.
         let book = vec![r"C:\x\book.xlsx".to_string()];

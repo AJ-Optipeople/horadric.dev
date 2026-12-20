@@ -32,8 +32,8 @@ use horadric_core::chronicle::{self, Happened};
 use horadric_core::escalate;
 use horadric_core::handoff;
 use horadric_core::journal::{self, Commit, Entry, What};
-use horadric_core::tasks::{self, Holder, Mark, Mode, Next, Task, Wait};
 use horadric_core::session::SafeguardRefusal;
+use horadric_core::tasks::{self, Holder, Mark, Mode, Next, Task, Wait};
 use horadric_core::usage::{self, format_until};
 use horadric_core::worktree::{self, Worktree};
 use horadric_core::{fleet, merge, pack, ship, ssh, Agent, Phase, SavedState, Setting};
@@ -1896,7 +1896,10 @@ pub(crate) trait Runner: Host {
         match file::update(&dir, |text| tasks::safeguard_blocked(text, h, now)) {
             Ok(_) => self.refresh_boards(true),
             Err(e) => {
-                eprintln!("horadric: cannot block \"{}\" for the safeguard: {e}", t.title)
+                eprintln!(
+                    "horadric: cannot block \"{}\" for the safeguard: {e}",
+                    t.title
+                )
             }
         }
     }

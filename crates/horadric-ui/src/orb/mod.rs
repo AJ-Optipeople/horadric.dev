@@ -1318,9 +1318,18 @@ mod tests {
     #[test]
     fn the_hint_names_the_talk_key_while_push_to_talk_is_on() {
         let k = Some("Mouse 5");
-        assert_eq!(hint(Mood::Muted, k, true, false), "hold Mouse 5 to talk, click mutes");
-        assert_eq!(hint(Mood::Muted, k, false, false), "muted, click so Mouse 5 talks");
-        assert_eq!(hint(Mood::Listening, k, true, true), "let go of Mouse 5 to send");
+        assert_eq!(
+            hint(Mood::Muted, k, true, false),
+            "hold Mouse 5 to talk, click mutes"
+        );
+        assert_eq!(
+            hint(Mood::Muted, k, false, false),
+            "muted, click so Mouse 5 talks"
+        );
+        assert_eq!(
+            hint(Mood::Listening, k, true, true),
+            "let go of Mouse 5 to send"
+        );
         assert_eq!(hint(Mood::Acting, k, true, false), hint_for(Mood::Acting));
         assert_eq!(hint(Mood::Muted, None, false, false), hint_for(Mood::Muted));
     }

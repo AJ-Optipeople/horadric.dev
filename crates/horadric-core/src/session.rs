@@ -1287,10 +1287,7 @@ mod tests {
         let mut s = Session::new("g1", "x", "");
         s.apply(&ev("UserPromptSubmit"), now());
         s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"StopFailure","error":"invalid_request","last_assistant_message":"API Error: 400 refused [cyber] (request req_abc / msg_xyz)"}"#), now());
-        assert_eq!(
-            s.phase,
-            Phase::Waiting(WaitReason::Error(SAFEGUARD.into()))
-        );
+        assert_eq!(s.phase, Phase::Waiting(WaitReason::Error(SAFEGUARD.into())));
         assert!(s.last_line.starts_with("safeguard refused: "));
         let kept = s.safeguard_refusal().expect("refusal kept for the runner");
         assert!(kept.text.contains("[cyber]"));

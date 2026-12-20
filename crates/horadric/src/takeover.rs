@@ -95,9 +95,9 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 
 /// `takeover_open`, starting a program that is not open yet.
 mod hit;
-mod open;
 /// A window's text read off its picture, where UI Automation is blind.
 pub(crate) mod ocr;
+mod open;
 /// Showing the human where something is, and numbering what can be
 /// pressed: `takeover_point` and the numbers.
 mod point;
@@ -4829,8 +4829,7 @@ impl Takeover {
             let way = quiet::for_reflex(Some(way), state_now(&aim.el, way));
             return Ok(way.map_or(Pick::Real, |way| Pick::Quiet(way, id)));
         }
-        let Some(last) = (self.snap.patterned.as_ref()).filter(|p| p.real_for(w.hwnd, &id))
-        else {
+        let Some(last) = (self.snap.patterned.as_ref()).filter(|p| p.real_for(w.hwnd, &id)) else {
             return Ok(Pick::Quiet(way, id));
         };
         let (before, now) = (last.before, state_now(&aim.el, way));
@@ -4891,7 +4890,11 @@ impl Takeover {
                 "{} {}{}",
                 way.word(),
                 came.word(),
-                if quiet::took(before, after) { " took" } else { "" }
+                if quiet::took(before, after) {
+                    " took"
+                } else {
+                    ""
+                }
             ),
         );
         let did = way.did();
@@ -4910,9 +4913,9 @@ impl Takeover {
                          so whether that worked can not be told. It was not clicked a second \
                          time, which could undo it; look at it"
                     ),
-                    quiet::Came::Gone => format!(
-                        "{thing} is gone from the window, so nothing was clicked"
-                    ),
+                    quiet::Came::Gone => {
+                        format!("{thing} is gone from the window, so nothing was clicked")
+                    }
                     _ => format!(
                         "{thing} was clicked through UI Automation ({did}), but it is not \
                          confirmed that it worked. It was not clicked a second time; look at \

@@ -239,48 +239,68 @@ const TELLING: &[&str] = &[
 /// with what the human said. Nothing that turns a meaning is here: no
 /// "not", no "ikke", no "all".
 const FILLER: &[&str] = &[
-    "a", "an", "the", "to", "of", "for", "and", "it", "its", "them", "that", "this", "is", "are",
-    "with", "in", "on", "at", "then", "just", "so", "please", "thanks", "thank", "you", "i", "me",
-    "my", "we", "well", "hi", "hey", "session", "en", "et", "den", "det", "de", "dem", "til", "og",
-    "er", "så", "lige", "bare", "tak", "med", "på", "venligst", "jeg", "du", "vi", "sessionen",
+    "a",
+    "an",
+    "the",
+    "to",
+    "of",
+    "for",
+    "and",
+    "it",
+    "its",
+    "them",
+    "that",
+    "this",
+    "is",
+    "are",
+    "with",
+    "in",
+    "on",
+    "at",
+    "then",
+    "just",
+    "so",
+    "please",
+    "thanks",
+    "thank",
+    "you",
+    "i",
+    "me",
+    "my",
+    "we",
+    "well",
+    "hi",
+    "hey",
+    "session",
+    "en",
+    "et",
+    "den",
+    "det",
+    "de",
+    "dem",
+    "til",
+    "og",
+    "er",
+    "så",
+    "lige",
+    "bare",
+    "tak",
+    "med",
+    "på",
+    "venligst",
+    "jeg",
+    "du",
+    "vi",
+    "sessionen",
 ];
 
 /// Words that make a short text an answer to a question, in the spelling
 /// [`same`] gives them.
 const ANSWERS: &[&str] = &[
-    "yes",
-    "no",
-    "ok",
-    "both",
-    "approve",
-    "allow",
-    "deny",
-    "continue",
-    "sure",
-    "neither",
-    "either",
-    "none",
-    "all",
-    "ahead",
-    "accept",
-    "confirm",
-    "agree",
-    "correct",
-    "right",
-    "fine",
-    "option",
-    "former",
-    "latter",
-    "cancel",
-    "skip",
-    "stop",
-    "always",
-    "never",
-    "gerne",
-    "endelig",
-    "mulighed",
-    "hverken",
-    "enten",
+    "yes", "no", "ok", "both", "approve", "allow", "deny", "continue", "sure", "neither", "either",
+    "none", "all", "ahead", "accept", "confirm", "agree", "correct", "right", "fine", "option",
+    "former", "latter", "cancel", "skip", "stop", "always", "never", "gerne", "endelig",
+    "mulighed", "hverken", "enten",
 ];
 
 /// The answers a text may begin with at any length and still be an answer:
@@ -376,9 +396,10 @@ pub fn ends_asking(last_turn: &str) -> bool {
 pub fn send_said(sentence: &str, text: &str, target: &[&str], waits: bool) -> Result<(), String> {
     let said = words_of(sentence);
     let told = said.iter().any(|w| TELLING.contains(&w.as_str()));
-    let named = target.iter().flat_map(|n| words_of(n)).any(|w| {
-        w.chars().count() >= 3 && !FILLER.contains(&w.as_str()) && said.contains(&w)
-    });
+    let named = target
+        .iter()
+        .flat_map(|n| words_of(n))
+        .any(|w| w.chars().count() >= 3 && !FILLER.contains(&w.as_str()) && said.contains(&w));
     if !told && !named {
         return Err(
             "Nothing was sent: the human did not tell you to send, tell or answer a session \
@@ -429,9 +450,36 @@ pub fn send_said(sentence: &str, text: &str, target: &[&str], waits: bool) -> Re
 /// fail". With one of them about, the relayed words are not taken as the
 /// human's own instruction.
 const TURNING: &[&str] = &[
-    "not", "dont", "doesnt", "didnt", "never", "no", "nor", "neither", "without", "unless",
-    "except", "but", "whether", "if", "wait", "hold", "maybe", "perhaps", "ikke", "ikk", "aldrig",
-    "ingen", "uden", "medmindre", "undtagen", "men", "om", "hvis", "vent", "måske",
+    "not",
+    "dont",
+    "doesnt",
+    "didnt",
+    "never",
+    "no",
+    "nor",
+    "neither",
+    "without",
+    "unless",
+    "except",
+    "but",
+    "whether",
+    "if",
+    "wait",
+    "hold",
+    "maybe",
+    "perhaps",
+    "ikke",
+    "ikk",
+    "aldrig",
+    "ingen",
+    "uden",
+    "medmindre",
+    "undtagen",
+    "men",
+    "om",
+    "hvis",
+    "vent",
+    "måske",
 ];
 
 /// What ends a sentence of the human's: words after it belong to another.
@@ -447,9 +495,7 @@ fn spans(text: &str) -> Vec<(String, usize, usize)> {
         match (inside, start) {
             (true, None) => start = Some(i),
             (false, Some(s)) => {
-                let word: String = text[s..i]
-                    .to_lowercase()
-                    .replace(['\'', '\u{2019}'], "");
+                let word: String = text[s..i].to_lowercase().replace(['\'', '\u{2019}'], "");
                 if !word.is_empty() {
                     out.push((word, s, i));
                 }
@@ -743,15 +789,27 @@ mod tests {
     fn the_humans_words_word_for_word_go_as_theirs() {
         let h = |s: &str, t: &str| human_words(&[s], t);
         assert_eq!(
-            h("Tell horadric to ship local when you're done.", "ship local when you're done"),
+            h(
+                "Tell horadric to ship local when you're done.",
+                "ship local when you're done"
+            ),
             Some("ship local when you're done.".into())
         );
         // Cut from the human's sentence, not the talker's spelling.
-        assert_eq!(h("Sig til den: Ship local!", "ship LOCAL"), Some("Ship local!".into()));
-        assert_eq!(h("tell it yes. Then read me what it says", "Yes"), Some("yes.".into()));
+        assert_eq!(
+            h("Sig til den: Ship local!", "ship LOCAL"),
+            Some("Ship local!".into())
+        );
+        assert_eq!(
+            h("tell it yes. Then read me what it says", "Yes"),
+            Some("yes.".into())
+        );
         // The dictation fixed version counts as well.
         assert_eq!(
-            human_words(&["tell it to ship horror dick", "tell it to ship horadric"], "ship horadric"),
+            human_words(
+                &["tell it to ship horror dick", "tell it to ship horadric"],
+                "ship horadric"
+            ),
             Some("ship horadric".into())
         );
     }
@@ -764,7 +822,10 @@ mod tests {
         assert_eq!(h("tell it to ship local", "ship local and push"), None);
         assert_eq!(h("tell it to ship local now", "ship now"), None);
         // A condition behind the words must not be dropped.
-        assert_eq!(h("tell it to ship local after the tests pass", "ship local"), None);
+        assert_eq!(
+            h("tell it to ship local after the tests pass", "ship local"),
+            None
+        );
         assert_eq!(h("tell it to ship local, then stop", "ship local"), None);
         // Words outside that turn them around.
         assert_eq!(h("don't tell it to ship local", "ship local"), None);
@@ -778,11 +839,23 @@ mod tests {
 
     #[test]
     fn send_said_passes_the_humans_own_answer() {
-        assert_eq!(send_said("Tell it yes to both.", "Yes to both", SITE, true), Ok(()));
-        assert_eq!(send_said("answer yes, both of them", "yes to both", SITE, true), Ok(()));
-        assert_eq!(send_said("tell the footer session okay", "OK!", SITE, true), Ok(()));
+        assert_eq!(
+            send_said("Tell it yes to both.", "Yes to both", SITE, true),
+            Ok(())
+        );
+        assert_eq!(
+            send_said("answer yes, both of them", "yes to both", SITE, true),
+            Ok(())
+        );
+        assert_eq!(
+            send_said("tell the footer session okay", "OK!", SITE, true),
+            Ok(())
+        );
         assert_eq!(send_said("tell it option one", "1", SITE, true), Ok(()));
-        assert_eq!(send_said("website: go ahead", "Go ahead.", SITE, true), Ok(()));
+        assert_eq!(
+            send_said("website: go ahead", "Go ahead.", SITE, true),
+            Ok(())
+        );
     }
 
     #[test]
@@ -846,10 +919,16 @@ mod tests {
 
     #[test]
     fn send_said_knows_danish() {
-        assert_eq!(send_said("Svar ja til begge", "Ja til begge", SITE, true), Ok(()));
+        assert_eq!(
+            send_said("Svar ja til begge", "Ja til begge", SITE, true),
+            Ok(())
+        );
         // The talker may answer in English what was said in Danish, for
         // the answers that mean one thing.
-        assert_eq!(send_said("sig ja til begge", "Yes to both", SITE, true), Ok(()));
+        assert_eq!(
+            send_said("sig ja til begge", "Yes to both", SITE, true),
+            Ok(())
+        );
         assert_eq!(send_said("Skriv nej til den", "Nej.", SITE, true), Ok(()));
         assert!(send_said("Hvad laver mine sessioner?", "ja til begge", SITE, true).is_err());
         assert!(send_said("svar ja", "ja til begge", SITE, true).is_err());
@@ -867,7 +946,9 @@ mod tests {
 
     #[test]
     fn a_reply_ends_asking_when_its_last_line_has_a_question() {
-        assert!(ends_asking("Done with the header.\nShall I also do the footer?\n\n"));
+        assert!(ends_asking(
+            "Done with the header.\nShall I also do the footer?\n\n"
+        ));
         assert!(ends_asking("Which one? Say A or B."));
         assert!(!ends_asking("Is it done? Yes.\nAll tests pass."));
         assert!(!ends_asking(""));
