@@ -68,6 +68,11 @@ const REST: Duration = Duration::from_millis(100);
 /// (a stat of each file) but not free, and recalls come in bursts.
 const SYNC_EVERY: Duration = Duration::from_secs(30);
 
+/// How often, while recall across projects is on, every project's notes
+/// are copied again: notes taken since, and projects first kept since,
+/// would otherwise wait for a recall in them.
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+
 pub use crate::transcripts::{set_secret_source, SecretSource};
 
 /// The code of the project a folder is in, as the memory keeps it.
@@ -224,6 +229,8 @@ enum Msg {
     /// Load the model now, for a recall that is not asked yet.
     Warm,
     Model(Result<Box<Embedder>, String>),
+    /// Recall across projects was turned on: copy every project's notes.
+    Across,
 }
 
 /// What a session was given by recalls on its prompts: the hits, never
@@ -239,8 +246,13 @@ struct Given {
 /// off until turned on.
 static ACROSS: AtomicBool = AtomicBool::new(false);
 
+/// Turning it on has every project's notes copied into the store in the
+/// background, at startup too, so a project nobody recalled in is found.
 pub fn set_across(on: bool) {
-    ACROSS.store(on, Ordering::Relaxed);
+    let was = ACROSS.swap(on, Ordering::Relaxed);
+    if on && !was {
+        let _ = sender().send(Msg::Across);
+    }
 }
 
 fn sender() -> &'static Sender<Msg> {
@@ -456,7 +468,18 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
     let mut owed: Option<String> = None;
     let mut synced: HashMap<String, Instant> = HashMap::new();
     let mut sessions: HashMap<String, Given> = HashMap::new();
+    // The projects whose notes are still to be copied for recall across
+    // projects, one per rest, and when the last round of them began.
+    let mut sweep: Vec<String> = Vec::new();
+    let mut swept: Option<Instant> = None;
     loop {
+        if !ACROSS.load(Ordering::Relaxed) {
+            sweep.clear();
+        } else if sweep.is_empty() && swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+            sweep = keeper.projects();
+            swept = Some(Instant::now());
+        }
+        behind |= !sweep.is_empty();
         let msg = if behind {
             match rx.recv_timeout(REST) {
                 Ok(m) => Some(m),
@@ -482,6 +505,7 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
             }
         };
         match msg {
+            Some(Msg::Across) => swept = None,
             Some(Msg::Warm) => {
                 if !loading {
                     loading = true;
@@ -549,6 +573,13 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
                     behind = true;
                     continue;
                 }
+                // Before the backlog: copying is cheap text work, and it is
+                // what makes the switch find other projects at all.
+                if let Some(project) = sweep.pop() {
+                    copy_notes(&mut keeper, &project);
+                    behind = true;
+                    continue;
+                }
                 if let Some(path) = backlog.pop() {
                     kept(&mut keeper, &mut projects, &path, None);
                     behind = true;
@@ -579,6 +610,14 @@ fn sync_code(keeper: &mut Keeper<Embedder>, dir: &str) -> Result<(), String> {
         .sync_code(place.key(), &files, now())
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+fn copy_notes(keeper: &mut Keeper<Embedder>, project: &str) {
+    let done = horadric_hooks::lore::of_key(project)
+        .and_then(|lore| keeper.copy_notes(project, &lore, now()).map_err(|e| e.to_string()));
+    if let Err(e) = done {
+        eprintln!("horadric: memory could not copy the notes of {project}: {e}");
+    }
 }
 
 fn kept(keeper: &mut Keeper<Embedder>, projects: &mut Projects, path: &Path, cwd: Option<&str>) {

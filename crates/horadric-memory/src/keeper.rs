@@ -261,6 +261,30 @@ impl<E: Embed> Keeper<E> {
         Ok(have)
     }
 
+    /// Every project the store keeps anything of. A lore file's name is a
+    /// hash of its key, so the store's own tags are how the keys are known.
+    pub fn projects(&self) -> Vec<String> {
+        let all: HashSet<&str> = self.store.chunks().map(|(_, c)| c.project.as_str()).collect();
+        all.into_iter().map(str::to_string).collect()
+    }
+
+    /// Copies the current notes of `project`'s `lore` into the store
+    /// without a recall, so recall across projects finds a project nobody
+    /// recalled in. Answers how many were new; the background embeds them.
+    pub fn copy_notes(&mut self, project: &str, lore: &Lore, now: u64) -> io::Result<usize> {
+        // Most keys the store holds are folders with no lore, and a copy
+        // reads every chunk.
+        if lore.notes.is_empty() {
+            return Ok(0);
+        }
+        // Another writer's chunks must not count as this one's copies.
+        self.store.refresh()?;
+        let before = self.store.len();
+        let notes: Vec<&Note> = lore.notes.iter().collect();
+        self.copies(project, &notes, now)?;
+        Ok(self.store.len().saturating_sub(before))
+    }
+
     /// Answers `ask` for `project` from its `lore` and what the store
     /// keeps of it, with the notes `lore` replaced when history is asked
     /// for. With `across`, which reads another project's lore, other
@@ -907,6 +931,36 @@ mod tests {
             .unwrap()
             .text;
         assert!(!got.contains("sofa"), "{got}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notes_copied_without_a_recall_are_found_across_projects() {
+        let dir = temp("copied");
+        let mut k = keeper(&dir);
+        let q = lore(&["The kitten sleeps on the sofa."]);
+        let read = |p: &str| (p == "q").then(|| q.clone());
+        let asked = |k: &mut Keeper<Topics>| {
+            k.recall(
+                "p",
+                &lore(&[]),
+                &ask("where does the cat nap"),
+                Some(&read),
+                Duration::from_secs(5),
+                &recall::hashes(|_| None),
+                &[],
+                None,
+            )
+            .unwrap()
+            .text
+        };
+        assert!(!asked(&mut k).contains("sofa"));
+        assert_eq!(k.copy_notes("q", &q, NOW).unwrap(), 1);
+        assert_eq!(k.copy_notes("q", &q, NOW).unwrap(), 0);
+        assert!(k.projects().contains(&"q".to_string()));
+        assert_eq!(k.catch_up(10), Ok(1));
+        let got = asked(&mut k);
+        assert!(got.contains("sofa"), "{got}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
