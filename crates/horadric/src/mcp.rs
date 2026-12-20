@@ -28,6 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::glow::{self, Touch};
+#[cfg(windows)]
+use horadric_core::hireling_risk::Effect;
 use horadric_core::hireling_trace as trace;
 use horadric_core::takeover_programs::{Mode, OFF};
 use horadric_core::vault::web::page::{self, FIND, FOCUS, INTO_VIEW, POINT, RECT, SELECT};
@@ -543,9 +545,13 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                     None => Err(MODE_UNKNOWN.into()),
                     #[cfg(windows)]
                     Some(Mode::Ask) => {
+                        let (args, mut declared) = Declared::of(n, args);
                         let app = &mut self.app;
-                        let mut app = |body| traced_ask(app, body);
-                        self.takeover.tool(n, args, &mut app, self.settle)
+                        let mut app = |mut body| {
+                            declared.mark(&mut body);
+                            traced_ask(app, body)
+                        };
+                        self.takeover.tool(n, &args, &mut app, self.settle)
                     }
                     #[cfg(not(windows))]
                     Some(Mode::Ask) => Err(format!("there is no tool {name}")),
@@ -553,9 +559,13 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             }
             #[cfg(windows)]
             n if is_takeover(n) => {
+                let (args, mut declared) = Declared::of(n, args);
                 let app = &mut self.app;
-                let mut app = |body| traced_ask(app, body);
-                let mut answer = self.takeover.tool(n, args, &mut app, self.settle);
+                let mut app = |mut body| {
+                    declared.mark(&mut body);
+                    traced_ask(app, body)
+                };
+                let mut answer = self.takeover.tool(n, &args, &mut app, self.settle);
                 match answer.as_mut() {
                     Ok(out) => {
                         self.takeover.ride_along(n, out, &mut app);
@@ -1260,6 +1270,84 @@ fn traced_ask<A: FnMut(Value) -> Result<Value, String>>(
     answer
 }
 
+/// The effects a takeover call declares (pay, delete, send, run), carried
+/// to the app beside the engine's own judgement. The engine knows only
+/// `risky`, so a declared effect is mapped onto that here, which keeps
+/// every setting asking as it did, and the effect itself is added to the
+/// question the engine sends the app about that action. It only ever
+/// adds: no word here takes `risky` off or a question away.
+#[cfg(windows)]
+struct Declared {
+    /// A single tool's own effect.
+    single: Option<Effect>,
+    /// A script's actions in order, each by its verb and its effect.
+    steps: Vec<(String, Option<Effect>)>,
+    /// The first of `steps` not yet asked about.
+    at: usize,
+}
+
+#[cfg(windows)]
+impl Declared {
+    /// The call's arguments as the engine takes them, with `risky` set
+    /// wherever an effect is declared and `effect` taken out (a script
+    /// refuses an action with a key it does not know), and what was
+    /// declared.
+    fn of(name: &str, args: &Value) -> (Value, Declared) {
+        let effect = |v: &mut Value| {
+            let word = v.as_object_mut().and_then(|o| o.remove("effect"));
+            let declared = word.as_ref().and_then(Value::as_str).and_then(Effect::parse);
+            if declared.is_some() {
+                v["risky"] = json!(true);
+            }
+            declared
+        };
+        let mut args = args.clone();
+        let single = effect(&mut args);
+        let mut steps = Vec::new();
+        let script = name.ends_with("_do");
+        if let Some(actions) = args.get_mut("actions").and_then(Value::as_array_mut) {
+            for action in actions.iter_mut().filter(|_| script) {
+                let declared = effect(action);
+                let verb = action.get("do").and_then(Value::as_str).unwrap_or_default();
+                steps.push((verb.to_string(), declared));
+            }
+        }
+        (
+            args,
+            Declared {
+                single,
+                steps,
+                at: 0,
+            },
+        )
+    }
+
+    /// Adds the declared effect to `body` when it asks the app about an
+    /// action. A script's actions are asked about in order, one question
+    /// each, so the next step of the question's kind is the one it is
+    /// about.
+    fn mark(&mut self, body: &mut Value) {
+        let asks = body["op"] == "desktop.allow"
+            && body["action"] == "operate"
+            && body["recheck"] != true;
+        if !asks {
+            return;
+        }
+        let mut effect = self.single;
+        let kind = body["act"]["kind"].as_str().unwrap_or_default();
+        let next = (self.steps.iter().enumerate())
+            .skip(self.at)
+            .find(|(_, (verb, _))| verb == kind);
+        if let Some((i, (_, declared))) = next {
+            effect = effect.or(*declared);
+            self.at = i + 1;
+        }
+        if let Some(effect) = effect {
+            body["effect"] = json!(effect.word());
+        }
+    }
+}
+
 /// Whether `name` is a takeover tool, by either family of names: the
 /// listed `takeover_` ones, and the `desktop_` ones they were first shipped
 /// as, which prompts and saved runewords still call. The engine goes by
@@ -1719,25 +1807,45 @@ the user's own use of it, so take care on sites where they are logged in.";
 /// What the Hireling is told of takeover in place of [`TAKEOVER`]: the
 /// human's command is the approval (decided 2026-12-15), so nothing waits
 /// on a question by default and no reason is asked for.
-const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and no risky action unless the user set the Hireling to ask, so act at once. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. To draw, as in Paint, or to drag and drop, use takeover_drag with points read off a takeover_screenshot of the whole window.";
+const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and what the user said is done at once. Four effects reach past the screen: pay, delete, send (to a person: send, post, publish, share, reply, Enter in a chat) and run (a command or a script). Declare the one an action has as its effect, every time. One the user's own sentence did not say is put to them by Horadric as a short question before it is done; that question and a no are normal, so wait for the answer and never reach the same end another way. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. To draw, as in Paint, or to drag and drop, use takeover_drag with points read off a takeover_screenshot of the whole window.";
 
 /// The takeover tools as the Hireling is given them, when `hireling`: no
 /// `reason`, which nothing shows the human now that their command is the
-/// approval, and `risky` told as the setting has it. Unchanged otherwise.
+/// approval, and in place of `risky` the `effect` it declares for each
+/// action ([`Declared`] maps that back onto `risky` for the engine).
+/// Unchanged otherwise.
 #[cfg(windows)]
 fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
     if !hireling {
         return tools;
     }
+    let effect = || {
+        json!({
+            "type": "string",
+            "enum": ["none", "pay", "delete", "send", "run"],
+            "description": "What this action does past the screen: pay (spends money), delete \
+                (removes something), send (reaches a person: send, post, publish, share, reply, \
+                Enter in a chat), run (runs a command or a script). Declare it on every action \
+                that has one. The user is asked first unless their own sentence said so; \
+                leaving it out to avoid the question is never right.",
+        })
+    };
+    let declares = |p: &mut serde_json::Map<String, Value>| {
+        p.remove("reason");
+        if p.remove("risky").is_some() {
+            p.insert("effect".into(), effect());
+        }
+    };
     for t in &mut tools {
         let schema = &mut t["inputSchema"];
         if let Some(p) = schema["properties"].as_object_mut() {
-            p.remove("reason");
-            if let Some(r) = p.get_mut("risky") {
-                r["description"] = json!(
-                    "Set it for anything that sends, pays, deletes or changes something that \
-                     matters. The user is asked only if they set the Hireling to ask."
-                );
+            declares(p);
+            // A script's actions each declare their own.
+            if let Some(p) = p
+                .get_mut("actions")
+                .and_then(|a| a["items"]["properties"].as_object_mut())
+            {
+                declares(p);
             }
         }
         if let Some(r) = schema["required"].as_array_mut() {
@@ -1778,11 +1886,82 @@ mod tests {
             let required = t["inputSchema"]["required"].as_array().unwrap();
             assert!(!required.iter().any(|r| r == "reason"), "{}", t["name"]);
         }
-        let risky = &click(&hireling)["inputSchema"]["properties"]["risky"]["description"];
-        assert!(risky
-            .as_str()
-            .unwrap()
-            .contains("only if they set the Hireling to ask"));
+        // It declares an effect where others set risky, in a script's
+        // actions too.
+        let properties = &click(&hireling)["inputSchema"]["properties"];
+        assert!(properties["risky"].is_null());
+        assert_eq!(
+            properties["effect"]["enum"],
+            json!(["none", "pay", "delete", "send", "run"])
+        );
+        let script = (hireling.iter())
+            .find(|t| t["name"] == "takeover_do")
+            .unwrap();
+        let action = &script["inputSchema"]["properties"]["actions"]["items"]["properties"];
+        assert!(action["risky"].is_null() && action["reason"].is_null());
+        assert_eq!(action["effect"]["type"], "string");
+        assert!(click(&ordinary)["inputSchema"]["properties"]["effect"].is_null());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_declared_effect_is_risky_to_the_engine_and_told_to_the_app() {
+        let allow = |kind: &str| {
+            json!({ "op": "desktop.allow", "action": "operate", "act": { "kind": kind } })
+        };
+        let (args, mut d) = Declared::of(
+            "takeover_click",
+            &json!({ "window": "Mail", "name": "OK", "effect": "send" }),
+        );
+        assert_eq!(args["risky"], true);
+        let mut body = allow("click");
+        d.mark(&mut body);
+        assert_eq!(body["effect"], "send");
+        // Looking, and a look asked again, are no action.
+        let mut see = json!({ "op": "desktop.allow", "action": "see" });
+        d.mark(&mut see);
+        assert!(see["effect"].is_null());
+        let mut again = allow("click");
+        again["recheck"] = json!(true);
+        d.mark(&mut again);
+        assert!(again["effect"].is_null());
+        // None, an unknown word and no word at all add nothing, and take
+        // nothing off: risky stays as the call had it.
+        for declared in [json!("none"), json!("safe"), Value::Null] {
+            let (args, mut d) = Declared::of(
+                "takeover_click",
+                &json!({ "window": "Mail", "risky": true, "effect": declared }),
+            );
+            assert_eq!(args["risky"], true);
+            let mut body = allow("click");
+            d.mark(&mut body);
+            assert!(body["effect"].is_null());
+        }
+        // A script: each action's own effect goes with its own question.
+        let (args, mut d) = Declared::of(
+            "takeover_do",
+            &json!({ "window": "Mail", "actions": [
+                { "do": "click", "name": "Reply" },
+                { "do": "type", "text": "Yes." },
+                { "do": "click", "name": "Send", "effect": "send" },
+                { "do": "press", "key": "Delete", "effect": "delete" },
+            ]}),
+        );
+        let risky: Vec<bool> = (args["actions"].as_array().unwrap().iter())
+            .map(|a| a["risky"] == true)
+            .collect();
+        assert_eq!(risky, [false, false, true, true]);
+        let script = horadric_core::takeover_script::parse(&args);
+        assert!(script.is_ok() || !format!("{script:?}").contains("effect"), "{script:?}");
+        let told: Vec<Value> = ["click", "type", "click", "press"]
+            .iter()
+            .map(|kind| {
+                let mut body = allow(kind);
+                d.mark(&mut body);
+                body["effect"].clone()
+            })
+            .collect();
+        assert_eq!(told, [Value::Null, Value::Null, json!("send"), json!("delete")]);
     }
 
     /// The Hireling's sessions run in `dontAsk`, which denies without a
@@ -1836,6 +2015,8 @@ mod tests {
             assert_eq!(hireling, served_instructions(false, true));
             // Its command is the approval: no per program question, no reason.
             assert!(hireling.contains("The user's command is the approval"));
+            assert!(hireling.contains("Declare the one an action has as its effect"));
+            assert!(hireling.contains("never reach the same end another way"));
             assert!(!hireling.contains("approves each program") && !hireling.contains("reason"));
         }
     }

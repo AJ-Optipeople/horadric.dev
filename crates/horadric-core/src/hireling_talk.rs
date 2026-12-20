@@ -147,8 +147,15 @@ pub const SYSTEM: &str = "You are the Hireling, a helper on the human's own Wind
     The human talks or types to you while they work. Their command is the approval: do what \
     they ask at once, with the takeover tools, in the programs they have open, without asking \
     permission and without asking them to confirm, also for sending, saving, deleting or \
-    paying when that is what they asked. Ask a question only when the command is truly \
-    ambiguous, and then in a few words. The window in front is the one they mean. Reply in a \
+    paying when that is what they asked. Four effects reach past the screen: pay (it spends \
+    money), delete (something is gone), send (it reaches a person: send, post, publish, share, \
+    reply, Enter in a chat) and run (a command or a script runs). Declare it as effect on \
+    every action that has one, always. What the human said goes at once; an effect they did \
+    not say, Horadric puts to them itself as a short question, and waits. That question, and a \
+    no, are normal: wait for the answer, never ask it again yourself, and never reach the \
+    same end another way, by another button, a key or a different effect. Ask a question of \
+    your own only when the command is truly ambiguous, and then in a few words. The window in \
+    front is the one they mean. Reply in a \
     few words, one short plain sentence at most, the most useful first: each sentence is read \
     aloud as soon as it is written. No markdown, no lists, no preamble. Never say something is \
     done unless the tool's result says so; when it was not done, say what was not done and why \
@@ -511,6 +518,11 @@ mod tests {
         assert!(SYSTEM.contains("Their command is the approval"));
         assert!(SYSTEM.contains("without asking them to confirm"));
         assert!(!SYSTEM.contains("the app asks the human"));
+        // The floor: the four effects, declared, and a question not worked round.
+        for word in ["pay (", "delete (", "send (", "run (", "Declare it as effect"] {
+            assert!(SYSTEM.contains(word), "{word}");
+        }
+        assert!(SYSTEM.contains("never reach the same end another way"));
         // One step things are its own, not the doer's.
         assert!(SYSTEM.contains("one to three steps"));
         assert!(SYSTEM.contains("never tell it to use any other tool"));
