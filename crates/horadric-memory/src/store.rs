@@ -1020,6 +1020,14 @@ pub fn home(project: &str) -> Option<String> {
     homes
         .entry(project.to_string())
         .or_insert_with(|| {
+            // What the Hireling said was kept under its folder's path
+            // before it had a name of its own (2026-12-20), and its
+            // transcripts still say that folder.
+            let hirelings = horadric_hooks::state_dir()
+                .is_some_and(|s| horadric_core::hireling_talk::is_folder(project, &s));
+            if hirelings {
+                return Some(horadric_core::hireling_talk::KEY.to_string());
+            }
             gone_tree_home(Path::new(project), |p| p.exists()).map(|p| project_key(&p))
         })
         .clone()

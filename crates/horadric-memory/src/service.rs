@@ -246,6 +246,16 @@ struct Given {
 /// off until turned on.
 static ACROSS: AtomicBool = AtomicBool::new(false);
 
+/// The Hireling recalled since the app started. It is above every
+/// project, so its recalls look in them all whatever the switch says, and
+/// every project's notes are copied for it as the switch has them copied.
+static WIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether every project's notes are kept copied into the store.
+fn copying() -> bool {
+    ACROSS.load(Ordering::Relaxed) || WIDE.load(Ordering::Relaxed)
+}
+
 /// Turning it on has every project's notes copied into the store in the
 /// background, at startup too, so a project nobody recalled in is found.
 pub fn set_across(on: bool) {
@@ -473,7 +483,7 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
     let mut sweep: Vec<String> = Vec::new();
     let mut swept: Option<Instant> = None;
     loop {
-        if !ACROSS.load(Ordering::Relaxed) {
+        if !copying() {
             sweep.clear();
         } else if sweep.is_empty() && swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
             sweep = keeper.projects();
@@ -490,7 +500,7 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
             // An idle machine sends no message, and the next round of
             // copies must still come.
             let next_sweep = swept
-                .filter(|_| ACROSS.load(Ordering::Relaxed))
+                .filter(|_| copying())
                 .map(|t| SWEEP_EVERY.saturating_sub(t.elapsed()));
             let idle = wait(UNLOAD.get().copied(), keeper.has_model(), used.elapsed());
             let until = match (idle, next_sweep) {
@@ -687,7 +697,14 @@ fn answer(
         },
     };
     let theirs = |key: &str| horadric_hooks::lore::of_key(key).ok();
-    let across: Option<Theirs> = ACROSS.load(Ordering::Relaxed).then_some(&theirs);
+    // The Hireling has no project of its own to stay in: asked from its
+    // folder, a recall looks in its own memory and every project's.
+    let wide = place.key() == horadric_core::hireling_talk::KEY;
+    if wide {
+        WIDE.store(true, Ordering::Relaxed);
+    }
+    let on = wide || ACROSS.load(Ordering::Relaxed);
+    let across: Option<Theirs> = on.then_some(&theirs);
     if let Some(id) = body["unroll"].as_str().filter(|u| !u.trim().is_empty()) {
         return keeper.unroll(place.key(), &lore, id, across.is_some(), ask.now, &tree);
     }

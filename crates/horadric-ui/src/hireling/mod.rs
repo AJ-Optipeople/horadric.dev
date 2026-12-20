@@ -152,6 +152,8 @@ struct State {
     memory: Memory,
     /// Whether the fresh talker still has to be told the memory.
     carry: bool,
+    /// The memory was read from its file, once per app.
+    carry_read: bool,
     /// The talker's stream, read for the orb.
     reply: Reply,
     /// What this talker was told of each window, for the next diff. None
@@ -772,6 +774,7 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                         "it did not finish"
                     };
                     st.memory.remember(&command, outcome);
+                    talker::carry_save(&st.memory);
                 }
                 st.turn_out = false;
                 st.hushed = false;
@@ -972,6 +975,13 @@ impl App {
     /// the human has said what they want.
     pub(crate) fn hireling_summon(&mut self) {
         orb::set_voice(crate::voice::is_on());
+        // Before any talker is taken up or started: the lines the app
+        // before this one left are this one's to carry.
+        with(|s| {
+            if !std::mem::replace(&mut s.carry_read, true) && s.memory.is_empty() {
+                s.memory = talker::carry_load();
+            }
+        });
         let have = with(|s| s.talker.clone());
         if let Some(id) = have {
             if crate::folio::running(&id) {
@@ -1383,7 +1393,7 @@ impl App {
         if stuck {
             // Ended as a rotation ends one: what the human allowed it is
             // the next one's, since this end is the app's doing.
-            self.end(id);
+            self.hireling_end(id);
             with(|s| {
                 s.talker = None;
                 s.rotated = Some(id.to_string());
@@ -1426,7 +1436,7 @@ impl App {
         let Some(id) = id.filter(|id| crate::folio::busy(id)) else {
             return;
         };
-        self.end(&id);
+        self.hireling_end(&id);
         let waits = with(|s| {
             s.talker = None;
             s.rotated = Some(id);
@@ -1483,7 +1493,7 @@ impl App {
         if out || !talk::rotate(percent, quiet) || !crate::folio::ready(&id) {
             return;
         }
-        self.end(&id);
+        self.hireling_end(&id);
         with(|s| {
             s.talker = None;
             s.rotated = Some(id);
@@ -1491,9 +1501,11 @@ impl App {
     }
 
     /// Ends the talker that called `hireling_clear` once the turn it called
-    /// from is over, as a rotation ends one, and drops the memory a fresh
-    /// talker would be told: a clear that carried the last commands over
-    /// would clear nothing. A sentence already sent during the turn joined
+    /// from is over, as a rotation ends one, and drops the lines a fresh
+    /// talker would be told, here and in their file: a clear that carried
+    /// the last commands over would clear nothing. Only the context is
+    /// fresh: nothing is taken out of the lore, where the old talker's
+    /// transcript is kept and the fresh one recalls it. A sentence already sent during the turn joined
     /// the old talker's turn; one still waiting (held, a reflex at work, the
     /// window in front still being read) goes to the fresh one, started
     /// here since nothing else would start it before the human spoke again.
@@ -1508,10 +1520,11 @@ impl App {
             s.clear = false;
             s.memory = Memory::default();
             s.carry = false;
+            talker::carry_save(&s.memory);
             s.talker.take()
         });
         if let Some(id) = talker {
-            self.end(&id);
+            self.hireling_end(&id);
             with(|s| s.rotated = Some(id));
         }
         if !with(|s| s.waiting.is_empty()) {

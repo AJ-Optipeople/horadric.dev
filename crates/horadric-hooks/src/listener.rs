@@ -540,6 +540,10 @@ const RECALL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 
 /// without it.
 pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(3);
 
+/// The same for a sentence said to the Hireling, which the human waits
+/// on aloud: half of it, and a memory slower than that is not heard.
+const HIRELING_PROMPT_WAIT: Duration = Duration::from_millis(1500);
+
 /// The most of a prompt a recall reads: a pasted log is not a question,
 /// and its first lines say what it is about.
 const PROMPT_CHARS: usize = 2000;
@@ -966,9 +970,9 @@ fn handle(
     // prompt's reply waits for the memory instead, after the event is
     // handed on, so the tile turns to working at once.
     let parsed = HookEvent::from_json(&body).ok().and_then(sane);
-    // The Hireling's sessions have no files to rewind and no project to
-    // recall from: both were waits before every one of their prompts (a
-    // git start in a folder that is no repository, and 1.5 s of memory).
+    // The Hireling's sessions have no files to rewind: a checkpoint was
+    // a wait before every one of their prompts (a git start in a folder
+    // that is no repository). They do recall, on the human's own words.
     let hireling = parsed.as_ref().is_some_and(is_hireling);
     // A turn's checkpoint is taken before the agent hears back, so its
     // first edit cannot come before it. Only the app keeps them, and only
@@ -987,8 +991,8 @@ fn handle(
     }
     let prompt = parsed
         .as_ref()
-        .filter(|_| !horadric_id.is_empty() && !hireling)
-        .and_then(|e| prompt_recall(&horadric_id, e, &body));
+        .filter(|_| !horadric_id.is_empty())
+        .and_then(|e| prompt_recall(&horadric_id, e, &body, hireling));
     let overlap = match &parsed {
         Some(event) => claims()
             .lock()
@@ -1061,7 +1065,14 @@ fn handle(
         });
     }
     match (prompt, commands) {
-        (Some(ask), Some(commands)) => offer(&stream, ask, commands),
+        (Some(ask), Some(commands)) => {
+            let wait = if hireling {
+                HIRELING_PROMPT_WAIT
+            } else {
+                PROMPT_WAIT
+            };
+            offer(&stream, ask, commands, wait)
+        }
         (Some(_), None) => respond(&stream, "200 OK"),
         (None, _) => Ok(()),
     }
@@ -1140,12 +1151,24 @@ fn is_hireling(event: &HookEvent) -> bool {
 /// `horadric_id`, or None when `event` is no prompt worth a recall: a
 /// slash command is an order to Claude Code, not a question. Claude Code
 /// names the text `prompt`, which [`HookEvent`] does not read.
-fn prompt_recall(horadric_id: &str, event: &HookEvent, body: &[u8]) -> Option<Value> {
+fn prompt_recall(
+    horadric_id: &str,
+    event: &HookEvent,
+    body: &[u8],
+    hireling: bool,
+) -> Option<Value> {
     if event.hook_event_name != "UserPromptSubmit" {
         return None;
     }
     let raw: Value = serde_json::from_slice(body).ok()?;
     let text = raw.get("prompt")?.as_str()?.trim();
+    // A Hireling prompt is mostly what was seen on the screen: only the
+    // human's words in it are a question, and one without any (the doer's
+    // task, its report) is none.
+    let text = match hireling {
+        true => horadric_core::hireling_talk::said_in(text)?,
+        false => text,
+    };
     // `/compact` is a command, `/src/a.rs is broken` a path.
     let first = text.split_whitespace().next().unwrap_or("");
     let command = first.starts_with('/') && !first[1..].contains('/');
@@ -1166,7 +1189,12 @@ fn prompt_recall(horadric_id: &str, event: &HookEvent, body: &[u8]) -> Option<Va
 
 /// Answers a prompt's hook with what the memory recalls on it, or with
 /// nothing when it recalls nothing close or takes too long.
-fn offer(stream: &TcpStream, ask: Value, commands: &Sender<Command>) -> io::Result<()> {
+fn offer(
+    stream: &TcpStream,
+    ask: Value,
+    commands: &Sender<Command>,
+    wait: Duration,
+) -> io::Result<()> {
     let said = |k: &str| ask[k].as_str().unwrap_or("").to_string();
     let (session, conversation) = (said("session"), said("agent_session"));
     let (reply, rx) = Reply::new();
@@ -1175,7 +1203,7 @@ fn offer(stream: &TcpStream, ask: Value, commands: &Sender<Command>) -> io::Resu
     if commands.send(Command::Recall(call)).is_err() {
         return respond(stream, "200 OK");
     }
-    let text = match rx.recv_timeout(PROMPT_WAIT) {
+    let text = match rx.recv_timeout(wait) {
         Ok(answer) => serde_json::from_str::<Value>(&answer)
             .ok()
             .and_then(|v| v.get("text")?.as_str().map(str::to_string))

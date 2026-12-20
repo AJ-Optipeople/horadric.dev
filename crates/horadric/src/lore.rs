@@ -100,6 +100,40 @@ pub fn tool(name: &str, args: &Value) -> Option<Result<String, String>> {
     }
 }
 
+/// The folder a lore tool is asked about: the one this session runs in.
+/// The Hireling runs in no project, so it may name one by its folder
+/// (`project`), and without one it asks and notes in its own memory. Any
+/// other session's `project` is not heard: its lore is its project's.
+fn asked_dir(args: &Value) -> Result<PathBuf, String> {
+    let named = (args.get("project").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let hireling = horadric_core::hireling_stops::is_hireling(
+        std::env::var(horadric_core::hireling_stops::HIRELING_ENV)
+            .ok()
+            .as_deref(),
+    );
+    match named.filter(|_| hireling) {
+        Some(p) if Path::new(p).is_absolute() && Path::new(p).is_dir() => Ok(PathBuf::from(p)),
+        Some(p) => Err(format!(
+            "{p} is no folder: project is a project's folder, as hireling_projects lists them"
+        )),
+        None => std::env::current_dir().map_err(|e| e.to_string()),
+    }
+}
+
+/// The project whose code a tool reads. The Hireling's own folder has
+/// none, so there the project must be named.
+fn code_place(args: &Value) -> Result<Place, String> {
+    let place = Place::of(&asked_dir(args)?)?;
+    if place.key() == horadric_core::hireling_talk::KEY {
+        return Err(
+            "say which project: its folder as project, as hireling_projects lists them".into(),
+        );
+    }
+    Ok(place)
+}
+
 fn note(args: &Value) -> Result<String, String> {
     let text = args.get("text").and_then(Value::as_str).unwrap_or("");
     let replaces: Vec<u64> = list(args, "replaces")
@@ -111,7 +145,7 @@ fn note(args: &Value) -> Result<String, String> {
         .filter_map(Value::as_str)
         .map(|s| s.trim().to_string())
         .collect();
-    let place = Place::here()?;
+    let place = Place::of(&asked_dir(args)?)?;
     let marks = place.marks(files(&place, args)?);
     let commit = place.commit();
     // The passages are looked up before the note is kept, so a note never
@@ -160,9 +194,9 @@ fn recall(args: &Value) -> Result<String, String> {
     };
     let unroll = args.get("unroll").and_then(Value::as_str).unwrap_or("");
     let history = args.get("history").and_then(Value::as_bool) == Some(true);
-    let place = Place::here()?;
+    let cwd = asked_dir(args)?;
+    let place = Place::of(&cwd)?;
     let files = files(&place, args)?;
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let body = serde_json::json!({
         "dir": cwd.to_string_lossy(),
         "query": query,
@@ -287,13 +321,13 @@ fn ask_app(body: &Value) -> Option<(String, Vec<String>)> {
 
 fn find(args: &Value) -> Result<String, String> {
     let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-    with_index(&Place::here()?, |files| code::find(files, name))
+    with_index(&code_place(args)?, |files| code::find(files, name))
 }
 
 fn calls(args: &Value) -> Result<String, String> {
     let name = args.get("name").and_then(Value::as_str).unwrap_or("");
     let which = args.get("which").and_then(Value::as_str).unwrap_or("both");
-    with_index(&Place::here()?, |files| code::calls(files, name, which))
+    with_index(&code_place(args)?, |files| code::calls(files, name, which))
 }
 
 /// One file needs no index: it is read now, which is as quick as looking
@@ -303,7 +337,7 @@ fn outline(args: &Value) -> Result<String, String> {
     if file.is_empty() {
         return Err("say which file: file".into());
     }
-    let place = Place::here()?;
+    let place = code_place(args)?;
     let rel = place.relative([file])?.remove(0);
     let lang = Lang::of(&rel)
         .ok_or_else(|| format!("{rel}: the index reads Rust, TypeScript, JavaScript and Python"))?;

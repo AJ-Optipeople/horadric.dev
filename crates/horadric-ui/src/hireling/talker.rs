@@ -57,7 +57,53 @@ pub(crate) fn rolling_turn() -> Option<String> {
     turn_file().map(|f| trace::rolling(&f))
 }
 
+/// The lines a fresh talker is told, as the app that ran before left
+/// them: a reload or a restart carries on from them. Empty when there is
+/// no file or it does not read.
+pub(super) fn carry_load() -> talk::Memory {
+    let text = horadric_hooks::state_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(talk::FOLDER).join(talk::CARRY_FILE)).ok());
+    talk::Memory::from_json(text.as_deref().unwrap_or(""))
+}
+
+/// Keeps the lines for the next app. Through a new file, so a crash
+/// leaves the old one whole. A write that fails loses only the carry:
+/// what was said is in the lore.
+pub(super) fn carry_save(memory: &talk::Memory) {
+    let Some(dir) = folder() else {
+        return;
+    };
+    let new = dir.join(format!("{}.new", talk::CARRY_FILE));
+    let done = std::fs::write(&new, memory.to_json())
+        .and_then(|_| std::fs::rename(&new, dir.join(talk::CARRY_FILE)));
+    if let Err(e) = done {
+        eprintln!("horadric: the Hireling's carried lines were not kept: {e}");
+    }
+}
+
 impl App {
+    /// Ends Hireling session `id` with its transcript handed to the
+    /// memory first. The Stop hook keeps each turn as it ends, but a
+    /// session the app ends under a turn (stuck, never taken) or right
+    /// after one has no hook left to come, and its last words would be
+    /// missing from what the next talker can recall. The memory reads
+    /// the file on its own thread, after the process is gone.
+    pub(super) fn hireling_end(&mut self, id: &str) {
+        let job = self.shared.registry.lock().ok().and_then(|r| {
+            let s = r.get(id)?;
+            let path =
+                horadric_hooks::transcript::path(&s.cwd, s.claude_session_id.as_deref()?)?;
+            Some(crate::memory::Keep {
+                path,
+                cwd: s.cwd.clone(),
+            })
+        });
+        if let Some(job) = job {
+            crate::memory::keep(job);
+        }
+        self.end(id);
+    }
+
     /// Whether session `id` is one of the Hireling's, the talker or the
     /// doer: its project is the Hireling's folder.
     pub(crate) fn hireling_owns(&self, id: &str) -> bool {

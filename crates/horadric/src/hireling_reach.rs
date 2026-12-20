@@ -149,9 +149,10 @@ fn tools_for(hireling: bool) -> Vec<Value> {
         ),
         tool(
             "hireling_clear",
-            "Clears your own session, as /clear would: once this turn ends, your next sentence \
-             goes to a fresh session that remembers nothing of this conversation. Only when \
-             the human asks for it.",
+            "Starts you over with a fresh context, as /clear would: once this turn ends, your \
+             next sentence goes to a fresh session with nothing of this conversation in front \
+             of it. Nothing is deleted from your memory: lore_recall still finds what was \
+             said. Only when the human asks for it.",
             json!({}),
             &[],
         ),

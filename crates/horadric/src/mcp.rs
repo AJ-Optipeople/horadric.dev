@@ -1720,6 +1720,29 @@ fn takeover_tools() -> Vec<Value> {
 }
 
 fn lore_tools() -> Vec<Value> {
+    lore_tools_for(serves_hireling())
+}
+
+/// The lore tools, for the Hireling with a `project` each: it runs in no
+/// project, so it names the one it asks about, or none for its own memory
+/// and, in a recall, every project's.
+fn lore_tools_for(hireling: bool) -> Vec<Value> {
+    let mut tools = lore_tools_plain();
+    if hireling {
+        for t in &mut tools {
+            let what = match t["name"].as_str() {
+                Some("lore_recall") => "A project's folder, as hireling_projects lists them, to ask only that project. Left out: your own memory and every project's",
+                Some("lore_note") => "A project's folder, as hireling_projects lists them, to leave the note for that project's sessions. Left out: your own memory, for what the human wants you to remember",
+                _ => "The project's folder, as hireling_projects lists them",
+            };
+            t["inputSchema"]["properties"]["project"] =
+                json!({ "type": "string", "description": what });
+        }
+    }
+    tools
+}
+
+fn lore_tools_plain() -> Vec<Value> {
     let files =
         |what: &str| json!({ "type": "array", "items": { "type": "string" }, "description": what });
     vec![
@@ -1787,10 +1810,11 @@ pub(crate) fn tool(name: &str, description: &str, properties: Value, required: &
 pub(crate) const LORE: &str = "Horadric keeps notes shared by every session of this project, the lore. Before you explore a part of the code, ask lore_recall about it (words or files): another session may already have found out what you need. When you find out something the next session would otherwise have to find out again, leave it with lore_note, naming its files and, in backticks, the functions and types it is about. A note marked maybe stale is a lead, not a fact: check it, and when it is wrong or outdated leave the right one with replaces. It also keeps an index of the project's code: ask lore_find where a name is defined, lore_calls who calls it, and lore_outline what a file holds, before you grep or read whole files. Every line a Read returns stays in your context window for the rest of the session, and whole files are most of what fills it: outline a file first, then Read the lines you need with offset and limit, and send a search that would read many files to a subagent, whose window dies with it.";
 
 /// What the `initialize` reply tells the session, `browser` when it is
-/// one Horadric started. The Hireling's is told only of the tools it may
-/// use, takeover and the trail: the browser, the desk and the lore are
-/// denied it, and their story cost every one of its turns and misled it.
-/// Its own tools are told of in its system prompt.
+/// one Horadric started. The Hireling's is told here only of takeover and
+/// the trail: the browser and the desk are denied it, and their story and
+/// the lore's, written for a session in a project, cost every one of its
+/// turns and misled it. Its own tools and its memory are told of in its
+/// system prompt.
 fn served_instructions(browser: bool, hireling: bool) -> String {
     match (browser, hireling) {
         (_, true) if cfg!(windows) => format!("{HIRELING_TAKEOVER} {TRAIL}"),

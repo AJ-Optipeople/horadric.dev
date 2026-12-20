@@ -62,7 +62,8 @@ fn unvouched(op: &str, said: Said) -> bool {
 /// What `hireling_clear` answers: the clear is only asked for here, and
 /// the talker still has its turn to finish.
 const CLEARED: &str = "Cleared. Once this turn ends, the human's next sentence goes to a fresh \
-    session that remembers nothing of this one. Finish what you were saying now.";
+    session with nothing of this one in front of it. What was said stays in memory. Finish \
+    what you were saying now.";
 
 /// How much of a session's last reply the listing tells.
 const SAID_CHARS: usize = 240;

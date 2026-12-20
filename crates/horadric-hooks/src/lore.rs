@@ -64,6 +64,20 @@ impl Place {
 
     /// The project `cwd` is in.
     pub fn of(cwd: &Path) -> Result<Place, String> {
+        let state = crate::state_dir().ok_or("there is no folder to keep notes in")?;
+        // The Hireling's folder is no project: its memory goes by its own
+        // name, and git is not asked, which was a wait before each of its
+        // turns in a folder that is no repository.
+        if horadric_core::hireling_talk::is_folder(&cwd.to_string_lossy(), &state) {
+            let key = horadric_core::hireling_talk::KEY.to_string();
+            return Ok(Place {
+                top: cwd.to_path_buf(),
+                cwd: cwd.to_path_buf(),
+                main: None,
+                store: state.join("lore").join(lore::file_name(&key)),
+                key,
+            });
+        }
         let out = git(
             cwd,
             &[
@@ -87,9 +101,7 @@ impl Place {
             _ => (cwd.to_string_lossy().into_owned(), cwd.to_path_buf(), None),
         };
         let key = key.replace('\\', "/").trim_end_matches('/').to_lowercase();
-        let dir = crate::state_dir()
-            .ok_or("there is no folder to keep notes in")?
-            .join("lore");
+        let dir = state.join("lore");
         Ok(Place {
             top,
             cwd: cwd.to_path_buf(),

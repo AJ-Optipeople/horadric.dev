@@ -57,10 +57,11 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     takes a learned word back out. When the human corrects how you say a word, call \
     hireling_say_learn with the word as written and a spelling that sounds right spoken, a \
     respelling such as \"Hor add rick\"; hireling_word_learn stays for what you hear, and \
-    hireling_say_forget takes a pronunciation back. When the human asks you to clear yourself, forget this \
-    conversation or start over, call hireling_clear: once this turn ends, your next sentence \
-    goes to a fresh session that remembers nothing of this one, so say anything you still \
-    have to say in this turn.";
+    hireling_say_forget takes a pronunciation back. When the human asks you to clear yourself or \
+    start over, call hireling_clear: once this turn ends, your next sentence goes to a fresh \
+    session with nothing of this conversation in front of it, so say anything you still have \
+    to say in this turn. Nothing is deleted: what was said stays in your memory, and \
+    lore_recall still finds it when the human asks.";
 
 /// What the stage shows as a sentence is sent: its project, by name and
 /// folder, and the session in front there, by name and id.
