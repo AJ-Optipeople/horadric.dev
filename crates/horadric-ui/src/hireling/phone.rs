@@ -69,18 +69,14 @@ fn is(ch: u32) -> bool {
 /// A phone on channel `ch` talks with the Hireling, taking over from any
 /// other.
 pub fn open(ch: u32, send_to: PhoneSend) {
-    let was = session(|s| {
-        let was = s.take().filter(|w| w.ch != ch);
+    // The server already told a phone it took over from, in serving.rs.
+    session(|s| {
         *s = Some(Session {
             ch,
             send: send_to,
             mic: true,
         });
-        was
     });
-    if let Some(was) = was {
-        (was.send)(json!({"t": "hireling_closed", "why": "taken"}), false);
-    }
     // Counted from nothing for each session and never again within one:
     // the phone takes a number it has seen as late, after a stop too.
     SEQ.store(0, Ordering::Relaxed);
