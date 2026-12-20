@@ -24,9 +24,7 @@ use std::time::Instant;
 
 use horadric_core::cube::Mood;
 use horadric_core::cube::Rgb;
-use horadric_core::edge::{
-    span, taper, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW,
-};
+use horadric_core::edge::{span, taper, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -37,8 +35,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,

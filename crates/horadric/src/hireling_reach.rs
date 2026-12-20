@@ -291,7 +291,10 @@ mod tests {
         // A name becomes the folder the app knows it by.
         let a = json!({ "query": "footer", "project": " website " });
         let v = vouched(true, "lore_recall", &a, &mut app).unwrap().unwrap();
-        assert_eq!(v, json!({ "query": "footer", "project": "C:/work/website" }));
+        assert_eq!(
+            v,
+            json!({ "query": "footer", "project": "C:/work/website" })
+        );
         // A folder the app does not know is refused, whatever is there.
         let a = json!({ "text": "x", "project": "C:/Users/Ann/.ssh" });
         assert!(vouched(true, "lore_note", &a, &mut app).unwrap().is_err());
@@ -318,7 +321,9 @@ mod tests {
         // Reading its own memory asks nobody.
         let mut never = |_: Value| -> Result<Value, String> { panic!("asked") };
         let a = json!({ "query": "yesterday" });
-        let v = vouched(true, "lore_recall", &a, &mut never).unwrap().unwrap();
+        let v = vouched(true, "lore_recall", &a, &mut never)
+            .unwrap()
+            .unwrap();
         assert_eq!(v, a);
         // Any other session, and any other tool, is left as it is.
         assert!(vouched(false, "lore_note", &a, &mut never).is_none());

@@ -1241,7 +1241,10 @@ impl Ear {
             self.voiced = true;
             self.spoke = true;
             self.last_voice = end;
-            if self.longest.is_some_and(|longest| end - self.start >= longest) {
+            if self
+                .longest
+                .is_some_and(|longest| end - self.start >= longest)
+            {
                 return Some(self.cut(end));
             }
             return None;

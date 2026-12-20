@@ -450,8 +450,7 @@ pub fn set_state(state: OrbState) {
 /// plays shows as speaking there as it does here.
 fn tell_phone() {
     let voice = crate::voice::speaking();
-    let shown =
-        with_model(|m| shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice));
+    let shown = with_model(|m| shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice));
     crate::app::hireling::phone::state(shown);
 }
 

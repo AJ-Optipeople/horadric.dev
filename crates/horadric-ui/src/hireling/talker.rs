@@ -142,8 +142,7 @@ impl App {
     pub(super) fn hireling_keep(&mut self, id: &str) {
         let job = self.shared.registry.lock().ok().and_then(|r| {
             let s = r.get(id)?;
-            let path =
-                horadric_hooks::transcript::path(&s.cwd, s.claude_session_id.as_deref()?)?;
+            let path = horadric_hooks::transcript::path(&s.cwd, s.claude_session_id.as_deref()?)?;
             Some(crate::memory::Keep {
                 path,
                 cwd: s.cwd.clone(),

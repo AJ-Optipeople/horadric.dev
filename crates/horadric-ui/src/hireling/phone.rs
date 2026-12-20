@@ -238,7 +238,10 @@ pub(crate) fn locked_now(_locked: bool) {
 /// Words said to the Hireling, `whole` or the draft so far.
 pub(crate) fn heard(text: &str, whole: bool) {
     if !text.is_empty() {
-        send(json!({"t": "hireling_heard", "text": text, "final": whole}), false);
+        send(
+            json!({"t": "hireling_heard", "text": text, "final": whole}),
+            false,
+        );
     }
 }
 
@@ -257,6 +260,8 @@ pub(crate) fn line(text: &str) {
 
 /// The orb asks `text`, to be answered yes or no as question `id`.
 pub(crate) fn ask(id: u64, text: &str) {
-    send(json!({"t": "hireling_ask", "id": id.to_string(), "text": text}), false);
+    send(
+        json!({"t": "hireling_ask", "id": id.to_string(), "text": text}),
+        false,
+    );
 }
-

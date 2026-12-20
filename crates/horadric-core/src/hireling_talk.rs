@@ -445,7 +445,9 @@ impl Before {
     pub fn of(session: &str) -> Option<Before> {
         let ok = !session.is_empty()
             && session.len() <= 64
-            && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && session
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
             && !session.starts_with('-');
         ok.then(|| Before {
             session: session.to_string(),

@@ -395,7 +395,8 @@ impl Far {
                 sink(Sound::Frame(frame_out));
             }
             let now = Instant::now();
-            let long = Duration::from_micros(frame.len() as u64 * 1_000_000 / u64::from(PHONE_RATE));
+            let long =
+                Duration::from_micros(frame.len() as u64 * 1_000_000 / u64::from(PHONE_RATE));
             self.clock = self.clock.max(now) + long;
         }
         if !clip.more {

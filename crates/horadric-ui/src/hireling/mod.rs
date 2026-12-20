@@ -1769,9 +1769,7 @@ impl App {
         };
         let held = self.hireling_conversation(&id);
         self.hireling_end(&id);
-        let resume = to
-            .map(|b| b.session)
-            .filter(|c| talker::has_transcript(c));
+        let resume = to.map(|b| b.session).filter(|c| talker::has_transcript(c));
         let lost = back && resume.is_none();
         let before = held.as_deref().and_then(talk::Before::of);
         // Left for a new topic with its conversation not known yet, the
