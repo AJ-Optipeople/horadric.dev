@@ -538,6 +538,8 @@ pub const HORADRIC_POPUPS: &[&str] = &[
     "HoradricOrb",
     // The orb's cube (orb/float.rs): its picture and its hand alike.
     "HoradricCube",
+    // The orb as a band at the screen's top edge (orb/edge.rs).
+    "HoradricEdge",
     "HoradricGhost",
     "HoradricAsk",
     "HoradricDialog",

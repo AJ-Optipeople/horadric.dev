@@ -310,6 +310,10 @@ pub struct SavedState {
     /// Settings. Off, the default, is not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hireling_simple_cube: bool,
+    /// Which face the Hireling shows, from Settings or the cube's menu.
+    /// The cube, the default, is not written.
+    #[serde(default, skip_serializing_if = "crate::edge::Face::is_cube")]
+    pub hireling_face: crate::edge::Face,
     /// The built in stones the human put away, by label, which the tome
     /// leaves out until they are shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

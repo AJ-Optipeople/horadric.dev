@@ -39,7 +39,8 @@ pub const SETTINGS_CLASS: &str = "HoradricSettings";
 pub fn kind_of(class: &str) -> Own {
     match class {
         // The cube is the orb drawn as one (orb/float.rs).
-        "HoradricOrb" | "HoradricCube" => Own::Orb,
+        // The edge is the orb drawn as a band (orb/edge.rs).
+        "HoradricOrb" | "HoradricCube" | "HoradricEdge" => Own::Orb,
         "HoradricDialog" | "HoradricAsk" | "HoradricToast" | "HoradricGhost" => Own::Asks,
         "HoradricTerminal" | "HoradricCluster" => Own::Shows,
         SETTINGS_CLASS => Own::Settings,
