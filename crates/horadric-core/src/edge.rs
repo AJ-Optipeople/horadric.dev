@@ -1,9 +1,12 @@
 //! The Hireling at the screen's rim: its second face beside the cube.
 //!
-//! A hard black band along the top edge of the screen, a few pixels tall
-//! at rest so it reads as the monitor's bezel, whose lower outline moves
+//! A hard black band along the middle of the screen's top edge, a few
+//! pixels tall at rest so it reads as the monitor's bezel, whose lower
+//! outline moves
 //! with whoever speaks, as if something lives just outside the screen and
-//! looks in. No fog and no wide gradient: only the outline moves, and a
+//! looks in. It spans only part of the edge, and its ends run smoothly
+//! back up into the edge, so it reads as the edge pushed down and not as
+//! a box hung from it. No fog and no wide gradient: only the outline moves, and a
 //! thin lit rim traces it, since black alone is lost on a dark program.
 //!
 //! This is the shape alone: given what the Hireling does, the level heard
@@ -31,6 +34,35 @@ impl Face {
     pub fn is_cube(&self) -> bool {
         *self == Face::Cube
     }
+}
+
+/// The share of the monitor's width the band spans, centred.
+pub const SHARE: f32 = 0.4;
+/// The narrowest the band is, in DIPs, so a small screen still shows
+/// the waves; never wider than the monitor.
+pub const NARROWEST: f32 = 480.0;
+/// The share of the band's width, at each end, over which its depth
+/// tapers to nothing.
+pub const TAPER: f32 = 0.22;
+
+/// How wide the band is on a monitor `monitor` DIPs wide.
+pub fn span(monitor: f32) -> f32 {
+    (monitor * SHARE).max(NARROWEST).min(monitor.max(0.0))
+}
+
+/// How much of the depth is kept at `x` along a band `width` wide: none
+/// at the ends, all of it past the taper. Smoothstep, so the outline
+/// leaves the edge flat and meets the full depth flat.
+fn taper(x: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 1.0;
+    }
+    let u = (x / width).clamp(0.0, 1.0);
+    let s = |v: f32| {
+        let v = (v / TAPER).clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
+    };
+    s(u) * s(1.0 - u)
 }
 
 /// The band at rest, in DIPs: thin enough to pass for the bezel.
@@ -236,8 +268,8 @@ impl Edge {
             let w = |(long, hz): (f32, f32)| 0.5 + 0.5 * (tau * (x / long - t * hz)).sin();
             0.6 * w(set[0]) + 0.4 * w(set[1])
         };
-        // The Hireling leans in at the middle of the edge and thins out
-        // toward the corners, where the window buttons are.
+        // The Hireling leans in at the middle of the band and thins out
+        // toward its ends.
         let lean = if width > 0.0 {
             0.35 + 0.65 * (std::f32::consts::PI * (x / width).clamp(0.0, 1.0)).sin()
         } else {
@@ -251,7 +283,7 @@ impl Edge {
             // Squared, so the humps stand apart with flat edge between.
             + self.busy * BUSY * hump * hump
             + self.asking * ASK * breath;
-        depth.clamp(0.0, TALLEST)
+        (taper(x, width) * depth).clamp(0.0, TALLEST)
     }
 
     /// A question's breath now, 0 to 1.
@@ -317,11 +349,30 @@ mod tests {
     fn at_rest_the_band_is_a_flat_still_bezel() {
         let rest = after(Drive::of(Mood::Listening, 0.9, false));
         assert!(!rest.moving());
-        assert!(rest.outline(W, 4.0).iter().all(|p| p[1] == REST));
+        let middle = |e: &Edge| {
+            e.outline(W, 4.0)
+                .into_iter()
+                .filter(|p| p[0] >= W * TAPER && p[0] <= W * (1.0 - TAPER))
+                .all(|p| (p[1] - e.base).abs() < 1e-4)
+        };
+        assert!(rest.base == REST && middle(&rest));
         // Muted, thinner and as still, even with a task out.
         let muted = after(Drive::of(Mood::Muted, 0.0, true));
         assert!(!muted.moving());
-        assert!(muted.outline(W, 4.0).iter().all(|p| p[1] == MUTED));
+        assert!(muted.base == MUTED && middle(&muted));
+    }
+
+    #[test]
+    fn the_band_spans_part_of_the_edge_and_its_ends_meet_it() {
+        assert_eq!(span(1920.0), 1920.0 * SHARE);
+        assert_eq!(span(1000.0), NARROWEST);
+        assert_eq!(span(300.0), 300.0);
+        let own = after(Drive::of(Mood::Speaking, 1.0, true));
+        let o = own.outline(W, 2.0);
+        assert_eq!(o.first().unwrap()[1], 0.0);
+        assert_eq!(o.last().unwrap()[1], 0.0);
+        // Rising from the ends without a step.
+        assert!(o[1][1] < 0.1 && o[o.len() - 2][1] < 0.1);
     }
 
     #[test]
@@ -361,8 +412,9 @@ mod tests {
         let mut e = after(busy);
         assert!(e.moving());
         let peak = |e: &Edge| {
-            // The first hump's top, within one spacing of the left end.
-            (0..BUSY_APART as usize)
+            // A hump's top, within one spacing past the left taper.
+            let from = (W * TAPER).ceil() as usize;
+            (from..from + BUSY_APART as usize)
                 .map(|x| (x, e.depth(x as f32, W)))
                 .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a })
                 .0 as f32

@@ -1,5 +1,5 @@
 //! The window of the Hireling's edge face: a hard black band along the
-//! top of one monitor whose lower outline moves with whoever speaks
+//! middle of one monitor's top edge whose lower outline moves with whoever speaks
 //! (the shape is `horadric_core::edge`), traced by a thin lit rim in the
 //! runes' colour so it is found on a dark program too.
 //!
@@ -13,8 +13,9 @@
 //! exception is its tag ([`super::tag`]), hung from its middle only while
 //! it asks for the talk keys.
 //!
-//! It is only as tall as the deepest swell and the rim's short falloff
-//! under it, and draws only while the
+//! It is only as wide as the band (`horadric_core::edge::span`), centred
+//! on the monitor, and only as tall as the deepest swell and the rim's
+//! short falloff under it, and draws only while the
 //! outline moves: at rest it is a still strip and costs nothing.
 
 use std::cell::{Cell, RefCell};
@@ -23,7 +24,7 @@ use std::time::Instant;
 
 use horadric_core::cube::Mood;
 use horadric_core::cube::Rgb;
-use horadric_core::edge::{Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW};
+use horadric_core::edge::{span, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -272,8 +273,8 @@ impl Gfx {
     }
 }
 
-/// Where the band lies: its monitor's left, top and width in screen
-/// pixels, and that monitor's scale.
+/// Where the band lies: its left, top and width in screen pixels, centred
+/// on its monitor's top edge, and that monitor's scale.
 #[derive(Clone, Copy, PartialEq)]
 struct Place {
     left: i32,
@@ -295,21 +296,18 @@ impl Place {
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let scale = dx.max(96) as f32 / 96.0;
-            if GetMonitorInfoW(m, &mut info).as_bool() {
+            let (left, top, whole) = if GetMonitorInfoW(m, &mut info).as_bool() {
                 let r = info.rcMonitor;
-                Place {
-                    left: r.left,
-                    top: r.top,
-                    width: (r.right - r.left).max(1),
-                    scale,
-                }
+                (r.left, r.top, (r.right - r.left).max(1))
             } else {
-                Place {
-                    left: 0,
-                    top: 0,
-                    width: 1280,
-                    scale,
-                }
+                (0, 0, 1280)
+            };
+            let width = ((span(whole as f32 / scale) * scale).round() as i32).clamp(1, whole);
+            Place {
+                left: left + (whole - width) / 2,
+                top,
+                width,
+                scale,
             }
         }
     }
