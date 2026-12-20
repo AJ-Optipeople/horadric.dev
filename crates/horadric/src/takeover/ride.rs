@@ -398,6 +398,12 @@ impl Takeover {
                     key: self.snap.asked.take().unwrap_or_default(),
                     refused: false,
                 });
+                // A pattern that did nothing: the same click goes as a
+                // real one next time, and the model is told so.
+                let patterned = self.snap.patterned.as_mut();
+                if patterned.is_some_and(|p| p.changed_nothing()) {
+                    out.push(text(super::quiet::REAL_NEXT));
+                }
             }
             out.push(text(format!(
                 "{}\n\n{}",
@@ -413,6 +419,9 @@ impl Takeover {
     /// so any other one between the two is the look that was asked for.
     pub(super) fn not_again(&mut self, name: &str, args: &Value) -> Result<(), String> {
         let last = self.snap.unchanged.take();
+        if let Some(p) = self.snap.patterned.as_mut() {
+            p.another_call();
+        }
         if !is_hireling() || self.part || !acts(name) {
             return Ok(());
         }

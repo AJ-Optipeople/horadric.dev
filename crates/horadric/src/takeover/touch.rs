@@ -101,10 +101,15 @@ pub(crate) fn as_reflex<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// For an action that sends no input but works the program all the same
-/// (a value set or a list expanded through UI Automation): the same look
-/// at the human's touch, the stops and the window in front as a send.
+/// (a value set, a list expanded, a box ticked through UI Automation):
+/// the same look at the stops and the window in front as a send, but not
+/// at the human's touch. A touch hands the mouse and the keyboard back to
+/// the human, and such an action takes neither, so they go on working
+/// while it is done (`stops::without_input`). Esc twice, the talk chord,
+/// Windows asking for administrator rights and a locked PC still stop it
+/// here, a spoken stop and takeover turned off in the app before this.
 pub(super) fn may_act() -> Result<(), String> {
-    if may_send() {
+    if may(false) {
         return Ok(());
     }
     // Taken, so `explain` does not say it a second time.
@@ -150,6 +155,12 @@ pub(super) fn heard(answer: &Value) {
 /// Whether `send` may go on, asked right before every `SendInput`. Always
 /// for any session but the Hireling's.
 pub(super) fn may_send() -> bool {
+    may(true)
+}
+
+/// Whether an action may go on now: one that sends `input`, or one that
+/// sends none, which the human's touch does not hold back.
+fn may(input: bool) -> bool {
     if let Some(why) = uac_up() {
         mark_here("input.refused", None, "uac");
         REFUSED.set(Some(why));
@@ -158,11 +169,11 @@ pub(super) fn may_send() -> bool {
     if !hireling() {
         return true;
     }
-    let mut verdict = check();
+    let mut verdict = check(input);
     // The app may have started again since its memory was found, with
     // memory of its own.
     if verdict == Err(Refusal::DeadHook) && open().is_some() {
-        verdict = check();
+        verdict = check(input);
     }
     let why = match verdict {
         Ok(()) => match elevated_in_front() {
@@ -188,13 +199,26 @@ pub(super) fn stopped() -> Option<&'static str> {
     stops::stopped_since(&f, GO_AHEAD.load(Ordering::Acquire)).map(Refusal::says)
 }
 
-fn check() -> Result<(), Refusal> {
+fn check(input: bool) -> Result<(), Refusal> {
     let go_ahead = GO_AHEAD.load(Ordering::Acquire);
     if hooks::is_helper() {
         let received = RECEIVED.load(Ordering::Acquire);
-        return stops::helper_may_send(&hooks::own(), read(), go_ahead, received, clock());
+        let (own, app) = (hooks::own(), read());
+        return match input {
+            true => stops::helper_may_send(&own, app, go_ahead, received, clock()),
+            false => stops::helper_may_act(&own, app, go_ahead, received, clock()),
+        };
     }
-    stops::may_send(read(), go_ahead, clock())
+    let verdict = stops::may_send(read(), go_ahead, clock());
+    if input {
+        return verdict;
+    }
+    if verdict == Err(Refusal::Touched) {
+        // Counted, so how often the human worked on through an action
+        // can be told from the trace.
+        mark_here("input.spared", None, "touched");
+    }
+    stops::without_input(verdict)
 }
 
 /// Why no input may be sent while Windows asks for administrator rights,

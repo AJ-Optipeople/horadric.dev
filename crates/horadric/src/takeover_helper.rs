@@ -125,6 +125,9 @@ use crate::takeover::{
 };
 use crate::takeover_programs::takeover_admin;
 
+/// One UI Automation pattern in a process of its own, for a click that
+/// takes no pointer.
+pub(crate) mod act;
 /// The helper's own touch and double Esc, for the Hireling.
 pub(crate) mod hooks;
 
@@ -801,6 +804,11 @@ impl Helper {
 /// from the MCP process `pid`, in the windows of `program` alone, until
 /// the session closes the pipe.
 pub fn run(args: &[String]) -> Result<(), String> {
+    // Another helper altogether: one pattern on one element, for the
+    // engine that started it, with no pipe and nothing elevated about it.
+    if args.first().map(String::as_str) == Some(act::COMMAND) {
+        return act::run(&args[1..]);
+    }
     let (name, parent, program) = match args {
         [name, pid, program] => (
             name,
