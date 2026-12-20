@@ -96,6 +96,8 @@ use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, v
 /// `takeover_open`, starting a program that is not open yet.
 mod hit;
 mod open;
+/// A window's text read off its picture, where UI Automation is blind.
+pub(crate) mod ocr;
 pub(crate) mod quiet;
 pub(crate) mod reflex;
 pub(crate) mod ride;

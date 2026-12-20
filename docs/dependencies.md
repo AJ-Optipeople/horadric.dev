@@ -53,6 +53,10 @@ on the cube window's own device (2026-12-15). Its shader is compiled by
 `d3dcompiler_47.dll`, which is in every Windows since 8.1, loaded by hand
 from System32 rather than linked, so a machine without it still starts
 and draws the flat cube; no `windows` feature is added for it.
+In `horadric`, four more for reading a window UI Automation is blind to
+off its picture with Windows' own OCR (`Media_Ocr`, `Graphics_Imaging`
+for the bitmap it takes, `Storage_Streams` for the buffer the bitmap is
+made from, `Globalization` for the language it reads in), 2026-12-20.
 
 `libc` is used in `horadric` and `horadric-pty` for the Unix side of the pty and process code.
 
