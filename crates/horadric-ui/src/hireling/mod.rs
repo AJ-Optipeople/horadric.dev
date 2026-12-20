@@ -5,7 +5,9 @@
 //!
 //! [`say`] is the one way in: the orb's typed text, the sentences its
 //! open microphone hears ([`crate::dictate::open`]) and a reflex that
-//! missed all come through it. A plain command a
+//! missed all come through it, each with where it came from ([`said`]):
+//! typed, spoken in the quiet, or spoken while the PC itself sounded,
+//! which may be a video's words and not the human's. A plain command a
 //! reflex can do is done there without the talker ([`reflex`]). Each
 //! sentence is a trace turn of its own (a rolling turn, see
 //! [`horadric_core::hireling_trace::rolling`]), begun at the chord when
@@ -54,7 +56,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_ahead as ahead_rules;
-use horadric_core::hireling_risk::Ask;
+use horadric_core::hireling_risk::{Ask, Said};
+use horadric_core::hireling_said;
 use horadric_core::hireling_talk::{self as talk, Heard, Memory, Reply};
 use horadric_core::hireling_trace as trace;
 use horadric_core::tree_diff::Seen;
@@ -64,8 +67,8 @@ use crate::orb::{self, OrbState};
 
 /// What the orb shows the moment a sentence goes to the talker, before
 /// any model has answered. Shown, not spoken: said aloud it held the
-/// talker's own first words back behind it, and the open microphone is
-/// deaf while the voice speaks.
+/// talker's own first words back behind it, and through speakers the open
+/// microphone is deaf while the voice speaks.
 const ON_IT: &str = "On it.";
 
 /// How long a talker may take to come up before one that is not running
@@ -115,6 +118,9 @@ struct State {
     /// now, sentences said while it worked joined to it: what the
     /// `hireling_ask` setting judges a risky action by.
     sentence: String,
+    /// Where `sentence` came from, the less sure of them when it is
+    /// several joined. None with no sentence.
+    said: Option<Said>,
     /// A prompt went to the talker and its turn's end was not read yet.
     turn_out: bool,
     /// The turn the command in flight is traced in.
@@ -181,7 +187,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// The `hireling_ask` setting.
-    static ASK: Cell<Ask> = const { Cell::new(Ask::Never) };
+    static ASK: Cell<Ask> = const { Cell::new(Ask::Floor) };
 }
 
 /// When the Hireling asks before a risky action, as set.
@@ -197,6 +203,13 @@ pub(crate) fn set_ask(ask: Ask) {
 /// What the human said for the command at hand, for [`Ask::Unasked`].
 pub(crate) fn sentence() -> String {
     with(|s| s.sentence.clone())
+}
+
+/// Where [`sentence`] came from. With no sentence of the human's at hand
+/// nobody vouches for anything, which is what spoken over output means to
+/// the rules.
+pub(crate) fn said() -> Said {
+    with(|s| s.said).unwrap_or(Said::SpokenOverOutput)
 }
 
 /// Whether the talker's turn now carries the human's words. A turn the
@@ -239,8 +252,9 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 struct Inbox {
     /// Sentences given back by a reflex that did nothing with them.
     said: Vec<String>,
-    /// Sentences the open microphone heard, each with its trace turn.
-    heard: Vec<(String, Option<String>)>,
+    /// Sentences the open microphone heard, each with its trace turn and
+    /// where it came from.
+    heard: Vec<(String, Option<String>, Said)>,
     /// Why the microphone or the speech model failed, last told.
     failed: Option<String>,
     interrupt: bool,
@@ -276,10 +290,11 @@ pub(crate) fn heard(text: String) {
 }
 
 /// A sentence the orb's open microphone heard, from any thread, traced
-/// in `turn`: it goes to [`say`] once the app is woken, as a barge in
-/// while the Hireling acts, the way the talk chord was.
-pub(crate) fn heard_open(text: String, turn: Option<String>) {
-    inbox(|i| i.heard.push((text, turn)));
+/// in `turn` and come from `said`: it goes to [`say`] once the app is
+/// woken, as a barge in while the Hireling acts, the way the talk chord
+/// was.
+pub(crate) fn heard_open(text: String, turn: Option<String>, said: Said) {
+    inbox(|i| i.heard.push((text, turn, said)));
     crate::app::wake();
 }
 
@@ -332,9 +347,15 @@ pub(crate) fn paused() -> bool {
         || crate::hireling_touch::heard_pending()
 }
 
-/// The one way a command reaches the talker. Starts it when it is not
-/// up; the sentence waits until it can take it.
+/// What the human typed to the orb, as a command.
 pub(super) fn say(app: &mut App, text: String) {
+    say_from(app, text, Said::Typed);
+}
+
+/// The one way a command reaches the talker, `from` where the human's
+/// words came. Starts the talker when it is not up; the sentence waits
+/// until it can take it.
+fn say_from(app: &mut App, text: String, from: Said) {
     let text = text.trim().to_string();
     if text.is_empty() {
         with(|s| s.chord_turn = None);
@@ -366,7 +387,8 @@ pub(super) fn say(app: &mut App, text: String) {
     }
     // The voice and the screen's read mark in it from their own threads.
     trace::set_current(Some(turn.clone()));
-    trace::mark(&turn, "text.final", Some(text.len() as u64), "hireling");
+    let note = format!("hireling, {}", hireling_said::word(from));
+    trace::mark(&turn, "text.final", Some(text.len() as u64), &note);
     // The orb's next paint is the first the human sees of it.
     orb::trace_shown(&turn);
     orb::set_heard(&text);
@@ -380,10 +402,15 @@ pub(super) fn say(app: &mut App, text: String) {
         // A cut turn still ending carries no words of the human's.
         let out = s.turn_out && !s.cut_out;
         let working = out || !s.waiting.is_empty() || busy;
-        s.sentence = match working && !s.sentence.is_empty() {
+        let joins = working && !s.sentence.is_empty();
+        s.sentence = match joins {
             true => format!("{}\n{text}", s.sentence),
             false => text.clone(),
         };
+        s.said = Some(match s.said.filter(|_| joins) {
+            Some(before) => hireling_said::joined(before, from),
+            None => from,
+        });
         s.turn = Some(turn.clone());
         s.paused = false;
         s.handed = false;
@@ -570,6 +597,16 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                 }
                 st.turn_out = false;
                 st.last_turn = Some(Instant::now());
+                // The sentence does not outlive its turn: a later turn
+                // nobody spoke for is not judged by it. What still waits
+                // is the next turn's command, and a task handed over is
+                // worked on by the doer under the same words.
+                if !st.handed {
+                    st.sentence = st.waiting.join("\n");
+                    if st.sentence.is_empty() {
+                        st.said = None;
+                    }
+                }
                 st.turn.take()
             });
             if let Some(turn) = turn {
@@ -610,6 +647,12 @@ pub(super) fn ask_clear() {
 /// turn is out as a sentence's would be.
 fn prompted() {
     with(|s| {
+        // The doer is done, and with it the sentence its task came from,
+        // unless the human said more since, which the talker has or gets.
+        if !(s.turn_out && s.human_turn) && s.waiting.is_empty() {
+            s.sentence.clear();
+            s.said = None;
+        }
         s.turn_out = true;
         s.human_turn = false;
         // Calls from here on are this turn's, not a cut one's.
@@ -920,7 +963,7 @@ impl App {
         }
         self.hireling_ahead_tend();
         // A yes or no to the orb's question is its answer, never a stop.
-        let barge = inbox(|i| (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none()));
+        let barge = inbox(|i| (i.heard.iter()).any(|(t, ..)| answers_orb(self, t).is_none()));
         if barge {
             // A sentence heard while the Hireling acts is a barge in, as
             // the talk chord was: the run stops first (its interrupt is in
@@ -974,18 +1017,21 @@ impl App {
             fail(&format!("I cannot hear: {why}"));
         }
         for text in said {
-            say(self, text);
+            // A reflex gave back the sentence it was handed: it came from
+            // where that one did.
+            let from = with(|s| s.said).unwrap_or(Said::Typed);
+            say_from(self, text, from);
         }
-        for (text, turn) in heard {
+        for (text, turn, from) in heard {
             if let Some(t) = &turn {
                 trace::mark(t, "heard", Some(text.len() as u64), "open");
             }
             // The pause ended on the words the talker already has.
-            if self.hireling_ahead_confirm(&text) {
+            if self.hireling_ahead_confirm(&text, from) {
                 continue;
             }
             with(|s| s.chord_turn = turn);
-            say(self, text);
+            say_from(self, text, from);
         }
         reflex::tend();
         self.hireling_watch_talker();

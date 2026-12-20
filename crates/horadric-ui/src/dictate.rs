@@ -34,6 +34,7 @@
 mod ahead;
 pub mod anywhere;
 pub mod open;
+mod output;
 mod plate;
 
 use std::cell::{Cell, RefCell};

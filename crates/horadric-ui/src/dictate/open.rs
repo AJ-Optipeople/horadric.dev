@@ -7,10 +7,21 @@
 //! It is dictation's ear and writer ([`super::Ear`], [`super::writer`]),
 //! with these differences. Nothing goes to the model unless it sounds
 //! like speech ([`sounds_like_speech`]), so the room, the keyboard and a
-//! cough cost no CPU and no model call. It hears nothing while the
-//! Hireling's own voice speaks, while a dictation records elsewhere, and
-//! while the PC is locked: what is heard then is dropped, not kept for
-//! later.
+//! cough cost no CPU and no model call. It hears nothing while a
+//! dictation records elsewhere and while the PC is locked: what is heard
+//! then is dropped, not kept for later.
+//!
+//! Whether it hears while the Hireling's own voice speaks depends on
+//! where the PC's sound goes ([`super::output`]). Into a headset or
+//! headphones the microphone does not hear the voice, so it stays open,
+//! and the human speaking over the voice cuts it at once
+//! ([`Out::Barge`], decided 2026-12-20): what they say is a sentence like
+//! any other, "stop" too. Through speakers it would hear itself, and
+//! nothing cancels that echo here, so it is deaf until the voice is done.
+//!
+//! Each sentence is also told apart from what the PC itself played: the
+//! output's loudness is measured under its speech, and the sentence goes
+//! on with where it came from ([`horadric_core::hireling_said`]).
 //!
 //! And the end of a sentence comes as soon as the human is done, and not
 //! before. A quarter second after speech stops, what was said so far is
@@ -44,9 +55,12 @@ use std::time::Duration;
 
 use horadric_core::hireling_ahead as ahead;
 use horadric_core::hireling_hush::{faded, hush, Hush, Pace};
-use horadric_core::reflex::early;
+use horadric_core::hireling_said::{self as said, Over, Said, Sample};
 use horadric_core::hireling_trace as trace;
+use horadric_core::reflex::early;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use super::output::{Kind, Output};
 use super::{ms, Ear, Job, TAIL};
 
 /// Speech that begins this soon after a sentence went is its second
@@ -152,6 +166,32 @@ struct Draft {
 
 static DRAFT: Mutex<Option<Draft>> = Mutex::new(None);
 
+/// Where each sentence on its way to the writer came from, by its trace
+/// turn: the writer hands back only the words and the turn.
+static SAIDS: Mutex<Vec<(String, Said)>> = Mutex::new(Vec::new());
+
+/// Keeps where the sentence traced in `turn` came from until its words
+/// are back.
+fn keep_said(turn: &str, said: Said) {
+    if let Ok(mut all) = SAIDS.lock() {
+        // A writer that failed leaves its own behind; a handful is plenty.
+        if all.len() >= 8 {
+            all.remove(0);
+        }
+        all.push((turn.to_string(), said));
+    }
+}
+
+/// Where the sentence traced in `turn` came from. One nothing was kept
+/// for is vouched for by nobody.
+fn take_said(turn: Option<&str>) -> Said {
+    let kept = SAIDS.lock().ok().and_then(|mut all| {
+        let at = all.iter().position(|(t, _)| Some(t.as_str()) == turn)?;
+        Some(all.remove(at).1)
+    });
+    kept.unwrap_or(Said::SpokenOverOutput)
+}
+
 /// Opens the microphone, unless it is open. False when the speech model
 /// is not on this machine yet: the orb says how to get it rather than
 /// fetch hundreds of megabytes unasked.
@@ -237,6 +277,7 @@ pub fn take_draft() -> Option<String> {
 /// the one.
 pub(super) fn heard(gen: u64, text: Result<String, String>, turn: Option<String>) {
     let live = gen == GEN.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire);
+    let from = take_said(turn.as_deref());
     // Whatever is not said lets go of an answer the app held for it, and
     // of a turn the talker began on it ahead of its pause.
     let mark = |why: &str| {
@@ -251,7 +292,7 @@ pub(super) fn heard(gen: u64, text: Result<String, String>, turn: Option<String>
         _ if !live => mark("mic closed"),
         // The writer's own sentence, which the ear could not judge.
         Ok(text) if !acting && hush(&text, false) == Hush::Hold => mark("hold"),
-        Ok(text) if worth_saying(&text) => crate::app::hireling::heard_open(text, turn),
+        Ok(text) if worth_saying(&text) => crate::app::hireling::heard_open(text, turn, from),
         Ok(_) => mark("no words"),
         Err(e) => {
             crate::app::hireling::resume_dropped();
@@ -281,6 +322,11 @@ pub(super) fn written(gen: u64, seq: u64, text: Result<String, String>, took: Du
 /// a failure and after dictation's longest recording, each sentence said
 /// as it ends.
 fn listen(gen: u64, stop: &AtomicBool) {
+    // For the output's meter, which lives across the recordings below,
+    // each of which sets COM up and lets it go again.
+    // SAFETY: paired with the CoUninitialize at the end of this thread.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let mut output = Output::new();
     let mut ear = OpenEar::new();
     let mut turns = Turns::default();
     let mut failed = false;
@@ -300,7 +346,14 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 ASKED.load(Ordering::Relaxed),
                 ACTING.load(Ordering::Relaxed),
             );
-            if crate::voice::speaking() || super::recording() || LOCKED.load(Ordering::Acquire) {
+            // Speakers nobody could ask about may sound: deaf to the voice.
+            let sample = output.as_mut().map_or(Sample::Unknown, Output::sample);
+            let speaking = crate::voice::speaking();
+            ear.set_output(sample, speaking);
+            // The voice through speakers is heard by the microphone, and
+            // nothing here cancels that echo: it would command itself.
+            let echo = speaking && !sample.echo_free();
+            if echo || super::recording() || LOCKED.load(Ordering::Acquire) {
                 outs.extend(ear.deaf());
                 HEARING.store(false, Ordering::Release);
                 LEVEL.store(0, Ordering::Relaxed);
@@ -309,8 +362,9 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 HEARING.store(ear.voiced(), Ordering::Release);
                 LEVEL.store(loudness(chunk).to_bits(), Ordering::Relaxed);
             }
+            let kind = output.as_ref().and_then(Output::kind);
             for out in outs {
-                act(gen, out, &mut turns);
+                act(gen, out, &mut turns, kind);
             }
             false
         });
@@ -332,6 +386,26 @@ fn listen(gen: u64, stop: &AtomicBool) {
     HEARING.store(false, Ordering::Release);
     LEVEL.store(0, Ordering::Relaxed);
     super::tick(false);
+    // Its COM pointers go before COM does.
+    drop(output);
+    if com {
+        // SAFETY: pairs with the CoInitializeEx at the top.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Marks where the sentence traced in `turn` came from, and keeps it for
+/// when its words are said. `kind` is where the PC's sound goes.
+fn mark_said(turn: &str, over: Over, kind: Option<Kind>) {
+    let from = over.said();
+    let device = kind.map_or("no output", Kind::word);
+    let voice = match crate::voice::speaking() {
+        true => ", the voice speaking",
+        false => "",
+    };
+    let note = format!("{}, {device}{voice}", said::word(from));
+    trace::mark(turn, trace::SAID, Some(over.percent()), &note);
+    keep_said(turn, from);
 }
 
 /// The trace turn of each phrase written down or said, made at its first
@@ -365,7 +439,7 @@ impl Turns {
     }
 }
 
-fn act(gen: u64, out: Out, turns: &mut Turns) {
+fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>) {
     match out {
         Out::Write {
             seq,
@@ -397,18 +471,26 @@ fn act(gen: u64, out: Out, turns: &mut Turns) {
             phrase,
             text,
             quiet,
+            over,
         } => {
             // Already written: said at once, the pause that ended it in
             // the note, so the trace shows the time from the last word.
             let turn = turns.done(phrase);
             let note = format!("open early, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", None, &note);
+            mark_said(&turn, over, kind);
             heard(gen, Ok(text), Some(turn));
         }
-        Out::Sentence { phrase, pcm, quiet } => {
+        Out::Sentence {
+            phrase,
+            pcm,
+            quiet,
+            over,
+        } => {
             let turn = turns.done(phrase);
             let note = format!("open, {} ms quiet", quiet * 1000 / ms(1000));
             trace::mark(&turn, "speech.end", Some(pcm.len() as u64), &note);
+            mark_said(&turn, over, kind);
             let _ = super::writer().send(Job::Sentence {
                 gen,
                 pcm,
@@ -424,6 +506,13 @@ fn act(gen: u64, out: Out, turns: &mut Turns) {
             }
         }
         Out::Unsaid => crate::app::hireling::early_unsaid(),
+        Out::Barge { phrase, speech } => {
+            // From this thread, not at the app's next wake: the human is
+            // talking over it now.
+            crate::voice::stop();
+            let heard = (speech * 1000 / ms(1000)) as u64;
+            trace::mark(&turns.of(phrase), trace::BARGE, Some(heard), "voice stopped");
+        }
     }
 }
 
@@ -443,16 +532,19 @@ enum Out {
     Draft { phrase: u64, text: String },
     /// The sentence ended with its words written: said now. `quiet` is
     /// the quiet after its last word, in samples.
+    /// `over` is what the PC played under its speech.
     Said {
         phrase: u64,
         text: String,
         quiet: usize,
+        over: Over,
     },
     /// The sentence ended with no writing of it: the writer writes it.
     Sentence {
         phrase: u64,
         pcm: Vec<f32>,
         quiet: usize,
+        over: Over,
     },
     /// Speech began again within [`JOIN`] of the last sentence going.
     Resumed,
@@ -466,6 +558,9 @@ enum Out {
     /// The sentence told [`Out::Early`] is not what the human says: they
     /// went on, or it came to nothing said.
     Unsaid,
+    /// The human speaks while the Hireling's voice does, `speech` samples
+    /// of it so far: the voice stops for them. Once a phrase.
+    Barge { phrase: u64, speech: usize },
 }
 
 /// A sentence told to the app ahead of its pause.
@@ -500,6 +595,7 @@ struct Ended {
     phrase: u64,
     pcm: Vec<f32>,
     quiet: usize,
+    over: Over,
 }
 
 /// Dictation's [`Ear`] over a microphone that never closes: only the
@@ -554,6 +650,14 @@ struct OpenEar {
     /// The writing last weighed for going ahead, so each is weighed once.
     weighed: Option<u64>,
     level: Level,
+    /// What the PC plays, and whether the Hireling's voice speaks, as of
+    /// this chunk (see [`OpenEar::set_output`]).
+    output: Sample,
+    speaking: bool,
+    /// What the PC played under this phrase's speech.
+    over: Over,
+    /// This phrase cut the voice already.
+    barged: bool,
 }
 
 /// How loud this phrase's speech was, for how its end fell.
@@ -611,7 +715,17 @@ impl OpenEar {
             ahead: None,
             weighed: None,
             level: Level::default(),
+            output: Sample::Silent,
+            speaking: false,
+            over: Over::default(),
+            barged: false,
         }
+    }
+
+    /// What the PC plays as the next chunk is heard, and whether the
+    /// Hireling's voice speaks then.
+    fn set_output(&mut self, output: Sample, speaking: bool) {
+        (self.output, self.speaking) = (output, speaking);
     }
 
     fn set_turn(&mut self, pace: Pace, asked: bool, acting: bool) {
@@ -684,6 +798,10 @@ impl OpenEar {
         } else if self.ear.voiced {
             if self.ear.last_voice == self.end {
                 self.level.add(super::speech::loudness(chunk));
+                // Only under speech: what the PC plays in the pause after
+                // says nothing of whose words these are.
+                let heard = (chunk.len() * 1000 / ms(1000)) as u64;
+                self.over.add(self.output, heard);
             }
             if self.hold_until.take().is_some() {
                 // What the hold waited for: the app's hold is its.
@@ -695,6 +813,16 @@ impl OpenEar {
             let speech = self.ear.voiced_len;
             if (self.ahead.as_ref()).is_some_and(|a| speech >= a.speech + WENT_ON) {
                 self.unsay(&mut out);
+            }
+            // As much speech as makes a command, dense as a voice: a
+            // cough or the keyboard does not silence the Hireling.
+            let span = self.ear.last_voice - self.ear.first_voice;
+            if self.speaking && !self.barged && sounds_like_speech(speech, span) {
+                self.barged = true;
+                out.push(Out::Barge {
+                    phrase: self.phrase,
+                    speech,
+                });
             }
             self.judge(every, &mut out);
         }
@@ -721,6 +849,7 @@ impl OpenEar {
         let got = self.got.take().filter(|(r, _)| r.covers(id, voice));
         let hold = got.as_ref().is_some_and(|(_, text)| self.wait(text).1);
         let resumed = std::mem::take(&mut self.resumed);
+        let over = self.over;
         self.next_phrase();
         if hold {
             self.unsay(out);
@@ -742,6 +871,7 @@ impl OpenEar {
                 phrase: id,
                 text,
                 quiet,
+                over,
             });
             return;
         }
@@ -754,12 +884,14 @@ impl OpenEar {
                     phrase: id,
                     pcm,
                     quiet,
+                    over,
                 })
             }
             _ => out.push(Out::Sentence {
                 phrase: id,
                 pcm,
                 quiet,
+                over,
             }),
         }
     }
@@ -851,11 +983,13 @@ impl OpenEar {
                     phrase: e.phrase,
                     text,
                     quiet: e.quiet,
+                    over: e.over,
                 },
                 Err(_) => Out::Sentence {
                     phrase: e.phrase,
                     pcm: e.pcm,
                     quiet: e.quiet,
+                    over: e.over,
                 },
             });
             return out;
@@ -889,11 +1023,13 @@ impl OpenEar {
         // And the app sets it against what went ahead.
         self.ahead = None;
         self.sent_at = Some(self.end);
+        let over = self.over;
         let phrase = self.next_phrase();
         out.push(Out::Said {
             phrase,
             text,
             quiet,
+            over,
         });
     }
 
@@ -910,6 +1046,8 @@ impl OpenEar {
         self.early = false;
         self.weighed = None;
         self.level = Level::default();
+        self.over = Over::default();
+        self.barged = false;
         self.phrase += 1;
         self.phrase - 1
     }
@@ -1012,6 +1150,10 @@ mod tests {
         /// The sentences told ahead of their pause, each with where.
         ahead: Vec<(usize, String)>,
         unsaid: usize,
+        /// Where the voice was cut, in samples.
+        barges: Vec<usize>,
+        /// Where each sentence that came out came from.
+        from: Vec<Said>,
     }
 
     impl<'a> Writer<'a> {
@@ -1027,6 +1169,8 @@ mod tests {
                 dropped: 0,
                 ahead: Vec::new(),
                 unsaid: 0,
+                barges: Vec::new(),
+                from: Vec::new(),
             }
         }
 
@@ -1055,10 +1199,15 @@ mod tests {
                                     .push((tick + self.late, seq, (self.says)(pcm.len())));
                             }
                             Out::Draft { text, .. } => self.drafts.push(text),
-                            Out::Said { text, .. } => came.push(Came::Said(ear.end, text)),
-                            Out::Sentence { pcm, .. } => {
+                            Out::Said { text, over, .. } => {
+                                self.from.push(over.said());
+                                came.push(Came::Said(ear.end, text))
+                            }
+                            Out::Sentence { pcm, over, .. } => {
+                                self.from.push(over.said());
                                 came.push(Came::Sentence(ear.end, pcm.len()))
                             }
+                            Out::Barge { .. } => self.barges.push(ear.end),
                             Out::Resumed => self.resumed += 1,
                             Out::Dropped => self.dropped += 1,
                             Out::Early { text, .. } => self.ahead.push((ear.end, text)),
@@ -1612,6 +1761,69 @@ mod tests {
         }
         // While the Hireling acts it is a barge in, at the usual pause.
         assert!(after("Scroll down.", true) >= floor);
+    }
+
+    #[test]
+    fn speech_over_the_voice_cuts_it_once_and_is_a_sentence_of_its_own() {
+        // The voice speaks into a headset; the human says "Stop." over it.
+        let parts = [(0.001, 1.0), (0.1, 0.5), (0.001, 1.5)];
+        let mut ear = OpenEar::new();
+        ear.set_output(Sample::Private, true);
+        let says = said("Stop.");
+        let mut w = Writer::new(4, &says);
+        let came = w.hear(&mut ear, &parts);
+        let [Came::Said(_, text)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        assert_eq!(text, "Stop.");
+        let [at] = w.barges.as_slice() else {
+            panic!("{:?}", w.barges)
+        };
+        // Cut while the word is still said, not at the pause after it.
+        let into = at - ms(1000);
+        assert!((MIN_SPEECH..ms(450)).contains(&into), "{into}");
+        // With the voice quiet nothing is cut.
+        let mut ear = OpenEar::new();
+        let mut w = Writer::new(4, &says);
+        w.hear(&mut ear, &parts);
+        assert!(w.barges.is_empty());
+    }
+
+    #[test]
+    fn a_cough_or_typing_over_the_voice_does_not_cut_it() {
+        let mut ear = OpenEar::new();
+        ear.set_output(Sample::Private, true);
+        let says = said("Stop.");
+        let mut w = Writer::new(4, &says);
+        w.hear(&mut ear, &[(0.001, 1.0), (0.2, 0.2), (0.001, 3.5)]);
+        let keys: Vec<(f32, f32)> = (0..20).flat_map(|_| [(0.2, 0.02), (0.001, 0.18)]).collect();
+        w.hear(&mut ear, &keys);
+        assert!(w.barges.is_empty(), "{:?}", w.barges);
+    }
+
+    #[test]
+    fn a_sentence_goes_on_with_what_the_pc_played_under_it() {
+        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 2.5)];
+        let from = |output: Sample| {
+            let mut ear = OpenEar::new();
+            ear.set_output(output, false);
+            let says = said("Send it.");
+            let mut w = Writer::new(5, &says);
+            w.hear(&mut ear, &parts);
+            w.from
+        };
+        assert_eq!(from(Sample::Speakers(0.0)), [Said::SpokenQuiet]);
+        assert_eq!(from(Sample::Speakers(0.3)), [Said::SpokenOverOutput]);
+        assert_eq!(from(Sample::Private), [Said::SpokenQuiet]);
+        // The next phrase is judged on its own speech.
+        let mut ear = OpenEar::new();
+        let says = said("Send it.");
+        let mut w = Writer::new(5, &says);
+        ear.set_output(Sample::Speakers(0.3), false);
+        w.hear(&mut ear, &parts);
+        ear.set_output(Sample::Speakers(0.0), false);
+        w.hear(&mut ear, &[(0.001, 3.0), (0.1, 1.2), (0.001, 2.5)]);
+        assert_eq!(w.from, [Said::SpokenOverOutput, Said::SpokenQuiet]);
     }
 
     #[test]

@@ -263,7 +263,12 @@ impl App {
     /// went ahead: it is the human's command from here, what the talker
     /// said meanwhile is shown and said, and what it would do is judged.
     /// False leaves the sentence to [`super::say`], which cuts the turn.
-    pub(super) fn hireling_ahead_confirm(&mut self, text: &str) -> bool {
+    /// `from` is where the words came from.
+    pub(super) fn hireling_ahead_confirm(
+        &mut self,
+        text: &str,
+        from: horadric_core::hireling_risk::Said,
+    ) -> bool {
         let fits = with(|s| s.ahead.as_ref().is_some_and(|a| rules::same(&a.words, text)));
         // An answer to the orb's question and a window the Hireling does
         // nothing in are `say`'s to tell.
@@ -276,6 +281,7 @@ impl App {
         let turn = with(|s| {
             // What `say` sets for a sentence of the human's.
             s.sentence = text.to_string();
+            s.said = Some(from);
             s.paused = false;
             s.handed = false;
             s.asked = false;
@@ -284,7 +290,8 @@ impl App {
             s.turn.clone()
         });
         if let Some(t) = &turn {
-            trace::mark(t, "text.final", Some(text.len() as u64), "hireling");
+            let note = format!("hireling, {}", horadric_core::hireling_said::word(from));
+            trace::mark(t, "text.final", Some(text.len() as u64), &note);
             let ran = a.sent.map(|at| at.elapsed().as_millis() as u64);
             let note = match (a.sent.is_some(), a.kept.is_empty(), a.ended) {
                 (false, ..) => "not gone yet",

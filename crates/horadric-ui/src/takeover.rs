@@ -513,6 +513,11 @@ pub(super) struct Request {
     /// run), none when it declared none. The session's word, so it only
     /// ever adds a question.
     pub effect: Option<Effect>,
+    /// The engine says the action sends no input and leaves the pointer
+    /// alone (a box ticked through UI Automation). The session's word,
+    /// and all it buys is that a touch's pause does not refuse it, see
+    /// [`pause_refuses`].
+    pub no_input: bool,
 }
 
 /// Why a re-check was answered no: the look it asked after is no longer
@@ -564,10 +569,10 @@ pub(super) fn hireling_verdict(
     floor::verdict(ask, heard, &call_of(r), waivers)
 }
 
-/// Where the human's sentence came from, until the Hireling says: spoken
-/// with nothing sounding, which waives as a spoken sentence did before.
-/// The real value comes from `hireling` beside its `sentence`, so a
-/// sentence heard over the machine's own sound waives nothing.
+/// Where the tests' sentences came from: spoken with nothing sounding.
+/// A real one's comes from `hireling::said`, so a sentence heard over the
+/// machine's own sound waives nothing.
+#[cfg(test)]
 const SAID_UNTIL_TOLD: Said = Said::SpokenQuiet;
 
 /// The yes to a call. `hireling` is the app's own knowing by the folder
@@ -711,6 +716,8 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         trace: text(body.get("trace")),
         hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
         effect: (body.get("effect").and_then(Value::as_str)).and_then(Effect::parse),
+        no_input: action == Action::Operate
+            && body.get("no_input").and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -882,6 +889,9 @@ pub(super) struct Takeover {
     /// What the human's sentence has let the Hireling do unasked so far:
     /// one "send it" covers one send.
     waived: Waivers,
+    /// The stops' word for the Hireling's last hard stop, as it was when
+    /// the Hireling was last seen not paused, for [`stopped_hard`].
+    stop_seen: u64,
 }
 
 /// A risky question of the Hireling's, asked on the orb, where the human
@@ -896,6 +906,27 @@ struct OrbAsk {
 /// Why the Hireling's action is refused after the human stopped it.
 const HIRELING_STOPPED: &str = "the human stopped the Hireling before this was done, so \
     nothing was done; wait for what they say next";
+
+/// Whether the Hireling's operate action is refused because the human has
+/// it paused. A touch hands the mouse and the keyboard back to the human,
+/// and an action with `no_input` takes neither, so they go on working
+/// while it is done. A hard stop (Esc twice, the talk chord, a spoken or
+/// typed stop) refuses it like any other: `hard` says the pause is one,
+/// by [`stopped_hard`].
+pub(super) fn pause_refuses(paused: bool, no_input: bool, hard: bool) -> bool {
+    paused && (!no_input || hard)
+}
+
+/// Whether the pause in force is a hard stop and not only a touch. `now`
+/// is the stops' own word for the last hard stop (`ghost::last_stop`),
+/// `seen` that word as it was when the Hireling was last seen not paused:
+/// a stop older than that was ended by the human's next sentence, and one
+/// since is what pauses it now, or came on top of the touch that does.
+/// With no word to read there is nothing to tell them apart by, so the
+/// pause is taken for a stop.
+pub(super) fn stopped_hard(seen: u64, now: Option<u64>) -> bool {
+    now != Some(seen)
+}
 
 /// Whether window `hwnd` is this app's own, whatever its program is called.
 pub(super) fn ours(hwnd: isize) -> bool {
@@ -1655,8 +1686,9 @@ impl App {
             // The turn the human's sentence began, none once it ended: a
             // sentence that outlived its turn is given no new waivers.
             let turn = trace::current();
+            let said: Said = super::hireling::said();
             let heard = Heard {
-                said: SAID_UNTIL_TOLD,
+                said,
                 sentence: &sentence,
                 turn: turn.as_deref(),
             };
@@ -1710,8 +1742,19 @@ impl App {
         let hireling = p.request.hireling;
         // A question answered after the human stopped the Hireling does
         // not bring it back: only their next sentence does.
-        if hireling && p.request.action == Action::Operate && super::hireling::paused() {
-            return p.reply.send(json!({ "error": HIRELING_STOPPED }));
+        if hireling {
+            // Read before the pause is asked after, so a stop that lands
+            // between the two is never kept as one from before it.
+            let stop = ghost::last_stop();
+            let paused = super::hireling::paused();
+            let hard = stopped_hard(self.takeover.stop_seen, stop);
+            if let (false, Some(stop)) = (paused, stop) {
+                self.takeover.stop_seen = stop;
+            }
+            let operate = p.request.action == Action::Operate;
+            if operate && pause_refuses(paused, p.request.no_input, hard) {
+                return p.reply.send(json!({ "error": HIRELING_STOPPED }));
+            }
         }
         // The Hireling's stops watch before its yes leaves, or it is no.
         let yes_at = match p.request.action == Action::Operate && hireling {
@@ -2717,8 +2760,54 @@ mod tests {
                 trace: String::new(),
                 hireling: false,
                 effect: None,
+                no_input: false,
             })
         );
+    }
+
+    #[test]
+    fn a_touch_s_pause_lets_an_action_without_input_through_and_a_stop_does_not() {
+        // Not paused: nothing is refused for it.
+        assert!(!pause_refuses(false, false, false));
+        assert!(!pause_refuses(false, true, true));
+        // Paused: input is refused whatever paused it.
+        assert!(pause_refuses(true, false, false));
+        assert!(pause_refuses(true, false, true));
+        // No input: only a hard stop refuses.
+        assert!(!pause_refuses(true, true, false));
+        assert!(pause_refuses(true, true, true));
+    }
+
+    #[test]
+    fn a_pause_is_a_hard_stop_unless_the_stop_word_stands_as_last_seen() {
+        // Never stopped, and seen so: a touch.
+        assert!(!stopped_hard(0, Some(0)));
+        // A stop the next sentence ended, seen while not paused: a touch.
+        assert!(!stopped_hard(700, Some(700)));
+        // A stop since the Hireling was last seen at work.
+        assert!(stopped_hard(700, Some(900)));
+        assert!(stopped_hard(0, Some(900)));
+        // Nothing to read: taken for a stop.
+        assert!(stopped_hard(0, None));
+        assert!(stopped_hard(700, None));
+    }
+
+    #[test]
+    fn only_an_operate_call_s_word_for_no_input_is_read() {
+        let body = |action: &str| {
+            json!({
+                "op": "desktop.allow",
+                "window": {"exe": "AcmeStudio.exe", "title": "Acme Studio"},
+                "action": action,
+                "what": "click CheckBox \"Remember\"",
+                "no_input": true,
+            })
+        };
+        assert!(parse(&body("operate")).unwrap().no_input);
+        assert!(!parse(&body("see")).unwrap().no_input);
+        let mut plain = body("operate");
+        plain.as_object_mut().unwrap().remove("no_input");
+        assert!(!parse(&plain).unwrap().no_input);
     }
 
     #[test]
