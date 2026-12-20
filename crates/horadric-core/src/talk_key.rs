@@ -363,9 +363,7 @@ impl Combo {
         if chord.is_some_and(|c| self.holds(c)) {
             return Some(OWN_CHORD);
         }
-        let Some(key) = self.key else {
-            return None;
-        };
+        let key = self.key?;
         if self.mods == 0 {
             return brief_refusal(key);
         }
