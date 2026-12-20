@@ -100,16 +100,27 @@ pub(crate) fn as_reflex<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// For an action that sends no input but works the program all the same
-/// (a value set, a list expanded, a box ticked through UI Automation):
-/// the same look at the stops and the window in front as a send, but not
-/// at the human's touch. A touch hands the mouse and the keyboard back to
-/// the human, and such an action takes neither, so they go on working
+/// For a click that sends no input but works the program all the same (a
+/// list expanded, a box ticked, a row picked through UI Automation): the
+/// same look at the stops and the window in front as a send, but not at
+/// the human's touch. A touch hands the mouse and the keyboard back to
+/// the human, and such a click takes neither, so they go on working
 /// while it is done (`stops::without_input`). Esc twice, the talk chord,
 /// Windows asking for administrator rights and a locked PC still stop it
 /// here, a spoken stop and takeover turned off in the app before this.
 pub(super) fn may_act() -> Result<(), String> {
-    if may(false) {
+    may_do(stops::Unsent::Click)
+}
+
+/// For a value set through UI Automation. No input is sent, so `send`
+/// never looks, yet a touch holds it back as it holds typed keys: it
+/// overwrites a field the human may be typing in (`stops::spared_by_touch`).
+pub(super) fn may_set() -> Result<(), String> {
+    may_do(stops::Unsent::Value)
+}
+
+fn may_do(what: stops::Unsent) -> Result<(), String> {
+    if may(!stops::spared_by_touch(what)) {
         return Ok(());
     }
     // Taken, so `explain` does not say it a second time.
@@ -158,8 +169,8 @@ pub(super) fn may_send() -> bool {
     may(true)
 }
 
-/// Whether an action may go on now: one that sends `input`, or one that
-/// sends none, which the human's touch does not hold back.
+/// Whether an action may go on now: one the human's touch holds back as
+/// `input` is held (a send, a value set), or one it does not.
 fn may(input: bool) -> bool {
     if let Some(why) = uac_up() {
         mark_here("input.refused", None, "uac");

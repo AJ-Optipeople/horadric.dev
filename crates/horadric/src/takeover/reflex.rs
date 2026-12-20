@@ -15,6 +15,15 @@
 //! Hireling rules: the touch flag before every send, the wider risk, the
 //! refusal of programs that run as administrator.
 //!
+//! A reflex's plain click goes by a UI Automation pattern where the
+//! element's own state can confirm it (a tab picked, a box ticked, a list
+//! opened), as the talker's does: no window comes forward and the pointer
+//! stays the human's. No model stands behind a reflex to look and send
+//! the click again, so the rules are the engine's own (`quiet::for_reflex`,
+//! `quiet::reflex_came`): never by invoke, and what the state does not
+//! confirm is an error the talker hears, never a second click, but for a
+//! pick that did nothing, which is asked about anew as a real click.
+//!
 //! Both calls run on the reflexes' one thread, and the engine is kept
 //! there between them, so the click by ref finds the read the match was
 //! made on and does not read the window again.

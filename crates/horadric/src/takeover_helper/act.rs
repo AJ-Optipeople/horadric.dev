@@ -12,9 +12,12 @@
 //!
 //! It says how far it got on its output, a word a line, so the engine can
 //! tell "nothing was done" from "sent, not confirmed" when it ends this
-//! process: [`FOUND`] right before the pattern is called, then [`DONE`] or
-//! [`FAILED`] with why. [`GONE`] when the element is not there, [`ERROR`]
-//! with why when it never got as far as looking.
+//! process: [`FOUND`] when it has the element, [`CALLING`] right before
+//! the pattern is called, then [`DONE`] or [`FAILED`] with why. A
+//! [`FAILED`] with no [`CALLING`] before it is the pattern that could not
+//! be got, and nothing was done; one after it may have done half its work.
+//! [`GONE`] when the element is not there, [`ERROR`] with why when it
+//! never got as far as looking.
 //!
 //! It runs as whoever starts it and does nothing they could not do with UI
 //! Automation themselves, so it asks nobody: the engine asked the app
@@ -45,11 +48,15 @@ use windows::Win32::UI::HiDpi::{
 /// The first argument that sends `takeover-helper` here.
 pub const COMMAND: &str = "act";
 
-/// The element was found and its pattern is called next.
+/// The element was found and its pattern is got next.
 pub const FOUND: &str = "found";
+/// The pattern was got and is called next: from this word on something
+/// may have been done to the program.
+pub const CALLING: &str = "calling";
 /// The pattern came back well.
 pub const DONE: &str = "done";
-/// The pattern came back with an error, which follows on the line.
+/// Getting the pattern (before [`CALLING`]) or the pattern itself (after
+/// it) came back with an error, which follows on the line.
 pub const FAILED: &str = "failed";
 /// No element of the window has that runtime id any more.
 pub const GONE: &str = "gone";
@@ -195,7 +202,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
     say(FOUND);
-    match unsafe { call(&el, order.way) } {
+    let pattern = match unsafe { pattern(&el, order.way) } {
+        Ok(pattern) => pattern,
+        Err(e) => {
+            say(&format!("{FAILED} {}", one_line(&e)));
+            return Ok(());
+        }
+    };
+    say(CALLING);
+    match unsafe { call(&pattern, order.way) } {
         Ok(()) => say(DONE),
         Err(e) => say(&format!("{FAILED} {}", one_line(&e))),
     }
@@ -267,30 +282,36 @@ unsafe fn id_of(el: &IUIAutomationElement) -> Option<Vec<i32>> {
     id
 }
 
+/// The pattern of `el` that `way` goes by, got and not yet called.
+enum Pattern {
+    Toggle(IUIAutomationTogglePattern),
+    Select(IUIAutomationSelectionItemPattern),
+    Expand(IUIAutomationExpandCollapsePattern),
+    Invoke(IUIAutomationInvokePattern),
+}
+
+/// Gets the pattern `way` goes by. Nothing is done to the program by
+/// this, so an error here is known to have changed nothing.
+unsafe fn pattern(el: &IUIAutomationElement, way: Way) -> windows::core::Result<Pattern> {
+    Ok(match way {
+        Way::Toggle => Pattern::Toggle(el.GetCurrentPattern(UIA_TogglePatternId)?.cast()?),
+        Way::Select => Pattern::Select(el.GetCurrentPattern(UIA_SelectionItemPatternId)?.cast()?),
+        Way::Expand | Way::Collapse => {
+            Pattern::Expand(el.GetCurrentPattern(UIA_ExpandCollapsePatternId)?.cast()?)
+        }
+        Way::Invoke => Pattern::Invoke(el.GetCurrentPattern(UIA_InvokePatternId)?.cast()?),
+    })
+}
+
 /// Calls the one pattern. Nothing else is tried when it fails: a pattern
 /// that fails may have done half its work.
-unsafe fn call(el: &IUIAutomationElement, way: Way) -> windows::core::Result<()> {
-    match way {
-        Way::Toggle => el
-            .GetCurrentPattern(UIA_TogglePatternId)?
-            .cast::<IUIAutomationTogglePattern>()?
-            .Toggle(),
-        Way::Select => el
-            .GetCurrentPattern(UIA_SelectionItemPatternId)?
-            .cast::<IUIAutomationSelectionItemPattern>()?
-            .Select(),
-        Way::Expand => el
-            .GetCurrentPattern(UIA_ExpandCollapsePatternId)?
-            .cast::<IUIAutomationExpandCollapsePattern>()?
-            .Expand(),
-        Way::Collapse => el
-            .GetCurrentPattern(UIA_ExpandCollapsePatternId)?
-            .cast::<IUIAutomationExpandCollapsePattern>()?
-            .Collapse(),
-        Way::Invoke => el
-            .GetCurrentPattern(UIA_InvokePatternId)?
-            .cast::<IUIAutomationInvokePattern>()?
-            .Invoke(),
+unsafe fn call(pattern: &Pattern, way: Way) -> windows::core::Result<()> {
+    match pattern {
+        Pattern::Toggle(p) => p.Toggle(),
+        Pattern::Select(p) => p.Select(),
+        Pattern::Expand(p) if way == Way::Collapse => p.Collapse(),
+        Pattern::Expand(p) => p.Expand(),
+        Pattern::Invoke(p) => p.Invoke(),
     }
 }
 

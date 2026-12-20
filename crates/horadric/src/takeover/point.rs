@@ -16,10 +16,17 @@
 //! Where UI Automation names nothing (a canvas, a remote desktop, a
 //! toolkit of its own) the window's picture is read instead (`ocr`). What
 //! is found that way has a place and no element: it can be framed and
-//! numbered, and a click on its number is a click at a bare point, judged
-//! as a drag's points are, with no name to vouch for it.
+//! numbered, and a click on its number is a click at a point. The app is
+//! told what stands there all the same: the word the number stood beside
+//! ([`Pictured`]), else what the program says is at the point
+//! (`hit::spot`), else that it is a bare point ([`Under`]). A number on
+//! the words "Pay now" is a click on "Pay now", and is asked about as one.
+//!
+//! The numbers and a click at a point are the reflexes' alone
+//! ([`reflex_only`]): the app answers a number the human said, and no
+//! model's session is listed either, so one calling them is refused.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{POINT, RECT};
@@ -36,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    absolute, act_of, actionable, after_action, allow_act, allow_body, allowed, cached_bool,
+    absolute, act_of, actionable, after_action, allow_act_with, allow_body, allowed, cached_bool,
     came_of, centre, covered, front_before, has_place, hwnd, info, is_dialog, list_windows,
     looked, mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, same_window, send,
     session_risk, short, text, told_late, touch, tree_diff, wanted, watch, window_rect, Aim,
@@ -54,6 +61,168 @@ pub(super) fn at_of(args: &Value) -> Option<(i32, i32)> {
     let at = args.get("at")?.as_array()?;
     let n = |i: usize| at.get(i)?.as_i64().and_then(|n| i32::try_from(n).ok());
     (at.len() == 2).then(|| Some((n(0)?, n(1)?))).flatten()
+}
+
+/// What refuses the numbers, or a click at a point, from anything but a
+/// reflex: a model's session has refs, names and a drag's points to act
+/// by, and these two were made for the number the human says.
+pub fn reflex_only(reflex: bool, what: &str) -> Result<(), String> {
+    match reflex {
+        true => Ok(()),
+        false => Err(format!(
+            "{what} is not for a session to call: act by a ref from takeover_snapshot or by a \
+             name, and where there is neither, by takeover_drag with points read off a \
+             takeover_screenshot"
+        )),
+    }
+}
+
+/// How long the words of a numbered window are kept for the click a
+/// number leads to. The app takes the numbers down well before this.
+const PICTURED_FOR: Duration = Duration::from_secs(45);
+
+/// The words read off a window's picture that the numbers were put
+/// beside, kept so a click on such a number can say what it clicks.
+pub struct Pictured {
+    pub hwnd: isize,
+    /// Each word's place on screen and the word itself.
+    pub words: Vec<(Rect, String)>,
+    pub at: Instant,
+}
+
+impl Pictured {
+    /// The word at screen point `p` of window `hwnd`, while it is kept.
+    pub fn word_at(&self, hwnd: isize, p: (i32, i32), now: Instant) -> Option<&str> {
+        if self.hwnd != hwnd || now.duration_since(self.at) > PICTURED_FOR {
+            return None;
+        }
+        word_at(&self.words, p)
+    }
+}
+
+/// The word of `words` whose place holds point `p`.
+pub fn word_at(words: &[(Rect, String)], (x, y): (i32, i32)) -> Option<&str> {
+    words
+        .iter()
+        .find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+        .map(|(_, word)| word.as_str())
+}
+
+/// What a click or a drag at a point lands on, as the app is told it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Under {
+    pub control: String,
+    pub name: String,
+    /// How it is known: [`BY_OCR`], [`BY_HIT`] or [`BY_BARE`].
+    pub by: &'static str,
+}
+
+/// A word read off the window's picture stands at the point.
+pub const BY_OCR: &str = "ocr";
+/// The program said through UI Automation what is at the point.
+pub const BY_HIT: &str = "hit";
+/// Nothing could be told of the point.
+pub const BY_BARE: &str = "bare";
+
+/// What is at a point: the `word` the picture showed there first, since
+/// where it was read UI Automation named next to nothing; else what the
+/// program said (`hit`: a control type and a name); else a bare point. A
+/// word is told as a text, the control type whose name says what a click
+/// on it does.
+pub fn under(word: Option<&str>, hit: Option<(&str, &str)>) -> Under {
+    match (word.map(str::trim).filter(|w| !w.is_empty()), hit) {
+        (Some(word), _) => Under {
+            control: "Text".into(),
+            name: word.into(),
+            by: BY_OCR,
+        },
+        (None, Some((control, name))) => Under {
+            control: control.into(),
+            name: name.into(),
+            by: BY_HIT,
+        },
+        (None, None) => Under {
+            by: BY_BARE,
+            ..Under::default()
+        },
+    }
+}
+
+impl Under {
+    /// As it stands in the question: nothing for a bare point.
+    pub fn said(&self) -> String {
+        match (self.by, self.name.trim()) {
+            (BY_BARE, _) => String::new(),
+            (BY_OCR, name) => format!(" (on the words {:?})", short(name, 40)),
+            (_, "") => format!(" (on a {})", self.control),
+            (_, name) => format!(" (on {} {:?})", self.control, short(name, 40)),
+        }
+    }
+
+    /// As the app reads it beside the act.
+    pub fn json(&self) -> Value {
+        json!({ "control": self.control, "name": self.name, "by": self.by })
+    }
+
+    /// Whether what the program says is there now is still what the
+    /// human was asked about. Only what the program itself said can be
+    /// asked again; a word off the picture and a bare point stand.
+    pub fn still(&self, now: &Under) -> bool {
+        self.by != BY_HIT
+            || (now.by == BY_HIT && now.control == self.control && now.name == self.name)
+    }
+}
+
+/// What refuses a click or a drag whose point holds something else than
+/// the human was asked about.
+pub fn moved_under(was: &Under, now: &Under) -> String {
+    format!(
+        "what is at that point changed since it was asked about{} (now{}), so nothing was sent; \
+         look again and act on what is there",
+        was.said(),
+        match now.said() {
+            s if s.is_empty() => " nothing that can be told".to_string(),
+            s => s,
+        }
+    )
+}
+
+/// How long asking the program what stands at a drag's points may take
+/// in all. A drawing of many strokes is many points, and each is a call.
+pub const ENDS_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The points of a drag where the button goes down or comes up: each
+/// stroke's first point and its last, in order, a point given twice in a
+/// row once. Where both of a stroke are on one control, the stroke is a
+/// click on it.
+pub fn stroke_ends(strokes: &[Vec<(i32, i32)>]) -> Vec<(i32, i32)> {
+    let mut ends: Vec<(i32, i32)> = Vec::new();
+    for stroke in strokes {
+        for p in [stroke.first(), stroke.last()].into_iter().flatten() {
+            if ends.last() != Some(p) {
+                ends.push(*p);
+            }
+        }
+    }
+    ends
+}
+
+/// Which of a drag's `ends` the act is told by, in its control type and
+/// name: the first one a click on which sends, deletes, pays or runs, as
+/// the app's own judgement reads it, so an app that reads only those two
+/// asks whenever any end calls for it. The first end otherwise.
+pub fn telling<'a>(ends: &[&'a Under]) -> Option<&'a Under> {
+    use horadric_core::hireling_risk::{effect_of, Asked};
+    let on_floor = |u: &&&Under| {
+        let click = Asked {
+            kind: Some(Kind::Click),
+            control: &u.control,
+            name: &u.name,
+            ..Asked::default()
+        };
+        effect_of(&click).is_some()
+    };
+    ends.iter().find(on_floor).or(ends.first()).copied()
 }
 
 /// The most frames one question puts up. More than a handful round as
@@ -235,9 +404,12 @@ pub fn place_badges(controls: &[Rect], window: Rect, scale: f32, most: usize) ->
     placed
 }
 
-/// What the app is handed to draw, as the `show` of a look.
-pub fn show_json(kind: &str, items: Vec<Value>, of: usize) -> Value {
-    json!({ "kind": kind, "items": items, "of": of })
+/// What the app is handed to draw, as the `show` of a look. `hwnd` is the
+/// window the items were read from, which for a dialog is not the window
+/// the look is asked for (its owner, by which the grant is kept): the
+/// marks belong to the dialog, and go when it moves or closes.
+pub fn show_json(kind: &str, hwnd: isize, items: Vec<Value>, of: usize) -> Value {
+    json!({ "kind": kind, "hwnd": hwnd, "items": items, "of": of })
 }
 
 /// What a point's answer says: what was framed, and that nothing was
@@ -299,7 +471,7 @@ impl Takeover {
             .iter()
             .map(|m| json!({ "rect": m.rect, "name": m.name }))
             .collect();
-        let answer = show(app, root, &what, reason, show_json("point", items, of));
+        let answer = show(app, root, &what, reason, show_json("point", w.hwnd, items, of));
         self.heard(w, false, answer)?;
         let said = point_said(&w.title, &asked_for, &marks, of, by_text);
         let result = Ok((vec![text(said)], "Framed it on screen.".to_string()));
@@ -382,6 +554,7 @@ impl Takeover {
         root: &Window,
         reason: &str,
     ) -> Result<Vec<Value>, String> {
+        reflex_only(touch::in_reflex(), "takeover_numbers")?;
         let first = format!("number the controls of {:?}", w.title);
         let asked = self.ask_first(app, w, root, false, first, reason)?;
         let read = self.numbered(w);
@@ -420,7 +593,7 @@ impl Takeover {
             .collect();
         let what = format!("number the controls of {:?} for the human", w.title);
         let of = marks.len();
-        let answer = show(app, root, &what, reason, show_json("numbers", items, of));
+        let answer = show(app, root, &what, reason, show_json("numbers", w.hwnd, items, of));
         self.heard(w, false, answer)?;
         let listed = placed
             .iter()
@@ -458,12 +631,16 @@ impl Takeover {
         let mut marks = pressable(&t.nodes, &t.refs, window);
         self.snap.keep(w.hwnd, t.refs, t.elements, &t.nodes);
         let mut by_text = false;
+        // Whatever an earlier numbering read is of a picture gone since.
+        self.snap.pictured = None;
         if marks.len() < FEW {
             if let Ok(words) = read_picture(w) {
+                let mut kept = Vec::new();
                 for (name, (l, t, r, b)) in ocr::pressable(&words) {
                     let rect = [l, t, r, b];
                     if inside(rect, window) && !marks.iter().any(|m| overlap(m.rect, rect)) {
                         by_text = true;
+                        kept.push((rect, name.clone()));
                         marks.push(Mark {
                             rect,
                             name: format!("{:?}", short(&name, 40)),
@@ -471,17 +648,42 @@ impl Takeover {
                         });
                     }
                 }
+                self.snap.pictured = Some(Pictured {
+                    hwnd: w.hwnd,
+                    words: kept,
+                    at: Instant::now(),
+                });
             }
         }
         Ok((marks, by_text))
     }
 
+    /// What a click at screen point `at` of `w` lands on: the word a
+    /// number stood beside there, else what the program says is there.
+    pub(super) fn under_point(&mut self, w: &Window, at: (i32, i32)) -> Under {
+        let pictured = self.snap.pictured.as_ref();
+        let word = pictured.and_then(|p| p.word_at(w.hwnd, at, Instant::now()));
+        if word.is_some() {
+            return under(word, None);
+        }
+        let begun = Instant::now();
+        let spot = self
+            .com()
+            .ok()
+            .and_then(|com| super::hit::spot(&com.uia, &com.one, at, w.pid));
+        mark_here(
+            "point.hit",
+            Some(begun.elapsed().as_millis() as u64),
+            spot.as_ref().map_or("no answer", |s| s.control),
+        );
+        under(None, spot.as_ref().map(|s| (s.control, s.name.as_str())))
+    }
+
     /// `takeover_click` with `at`, a screen point, in place of an
     /// element: the click a number leads to when it stands on what only
-    /// the window's picture showed. Asked about and judged as a drag is,
-    /// which aims at points too: the action names no control, so only the
-    /// window and its dialog speak for it, and the app weighs it as a
-    /// click on nothing named.
+    /// the window's picture showed. No element is named, so the app is
+    /// told what stands at the point instead ([`Under`]) and judges the
+    /// click by that, as it judges a click on an element by its name.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn click_bare<A: FnMut(Value) -> Result<Value, String>>(
         &mut self,
@@ -494,6 +696,7 @@ impl Takeover {
         reason: &str,
         settle: Duration,
     ) -> Result<Vec<Value>, String> {
+        reflex_only(touch::in_reflex(), "A click at a point (at)")?;
         let o = window_rect(w.hwnd);
         let how = match (button, double) {
             ("left", false) => "click".to_string(),
@@ -501,35 +704,36 @@ impl Takeover {
             (b, false) => format!("{b} click"),
             (b, true) => format!("{b} double click"),
         };
-        let what = format!(
-            "{how} at {},{} in {:?}",
-            at.0 - o.left,
-            at.1 - o.top,
-            w.title
-        );
-        let asked = self.ask_first(app, w, root, true, what.clone(), reason)?;
+        let place = format!("{},{}", at.0 - o.left, at.1 - o.top);
+        let first = format!("{how} at {place} in {:?}", w.title);
+        let asked = self.ask_first(app, w, root, true, first, reason)?;
         let said = self.said(w);
+        let on = self.under_point(w, at);
         looked(app, root, asked, Ok(()))?;
+        let what = format!("{how} at {place}{} in {:?}", on.said(), w.title);
         let scene = Scene {
             title: &w.title,
             dialog: is_dialog(w),
             elevated: self.part,
             said: &said,
             target: Target {
-                control: "",
-                name: "",
+                control: &on.control,
+                name: &on.name,
                 automation_id: "",
             },
         };
         let risky = risky || session_risk(Doing::Click, &scene).is_some();
-        let act = act_of(Kind::Click, w, &said, "", "", "");
-        let answer = allow_act(app, root, &what, risky, &act, Some(at), reason, false);
+        let act = act_of(Kind::Click, w, &said, &on.control, &on.name, "");
+        let with = [("by", json!(on.by))];
+        let answer = allow_act_with(app, root, &what, risky, &act, Some(at), reason, false, &with);
         self.heard(w, true, answer)?;
         watch::follow(root);
         let (before, mark, front) = (list_windows(), watch::mark(), front_before());
         self.snap.acting(w);
         mark_here("input.start", None, "click");
-        let acted = same_window(w).and_then(|()| self.click_at(w, at, button, double));
+        let acted = same_window(w)
+            .and_then(|()| self.still_under(w, at, &on))
+            .and_then(|()| self.click_at(w, at, button, double));
         mark_here("input.sent", None, "click");
         let back = after_action(front.as_ref(), w, settle, acted.is_ok(), mark);
         let result = acted.map(|mut said| {
@@ -538,6 +742,26 @@ impl Takeover {
             (vec![text(said.clone())], said)
         });
         report(app, root, &what, result)
+    }
+
+    /// Refuses when what the program says is at `at` is no longer what
+    /// the human was asked about (`was`): they may have taken a minute
+    /// and a half to answer, and the click lands on whatever is there
+    /// now.
+    pub(super) fn still_under(
+        &mut self,
+        w: &Window,
+        at: (i32, i32),
+        was: &Under,
+    ) -> Result<(), String> {
+        if was.by != BY_HIT {
+            return Ok(());
+        }
+        let now = self.under_point(w, at);
+        match was.still(&now) {
+            true => Ok(()),
+            false => Err(moved_under(was, &now)),
+        }
     }
 
     /// A click at screen point `at` in `w`. No element answers for the
@@ -704,6 +928,90 @@ mod tests {
             actions: vec!["invoke"],
             ..Node::default()
         }
+    }
+
+    #[test]
+    fn a_point_is_told_by_the_word_there_then_the_program_then_as_bare() {
+        // A number on the words "Pay now", which only the picture showed.
+        let pay = under(Some("Pay now"), Some(("Pane", "Shop")));
+        assert_eq!((pay.control.as_str(), pay.name.as_str(), pay.by), ("Text", "Pay now", "ocr"));
+        assert_eq!(pay.said(), " (on the words \"Pay now\")");
+        // What the program says is there.
+        let send = under(None, Some(("Button", "Send")));
+        assert_eq!((send.control.as_str(), send.name.as_str(), send.by), ("Button", "Send", "hit"));
+        assert_eq!(send.said(), " (on Button \"Send\")");
+        assert_eq!(under(Some("  "), Some(("Pane", ""))).said(), " (on a Pane)");
+        // Nothing told: a bare point, as before.
+        let bare = under(None, None);
+        assert_eq!((bare.control.as_str(), bare.name.as_str(), bare.by), ("", "", "bare"));
+        assert_eq!(bare.said(), "");
+        assert_eq!(send.json(), json!({ "control": "Button", "name": "Send", "by": "hit" }));
+    }
+
+    #[test]
+    fn a_click_is_not_sent_on_something_else_than_was_asked_about() {
+        let send = under(None, Some(("Button", "Send")));
+        assert!(send.still(&under(None, Some(("Button", "Send")))));
+        assert!(!send.still(&under(None, Some(("Button", "Delete")))));
+        assert!(!send.still(&under(None, Some(("Hyperlink", "Send")))));
+        // The program no longer says: not what was asked about either.
+        assert!(!send.still(&under(None, None)));
+        // A word off the picture and a bare point can not be asked again.
+        assert!(under(Some("Pay now"), None).still(&under(None, None)));
+        assert!(under(None, None).still(&under(None, Some(("Button", "Send")))));
+        let no = moved_under(&send, &under(None, Some(("Button", "Delete"))));
+        assert!(no.contains("Button \"Send\"") && no.contains("Button \"Delete\""), "{no}");
+        assert!(no.contains("nothing was sent"));
+    }
+
+    #[test]
+    fn a_drag_is_told_by_the_end_that_calls_for_a_question() {
+        // Each stroke's first and last point, a tiny stroke's once.
+        let strokes = vec![vec![(1, 1), (5, 5), (9, 9)], vec![(9, 9), (9, 9)], vec![(3, 3)]];
+        assert_eq!(stroke_ends(&strokes), [(1, 1), (9, 9), (3, 3)]);
+        assert!(stroke_ends(&[]).is_empty());
+        let canvas = under(None, Some(("Pane", "Canvas")));
+        let send = under(None, Some(("Button", "Send")));
+        let bare = under(None, None);
+        // A short drag that starts on a canvas and ends on Send.
+        assert_eq!(telling(&[&canvas, &send]), Some(&send));
+        assert_eq!(telling(&[&send, &canvas]), Some(&send));
+        // Nothing on the floor: the first end.
+        assert_eq!(telling(&[&canvas, &bare]), Some(&canvas));
+        assert_eq!(telling(&[&bare]), Some(&bare));
+        assert_eq!(telling(&[]), None);
+        // A word off the picture counts as a name.
+        let pay = under(Some("Pay now"), None);
+        assert_eq!(telling(&[&bare, &pay]), Some(&pay));
+    }
+
+    #[test]
+    fn a_number_s_word_is_found_by_its_place_while_it_is_kept() {
+        let at = Instant::now();
+        let kept = Pictured {
+            hwnd: 5,
+            words: vec![([10, 10, 90, 30], "Pay now".into()), ([10, 40, 90, 60], "Back".into())],
+            at,
+        };
+        assert_eq!(kept.word_at(5, (50, 20), at), Some("Pay now"));
+        assert_eq!(kept.word_at(5, (50, 45), at), Some("Back"));
+        assert_eq!(kept.word_at(5, (50, 35), at), None);
+        // Another window, or long after the numbers went down.
+        assert_eq!(kept.word_at(6, (50, 20), at), None);
+        assert_eq!(kept.word_at(5, (50, 20), at + PICTURED_FOR + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn the_numbers_and_a_click_at_a_point_are_the_reflexes_alone() {
+        assert_eq!(reflex_only(true, "takeover_numbers"), Ok(()));
+        let no = reflex_only(false, "takeover_numbers").unwrap_err();
+        assert!(no.starts_with("takeover_numbers is not for a session to call"), "{no}");
+    }
+
+    #[test]
+    fn what_is_shown_names_the_window_it_was_read_from() {
+        let show = show_json("numbers", 77, vec![json!({ "n": 1 })], 3);
+        assert_eq!(show, json!({ "kind": "numbers", "hwnd": 77, "items": [{ "n": 1 }], "of": 3 }));
     }
 
     #[test]

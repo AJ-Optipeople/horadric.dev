@@ -154,7 +154,7 @@ pub const NEVER_READ_TITLE: &str = "(a window Horadric never reads)";
 
 /// Whether the tool `name` acts on the screen, so its answer carries
 /// what the action changed.
-fn acts(name: &str) -> bool {
+pub(super) fn acts(name: &str) -> bool {
     let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
     matches!(verb, "click" | "type" | "press" | "drag" | "do")
 }
@@ -175,6 +175,34 @@ pub const LOOK_FIRST: &str = "this is the same action that was just answered wit
     the window) and act on what is there; if it has to be this very action after all, send it \
     once more and it goes through";
 
+/// Fewer elements than this in the read of the window acted on, and the
+/// read can not tell whether anything changed: UI Automation is most
+/// likely blind to what the window shows (a remote desktop, a game, a
+/// toolkit of its own), and a title bar's three buttons read the same
+/// whatever happens under them. The idea of `point`'s `FEW`, which reads
+/// such a window's picture instead, set higher since a wrong "nothing
+/// changed" costs more than a number too many.
+pub const BLIND_UNDER: usize = 6;
+
+/// Whether an action on an element of this control type lands on a
+/// surface: a document, a pane, a picture, a text, something drawn by
+/// hand, the window itself, or nothing that could be named. What happens
+/// on one (a stroke on a canvas, a line run in a terminal, a click in a
+/// remote desktop) fires no event and changes no element, so neither the
+/// read nor the watcher can say that nothing happened there.
+pub fn surface(control: &str) -> bool {
+    matches!(
+        control,
+        "" | "Document" | "Pane" | "Image" | "Text" | "Custom" | "Window"
+    )
+}
+
+/// Whether the reads and the watcher can not tell what an action did: it
+/// landed `on_surface`, or the window's read holds too few `elements`.
+pub fn blind(on_surface: bool, elements: usize) -> bool {
+    on_surface || elements < BLIND_UNDER
+}
+
 /// Whether an action changed nothing at all, as far as both the reads and
 /// the watcher can tell: it `opened` no window, the window acted on is
 /// still there (`alive`) and reads the `same` as the session last saw it,
@@ -182,15 +210,23 @@ pub const LOOK_FIRST: &str = "this is the same action that was just answered wit
 /// `changes` since the action but its window coming to the front, which a
 /// real click does itself. A program that is not watched is never said to
 /// be unchanged: text that changed in a document is in no read of what can
-/// be acted on.
+/// be acted on. Nor is anything said where the two are `blind` ([`blind`]):
+/// there every action would be answered "nothing changed" and the same
+/// one refused every other time.
 pub fn nothing_changed(
+    blind: bool,
     opened: bool,
     alive: bool,
     same: bool,
     watched: bool,
     changes: &[What],
 ) -> bool {
-    !opened && alive && same && watched && changes.iter().all(|w| matches!(w, What::Front))
+    !blind
+        && !opened
+        && alive
+        && same
+        && watched
+        && changes.iter().all(|w| matches!(w, What::Front))
 }
 
 /// What names an action for telling it from the next: its tool's verb and
@@ -372,6 +408,8 @@ struct Tally {
     windows: usize,
     /// The window told last read the same as the session last saw it.
     same: bool,
+    /// How many elements the read of the window told last held.
+    read: usize,
 }
 
 /// What rides along with an answer.
@@ -397,7 +435,13 @@ impl Takeover {
         if let Some(told) = self.after_action_told(app) {
             // A script's actions are each checked against what they
             // expect, and its answer says which held.
-            if told.nothing && !name.ends_with("_do") {
+            // The element's own state showed a pattern click act, which
+            // the diff of what can be acted on missed.
+            let acted = (self.snap.patterned.as_ref()).is_some_and(|p| p.acted());
+            if told.nothing && acted {
+                mark_here("ride.nothing", None, "but its state changed");
+            }
+            if told.nothing && !acted && !name.ends_with("_do") {
                 mark_here("ride.nothing", None, "");
                 out.push(text(NOTHING_CHANGED));
                 self.snap.unchanged = Some(Unchanged {
@@ -456,6 +500,7 @@ impl Takeover {
         let mut used = 0;
         let mut done: Vec<isize> = Vec::new();
         let mut same = false;
+        let mut read = 0;
         // Twice: a window that opened while the others were read is looked
         // for again, since the quiet wait may have ended before it came.
         for round in 0..2 {
@@ -491,8 +536,10 @@ impl Takeover {
             }
             if round == 0 {
                 tally.same = false;
+                tally.read = 0;
                 parts.push(self.acted_told(&acted, &mut used, &mut tally, begun, app));
                 same = tally.same;
+                read = tally.read;
             }
         }
         let pid = acted.window.pid;
@@ -517,7 +564,11 @@ impl Takeover {
         } else {
             Vec::new()
         };
-        let nothing = nothing_changed(!done.is_empty(), alive, same, watched, &changes);
+        let blind = blind(self.snap.on_surface, read);
+        if blind && same {
+            mark_here("ride.blind", Some(read as u64), "elements");
+        }
+        let nothing = nothing_changed(blind, !done.is_empty(), alive, same, watched, &changes);
         let out = parts.join("\n\n");
         mark_here(
             "ride.end",
@@ -620,6 +671,7 @@ impl Takeover {
         };
         let items = items_of(&nodes, &refs);
         tally.elements += items.len();
+        tally.read = items.len();
         tally.windows += 1;
         let budget = most.saturating_sub(head.len() + 1);
         tally.same = self.snap.seen.get(w.hwnd).is_some_and(|before| {
@@ -677,11 +729,12 @@ mod tests {
         // Nothing opened, the window is there and reads as before, and the
         // watcher saw only the window come to the front, as a real click
         // makes it.
-        assert!(nothing_changed(false, true, true, true, &[]));
-        assert!(nothing_changed(false, true, true, true, &[What::Front]));
+        assert!(nothing_changed(false, false, true, true, true, &[]));
+        assert!(nothing_changed(false, false, true, true, true, &[What::Front]));
         // A value that changed is in no read of what can be acted on.
-        assert!(!nothing_changed(false, true, true, true, &[What::Value]));
+        assert!(!nothing_changed(false, false, true, true, true, &[What::Value]));
         assert!(!nothing_changed(
+            false,
             false,
             true,
             true,
@@ -689,11 +742,31 @@ mod tests {
             &[What::Front, What::Skipped(0)]
         ));
         // Something opened, the window closed, or its controls changed.
-        assert!(!nothing_changed(true, true, true, true, &[]));
-        assert!(!nothing_changed(false, false, true, true, &[]));
-        assert!(!nothing_changed(false, true, false, true, &[]));
+        assert!(!nothing_changed(false, true, true, true, true, &[]));
+        assert!(!nothing_changed(false, false, false, true, true, &[]));
+        assert!(!nothing_changed(false, false, true, false, true, &[]));
         // A program not watched is never said to be unchanged.
-        assert!(!nothing_changed(false, true, true, false, &[]));
+        assert!(!nothing_changed(false, false, true, true, false, &[]));
+    }
+
+    #[test]
+    fn nothing_changed_is_never_said_where_the_reads_are_blind() {
+        // A canvas, a remote desktop, a terminal: the read is the same
+        // and the watcher heard nothing, whatever the action did.
+        assert!(!nothing_changed(true, false, true, true, true, &[]));
+        // A stroke on Paint's canvas, among a ribbon of buttons.
+        assert!(blind(true, 80));
+        for control in ["", "Document", "Pane", "Image", "Text", "Custom", "Window"] {
+            assert!(surface(control), "{control}");
+        }
+        for control in ["Button", "CheckBox", "ListItem", "TabItem", "Edit", "MenuItem"] {
+            assert!(!surface(control), "{control}");
+        }
+        // A window of which UI Automation shows the title bar and no more.
+        assert!(blind(false, 0));
+        assert!(blind(false, 3));
+        assert!(!blind(false, BLIND_UNDER));
+        assert!(!blind(false, 40));
     }
 
     #[test]

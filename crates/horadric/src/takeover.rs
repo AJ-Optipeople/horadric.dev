@@ -743,8 +743,30 @@ pub fn allow_act<A: FnMut(Value) -> Result<Value, String>>(
     reason: &str,
     no_input: bool,
 ) -> Result<(), String> {
+    allow_act_with(app, window, what, risky, act, point, reason, no_input, &[])
+}
+
+/// [`allow_act`] with more told of the act than its parts hold: each of
+/// `with` is put beside them under its name. For a click or a drag at a
+/// point, which names no element, this is how what stands at the point
+/// is known (`by`) and what stands at each end of a drag (`ends`).
+#[allow(clippy::too_many_arguments)]
+pub fn allow_act_with<A: FnMut(Value) -> Result<Value, String>>(
+    app: &mut A,
+    window: &Window,
+    what: &str,
+    risky: bool,
+    act: &Act,
+    point: Option<(i32, i32)>,
+    reason: &str,
+    no_input: bool,
+    with: &[(&str, Value)],
+) -> Result<(), String> {
     let mut body = allow_body(window, "operate", what, risky, point, reason);
     body["act"] = act_json(act);
+    for (name, value) in with {
+        body["act"][*name] = value.clone();
+    }
     if no_input {
         body["no_input"] = json!(true);
     }
@@ -1786,6 +1808,15 @@ struct Snap {
     /// The last click done by a UI Automation pattern, so the same click
     /// sent again goes as a real one when the pattern did nothing.
     patterned: Option<quiet::Patterned>,
+    /// The last click refused for something passive lying over its
+    /// element, so the same click sent again goes through.
+    covered: Option<hit::Covered>,
+    /// The words the last numbering read off a window's picture, so a
+    /// click on such a number says what it clicks.
+    pictured: Option<point::Pictured>,
+    /// The action under way lands on a surface (`ride::surface`), where
+    /// no read can tell that nothing changed.
+    on_surface: bool,
 }
 
 /// One read of a window: its elements, each beside its ref.
@@ -1837,6 +1868,13 @@ impl Snap {
     /// An action is about to be sent to `w`. Only the Hireling's answers
     /// carry what it changed, so only it pays for the look.
     fn acting(&mut self, w: &Window) {
+        self.acting_on(w, "");
+    }
+
+    /// [`Snap::acting`], on an element of control type `control`, empty
+    /// for a point that names none.
+    fn acting_on(&mut self, w: &Window, control: &str) {
+        self.on_surface = ride::surface(control);
         if ride::is_hireling() {
             self.acted = Some(ride::Acted::now(w));
         }
@@ -3409,6 +3447,9 @@ impl Takeover {
         let flag = |k: &str| args.get(k) == Some(&json!(true));
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         self.not_again(name, args)?;
+        if let Some(c) = self.snap.covered.as_mut() {
+            c.another_call(ride::acts(name));
+        }
         if verb == "windows" {
             let known = |w: &Window| self.granted.contains_key(&w.pid);
             let list = ride::unread_kept_out(list_windows());
@@ -3553,20 +3594,43 @@ impl Takeover {
                 let point = aim_point(&w, &aim);
                 // Picked before the human is asked, so the app is told
                 // whether the pointer will be taken.
-                let pattern = (button == "left" && !double)
-                    .then(|| self.click_pattern(&w, &aim))
-                    .flatten();
-                let quiet = pattern.is_some();
+                let pick = match button == "left" && !double {
+                    true => self.click_pattern(&w, &aim)?,
+                    false => Pick::Real,
+                };
+                let quiet = matches!(pick, Pick::Quiet(..));
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason, quiet);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
-                self.snap.acting(&w);
+                self.snap.acting_on(&w, aim.control);
                 mark_here("input.start", None, "click");
-                let acted = same_window(&w).and_then(|()| match pattern {
-                    Some((way, id)) => self.click_quietly(&w, &aim, way, id),
-                    None => self.click(&w, &aim, button, double),
+                let acted = same_window(&w).and_then(|()| match pick {
+                    Pick::Quiet(way, id) => self.click_quietly(&w, &aim, way, id),
+                    Pick::RealAfter => {
+                        // Used up only now that the click is sent: one
+                        // the app refused leaves the next send real too.
+                        self.snap.patterned = None;
+                        mark_here("click.way", None, "real after pattern");
+                        self.click(&w, &aim, button, double).map(Some)
+                    }
+                    Pick::Real => self.click(&w, &aim, button, double).map(Some),
                 });
+                // A reflex's pattern that did nothing where a real click
+                // can do no harm: the app let a click through that takes
+                // no pointer, so the real one is asked about on its own.
+                let acted = match acted {
+                    Ok(Some(said)) => Ok(said),
+                    Err(no) => Err(no),
+                    Ok(None) => {
+                        mark_here("click.way", None, "real after pattern");
+                        let again =
+                            allow_act(app, &root, &what, risky, &act, point, &reason, false);
+                        self.heard(&w, true, again)
+                            .and_then(|()| same_window(&w))
+                            .and_then(|()| self.click(&w, &aim, button, double))
+                    }
+                };
                 mark_here("input.sent", None, "click");
                 let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
                 let result = acted.map(|mut said| {
@@ -3610,7 +3674,7 @@ impl Takeover {
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
-                self.snap.acting(&w);
+                self.snap.acting_on(&w, aim.control);
                 mark_here("input.start", Some(typed.len() as u64), "type");
                 let acted = same_window(&w).and_then(|()| self.type_in(&w, &aim, typed, submit));
                 mark_here("input.sent", None, "type");
@@ -3646,13 +3710,15 @@ impl Takeover {
                 };
                 let doing = Doing::Press { chord: &chord, key };
                 let risky = flag("risky") || session_risk(doing, &scene).is_some();
-                let act = act_of(Kind::Press, &w, &said, "", &focus.name, key);
+                // With where the keyboard is: Enter on a button does what
+                // the button says, and Delete in a field only edits.
+                let act = act_of(Kind::Press, &w, &said, focus.control, &focus.name, key);
                 let point = focus.at.or_else(|| window_point(&w));
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason, false);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
-                self.snap.acting(&w);
+                self.snap.acting_on(&w, focus.control);
                 // The human may have taken a minute and a half to answer.
                 mark_here("input.start", None, "press");
                 let pressed = same_window(&w)
@@ -3674,32 +3740,63 @@ impl Takeover {
                 let asked = self.ask_first(app, &w, &root, true, what.clone(), &reason)?;
                 let said = self.said(&w);
                 looked(app, &root, asked, Ok(()))?;
-                // A drag aims at points, not at an element, so only the
-                // window and its dialog are judged.
-                let scene = Scene {
-                    title: &w.title,
-                    dialog: is_dialog(&w),
-                    elevated: self.part,
-                    said: &said,
-                    target: Target {
-                        control: "",
-                        name: "",
-                        automation_id: "",
-                    },
-                };
-                let risky = flag("risky") || session_risk(Doing::Click, &scene).is_some();
-                let act = act_of(Kind::Click, &w, &said, "", "", "");
+                // A drag aims at points, not at an element, and a short
+                // stroke is a click. So what stands where each stroke
+                // starts and ends is asked of the program and judged as
+                // a click on it would be.
                 let o = window_rect(w.hwnd);
-                let point = (drag.points().next())
-                    .and_then(|p| picture_to_window(o, p))
-                    .map(|(x, y)| (o.left + x, o.top + y));
-                let answer = allow_act(app, &root, &what, risky, &act, point, &reason, false);
+                let on_screen = |p| picture_to_window(o, p).map(|(x, y)| (o.left + x, o.top + y));
+                let first = drag.points().next().and_then(on_screen);
+                let places: Vec<(i32, i32)> = point::stroke_ends(&drag.strokes)
+                    .into_iter()
+                    .filter_map(on_screen)
+                    .collect();
+                let begun = Instant::now();
+                let ends: Vec<((i32, i32), point::Under)> = places
+                    .into_iter()
+                    .map(|at| match begun.elapsed() < point::ENDS_BUDGET {
+                        true => (at, self.under_point(&w, at)),
+                        // Out of time: told as a bare point, not left out.
+                        false => (at, point::under(None, None)),
+                    })
+                    .collect();
+                let unders: Vec<&point::Under> = ends.iter().map(|(_, u)| u).collect();
+                let told = point::telling(&unders).cloned().unwrap_or_default();
+                let elevated = self.part;
+                let scene = |u: &point::Under| {
+                    let scene = Scene {
+                        title: &w.title,
+                        dialog: is_dialog(&w),
+                        elevated,
+                        said: &said,
+                        target: Target {
+                            control: &u.control,
+                            name: &u.name,
+                            automation_id: "",
+                        },
+                    };
+                    session_risk(Doing::Click, &scene).is_some()
+                };
+                let risky = flag("risky") || scene(&told) || unders.iter().any(|u| scene(u));
+                let act = act_of(Kind::Click, &w, &said, &told.control, &told.name, "");
+                let with = [
+                    ("by", json!(told.by)),
+                    ("ends", unders.iter().map(|u| u.json()).collect()),
+                ];
+                let answer =
+                    allow_act_with(app, &root, &what, risky, &act, first, &reason, false, &with);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let (before, mark, front) = (list_windows(), watch::mark(), front_before());
                 self.snap.acting(&w);
                 mark_here("input.start", None, "drag");
-                let acted = same_window(&w).and_then(|()| drag_in(&w, &drag));
+                let still = |me: &mut Takeover| {
+                    ends.iter()
+                        .try_for_each(|(at, was)| me.still_under(&w, *at, was))
+                };
+                let acted = same_window(&w)
+                    .and_then(|()| still(self))
+                    .and_then(|()| drag_in(&w, &drag));
                 mark_here("input.sent", None, "drag");
                 let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
                 let result = acted.map(|mut said| {
@@ -4640,10 +4737,26 @@ impl Takeover {
         };
         // And on the element itself, not on a menu, a popup or an overlay
         // of the same program over it, which the check above lets by.
+        let kept = self.snap.covered.take();
         if let Some(over) = self.hit_elsewhere(w, aim, (x, y)) {
-            let popup = (top != w.hwnd).then(|| info(top));
-            let popup = popup.as_ref().map(|p| (p.title.as_str(), p.hwnd));
-            return Err(hit::in_the_way(&thing, &over, popup));
+            let id = runtime_id(&aim.el).unwrap_or_default();
+            let apart = top != w.hwnd;
+            let again = kept.is_some_and(|c| c.lets(w.hwnd, &id, over.control, apart));
+            if again {
+                // The same click sent again after a look: what lies over
+                // it does nothing of its own, so it is taken as drawn
+                // there and the click goes where it was aimed.
+                mark_here("click.hit", None, "let through");
+            } else {
+                self.snap.covered = hit::Covered::of(w.hwnd, &id, over.control, apart);
+                let popup = apart.then(|| info(top));
+                let popup = popup.as_ref().map(|p| (p.title.as_str(), p.hwnd));
+                let mut no = hit::in_the_way(&thing, &over.what, popup);
+                if self.snap.covered.is_some() {
+                    no.push_str(hit::AGAIN);
+                }
+                return Err(no);
+            }
         }
         // Taken now: a dialog the click closes has no place after it.
         let o = window_rect(w.hwnd);
@@ -4684,14 +4797,22 @@ impl Takeover {
         ))
     }
 
-    /// The UI Automation pattern a plain left click on `aim` goes by, with
-    /// the element's runtime id, or None for a real click. Only for the
-    /// Hireling's own session: its answers carry what the click changed,
-    /// which is what sends a pattern that did nothing back to the real
-    /// click. The elevated helper and a reflex have no such answer.
-    fn click_pattern(&mut self, w: &Window, aim: &Aim) -> Option<(quiet::Way, Vec<i32>)> {
-        if !ride::is_hireling() || self.part || touch::in_reflex() {
-            return None;
+    /// How a plain left click on `aim` goes: by a UI Automation pattern,
+    /// with the element's runtime id, or as a real click. Only for the
+    /// Hireling, and never in the elevated helper.
+    ///
+    /// Its own session's answers carry what the click changed, which is
+    /// what sends a pattern that did nothing back to the real click when
+    /// the model sends the click again. A reflex has no model to send it
+    /// again, so its click goes by a pattern only where the element's own
+    /// state can confirm it (`quiet::for_reflex`).
+    ///
+    /// Refuses the real click after a pattern when the element's state
+    /// shows the pattern did act after all: a box the diff missed being
+    /// ticked would be unticked by it.
+    fn click_pattern(&mut self, w: &Window, aim: &Aim) -> Result<Pick, String> {
+        if !ride::is_hireling() || self.part {
+            return Ok(Pick::Real);
         }
         let offers = quiet::Offers {
             toggle: aim.toggle,
@@ -4699,30 +4820,49 @@ impl Takeover {
             expand: aim.expand,
             invoke: aim.invoke,
         };
-        let way = quiet::pattern_for(offers, aim.control, aim.expanded, quiet::invoke_on())?;
+        let way = quiet::pattern_for(offers, aim.control, aim.expanded, quiet::invoke_on());
+        let Some(way) = way else {
+            return Ok(Pick::Real);
+        };
         // The pattern's process finds the element by its runtime id.
-        let id = runtime_id(&aim.el).filter(|id| !id.is_empty())?;
-        let real = |p: &quiet::Patterned| p.real_for(w.hwnd, &id);
-        if self.snap.patterned.as_ref().is_some_and(real) {
-            // Once: the real click's own answer says how it went.
-            self.snap.patterned = None;
-            mark_here("click.way", None, "real after pattern");
-            return None;
+        let Some(id) = runtime_id(&aim.el).filter(|id| !id.is_empty()) else {
+            return Ok(Pick::Real);
+        };
+        if touch::in_reflex() {
+            let way = quiet::for_reflex(Some(way), state_now(&aim.el, way));
+            return Ok(way.map_or(Pick::Real, |way| Pick::Quiet(way, id)));
         }
-        Some((way, id))
+        let Some(last) = (self.snap.patterned.as_ref()).filter(|p| p.real_for(w.hwnd, &id))
+        else {
+            return Ok(Pick::Quiet(way, id));
+        };
+        let (before, now) = (last.before, state_now(&aim.el, way));
+        if quiet::falls_back(before, now) {
+            // Kept until the click is sent: the app may yet say no.
+            return Ok(Pick::RealAfter);
+        }
+        // Told once: a click sent after this is a new one, by pattern.
+        self.snap.patterned = None;
+        mark_here("click.way", None, "took after all");
+        Err(match (before, now) {
+            (Some(_), Some(_)) => quiet::took_after_all(&aim.what()),
+            _ => quiet::can_not_tell(&aim.what()),
+        })
     }
 
     /// Clicks `aim` by the pattern `way`, with no input sent, no window
     /// brought forward and the pointer left alone. The pattern is called
     /// in a process of its own (see `quiet`), and whatever comes of it,
-    /// nothing else is tried.
+    /// nothing else is tried here. None is a reflex's pattern that did
+    /// nothing where a real click may follow, which the caller asks the
+    /// app about anew.
     fn click_quietly(
         &mut self,
         w: &Window,
         aim: &Aim,
         way: quiet::Way,
         id: Vec<i32>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         let thing = aim.what();
         waits_on_dialog(w)?;
         // No input is sent, so `send` never looks: the Hireling's stops
@@ -4739,29 +4879,72 @@ impl Takeover {
             at,
             id: id.clone(),
         };
+        // Read right before the pattern, not when the click was picked:
+        // the human may have answered a minute and a half later.
+        let before = state_now(&aim.el, way);
         let came = quiet::run(&order);
+        let after = match came {
+            quiet::Came::Done => settled_state(&aim.el, way, before),
+            _ => None,
+        };
         mark_here(
             "click.way",
             Some(begun.elapsed().as_millis() as u64),
-            &format!("{} {}", way.word(), came.word()),
+            &format!(
+                "{} {}{}",
+                way.word(),
+                came.word(),
+                if quiet::took(before, after) { " took" } else { "" }
+            ),
         );
-        self.snap.patterned = Some(quiet::Patterned::new(w.hwnd, id, &came));
         let did = way.did();
+        if touch::in_reflex() {
+            // No model sends a reflex's click again, so nothing is kept
+            // for a second send.
+            self.snap.patterned = None;
+            return match quiet::reflex_came(way, &came, before, after) {
+                quiet::Reflex::Took => Ok(Some(format!(
+                    "Clicked {thing}: {did} it through UI Automation, without the pointer."
+                ))),
+                quiet::Reflex::Real => Ok(None),
+                quiet::Reflex::Unsure => Err(match came {
+                    quiet::Came::Done => format!(
+                        "{thing} was {did} through UI Automation, but it reads as it did before, \
+                         so whether that worked can not be told. It was not clicked a second \
+                         time, which could undo it; look at it"
+                    ),
+                    quiet::Came::Gone => format!(
+                        "{thing} is gone from the window, so nothing was clicked"
+                    ),
+                    _ => format!(
+                        "{thing} was clicked through UI Automation ({did}), but it is not \
+                         confirmed that it worked. It was not clicked a second time; look at \
+                         what is open"
+                    ),
+                }),
+            };
+        }
+        self.snap.patterned = Some(quiet::Patterned::new(w.hwnd, id, &came, before, after));
         match came {
-            quiet::Came::Done => Ok(format!(
+            quiet::Came::Done => Ok(Some(format!(
                 "Clicked {thing}: {did} it through UI Automation, without the pointer."
-            )),
-            quiet::Came::Unconfirmed => Ok(format!(
+            ))),
+            quiet::Came::Unconfirmed => Ok(Some(format!(
                 "Clicked {thing} through UI Automation ({did}), but it is not confirmed: the \
                  program had not answered after {} ms, so it probably opened a dialog that \
                  waits for an answer. Look again at what is open before anything else. It was \
                  not clicked a second time, and must not be before you have looked.",
                 quiet::DONE_WAIT.as_millis()
-            )),
+            ))),
             quiet::Came::Failed(why) => Err(format!(
-                "{thing} was not {did}: UI Automation said {why}. Nothing else was tried. Look \
-                 at what it shows now; if it still needs the click, send it again and it goes \
-                 as a real click"
+                "{thing} was not {did}: UI Automation would not hand out the pattern ({why}). \
+                 Nothing was done. Look at what it shows now; if it still needs the click, send \
+                 it again and it goes as a real click"
+            )),
+            quiet::Came::Broke(why) => Err(format!(
+                "{thing} may not have been {did}: UI Automation said {why} once the pattern was \
+                 called, which may have done part of it. Nothing else was tried and it was not \
+                 clicked a second time. Look at what it shows now before anything else"
             )),
             quiet::Came::Gone => Err(format!(
                 "{thing} is gone from the window, so nothing was clicked; take a new \
@@ -4779,7 +4962,7 @@ impl Takeover {
     /// element. None when the click lands where it was aimed, and when the
     /// program did not say in time (see `hit` for why that lets the click
     /// go on).
-    fn hit_elsewhere(&mut self, w: &Window, aim: &Aim, point: (i32, i32)) -> Option<String> {
+    fn hit_elsewhere(&mut self, w: &Window, aim: &Aim, point: (i32, i32)) -> Option<hit::Hit> {
         if !hit::on() {
             return None;
         }
@@ -4791,7 +4974,7 @@ impl Takeover {
             Some(begun.elapsed().as_millis() as u64),
             seen.as_ref().map_or("no answer", |h| h.under.word()),
         );
-        seen.filter(|h| !hit::lands(h.under)).map(|h| h.what)
+        seen.filter(|h| !hit::lands(h.under))
     }
 
     fn type_in(
@@ -4805,8 +4988,9 @@ impl Takeover {
         let mut said =
             if aim.writable {
                 // No input is sent, so `send` never looks: the Hireling's
-                // stops must hold here too.
-                touch::may_act()?;
+                // stops must hold here too, and the human's touch with
+                // them, since this overwrites what they may be typing.
+                touch::may_set()?;
                 // A Windows field breaks lines on CR LF.
                 let value = typed.replace("\r\n", "\n").replace('\n', "\r\n");
                 let set = on_the_side(&aim.el, move |el| unsafe {
@@ -5076,6 +5260,58 @@ impl Takeover {
         let png = unsafe { encode(&pixels, width as u32, height as u32, part) }.map_err(win_err)?;
         Ok((png, copied))
     }
+}
+
+/// How a plain left click goes.
+enum Pick {
+    /// A real click.
+    Real,
+    /// A real click because the pattern this element was clicked by
+    /// before did nothing. The promise of it is used up when it is sent.
+    RealAfter,
+    /// By this pattern, on the element with this runtime id.
+    Quiet(quiet::Way, Vec<i32>),
+}
+
+/// How long a program is given to show a pattern's doing in the
+/// element's state, when it did not at once.
+const STATE_SETTLE: Duration = Duration::from_millis(150);
+
+/// The state of `el` that the pattern `way` changes, read live: how it is
+/// ticked, whether it is picked, whether it is open. None for an invoke,
+/// which leaves none, and when the program does not say.
+fn state_now(el: &IUIAutomationElement, way: quiet::Way) -> quiet::State {
+    let property = match way {
+        quiet::Way::Toggle => UIA_ToggleToggleStatePropertyId,
+        quiet::Way::Select => UIA_SelectionItemIsSelectedPropertyId,
+        quiet::Way::Expand | quiet::Way::Collapse => {
+            UIA_ExpandCollapseExpandCollapseStatePropertyId
+        }
+        quiet::Way::Invoke => return None,
+    };
+    // A row's picked is a yes or no, read as one so it is 1 or 0 whatever
+    // number Windows keeps a yes as; the others are numbers.
+    let yes_or_no = way == quiet::Way::Select;
+    read_on_the_side(el, move |el| unsafe {
+        let v: VARIANT = el.GetCurrentPropertyValue(property)?;
+        Ok(match yes_or_no {
+            true => bool::try_from(&v).ok().map(i32::from),
+            false => i32::try_from(&v).ok(),
+        })
+    })
+    .flatten()
+}
+
+/// The state after a pattern came back well. A program may show it a
+/// moment late, so one that reads as `before` is read once more.
+fn settled_state(el: &IUIAutomationElement, way: quiet::Way, before: quiet::State) -> quiet::State {
+    let after = state_now(el, way);
+    let picked = way == quiet::Way::Select && after == Some(1);
+    if before.is_none() || picked || quiet::took(before, after) {
+        return after;
+    }
+    thread::sleep(STATE_SETTLE);
+    state_now(el, way)
 }
 
 /// An operate action in parts, for the patterns the human pre-approved.
@@ -6122,6 +6358,23 @@ mod tests {
         assert!(allow_act(&mut app, &w, "press Enter", false, &act, None, "", false).is_ok());
         assert_eq!(sent["action"], "operate");
         assert_eq!(sent["act"]["kind"], "press");
+        assert!(sent["act"]["by"].is_null());
+        // A click at a point says how what stands there is known, and a
+        // drag what stands at each of its ends, beside the same parts.
+        let on = point::under(None, Some(("Button", "Send")));
+        let click = act_of(Kind::Click, &w, &said, &on.control, &on.name, "");
+        let with = [("by", json!(on.by)), ("ends", json!([on.json()]))];
+        let mut app = |body: Value| {
+            sent = body;
+            Ok(json!({ "allowed": true }))
+        };
+        let asked = allow_act_with(&mut app, &w, "drag", false, &click, None, "", false, &with);
+        assert!(asked.is_ok());
+        assert_eq!(sent["act"]["control"], "Button");
+        assert_eq!(sent["act"]["name"], "Send");
+        assert_eq!(sent["act"]["by"], "hit");
+        assert_eq!(sent["act"]["ends"][0]["name"], "Send");
+        assert_eq!(sent["act"]["texts"], json!(["Replace?"]));
     }
 
     #[test]

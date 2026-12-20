@@ -28,8 +28,20 @@
 //!   screen yet. Toggle and select are on.
 //! - **A way back to the real click.** Some elements offer a pattern that
 //!   does nothing. When a pattern click changed nothing, or failed before
-//!   it acted, the same click sent again goes as a real one
-//!   ([`Patterned`]): the model's own second send, after it was told.
+//!   it was called, the same click sent again goes as a real one
+//!   ([`Patterned`]): the model's own second send, after it was told. One
+//!   that failed in the call itself may have done half its work, and is
+//!   not followed by a real click any more than one not confirmed.
+//! - **The element's own state has the last word.** What the screen's
+//!   diff shows can miss a box that did get ticked. So the state the
+//!   pattern changes (ticked, selected, open) is read before and after,
+//!   and again before any real click: one that would undo what the
+//!   pattern did is refused ([`took`], [`falls_back`]).
+//! - **A reflex too**, with no model to send the click again: its click
+//!   goes by a pattern only where that state can confirm it, and what the
+//!   state does not confirm is said and never mended, but for a row or a
+//!   tab picked, where a real click after it does no more than pick it
+//!   ([`for_reflex`], [`reflex_came`]).
 //! - **Measured.** `click.way` in the trace says which way every click
 //!   went and how it came out, so the share of pattern clicks can be
 //!   counted.
@@ -48,9 +60,9 @@ pub use crate::takeover_helper::act::{Order, Way};
 /// What lets a click be done by the invoke pattern when set to 1.
 pub const INVOKE_ENV: &str = "HORADRIC_HIRELING_INVOKE";
 
-/// How long the process is given to start and find the element. Nothing
-/// has been done to the program until then, so waiting costs only time,
-/// and ending it then is known to have done nothing.
+/// How long the process is given to start, find the element and get its
+/// pattern. Nothing has been done to the program until then, so waiting
+/// costs only time, and ending it then is known to have done nothing.
 pub const START_WAIT: Duration = Duration::from_secs(4);
 
 /// How long the pattern is given once it is called. A program answers one
@@ -143,8 +155,12 @@ pub enum Came {
     Done,
     /// It was called and had not come back when its process was ended.
     Unconfirmed,
-    /// The program refused it, and why.
+    /// The pattern could not be got, and why. It was never called, so
+    /// nothing was done.
     Failed(String),
+    /// The pattern was called and came back with an error, and why. It
+    /// may have done half its work.
+    Broke(String),
     /// The element is not in the window any more. Nothing was done.
     Gone,
     /// It was never called, and why. Nothing was done.
@@ -158,6 +174,7 @@ impl Came {
             Came::Done => "done",
             Came::Unconfirmed => "unconfirmed",
             Came::Failed(_) => "failed",
+            Came::Broke(_) => "broke",
             Came::Gone => "gone",
             Came::NotDone(_) => "not done",
         }
@@ -166,7 +183,9 @@ impl Came {
 
 /// What came of a pattern, from the `lines` its process said before it
 /// ended or was ended. Whether the pattern was called is what matters
-/// most, and the process says so itself, right before it calls.
+/// most, and the process says so itself, right before it calls
+/// (`act::CALLING`): an error before that word changed nothing, one after
+/// it may have.
 pub fn came_of(lines: &[String]) -> Came {
     let after = |word: &str| {
         lines.iter().find_map(|l| {
@@ -177,11 +196,19 @@ pub fn came_of(lines: &[String]) -> Came {
     if after(act::DONE).is_some() {
         return Came::Done;
     }
+    let called = after(act::CALLING).is_some();
     if let Some(why) = after(act::FAILED) {
-        return Came::Failed(why);
+        return match called {
+            true => Came::Broke(why),
+            false => Came::Failed(why),
+        };
     }
-    if after(act::FOUND).is_some() {
+    if called {
         return Came::Unconfirmed;
+    }
+    // Ended while it got the pattern: nothing was called.
+    if after(act::FOUND).is_some() {
+        return Came::NotDone("the program did not hand out the pattern in time".into());
     }
     if after(act::GONE).is_some() {
         return Came::Gone;
@@ -189,6 +216,17 @@ pub fn came_of(lines: &[String]) -> Came {
     match after(act::ERROR) {
         Some(why) => Came::NotDone(why),
         None => Came::NotDone("the program did not answer in time".into()),
+    }
+}
+
+/// Whether the process has said its last word in `lines`, so how long it
+/// takes to end is not waited: every outcome but the two it may still
+/// speak past, called and not back, and not yet called.
+pub fn last_word(lines: &[String]) -> bool {
+    match came_of(lines) {
+        Came::Unconfirmed => false,
+        Came::NotDone(_) => lines.iter().any(|l| l.starts_with(act::ERROR)),
+        _ => true,
     }
 }
 
@@ -231,14 +269,11 @@ pub(super) fn run(order: &Order) -> Came {
         };
         match rx.recv_timeout(left) {
             Ok(line) => {
-                if line == act::FOUND {
+                if line == act::CALLING {
                     called = Some(Instant::now());
                 }
                 lines.push(line);
-                // Its last word: how long it takes to end is not waited.
-                if !matches!(came_of(&lines), Came::Unconfirmed | Came::NotDone(_))
-                    || lines.last().is_some_and(|l| l.starts_with(act::ERROR))
-                {
+                if last_word(&lines) {
                     break;
                 }
             }
@@ -250,10 +285,38 @@ pub(super) fn run(order: &Order) -> Came {
     // modal dialog keeps from coming back, must not outlive the answer.
     let _ = child.kill();
     let _ = child.wait();
-    // What it said between the last look and its end: "found" among it
+    // What it said between the last look and its end: "calling" among it
     // means the pattern was called after all.
     lines.extend(rx.iter());
     came_of(&lines)
+}
+
+/// What the pattern `way` changes on its element, as UI Automation
+/// numbers it: how a box is ticked, whether a row is picked, whether a
+/// list is open. None for what has no such state (a button invoked) or
+/// would not say.
+pub type State = Option<i32>;
+
+/// Whether the pattern did act, read off the element's own state from
+/// `before` it to `after`: only a change both reads show. A row picked
+/// that was picked already reads the same, as a pattern that does nothing
+/// does.
+pub fn took(before: State, after: State) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if b != a)
+}
+
+/// Whether a click done by a pattern, whose state was `before` it, may
+/// now go as a real one, the state being `now`: only when the state did
+/// not change. A box the pattern ticked after all would be unticked by
+/// the real click. Where one of the two reads is missing nothing can be
+/// told, and the click does not go; an element with no state at all (a
+/// button invoked) falls back as before, on the screen's word alone.
+pub fn falls_back(before: State, now: State) -> bool {
+    match (before, now) {
+        (Some(b), Some(n)) => b == n,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// The last click done by a pattern, kept so the same click sent again
@@ -263,6 +326,10 @@ pub struct Patterned {
     pub hwnd: isize,
     /// The element's runtime id.
     pub id: Vec<i32>,
+    /// The element's state before the pattern, for [`falls_back`].
+    pub before: State,
+    /// Its state showed the pattern act, whatever the screen's diff says.
+    pub took: bool,
     /// The program took the pattern: only then does "nothing changed"
     /// mean the pattern does nothing. One not confirmed may still land,
     /// and is never followed by a real click on the engine's own account.
@@ -275,13 +342,17 @@ pub struct Patterned {
 
 impl Patterned {
     /// A pattern click on element `id` of window `hwnd` that came to
-    /// `came`. One the program refused or that was never called is a real
+    /// `came`, the element's state being `before` it and `after`. One
+    /// whose pattern could not be got or that was never called is a real
     /// click next time at once: the model was told so, and sending it
-    /// again is its choice.
-    pub fn new(hwnd: isize, id: Vec<i32>, came: &Came) -> Patterned {
+    /// again is its choice. One that broke in the call is not: it may
+    /// have acted.
+    pub fn new(hwnd: isize, id: Vec<i32>, came: &Came, before: State, after: State) -> Patterned {
         Patterned {
             hwnd,
             id,
+            before,
+            took: *came == Came::Done && took(before, after),
             sure: *came == Came::Done,
             fresh: true,
             real_next: matches!(came, Came::Failed(_) | Came::NotDone(_)),
@@ -293,10 +364,17 @@ impl Patterned {
         self.fresh = false;
     }
 
+    /// Whether the answer being made is this click's and its state showed
+    /// it act, so "nothing changed" is not said of it: the diff missed
+    /// what the element itself tells.
+    pub fn acted(&self) -> bool {
+        self.fresh && self.took
+    }
+
     /// The answer being made says nothing changed. Whether that was this
     /// click's answer, so the click goes as a real one next time.
     pub fn changed_nothing(&mut self) -> bool {
-        if self.fresh && self.sure {
+        if self.fresh && self.sure && !self.took {
             self.real_next = true;
         }
         self.fresh && self.real_next
@@ -306,6 +384,71 @@ impl Patterned {
     /// real one.
     pub fn real_for(&self, hwnd: isize, id: &[i32]) -> bool {
         self.real_next && self.hwnd == hwnd && self.id == id
+    }
+}
+
+/// What refuses the real click after a pattern whose element changed
+/// state after all.
+pub fn took_after_all(thing: &str) -> String {
+    format!(
+        "{thing} did change when it was clicked through UI Automation (its state is not what it \
+         was before that click), so the click worked and was not sent again as a real one, which \
+         would have undone it. Look at what it shows now; if it needs another click after all, \
+         send it again"
+    )
+}
+
+/// What refuses the real click after a pattern when the element's state
+/// can not be read any more.
+pub fn can_not_tell(thing: &str) -> String {
+    format!(
+        "whether {thing} changed when it was clicked through UI Automation can not be told (its \
+         state does not read now), so it was not clicked again, which could undo it. Take a \
+         takeover_snapshot and look at it; if it still needs the click, send it again"
+    )
+}
+
+/// The way a reflex's click goes by a pattern, None for a real click. A
+/// reflex has no model behind it to look and send the click again, so
+/// only what the element's own state can confirm goes by a pattern: not
+/// an invoke, which leaves no state, and nothing whose state does not
+/// read before the click.
+pub fn for_reflex(way: Option<Way>, before: State) -> Option<Way> {
+    way.filter(|w| *w != Way::Invoke && before.is_some())
+}
+
+/// What a reflex does after its pattern click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reflex {
+    /// The state shows it done.
+    Took,
+    /// The pattern did nothing, and a real click does no harm if it did
+    /// after all: asked about anew and sent.
+    Real,
+    /// It can not be told, or a real click could undo it: said, and left.
+    Unsure,
+}
+
+/// What a reflex does after a pattern click by `way` that came to `came`,
+/// the element's state being `before` it and `after`. A row or a tab
+/// picked is done when it reads as picked, changed or not, and is the one
+/// click a real one may follow: picking twice picks once. A box ticked or
+/// a list opened that reads as before may only be slow, and a real click
+/// then would untick or close it again. A pattern that was never called
+/// did nothing, whatever it was.
+pub fn reflex_came(way: Way, came: &Came, before: State, after: State) -> Reflex {
+    if *came != Came::Done {
+        return match came {
+            // Never called, so a real click is the first click.
+            Came::Failed(_) | Came::NotDone(_) => Reflex::Real,
+            _ => Reflex::Unsure,
+        };
+    }
+    match way {
+        Way::Select if after == Some(1) => Reflex::Took,
+        Way::Select if after == Some(0) => Reflex::Real,
+        _ if took(before, after) => Reflex::Took,
+        _ => Reflex::Unsure,
     }
 }
 
@@ -387,14 +530,22 @@ mod tests {
 
     #[test]
     fn what_came_of_a_pattern_is_read_from_how_far_its_process_got() {
-        assert_eq!(said(&["found", "done"]), Came::Done);
+        assert_eq!(said(&["found", "calling", "done"]), Came::Done);
+        // The pattern could not be got: nothing was called.
         assert_eq!(
             said(&["found", "failed The element is not enabled."]),
             Came::Failed("The element is not enabled.".into())
         );
+        // The call itself came back with an error: it may have acted.
+        assert_eq!(
+            said(&["found", "calling", "failed Unspecified error"]),
+            Came::Broke("Unspecified error".into())
+        );
         // Called and not back when the process was ended: it may have
         // acted, and most likely opened a dialog.
-        assert_eq!(said(&["found"]), Came::Unconfirmed);
+        assert_eq!(said(&["found", "calling"]), Came::Unconfirmed);
+        // Ended while the pattern was got: nothing was called.
+        assert!(matches!(said(&["found"]), Came::NotDone(_)));
         // Never called: nothing was done.
         assert_eq!(said(&["gone"]), Came::Gone);
         assert_eq!(
@@ -409,8 +560,9 @@ mod tests {
     #[test]
     fn a_pattern_that_did_nothing_makes_the_same_click_real_next_time() {
         // The program took it, and the answer says nothing changed.
-        let mut p = Patterned::new(5, vec![1, 2], &Came::Done);
+        let mut p = Patterned::new(5, vec![1, 2], &Came::Done, Some(0), Some(0));
         assert!(!p.real_for(5, &[1, 2]));
+        assert!(!p.acted());
         assert!(p.changed_nothing());
         p.another_call();
         assert!(p.real_for(5, &[1, 2]));
@@ -420,22 +572,107 @@ mod tests {
 
         // "Nothing changed" in the answer of a later call is not about
         // this click.
-        let mut p = Patterned::new(5, vec![1, 2], &Came::Done);
+        let mut p = Patterned::new(5, vec![1, 2], &Came::Done, None, None);
         p.another_call();
         assert!(!p.changed_nothing());
         assert!(!p.real_for(5, &[1, 2]));
 
         // One not confirmed may still land: never a real click after it.
-        let mut p = Patterned::new(5, vec![1, 2], &Came::Unconfirmed);
-        assert!(!p.changed_nothing());
-        assert!(!p.real_for(5, &[1, 2]));
+        // Nor one that broke in the call, which may have done half.
+        for came in [Came::Unconfirmed, Came::Broke("no".into())] {
+            let mut p = Patterned::new(5, vec![1, 2], &came, Some(0), Some(0));
+            assert!(!p.changed_nothing(), "{came:?}");
+            assert!(!p.real_for(5, &[1, 2]), "{came:?}");
+        }
 
-        // One refused or never called is a real click next time at once.
+        // One whose pattern could not be got, or that was never called,
+        // is a real click next time at once.
         for came in [Came::Failed("no".into()), Came::NotDone("slow".into())] {
-            let p = Patterned::new(5, vec![1, 2], &came);
+            let p = Patterned::new(5, vec![1, 2], &came, Some(0), Some(0));
             assert!(p.real_for(5, &[1, 2]), "{came:?}");
         }
         // An element that is gone is neither.
-        assert!(!Patterned::new(5, vec![1, 2], &Came::Gone).real_for(5, &[1, 2]));
+        let gone = Patterned::new(5, vec![1, 2], &Came::Gone, None, None);
+        assert!(!gone.real_for(5, &[1, 2]));
+    }
+
+    #[test]
+    fn a_box_that_did_get_ticked_is_never_clicked_again_for_real() {
+        // The diff missed it, the element's own state did not: "nothing
+        // changed" is not this click's, and no real click is promised.
+        let mut p = Patterned::new(5, vec![1, 2], &Came::Done, Some(0), Some(1));
+        assert!(p.acted());
+        assert!(!p.changed_nothing());
+        assert!(!p.real_for(5, &[1, 2]));
+        assert!(took(Some(0), Some(1)));
+        assert!(!took(Some(1), Some(1)));
+        assert!(!took(None, Some(1)));
+        assert!(!took(Some(1), None));
+        // Before the real click the state is read again: it goes only
+        // when the state is what it was before the pattern.
+        assert!(falls_back(Some(0), Some(0)));
+        assert!(!falls_back(Some(0), Some(1)));
+        // A program slow to tick: unchanged right after, changed by now.
+        let slow = Patterned::new(5, vec![1, 2], &Came::Done, Some(0), Some(0));
+        assert!(!falls_back(slow.before, Some(1)));
+        // One read missing tells nothing, so nothing is clicked; no
+        // state at all (a button invoked) goes on the screen's word.
+        assert!(!falls_back(Some(0), None));
+        assert!(!falls_back(None, Some(0)));
+        assert!(falls_back(None, None));
+        assert!(took_after_all("CheckBox \"Bold\"").contains("not sent again"));
+        assert!(can_not_tell("CheckBox \"Bold\"").contains("not clicked again"));
+    }
+
+    #[test]
+    fn the_process_is_waited_for_only_while_it_may_still_speak() {
+        let lines = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert!(!last_word(&lines(&[])));
+        assert!(!last_word(&lines(&["found"])));
+        assert!(!last_word(&lines(&["found", "calling"])));
+        assert!(last_word(&lines(&["found", "calling", "done"])));
+        assert!(last_word(&lines(&["found", "failed no"])));
+        assert!(last_word(&lines(&["found", "calling", "failed no"])));
+        assert!(last_word(&lines(&["gone"])));
+        assert!(last_word(&lines(&["error Access is denied."])));
+    }
+
+    #[test]
+    fn a_reflex_clicks_by_a_pattern_only_what_its_state_can_confirm() {
+        assert_eq!(for_reflex(Some(Way::Select), Some(0)), Some(Way::Select));
+        assert_eq!(for_reflex(Some(Way::Toggle), Some(1)), Some(Way::Toggle));
+        // No state to read, or an invoke, which leaves none: a real click.
+        assert_eq!(for_reflex(Some(Way::Toggle), None), None);
+        assert_eq!(for_reflex(Some(Way::Invoke), Some(0)), None);
+        assert_eq!(for_reflex(None, Some(0)), None);
+
+        let done = Came::Done;
+        // A tab picked, or one that was picked already.
+        assert_eq!(reflex_came(Way::Select, &done, Some(0), Some(1)), Reflex::Took);
+        assert_eq!(reflex_came(Way::Select, &done, Some(1), Some(1)), Reflex::Took);
+        // The pattern did nothing: a real click picks it, and picking
+        // twice is picking once.
+        assert_eq!(reflex_came(Way::Select, &done, Some(0), Some(0)), Reflex::Real);
+        assert_eq!(
+            reflex_came(Way::Select, &Came::Failed("no".into()), Some(0), None),
+            Reflex::Real
+        );
+        // A box that reads as before may only be slow: never unticked by
+        // a real click on the engine's own account.
+        assert_eq!(reflex_came(Way::Toggle, &done, Some(0), Some(1)), Reflex::Took);
+        assert_eq!(reflex_came(Way::Toggle, &done, Some(0), Some(0)), Reflex::Unsure);
+        assert_eq!(reflex_came(Way::Expand, &done, Some(0), Some(0)), Reflex::Unsure);
+        assert_eq!(reflex_came(Way::Expand, &done, Some(0), Some(1)), Reflex::Took);
+        // An unknown outcome is never followed by a real click.
+        for came in [Came::Unconfirmed, Came::Broke("no".into()), Came::Gone] {
+            for way in [Way::Select, Way::Toggle, Way::Expand] {
+                assert_eq!(reflex_came(way, &came, Some(0), None), Reflex::Unsure, "{came:?}");
+            }
+        }
+        // A pattern never called did nothing: the real click is the first.
+        assert_eq!(
+            reflex_came(Way::Toggle, &Came::Failed("no".into()), Some(0), Some(0)),
+            Reflex::Real
+        );
     }
 }

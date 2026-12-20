@@ -27,6 +27,19 @@
 //!
 //! `HORADRIC_HIT_TEST=0` turns the test off, read once: it is Win32 work
 //! nobody could try on every toolkit.
+//!
+//! A refusal has a way back, as a pattern click has ([`Covered`]). What
+//! lies over an element's middle in the raw view is often no cover at all:
+//! a focus ring, an adorner, a label drawn over its button. So when the
+//! thing in the way does nothing of its own when clicked ([`passive`]) and
+//! is in the very window acted on, the same click sent again as the next
+//! action goes through. A button, a menu item or a link in the way, or
+//! anything in a popup of its own, refuses every time.
+//!
+//! The same question, what is at a point, is asked for a click or a drag
+//! that names no element ([`spot`]): the app is told the control type and
+//! name found there, so a click at a bare point on a Send button is
+//! judged as a click on a Send button.
 
 use std::sync::mpsc;
 use std::sync::OnceLock;
@@ -145,11 +158,167 @@ pub fn in_the_way(thing: &str, over: &str, popup: Option<(&str, isize)>) -> Stri
     )
 }
 
+/// Whether an element of this control type does nothing of its own when
+/// clicked, so one lying over the aimed element is most likely drawn
+/// there and not in the way: a text, a picture, a pane, an adorner drawn
+/// by hand. Everything else, and what has no type, is taken to act.
+pub fn passive(control: &str) -> bool {
+    matches!(control, "Text" | "Image" | "Pane" | "Custom")
+}
+
+/// A click refused because something passive of the same window lay over
+/// its element, kept so the same click sent again goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Covered {
+    pub hwnd: isize,
+    /// The aimed element's runtime id.
+    pub id: Vec<i32>,
+    /// The acting calls since the refusal. Looks in between are what the
+    /// refusal asked for and are not counted.
+    pub acted: u32,
+}
+
+impl Covered {
+    /// What is kept of a refusal of the click on element `id` of window
+    /// `hwnd`: nothing when what was in the way acts itself (`control`)
+    /// or is in a window of its own (`popup`), which refuses every time.
+    pub fn of(hwnd: isize, id: &[i32], control: &str, popup: bool) -> Option<Covered> {
+        (passive(control) && !popup && !id.is_empty()).then(|| Covered {
+            hwnd,
+            id: id.to_vec(),
+            acted: 0,
+        })
+    }
+
+    /// Another call came in, one that acts or not.
+    pub fn another_call(&mut self, acts: bool) {
+        self.acted += u32::from(acts);
+    }
+
+    /// Whether a click on element `id` of window `hwnd`, covered again
+    /// by something of type `control`, in a `popup` or not, now goes
+    /// through: the same click, as the first action since the refusal,
+    /// and what is in the way still does nothing of its own.
+    pub fn lets(&self, hwnd: isize, id: &[i32], control: &str, popup: bool) -> bool {
+        self.acted <= 1 && self.hwnd == hwnd && self.id == id && passive(control) && !popup
+    }
+}
+
+/// What the refusal adds when the same click sent again will go through.
+pub const AGAIN: &str = " What is in the way does nothing of its own when clicked, so it may \
+    only be drawn over it (a label, a focus ring): if a look shows nothing over it, send the \
+    same click again as your next action and it goes through.";
+
 /// What the program said is at the click point.
 pub(super) struct Hit {
     pub under: Under,
     /// The element there, as an answer names one, with its ref.
     pub what: String,
+    /// Its control type.
+    pub control: &'static str,
+}
+
+/// How long the program is given to say what is at a point no element
+/// was named for. Longer than [`HIT_WAIT`]: the walk up to what the point
+/// belongs to is a few calls more, and nothing is refused on it.
+pub const SPOT_WAIT: Duration = Duration::from_millis(400);
+
+/// How far up from the element at a point the control it belongs to is
+/// looked for: the text of a button is one step, a picture in a link in
+/// a row a few.
+const SPOT_UP: usize = 4;
+
+/// What is at a point, for the app's judgement of a click there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub control: &'static str,
+    pub name: String,
+}
+
+/// Control types a click acts on, as against the text or picture drawn
+/// in them.
+fn acts(control: &str) -> bool {
+    matches!(
+        control,
+        "Button"
+            | "SplitButton"
+            | "Hyperlink"
+            | "MenuItem"
+            | "CheckBox"
+            | "RadioButton"
+            | "TabItem"
+            | "ListItem"
+            | "TreeItem"
+            | "DataItem"
+            | "ComboBox"
+            | "Edit"
+    )
+}
+
+/// Which of `up`, the element at a point and then what it sits in going
+/// up, a click at the point is a click on: the nearest one that acts, so
+/// the text "Send" in a button is the button and a word in a mail's row
+/// is the row; failing that the nearest with a name; failing that the
+/// element itself. None when nothing was found there.
+pub fn belongs_to(up: &[(&'static str, String)]) -> Option<Spot> {
+    let named = |seen: &&(&'static str, String)| !seen.1.trim().is_empty();
+    up.iter()
+        .find(|seen| acts(seen.0))
+        .or_else(|| up.iter().find(named))
+        .or(up.first())
+        .map(|seen| Spot {
+            control: seen.0,
+            name: seen.1.clone(),
+        })
+}
+
+/// Asks the program of process `pid` what is at `x, y` on screen, for a
+/// click that names no element. None when it did not answer within
+/// [`SPOT_WAIT`], would not say, or what is there is another program's:
+/// nothing is told then, and the click is judged as one at a bare point.
+pub(super) fn spot(
+    uia: &IUIAutomation,
+    one: &IUIAutomationCacheRequest,
+    (x, y): (i32, i32),
+    pid: u32,
+) -> Option<Spot> {
+    let (uia, one) = (Sent(uia.clone()), Sent(one.clone()));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let read = || -> windows::core::Result<Option<Spot>> {
+            let (uia, one) = (uia.get(), one.get());
+            let hit = unsafe { uia.ElementFromPointBuildCache(POINT { x, y }, one) }?;
+            if unsafe { hit.CurrentProcessId() }? != pid as i32 {
+                return Ok(None);
+            }
+            let look = |el: &IUIAutomationElement| {
+                let control = control_name(unsafe { el.CachedControlType() }.map_or(0, |c| c.0));
+                let name = unsafe { el.CachedName() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                (control, name)
+            };
+            let walker = unsafe { uia.RawViewWalker() }?;
+            let mut up = vec![look(&hit)];
+            let mut at = hit;
+            for _ in 0..SPOT_UP {
+                // The window itself is no control a click is on.
+                let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&at, one) }) else {
+                    break;
+                };
+                let seen = look(&parent);
+                if seen.0 == "Window" {
+                    break;
+                }
+                up.push(seen);
+                at = parent;
+            }
+            Ok(belongs_to(&up))
+        };
+        let _ = tx.send(read().ok().flatten());
+    });
+    rx.recv_timeout(SPOT_WAIT).ok().flatten()
 }
 
 /// The runtime ids from `from` up the tree, `from` first, and whether the
@@ -228,7 +397,11 @@ pub(super) fn look(
             if let Some(id) = hit_up.first().filter(|id| !id.is_empty()) {
                 what.push_str(&format!(" [{}]", tree_diff::ref_of(id)));
             }
-            Ok(Hit { under, what })
+            Ok(Hit {
+                under,
+                what,
+                control,
+            })
         };
         let _ = tx.send(read().ok());
     });
@@ -286,6 +459,72 @@ mod tests {
         assert!(no.contains("nothing was clicked"), "{no}");
         let no = in_the_way("Button \"Save\"", "Group", None);
         assert!(no.contains("take a new takeover_snapshot"), "{no}");
+    }
+
+    #[test]
+    fn a_passive_thing_over_the_aim_lets_the_same_click_through_next_time() {
+        let id = [7, 2];
+        // A label drawn over its button, in the same window.
+        let mut kept = Covered::of(5, &id, "Text", false).unwrap();
+        // A look in between is what the refusal asked for.
+        kept.another_call(false);
+        kept.another_call(true);
+        assert!(kept.lets(5, &id, "Text", false));
+        assert!(kept.lets(5, &id, "Image", false));
+        // Only that element of that window.
+        assert!(!kept.lets(5, &[7, 3], "Text", false));
+        assert!(!kept.lets(6, &id, "Text", false));
+        // What is in the way now acts itself, or is a popup's.
+        assert!(!kept.lets(5, &id, "Button", false));
+        assert!(!kept.lets(5, &id, "Text", true));
+        // Another action came between: it is not the same click again.
+        kept.another_call(true);
+        assert!(!kept.lets(5, &id, "Text", false));
+    }
+
+    #[test]
+    fn a_pressable_thing_or_a_popup_in_the_way_refuses_every_time() {
+        let id = [7, 2];
+        for control in ["Button", "MenuItem", "Hyperlink", "ListItem", "CheckBox", "Edit", ""] {
+            assert_eq!(Covered::of(5, &id, control, false), None, "{control}");
+            assert!(!passive(control), "{control}");
+        }
+        for control in ["Text", "Image", "Pane", "Custom"] {
+            assert!(passive(control), "{control}");
+            assert!(Covered::of(5, &id, control, false).is_some(), "{control}");
+            // In a window of its own it is a menu or a dialog over it.
+            assert_eq!(Covered::of(5, &id, control, true), None, "{control}");
+        }
+        // Without an id the same click can not be told again.
+        assert_eq!(Covered::of(5, &[], "Text", false), None);
+    }
+
+    #[test]
+    fn a_point_is_a_click_on_the_nearest_control_that_acts() {
+        let up = |v: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            v.iter().map(|(c, n)| (*c, n.to_string())).collect()
+        };
+        let spot = |control, name: &str| {
+            Some(Spot {
+                control,
+                name: name.into(),
+            })
+        };
+        // The text of a button is the button.
+        let send = up(&[("Text", "Send"), ("Button", "Send"), ("Pane", "")]);
+        assert_eq!(belongs_to(&send), spot("Button", "Send"));
+        // A picture with no name in a link is the link.
+        let link = up(&[("Image", ""), ("Hyperlink", "Pay now"), ("Group", "")]);
+        assert_eq!(belongs_to(&link), spot("Hyperlink", "Pay now"));
+        // A word of a mail's subject is its row, which only selects.
+        let row = up(&[("Text", "Delete the old backups"), ("ListItem", "Mail from Ann")]);
+        assert_eq!(belongs_to(&row), spot("ListItem", "Mail from Ann"));
+        // Nothing that acts: the nearest thing with a name.
+        let label = up(&[("Image", ""), ("Custom", "Send"), ("Pane", "Toolbar")]);
+        assert_eq!(belongs_to(&label), spot("Custom", "Send"));
+        // Nothing named either: what is there.
+        assert_eq!(belongs_to(&up(&[("Pane", ""), ("Pane", "")])), spot("Pane", ""));
+        assert_eq!(belongs_to(&[]), None);
     }
 
     #[test]
