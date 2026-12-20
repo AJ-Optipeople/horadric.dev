@@ -216,6 +216,15 @@ pub const AHEAD_CONFIRMED: &str = "ahead.confirmed";
 /// the note why and how many were cut this run.
 pub const AHEAD_WASTED: &str = "ahead.wasted";
 
+/// Where a heard sentence came from ([`crate::hireling_said`]): the note
+/// is the verdict, the output device's kind and whether the Hireling's
+/// voice sounded, `n` the percent of its speech the PC sounded under.
+pub const SAID: &str = "said";
+
+/// The human spoke while the Hireling's voice did, and the voice was cut:
+/// `n` the ms of speech heard by then.
+pub const BARGE: &str = "barge.in";
+
 /// How the turns sent ahead of their pause ended, over `turns`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ahead {

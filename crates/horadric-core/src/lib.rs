@@ -59,6 +59,7 @@ pub mod hireling_hush;
 pub mod hireling_models;
 pub mod hireling_reach;
 pub mod hireling_risk;
+pub mod hireling_said;
 pub mod hireling_stops;
 pub mod hireling_talk;
 pub mod hireling_tally;
