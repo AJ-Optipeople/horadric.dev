@@ -72,6 +72,7 @@ use super::{
     each, hwnd, info, items_of, out_of_reach, recheck, root_owner, text, window_rect, Takeover,
     Window, TREE_WAIT,
 };
+use crate::takeover_watch::{self as watch, What};
 
 /// The most bytes a lean `takeover_snapshot` holds for the Hireling: about
 /// two thousand tokens, where a whole tree is up to seventeen thousand.
@@ -150,6 +151,80 @@ pub const NEVER_READ_TITLE: &str = "(a window Horadric never reads)";
 fn acts(name: &str) -> bool {
     let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
     matches!(verb, "click" | "type" | "press" | "drag" | "do")
+}
+
+/// What an answer says, in the engine's own words and before what the
+/// screen shows, when its action changed nothing. A model that is told
+/// "clicked" and then a window that reads as before tends to say it
+/// worked, or to click again; this is what it is to do instead.
+pub const NOTHING_CHANGED: &str = "Nothing changed: the action was sent, but nothing in the \
+    window it was sent to changed and nothing opened. Do not send the same action again and do \
+    not say it worked. Look at what is there (takeover_snapshot, or takeover_screenshot when the \
+    controls say too little) and try another way.";
+
+/// What refuses, once, the same action sent again right after an answer
+/// that said [`NOTHING_CHANGED`].
+pub const LOOK_FIRST: &str = "this is the same action that was just answered with \"nothing \
+    changed\", so it was not sent again. Look first (takeover_snapshot or takeover_screenshot of \
+    the window) and act on what is there; if it has to be this very action after all, send it \
+    once more and it goes through";
+
+/// Whether an action changed nothing at all, as far as both the reads and
+/// the watcher can tell: it `opened` no window, the window acted on is
+/// still there (`alive`) and reads the `same` as the session last saw it,
+/// and the program's watcher, `watched` and not stuck, recorded none of
+/// `changes` since the action but its window coming to the front, which a
+/// real click does itself. A program that is not watched is never said to
+/// be unchanged: text that changed in a document is in no read of what can
+/// be acted on.
+pub fn nothing_changed(
+    opened: bool,
+    alive: bool,
+    same: bool,
+    watched: bool,
+    changes: &[What],
+) -> bool {
+    !opened && alive && same && watched && changes.iter().all(|w| matches!(w, What::Front))
+}
+
+/// What names an action for telling it from the next: its tool's verb and
+/// what it was asked to do, without the words to the human, which a model
+/// writes anew each time.
+pub fn act_key(name: &str, args: &Value) -> String {
+    let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
+    let mut args = args.clone();
+    if let Some(o) = args.as_object_mut() {
+        o.remove("reason");
+        o.remove("risky");
+    }
+    format!("{verb} {args}")
+}
+
+/// The last action, when its answer said [`NOTHING_CHANGED`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unchanged {
+    /// Its [`act_key`].
+    pub key: String,
+    /// It was sent again and refused for that, which happens once.
+    pub refused: bool,
+}
+
+/// Whether the action `key` is refused for being the same one that just
+/// changed nothing (`last`), and what is kept for the call after this.
+/// Only the very next call is held to it, and only once: any other call
+/// between is the look that was asked for, and a model that sends it a
+/// third time has been told and gets its way.
+pub fn repeated(last: Option<Unchanged>, key: &str) -> (bool, Option<Unchanged>) {
+    match last {
+        Some(u) if u.key == key && !u.refused => (
+            true,
+            Some(Unchanged {
+                refused: true,
+                ..u
+            }),
+        ),
+        _ => (false, None),
+    }
 }
 
 /// Reads window `hwnd`'s actionable elements with a takeover of its own,
@@ -267,6 +342,9 @@ pub struct Acted {
     /// The top level windows shown before the action (before the first
     /// action, for a script).
     pub before: Vec<isize>,
+    /// The watcher's newest change before the action, so what it records
+    /// after is the action's doing.
+    pub mark: u64,
 }
 
 impl Acted {
@@ -275,6 +353,7 @@ impl Acted {
             window: w.clone(),
             main: root_owner(hwnd(w.hwnd)).0 as isize,
             before: shown_hwnds(),
+            mark: watch::newest(),
         }
     }
 }
@@ -285,6 +364,16 @@ struct Tally {
     elements: usize,
     lines: usize,
     windows: usize,
+    /// The window told last read the same as the session last saw it.
+    same: bool,
+}
+
+/// What rides along with an answer.
+pub(super) struct Told {
+    /// What the screen shows, for inside the fence.
+    pub text: String,
+    /// The action changed nothing at all ([`nothing_changed`]).
+    pub nothing: bool,
 }
 
 impl Takeover {
@@ -300,11 +389,42 @@ impl Takeover {
             return;
         }
         if let Some(told) = self.after_action_told(app) {
+            // A script's actions are each checked against what they
+            // expect, and its answer says which held.
+            if told.nothing && !name.ends_with("_do") {
+                mark_here("ride.nothing", None, "");
+                out.push(text(NOTHING_CHANGED));
+                self.snap.unchanged = Some(Unchanged {
+                    key: self.snap.asked.take().unwrap_or_default(),
+                    refused: false,
+                });
+            }
             out.push(text(format!(
-                "{}\n\n{told}",
-                horadric_ui::companion::front::FRAMING
+                "{}\n\n{}",
+                horadric_ui::companion::front::FRAMING,
+                told.text
             )));
         }
+    }
+
+    /// Refuses the acting tool `name` with `args` when it is the same
+    /// action that was just answered with [`NOTHING_CHANGED`], once, and
+    /// keeps what names it for the answer to come. Every call passes here,
+    /// so any other one between the two is the look that was asked for.
+    pub(super) fn not_again(&mut self, name: &str, args: &Value) -> Result<(), String> {
+        let last = self.snap.unchanged.take();
+        if !is_hireling() || self.part || !acts(name) {
+            return Ok(());
+        }
+        let key = act_key(name, args);
+        let (refuse, kept) = repeated(last, &key);
+        self.snap.unchanged = kept;
+        if refuse {
+            mark_here("ride.repeat", None, "refused");
+            return Err(LOOK_FIRST.into());
+        }
+        self.snap.asked = Some(key);
+        Ok(())
     }
 
     /// What the last action changed: what it opened, then the window it
@@ -312,7 +432,7 @@ impl Takeover {
     pub(super) fn after_action_told<A: FnMut(Value) -> Result<Value, String>>(
         &mut self,
         app: &mut A,
-    ) -> Option<String> {
+    ) -> Option<Told> {
         let acted = self.snap.acted.take()?;
         let begun = Instant::now();
         mark_here("ride.start", None, "");
@@ -320,6 +440,7 @@ impl Takeover {
         let mut parts: Vec<String> = Vec::new();
         let mut used = 0;
         let mut done: Vec<isize> = Vec::new();
+        let mut same = false;
         // Twice: a window that opened while the others were read is looked
         // for again, since the quiet wait may have ended before it came.
         for round in 0..2 {
@@ -354,9 +475,34 @@ impl Takeover {
                 parts.push(told);
             }
             if round == 0 {
+                tally.same = false;
                 parts.push(self.acted_told(&acted, &mut used, &mut tally, begun, app));
+                same = tally.same;
             }
         }
+        let pid = acted.window.pid;
+        // SAFETY: plain calls.
+        let alive = unsafe {
+            let h = hwnd(acted.window.hwnd);
+            IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool()
+        };
+        // The watcher is asked only when the reads found nothing, which is
+        // seldom: the flush waits for its thread to come round.
+        let watched = done.is_empty()
+            && alive
+            && same
+            && watch::following(pid)
+            && watch::stalled().is_none();
+        let changes: Vec<What> = if watched {
+            watch::flush();
+            let (list, lost, _) = watch::peek(acted.mark, Some(pid));
+            // Changes pushed out of the ring were changes all the same.
+            let lost = lost.then_some(What::Skipped(0));
+            list.iter().map(|c| c.what).chain(lost).collect()
+        } else {
+            Vec::new()
+        };
+        let nothing = nothing_changed(!done.is_empty(), alive, same, watched, &changes);
         let out = parts.join("\n\n");
         mark_here(
             "ride.end",
@@ -369,7 +515,7 @@ impl Takeover {
                 tally.windows
             ),
         );
-        Some(out)
+        Some(Told { text: out, nothing })
     }
 
     /// The window acted on, as a diff of what the session saw of it; its
@@ -461,6 +607,9 @@ impl Takeover {
         tally.elements += items.len();
         tally.windows += 1;
         let budget = most.saturating_sub(head.len() + 1);
+        tally.same = self.snap.seen.get(w.hwnd).is_some_and(|before| {
+            tree_diff::diff(before, &items, RIDE_LINES, budget) == tree_diff::Told::Same
+        });
         let (told, lines) = tree_diff::tell(&mut self.snap.seen, w.hwnd, items, RIDE_LINES, budget);
         tally.lines += lines;
         format!("{head} {told}")
@@ -505,6 +654,60 @@ mod tests {
         for name in ["takeover_windows", "takeover_open", "takeover_screenshot"] {
             assert!(!reads_screen(name), "{name}");
         }
+    }
+
+    #[test]
+    fn nothing_changed_is_said_only_when_reads_and_watcher_agree() {
+        // Nothing opened, the window is there and reads as before, and the
+        // watcher saw only the window come to the front, as a real click
+        // makes it.
+        assert!(nothing_changed(false, true, true, true, &[]));
+        assert!(nothing_changed(false, true, true, true, &[What::Front]));
+        // A value that changed is in no read of what can be acted on.
+        assert!(!nothing_changed(false, true, true, true, &[What::Value]));
+        assert!(!nothing_changed(
+            false,
+            true,
+            true,
+            true,
+            &[What::Front, What::Skipped(0)]
+        ));
+        // Something opened, the window closed, or its controls changed.
+        assert!(!nothing_changed(true, true, true, true, &[]));
+        assert!(!nothing_changed(false, false, true, true, &[]));
+        assert!(!nothing_changed(false, true, false, true, &[]));
+        // A program not watched is never said to be unchanged.
+        assert!(!nothing_changed(false, true, true, false, &[]));
+    }
+
+    #[test]
+    fn the_same_action_right_after_nothing_changed_is_refused_once() {
+        use serde_json::json;
+        let click = json!({ "window": "Mail", "ref": "e4k2m9q", "reason": "send it" });
+        let key = act_key("takeover_click", &click);
+        // The words to the human do not make it another action.
+        let again = json!({ "window": "Mail", "ref": "e4k2m9q", "reason": "try once more" });
+        assert_eq!(act_key("takeover_click", &again), key);
+        let other = json!({ "window": "Mail", "ref": "e7", "reason": "send it" });
+        assert_ne!(act_key("takeover_click", &other), key);
+        assert_ne!(act_key("takeover_type", &click), key);
+
+        let last = Some(Unchanged {
+            key: key.clone(),
+            refused: false,
+        });
+        // Sent again at once: refused, and remembered as refused.
+        let (refuse, kept) = repeated(last.clone(), &key);
+        assert!(refuse);
+        // A third time goes through, and nothing is held against it.
+        let (refuse, kept) = repeated(kept, &key);
+        assert!(!refuse);
+        assert_eq!(kept, None);
+        // Another action is never refused, and ends the memory.
+        let (refuse, kept) = repeated(last, &act_key("takeover_click", &other));
+        assert!(!refuse);
+        assert_eq!(kept, None);
+        assert_eq!(repeated(None, &key), (false, None));
     }
 
     fn shown(hwnd: isize, pid: u32, root: isize, class: &str) -> Shown {

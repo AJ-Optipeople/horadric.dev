@@ -132,7 +132,7 @@ impl Takeover {
 
 ",
                     );
-                    said.push_str(&screen);
+                    said.push_str(&screen.text);
                 }
             }
             Err(said)

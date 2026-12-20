@@ -1759,6 +1759,12 @@ struct Snap {
     /// it, so what rides along is that window and what the action opened
     /// rather than whatever is in front once the keyboard went back.
     acted: Option<ride::Acted>,
+    /// What names the acting call under way, for when its answer says
+    /// nothing changed.
+    asked: Option<String>,
+    /// The last action, when its answer said nothing changed, so the same
+    /// one sent again at once is refused rather than repeated.
+    unchanged: Option<ride::Unchanged>,
 }
 
 /// One read of a window: its elements, each beside its ref.
@@ -3371,6 +3377,7 @@ impl Takeover {
         let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
         let flag = |k: &str| args.get(k) == Some(&json!(true));
         let s = |k: &str| args.get(k).and_then(Value::as_str);
+        self.not_again(name, args)?;
         if verb == "windows" {
             let known = |w: &Window| self.granted.contains_key(&w.pid);
             let list = ride::unread_kept_out(list_windows());
