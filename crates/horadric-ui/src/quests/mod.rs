@@ -88,6 +88,19 @@ pub(crate) trait Host: Sized {
     /// What an agent is told about the browser pane, when it has one.
     fn browser_prompt(&self) -> Option<String>;
 
+    /// A cyber safeguard refusal kept on session `id`'s Folio, main loop or
+    /// subagent. The quest's own Session carries only the main loop case
+    /// (a subagent refusal leaves the orchestrator alive), so the runner
+    /// reads this too when it surfaces a refusal. None where the app holds
+    /// no Folio for `id`; an app that draws Folios overrides it.
+    fn folio_refusal(&self, _id: &str) -> Option<horadric_core::session::SafeguardRefusal> {
+        None
+    }
+    /// Opens `url` in project `key`'s browser pane beside session `id`,
+    /// without taking the stage, so the human can appeal a safeguard
+    /// refusal. A no-op where the app has no browser pane.
+    fn open_article(&mut self, _key: &str, _id: &str, _url: &str) {}
+
     /// The folder of the project `key`, its main tree.
     fn project_dir(&self, key: &str) -> Option<PathBuf>;
     /// The project session `id` is shown in, by key.

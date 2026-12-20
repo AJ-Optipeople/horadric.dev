@@ -33,6 +33,7 @@ use horadric_core::escalate;
 use horadric_core::handoff;
 use horadric_core::journal::{self, Commit, Entry, What};
 use horadric_core::tasks::{self, Holder, Mark, Mode, Next, Task, Wait};
+use horadric_core::session::SafeguardRefusal;
 use horadric_core::usage::{self, format_until};
 use horadric_core::worktree::{self, Worktree};
 use horadric_core::{fleet, merge, pack, ship, ssh, Agent, Phase, SavedState, Setting};
@@ -151,6 +152,16 @@ pub(crate) struct State {
     /// The projects the installed Horadric knows, as last read. Only a
     /// dev instance looks.
     installed: Option<(Instant, HashSet<String>)>,
+    /// Sessions a safeguard refusal was already drafted for, so the appeal
+    /// and its toast fire once per refusal and not every look. Dropped when
+    /// the refusal clears (the next prompt went in), so a later one drafts
+    /// again. Its own concern, kept apart from [`State::refused`], which is
+    /// for usage limits.
+    safeguarded: HashSet<String>,
+    /// Quests the human asked to re run with the safer framing after a
+    /// safeguard refusal, by project key and title, read and cleared by
+    /// [`Runner::take_task`].
+    rerun_safer: HashSet<(String, String)>,
 }
 
 /// Whether a dev instance leaves a project's list to the installed
@@ -1094,7 +1105,16 @@ pub(crate) trait Runner: Host {
         let (pack, packed) = context_pack(key, &dir, &task, recalled);
         self.light_pack(key, &id, &packed);
         record_pack(key, &id, title, packed);
-        let prompt = tasks::prompt(&task, &pack, &horadric_command(), file::rel(&dir));
+        let mut prompt = tasks::prompt(&task, &pack, &horadric_command(), file::rel(&dir));
+        // A guided re run the human asked for after a safeguard refusal: the
+        // reference not reproduce preamble goes in front, once.
+        if self
+            .tasks_mut()
+            .rerun_safer
+            .remove(&(key.to_string(), title.to_string()))
+        {
+            prompt = tasks::with_safeguard_preamble(&prompt);
+        }
         self.refresh_boards(true);
         let parallel = self
             .boards()
@@ -1698,6 +1718,7 @@ pub(crate) trait Runner: Host {
             }
             self.nudge(b);
             self.release_orphans(key, b);
+            self.watch_safeguards(key, b);
             // Warriv hears first, so what it has is not said as well.
             closed |= self.orchestrate(key, b);
             closed |= self.warriv_reviews(key, b);
@@ -1813,6 +1834,133 @@ pub(crate) trait Runner: Host {
             if let Some(r) = self.tasks_mut().refused.get_mut(&h) {
                 r.told = true;
             }
+        }
+    }
+
+    /// Surfaces a cyber safeguard refusal on a quest's work. Once per
+    /// refusal it drafts the appeal and toasts the human; surfacing is
+    /// always right. When the quest's own session died of the refusal (the
+    /// main loop, not a subagent, which leaves the orchestrator alive) it
+    /// also blocks the quest for the human to appeal. A session mid turn is
+    /// left, since its turn may still recover.
+    fn watch_safeguards(&mut self, key: &str, b: &Board) {
+        let now = unix_now();
+        let working: Vec<Task> = b
+            .tasks
+            .iter()
+            .filter(|t| t.mark == Mark::Working && t.holder.is_some())
+            .cloned()
+            .collect();
+        for t in working {
+            let h = t.holder.clone().unwrap_or_default();
+            if self.phase_of(&h).is_none_or(|p| p.mid_turn()) {
+                continue;
+            }
+            // The quest's own session cannot go on when this is set; the
+            // Folio also carries a subagent's, which must not block.
+            let own = self.session_refusal(&h);
+            let Some(refusal) = own.clone().or_else(|| self.folio_refusal(&h)) else {
+                self.tasks_mut().safeguarded.remove(&h);
+                continue;
+            };
+            if self.tasks_mut().safeguarded.insert(h.clone()) {
+                self.draft_appeal(key, &t, &h, &refusal);
+            }
+            if own.is_some() {
+                self.block_safeguard(key, &t, &h, now);
+            }
+        }
+    }
+
+    /// A safeguard refusal the registry kept for session `id`: the quest's
+    /// own session died of it (main loop or terminal). The subagent case is
+    /// on the Folio instead, via [`Host::folio_refusal`].
+    fn session_refusal(&self, id: &str) -> Option<SafeguardRefusal> {
+        self.registry()
+            .lock()
+            .ok()?
+            .get(id)?
+            .safeguard_refusal()
+            .cloned()
+    }
+
+    /// Writes the held quest to blocked for a safeguard refusal and reads
+    /// the list again. [`tasks::safeguard_blocked`] sets `{on outside:
+    /// safeguard}`, which the orphan sweep and [`tasks::next`] both leave
+    /// alone, so the quest waits on the human's appeal rather than starting
+    /// over.
+    fn block_safeguard(&mut self, key: &str, t: &Task, h: &str, now: u64) {
+        let Some(dir) = self.project_dir(key) else {
+            return;
+        };
+        match file::update(&dir, |text| tasks::safeguard_blocked(text, h, now)) {
+            Ok(_) => self.refresh_boards(true),
+            Err(e) => {
+                eprintln!("horadric: cannot block \"{}\" for the safeguard: {e}", t.title)
+            }
+        }
+    }
+
+    /// Assembles the appeal draft for a safeguard refusal, writes it to the
+    /// project's `.horadric/`, opens the support article in the browser
+    /// pane and toasts the human where the draft landed. Once per refusal.
+    fn draft_appeal(&mut self, key: &str, t: &Task, h: &str, refusal: &SafeguardRefusal) {
+        let Some(dir) = self.project_dir(key) else {
+            return;
+        };
+        let now = unix_now();
+        let model = self
+            .registry()
+            .lock()
+            .ok()
+            .and_then(|r| r.get(h).and_then(|s| s.model.clone()));
+        let cwd = dir.to_string_lossy().to_string();
+        let report = tasks::safeguard_report(&tasks::Appeal {
+            model: model.as_deref(),
+            text: &refusal.text,
+            ids: &refusal.ids,
+            title: &t.title,
+            notes: &t.notes,
+            cwd: &cwd,
+            when: now,
+        });
+        let folder = dir.join(".horadric");
+        let _ = std::fs::create_dir_all(&folder);
+        let path = folder.join(format!("safeguard-{now}.md"));
+        if let Err(e) = std::fs::write(&path, report) {
+            eprintln!("horadric: cannot write the safeguard appeal: {e}");
+            return;
+        }
+        if let Some(url) = horadric_hooks::open_url::web_url(tasks::SAFEGUARD_ARTICLE) {
+            self.open_article(key, h, url);
+        }
+        if !self.quiet() {
+            self.toast(
+                Toast::Waiting,
+                &format!("Safeguard refused: {}", tasks::one_line(&t.title)),
+                &format!(
+                    "The cyber safeguard refused this quest. An appeal draft is at {}. \
+                     Appeal at {}.",
+                    path.display(),
+                    tasks::SAFEGUARD_ARTICLE
+                ),
+            );
+        }
+    }
+
+    /// The human's "re run with safer framing" after a safeguard refusal:
+    /// marks the quest so its next start carries the reference not reproduce
+    /// preamble, then starts it again as the restart path does. The menu
+    /// that offers this is the app's; it calls here.
+    fn rerun_safer(&mut self, key: &str, line: usize, title: &str) {
+        self.tasks_mut()
+            .rerun_safer
+            .insert((key.to_string(), title.to_string()));
+        if let Err(e) = self.start_again(key, line, title, true) {
+            self.tasks_mut()
+                .rerun_safer
+                .remove(&(key.to_string(), title.to_string()));
+            eprintln!("horadric: cannot re run \"{title}\": {e}");
         }
     }
 

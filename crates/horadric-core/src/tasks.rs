@@ -1081,6 +1081,111 @@ pub fn moved_away(text: &str, holder: &str, to: &str, now: u64) -> Option<String
     replace_line(text, task.line, &line)
 }
 
+/// The reason written on a quest the cyber safeguard refused, and what its
+/// `Wait::Outside` marker says it waits on. Kept apart so the runner, the
+/// appeal draft and a test name the same strings. See
+/// docs/plan/safeguard-refusals.md.
+pub const SAFEGUARD_REASON: &str = "refused by the cyber safeguard, needs appeal";
+pub const SAFEGUARD_OUTSIDE: &str = "safeguard";
+
+/// The support article a refused request is appealed through, opened in the
+/// browser pane for the human.
+pub const SAFEGUARD_ARTICLE: &str =
+    "https://support.claude.com/en/articles/14604842-real-time-cyber-safeguards-on-claude";
+
+/// Blocks the quest held by `holder` after the cyber safeguard refused its
+/// own session's turn: marked blocked with the reason and `{on outside:
+/// safeguard}`. A Blocked quest that waits on something outside is not
+/// Working, so the runner's orphan sweep (which only looks at Working
+/// quests) leaves it, and [`next`] never resumes it, since `Wait::Outside`'s
+/// [`Wait::met`] is `Some(false)`. Only the human's appeal frees it. None
+/// when no item is held by `holder`. A subagent refusal never reaches here:
+/// its orchestrator session is still alive and may recover, so it is
+/// surfaced but not blocked.
+pub fn safeguard_blocked(text: &str, holder: &str, now: u64) -> Option<String> {
+    let task = parse(text)
+        .into_iter()
+        .find(|t| t.holder.as_deref() == Some(holder) && t.mark.held())?;
+    let wait = Wait::Outside(SAFEGUARD_OUTSIDE.to_string());
+    let line = blocked_line(
+        Mark::Blocked,
+        &task.title,
+        Some(holder),
+        Some(SAFEGUARD_REASON),
+        Some(&wait),
+        Some(now),
+        None,
+    );
+    replace_line(text, task.line, &line)
+}
+
+/// What a safeguard appeal draft is assembled from, so the human files it
+/// in one step rather than writing it by hand. Borrowed from the session
+/// and the quest at the moment of the refusal.
+pub struct Appeal<'a> {
+    /// The model the session ran on, when it is known.
+    pub model: Option<&'a str>,
+    /// The whole refusal text, `[cyber]` marker and all.
+    pub text: &'a str,
+    /// The `req_` / `msg_` ids found in the text, which may be empty.
+    pub ids: &'a [String],
+    pub title: &'a str,
+    /// The quest's notes, its brief.
+    pub notes: &'a [String],
+    /// The project folder the quest runs in.
+    pub cwd: &'a str,
+    /// When the refusal was seen, in Unix seconds.
+    pub when: u64,
+}
+
+/// The appeal draft for a safeguard refusal, a Markdown report the human
+/// confirms and files. The context line is a stub for them to check, not a
+/// claim Horadric can make on its own.
+pub fn safeguard_report(a: &Appeal) -> String {
+    let ids = if a.ids.is_empty() {
+        "none in the error text".to_string()
+    } else {
+        a.ids.join(", ")
+    };
+    let mut out = String::new();
+    out.push_str("# Cyber safeguard appeal draft\n\n");
+    out.push_str(&format!("Quest: {}\n", one_line(a.title)));
+    out.push_str(&format!("Project: {}\n", a.cwd));
+    out.push_str(&format!("When: {}\n", utc(a.when)));
+    out.push_str(&format!("Model: {}\n", a.model.unwrap_or("unknown")));
+    out.push_str(&format!("Request ids: {ids}\n"));
+    out.push_str(
+        "\nContext to confirm: own device, public and permissively licensed code, \
+         no third party.\n",
+    );
+    if !a.notes.is_empty() {
+        out.push_str("\n## The quest\n\n");
+        for n in a.notes {
+            out.push_str(&format!("- {n}\n"));
+        }
+    }
+    out.push_str("\n## The refusal\n\n");
+    out.push_str(a.text.trim());
+    out.push('\n');
+    out.push_str(&format!("\nAppeal at: {SAFEGUARD_ARTICLE}\n"));
+    out
+}
+
+/// The convention injected into a guided re run so reference work does not
+/// trip the safeguard: cite sources, do not reproduce exploit payloads. See
+/// docs/plan/safeguard-refusals.md, "The real unblocker". Added to a prompt
+/// only when the human asks for the safer re run, never on a normal start.
+pub const SAFEGUARD_PREAMBLE: &str = "Cite public sources by URL and commit, and \
+     invoke their scripts. Do not reproduce exploit payloads, shellcode, or bootrom \
+     sequences verbatim in your messages. If the deliverable genuinely requires \
+     authoring such content, say so and stop.";
+
+/// `prompt` with the reference not reproduce preamble in front of it, for a
+/// guided re run of a quest the safeguard refused.
+pub fn with_safeguard_preamble(prompt: &str) -> String {
+    format!("{SAFEGUARD_PREAMBLE}\n\n{prompt}")
+}
+
 /// Sets the item on `line` titled `title` to `mark`. `Open` lets go of the
 /// holder; every other mark keeps it. Only a blocked item keeps why and
 /// what it waits on. None when the line holds something else now.
@@ -3288,6 +3393,69 @@ mod tests {
         let next = next(&parse(&left), Mode::Auto, 1, |_| Holder::Gone, |_| false);
         assert_eq!(next, Next::Wait);
         assert_eq!(moved_away(log, "other-1", "Laptop", 0), None);
+    }
+
+    #[test]
+    fn a_safeguard_refusal_blocks_the_quest_for_the_human() {
+        let log =
+            "- [/] Pull the steps @pull-1\n  a note\n- [ ] After it\n  After: Pull the steps\n";
+        let out = safeguard_blocked(log, "pull-1", 1_761_000_000).unwrap();
+        let t = &parse(&out)[0];
+        assert_eq!(t.mark, Mark::Blocked);
+        assert_eq!(t.holder.as_deref(), Some("pull-1"));
+        assert_eq!(t.wait, Some(Wait::Outside(SAFEGUARD_OUTSIDE.into())));
+        assert_eq!(t.reason.as_deref(), Some(SAFEGUARD_REASON));
+        assert_eq!(t.notes, ["a note"]);
+        // Never resumed: the wait is not met, and the quest after it waits.
+        assert_eq!(t.wait.as_ref().unwrap().met(2_000_000_000), Some(false));
+        let next = next(&parse(&out), Mode::Auto, 1, |_| Holder::Gone, |_| false);
+        assert_eq!(next, Next::Wait);
+        assert_eq!(safeguard_blocked(log, "nobody", 0), None);
+    }
+
+    #[test]
+    fn a_safeguard_appeal_names_the_quest_model_and_ids() {
+        let ids = vec!["req_abc".to_string(), "msg_def".to_string()];
+        let notes = vec!["Root the Echo Dot".to_string()];
+        let a = Appeal {
+            model: Some("claude-opus-4-8"),
+            text: "invalid_request [cyber]: refused, req_abc msg_def",
+            ids: &ids,
+            title: "Pull the unlock steps",
+            notes: &notes,
+            cwd: "C:/code/dot",
+            when: 1_761_000_000,
+        };
+        let report = safeguard_report(&a);
+        assert!(report.contains("Pull the unlock steps"));
+        assert!(report.contains("claude-opus-4-8"));
+        assert!(report.contains("req_abc, msg_def"));
+        assert!(report.contains("Root the Echo Dot"));
+        assert!(report.contains(SAFEGUARD_ARTICLE));
+        assert!(!report.contains('\u{2014}'), "no em dash");
+    }
+
+    #[test]
+    fn an_appeal_without_ids_or_model_says_so() {
+        let a = Appeal {
+            model: None,
+            text: "invalid_request [cyber]: refused",
+            ids: &[],
+            title: "t",
+            notes: &[],
+            cwd: "d",
+            when: 0,
+        };
+        let report = safeguard_report(&a);
+        assert!(report.contains("none in the error text"));
+        assert!(report.contains("Model: unknown"));
+    }
+
+    #[test]
+    fn the_safeguard_preamble_goes_in_front_once() {
+        let out = with_safeguard_preamble("Do the quest.");
+        assert!(out.starts_with(SAFEGUARD_PREAMBLE));
+        assert!(out.ends_with("Do the quest."));
     }
 
     #[test]
