@@ -243,6 +243,7 @@ pub fn api_error_title(kind: &str) -> &'static str {
     match kind {
         "rate_limit" => "Usage limit reached",
         "billing_error" => "Billing problem",
+        "safeguard" => "Refused by the cyber safeguard",
         "invalid_request" => "Request refused",
         "server_error" => "Claude's service failed",
         "max_output_tokens" => "Reply cut short",
@@ -525,6 +526,10 @@ pub struct Folio {
     pub title_asked: bool,
     /// The prompt the CLI guesses the human sends next, until a prompt goes.
     pub suggestion: Option<String>,
+    /// The last cyber safeguard refusal seen on this stream, main loop or
+    /// subagent, for the runner to read and a later appeal to draft.
+    /// Cleared when the next prompt goes. See [`Folio::safeguard_refusal`].
+    safeguard: Option<crate::session::SafeguardRefusal>,
 }
 
 /// How many lines a stream may start with that the Folio cannot read
@@ -686,6 +691,7 @@ impl Folio {
         self.busy = true;
         self.failed = None;
         self.turn_error = None;
+        self.safeguard = None;
     }
 
     /// The human sent a prompt with images. Returns the line to write.
@@ -1493,10 +1499,27 @@ impl Folio {
         if !(model.is_empty() || model.starts_with('<')) {
             return None;
         }
+        // Keep the whole message: it carries the `[cyber]` marker and any
+        // `req_` / `msg_` ids an appeal later reads back off the notice.
+        let text = text_in(&v["message"]).trim().to_string();
+        let kind = if crate::session::is_safeguard(kind, &text) {
+            self.safeguard = Some(crate::session::SafeguardRefusal::from_text(&text));
+            crate::session::SAFEGUARD
+        } else {
+            kind
+        };
         Some(self.notice(Notice::ApiError {
             kind: kind.to_string(),
-            text: text_in(&v["message"]).trim().to_string(),
+            text,
         }))
+    }
+
+    /// The last cyber safeguard refusal on this stream, main loop or
+    /// subagent. The subagent case reaches no other core object, so this
+    /// is the reliable surface for the runner there. None until one hits,
+    /// and again once the next prompt goes.
+    pub fn safeguard_refusal(&self) -> Option<&crate::session::SafeguardRefusal> {
+        self.safeguard.as_ref()
     }
 
     /// A line of the app's own for the human, such as who it logged in as.
@@ -2117,6 +2140,13 @@ impl Folio {
         let clock = self.clock;
         match v["type"].as_str().unwrap_or_default() {
             "assistant" => {
+                // A subagent's request is refused the same way the main
+                // loop's is, with an API error on the assistant line. That
+                // line never reaches `api_error`, so without this the
+                // subagent just vanishes. Surface it as a notice instead.
+                if let Some(changed) = self.api_error(v) {
+                    return changed;
+                }
                 let mut changed = false;
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     let Some(lane) = self.lane_mut(parent) else {
@@ -4583,6 +4613,41 @@ mod tests {
         });
         f.feed(&cut.to_string());
         assert!(matches!(f.blocks.last(), Some(Block::Reply(t)) if t == "Half a reply"));
+    }
+
+    #[test]
+    fn a_subagent_safeguard_refusal_is_a_notice_not_silence() {
+        let mut f = Folio::new();
+        f.push_prompt("pull the unlock steps");
+        // A subagent line carries `parent_tool_use_id`, so it routes to
+        // `subagent`, which used to drop every non text or tool block.
+        let refused = serde_json::json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_parent",
+            "error": "invalid_request",
+            "message": {"id": "m1", "model": "<synthetic>", "role": "assistant",
+                "content": [{"type": "text",
+                    "text": "API Error: 400 refused [cyber] (request req_abc / msg_xyz)"}]},
+        });
+        assert!(f.feed(&refused.to_string()));
+        let notice = f.blocks.iter().find_map(|b| match b {
+            Block::Notice(n @ Notice::ApiError { .. }) => Some(n),
+            _ => None,
+        });
+        assert!(matches!(
+            notice,
+            Some(Notice::ApiError { kind, text })
+                if kind == "safeguard"
+                    && text.contains("[cyber]")
+                    && text.contains("req_abc")
+                    && text.contains("msg_xyz")
+        ));
+        assert_eq!(api_error_title("safeguard"), "Refused by the cyber safeguard");
+        // The runner reads it off the Folio, since no other core object
+        // sees a subagent refusal.
+        let kept = f.safeguard_refusal().expect("refusal kept for the runner");
+        assert!(kept.text.contains("[cyber]"));
+        assert_eq!(kept.ids, vec!["req_abc".to_string(), "msg_xyz".to_string()]);
     }
 
     #[test]

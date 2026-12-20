@@ -82,12 +82,55 @@ impl Phase {
 /// turn.
 pub const RATE_LIMIT: &str = "rate_limit";
 
+/// The internal kind for a request refused by Anthropic's real time cyber
+/// safeguard. The API gives no clean kind for it, so Horadric assigns this
+/// one once [`is_safeguard`] recognises the refusal.
+pub const SAFEGUARD: &str = "safeguard";
+
+/// Whether an API refusal is the cyber safeguard. The classifier runs
+/// server side and the API returns an `invalid_request`, so the only tell
+/// is the `[cyber]` marker the CLI leaves in the human facing message.
+pub fn is_safeguard(kind: &str, text: &str) -> bool {
+    kind == "invalid_request" && text.contains("[cyber]")
+}
+
+/// A safeguard refusal kept for the runner (and a later appeal) to read:
+/// the whole error text, and any ids parsed out of it. No dedicated id
+/// field is promised, the payload may hold none, so `ids` is best effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeguardRefusal {
+    pub text: String,
+    pub ids: Vec<String>,
+}
+
+impl SafeguardRefusal {
+    /// Keeps the whole text and the `req_` / `msg_` ids found in it.
+    pub fn from_text(text: &str) -> SafeguardRefusal {
+        SafeguardRefusal {
+            text: text.to_string(),
+            ids: safeguard_ids(text),
+        }
+    }
+}
+
+/// The `req_...` and `msg_...` ids an appeal needs, pulled out of a
+/// safeguard refusal's text in the order they appear. Best effort: a
+/// refusal that carries none gives an empty list.
+pub fn safeguard_ids(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| w.starts_with("req_") || w.starts_with("msg_"))
+        .filter(|w| w.len() > 4)
+        .map(str::to_string)
+        .collect()
+}
+
 /// A `StopFailure` kind in words a tile can say, where the kind tells the
 /// human what to do or what to wait for. None for a kind that says no
 /// more than "it failed".
 pub fn failure_words(kind: &str) -> Option<&'static str> {
     Some(match kind {
         RATE_LIMIT => "rate limit",
+        SAFEGUARD => "safeguard refused",
         "authentication_failed" => "sign in again",
         "oauth_org_not_allowed" => "organisation not allowed",
         "account_on_hold" => "account on hold",
@@ -300,6 +343,11 @@ pub struct Session {
     /// in which no other hook speaks. See [`Session::is_compacting`].
     #[serde(skip)]
     pub compacting: bool,
+    /// The last safeguard refusal on the main loop, for the runner to read
+    /// and a later appeal to draft. Gone with the process, and cleared
+    /// when the next prompt goes. See [`Session::safeguard_refusal`].
+    #[serde(skip)]
+    pub safeguard: Option<SafeguardRefusal>,
 }
 
 /// What a program says about itself in its terminal (OSC 7501), as a tile
@@ -377,6 +425,7 @@ impl Session {
             tasks: Tasks::default(),
             model: None,
             compacting: false,
+            safeguard: None,
         }
     }
 
@@ -408,6 +457,15 @@ impl Session {
     /// free whatever was typed: on this account it can do nothing more.
     pub fn free_to_restart(&self, typed: Option<SystemTime>) -> bool {
         !self.shell && (self.limited() || !self.phase.mid_turn() && self.no_draft(typed))
+    }
+
+    /// The cyber safeguard refused this session's last main loop turn, for
+    /// the runner to treat it as needing a human. None until one hits, and
+    /// again once the next prompt goes. The subagent case surfaces on the
+    /// Folio instead (`Folio::safeguard_refusal`), since a subagent
+    /// StopFailure never reaches this phase machine.
+    pub fn safeguard_refusal(&self) -> Option<&SafeguardRefusal> {
+        self.safeguard.as_ref()
     }
 
     /// A usage limit refused its last turn, and nothing went in since.
@@ -565,6 +623,8 @@ impl Session {
             "UserPromptSubmit" => {
                 self.prompted = true;
                 self.prompted_at = Some(now);
+                // A new turn is a fresh start: last turn's refusal is history.
+                self.safeguard = None;
                 if let Some(p) = &event.user_prompt {
                     self.last_line = first_line(p);
                 }
@@ -613,10 +673,18 @@ impl Session {
             "StopFailure" => {
                 let (kind, said) = event.failure();
                 // Claude Code puts the API's own error here on a failure.
-                let said = said
-                    .or(event.last_assistant_message.as_deref())
-                    .map(first_line)
-                    .filter(|s| !s.is_empty());
+                let full = said.or(event.last_assistant_message.as_deref());
+                // The safeguard refuses mid turn as an `invalid_request`
+                // whose only tell is the `[cyber]` marker, which may sit
+                // below the first line: name it so the tile and the wait
+                // reason say what it was, not "something went wrong".
+                let kind = if is_safeguard(&kind, full.unwrap_or_default()) {
+                    self.safeguard = Some(SafeguardRefusal::from_text(full.unwrap_or_default()));
+                    SAFEGUARD.to_string()
+                } else {
+                    kind
+                };
+                let said = full.map(first_line).filter(|s| !s.is_empty());
                 match (failure_words(&kind), said) {
                     (Some(why), Some(said)) => self.last_line = format!("{why}: {said}"),
                     (Some(why), None) => self.last_line = why.to_string(),
@@ -1199,6 +1267,38 @@ mod tests {
         s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"StopFailure","error":"invalid_request","last_assistant_message":"API Error: bad\nmore"}"#), now());
         assert_eq!(s.last_line, "API Error: bad");
         assert_eq!(failure_words("unknown"), None);
+    }
+
+    #[test]
+    fn a_cyber_marker_turns_an_invalid_request_into_the_safeguard() {
+        // The marker is on its own, not the first line, which is where a
+        // real mid turn refusal puts the reason.
+        assert!(is_safeguard("invalid_request", "API Error: 400\n[cyber]"));
+        assert!(!is_safeguard("invalid_request", "just a malformed request"));
+        assert!(!is_safeguard("rate_limit", "[cyber]"));
+
+        // The ids an appeal needs, in the order they appear; none is fine.
+        assert_eq!(
+            safeguard_ids("refused [cyber] (request req_abc / msg_xyz)"),
+            vec!["req_abc".to_string(), "msg_xyz".to_string()]
+        );
+        assert!(safeguard_ids("refused [cyber] with no ids").is_empty());
+
+        let mut s = Session::new("g1", "x", "");
+        s.apply(&ev("UserPromptSubmit"), now());
+        s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"StopFailure","error":"invalid_request","last_assistant_message":"API Error: 400 refused [cyber] (request req_abc / msg_xyz)"}"#), now());
+        assert_eq!(
+            s.phase,
+            Phase::Waiting(WaitReason::Error(SAFEGUARD.into()))
+        );
+        assert!(s.last_line.starts_with("safeguard refused: "));
+        let kept = s.safeguard_refusal().expect("refusal kept for the runner");
+        assert!(kept.text.contains("[cyber]"));
+        assert_eq!(kept.ids, vec!["req_abc".to_string(), "msg_xyz".to_string()]);
+
+        // The next prompt clears it: last turn's refusal is history.
+        s.apply(&ev("UserPromptSubmit"), now());
+        assert!(s.safeguard_refusal().is_none());
     }
 
     #[test]
