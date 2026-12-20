@@ -592,9 +592,12 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
-    /// The effects it has, the one read off the screen first.
+    /// The effects it has, the one read off the screen first. Starting a
+    /// program the engine called risky (a runner with arguments, as
+    /// `start_risk` finds) runs a command, whatever its file is named.
     pub fn effects(&self) -> Vec<Effect> {
-        let local = effect_of(&self.asked);
+        let started = (self.asked.opens && self.risky).then_some(Effect::Run);
+        let local = effect_of(&self.asked).or(started);
         let declared = self.declared.filter(|d| Some(*d) != local);
         local.into_iter().chain(declared).collect()
     }
@@ -1293,6 +1296,31 @@ mod tests {
         assert_eq!(verdict(Ask::Floor, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
         assert_eq!(verdict(Ask::Always, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
         assert_eq!(verdict(Ask::Never, &h, &c, &mut w), Verdict::Goes(Some(BY_NEVER)));
+    }
+
+    #[test]
+    fn starting_a_program_the_engine_called_risky_runs_a_command() {
+        let open = |program| Asked {
+            opens: true,
+            program,
+            ..Asked::default()
+        };
+        let h = |s| heard(Said::SpokenQuiet, s, Some("t"));
+        let asks = Verdict::Asks(Some(Effect::Run));
+        let risky = call(open("powershell.exe"), true, None);
+        assert_eq!(risky.effects(), vec![Effect::Run]);
+        let v = verdict(Ask::Floor, &h("open the report"), &risky, &mut Waivers::default());
+        assert_eq!(v, asks);
+        let v = verdict(Ask::Floor, &h("run the cleanup"), &risky, &mut Waivers::default());
+        assert_eq!(v, Verdict::Goes(Some(BY_SENTENCE)));
+        // The effect the engine gave on the body reads the same.
+        let given = call(open("powershell.exe"), true, Some(Effect::Run));
+        assert_eq!(given.effects(), vec![Effect::Run]);
+        // An ordinary start is not on the floor.
+        let plain = call(open("notepad.exe"), false, None);
+        assert!(plain.effects().is_empty());
+        // Only a start: a risky click has no effect by that alone.
+        assert!(call(click("Button", "Save"), true, None).effects().is_empty());
     }
 
     #[test]
