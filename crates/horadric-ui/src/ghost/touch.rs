@@ -5,8 +5,8 @@
 //! of a turn until the turn ends or pauses, a low level keyboard hook and
 //! a low level mouse hook are in. While the Hireling is only seen at work
 //! (thinking, speaking, a task handed over) they are in too, [`watch`], but
-//! only Esc twice counts then: a touch would cut its voice at every move of
-//! the mouse. They are out otherwise: a mouse hook is called for every move
+//! only Esc counts then, once to cut the voice and twice to stop: a touch
+//! would cut its voice at every move of the mouse. They are out otherwise: a mouse hook is called for every move
 //! of the mouse on the machine. What counts is the
 //! human's input, never one a program sent (the engine's own included): any
 //! key down, any button down, the wheel, and movement past a few pixels
@@ -84,6 +84,10 @@ const TOUCHED: u8 = 1;
 const STOPPED: u8 = 2;
 /// The talk chord's stop, told straight from [`chord_down`].
 const CHORD: u8 = 4;
+/// Esc once while the voice is heard and no run is in flight: the voice
+/// is cut and nothing else. Neither a touch nor a stop, so nothing waits
+/// on it as one ([`heard_pending`]).
+const HUSHED: u8 = 8;
 /// When [`act`] was last called, for the run's end when nobody says so.
 static LAST_ACT: AtomicU64 = AtomicU64::new(0);
 /// A run with no allowed action for this long is over, even unsaid: the
@@ -240,7 +244,7 @@ pub(crate) fn acting() -> bool {
 /// after a touch only the helper heard.
 pub(crate) fn heard_pending() -> bool {
     from_helper();
-    HEARD.load(Ordering::Acquire) != 0
+    HEARD.load(Ordering::Acquire) & (TOUCHED | STOPPED) != 0
 }
 
 /// The `hireling_elevated` setting from the state file, at the app's
@@ -558,11 +562,15 @@ fn run(ready: Sender<u32>) {
                 REST => maybe_out(),
                 HEARD_MSG => {
                     let bits = HEARD.swap(0, Ordering::AcqRel);
-                    if bits != 0 {
+                    // A hush alone pauses no run: the chord after it is the
+                    // chord's own.
+                    if bits & (TOUCHED | STOPPED) != 0 {
                         if bits & STOPPED == 0 {
                             PAUSED_AT.store(clock(), Ordering::Release);
                         }
                         ACTING.store(false, Ordering::Release);
+                    }
+                    if bits != 0 {
                         told(bits);
                     }
                     maybe_out();
@@ -715,8 +723,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     let mut t = t.borrow_mut();
                     if !down {
                         t.up();
-                    } else if t.down(now, true).0 == Tap::Second {
-                        stop(now);
+                        return;
+                    }
+                    match t.down(now, true).0 {
+                        Tap::Second => stop(now),
+                        // Once cuts the voice, twice stops the work too.
+                        Tap::First if crate::voice::speaking() => heard(HUSHED),
+                        _ => {}
                     }
                 });
                 // An up whose down went to the run's taps is theirs to
@@ -793,6 +806,13 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 /// The engine has refused any input after either already, from the
 /// shared memory.
 fn told(bits: u8) {
+    if bits & (STOPPED | TOUCHED | CHORD) == 0 {
+        if bits & HUSHED != 0 {
+            trace::mark_here("hireling.hush", None, "esc once");
+            crate::app::hireling::hush();
+        }
+        return;
+    }
     trace::mark_here(
         if bits & STOPPED != 0 {
             "hireling.stop"

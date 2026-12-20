@@ -210,6 +210,11 @@ struct State {
     /// Words of cut turns the talker's session still holds as said: its
     /// next prompt says they were cut short and are replaced.
     cut_short: Vec<String>,
+    /// The human cut the voice in the turn now ([`hush`]): the rest of its
+    /// reply is shown on the cube but never said. The voice's own hush
+    /// lifts once its stream has been quiet a moment, which a tool call
+    /// is, so the next sentence after it would be heard again.
+    hushed: bool,
 }
 
 thread_local! {
@@ -329,6 +334,8 @@ struct Inbox {
     released: bool,
     /// Sentences told ahead of their pause, and those taken back.
     early: Vec<ahead::Early>,
+    /// The human cut the voice ([`hush`]).
+    hush: bool,
 }
 
 static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
@@ -340,6 +347,7 @@ static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
     resumed: false,
     released: false,
     early: Vec::new(),
+    hush: false,
 });
 
 fn inbox<R>(f: impl FnOnce(&mut Inbox) -> R) -> R {
@@ -400,6 +408,16 @@ pub(crate) fn interrupt() {
     crate::app::wake();
 }
 
+/// The human cut the voice, from any thread (Esc once): it stops mid word
+/// now, and the rest of the reply it was saying is dropped, but what the
+/// Hireling does goes on. A stop is Esc twice, the chord or "stop". A
+/// reply the human sat through would make it a lecture, not a talk.
+pub(crate) fn hush() {
+    stop_speaking();
+    inbox(|i| i.hush = true);
+    crate::app::wake();
+}
+
 /// Whether the human has the Hireling stopped: the app refuses its calls
 /// until the next sentence. On the thread that draws. A stop still on its
 /// way counts: a call taken up before the wake that brings it would
@@ -411,9 +429,16 @@ pub(crate) fn paused() -> bool {
         || crate::hireling_touch::heard_pending()
 }
 
-/// What the human typed to the orb, as a command.
+/// What the human typed to the orb, as a command. It goes the way a
+/// sentence the open microphone heard goes, at once: it cuts the voice,
+/// and while the Hireling works it stops the work and is taken in its
+/// place ([`App::hireling_tend`]), so it never waits behind either.
 pub(super) fn say(app: &mut App, text: String) {
-    say_from(app, text, Said::Typed);
+    if text.trim().is_empty() {
+        return;
+    }
+    inbox(|i| i.heard.push((text, None, Said::Typed)));
+    app.hireling_tend();
 }
 
 /// The one way a command reaches the talker, `from` where the human's
@@ -425,6 +450,9 @@ fn say_from(app: &mut App, text: String, from: Said) {
         with(|s| s.chord_turn = None);
         return;
     }
+    // The human has the word now: whatever the voice was still saying is
+    // over, and its reply's rest is not said after their sentence.
+    hush_now();
     // Other words than those that went ahead of their pause, or words
     // typed meanwhile: that turn was never the human's command.
     app.hireling_ahead_cut("another sentence");
@@ -606,6 +634,20 @@ fn fail(line: &str) {
     speak(line);
 }
 
+/// Cuts the voice and drops the rest of the reply in flight, on the
+/// thread that draws. What the Hireling does is left alone.
+fn hush_now() {
+    stop_speaking();
+    with(|s| {
+        if s.turn_out && !s.hushed {
+            s.hushed = true;
+            if let Some(t) = &s.turn {
+                trace::mark(t, "voice.hushed", None, "");
+            }
+        }
+    });
+}
+
 /// Hands a sentence to the voice, which queues it after the one being
 /// said, and says nothing while the orb's switch has it off.
 fn speak(line: &str) {
@@ -703,11 +745,15 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
             // Nor heard: the voice hushes a reply only once it began
             // streaming, and a stop can come before the first word.
             if !paused {
-                orb::set_state(OrbState::Speaking);
                 orb::set_line(&s);
-                // As a line of its own, so the voice speaks it whole now
-                // even when it ends without a stop (cut at a tool call).
-                crate::voice::feed(&format!("{s}\n"));
+                // Hushed, the rest is read on the cube, never heard.
+                if !with(|st| st.hushed) {
+                    orb::set_state(OrbState::Speaking);
+                    // As a line of its own, so the voice speaks it whole
+                    // now even when it ends without a stop (cut at a tool
+                    // call).
+                    crate::voice::feed(&format!("{s}\n"));
+                }
             }
         }
         Heard::Tool(_) if !paused => orb::set_state(OrbState::Acting),
@@ -724,6 +770,7 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     st.memory.remember(&command, outcome);
                 }
                 st.turn_out = false;
+                st.hushed = false;
                 st.last_turn = Some(Instant::now());
                 // The sentence does not outlive its turn: a later turn
                 // nobody spoke for is not judged by it. What still waits
@@ -782,6 +829,8 @@ fn prompted() {
         }
         s.turn_out = true;
         s.human_turn = false;
+        // The doer's report is news the human did not cut.
+        s.hushed = false;
         // Calls from here on are this turn's, not a cut one's.
         s.cut_calls = false;
     });
@@ -818,6 +867,39 @@ impl App {
         // At once, not at the wake: the voice thread drops what it plays.
         stop_speaking();
         interrupt();
+    }
+
+    /// The human cut the voice on the cube, by a click or the first key
+    /// typed to it: see [`hush`].
+    pub(crate) fn hireling_hush(&mut self) {
+        inbox(|i| i.hush = false);
+        hush_now();
+    }
+
+    /// A sentence of the human's came while the talker's turn is out: that
+    /// turn is stopped and its output from here on dropped, and the new
+    /// sentence goes once it has ended, as the human's second half does
+    /// ([`Self::hireling_hold`]). Taken as a correction ("no, the other
+    /// one") rather than queued behind an answer they no longer want: the
+    /// talker's session still holds the words before, so a question that
+    /// did not mean to correct anything is answered all the same.
+    fn hireling_supersede(&mut self) {
+        let id = with(|s| {
+            let stops = supersedes(s.turn_out, s.ahead.is_some(), s.cut_out, s.superseded);
+            s.talker.clone().filter(|_| stops)
+        });
+        let Some(id) = id else {
+            return;
+        };
+        if !crate::folio::stop(&id) {
+            return;
+        }
+        with(|s| {
+            s.superseded = true;
+            if let Some(t) = &s.turn {
+                trace::mark(t, "superseded", None, "the human said more");
+            }
+        });
     }
 
     /// Stops it when [`Self::hireling_busy`]. True when it did.
@@ -1001,6 +1083,8 @@ impl App {
                 s.first_said = false;
                 s.turn_out = true;
                 s.human_turn = true;
+                // The answer to the human's new words is heard.
+                s.hushed = false;
                 s.waiting_since = None;
                 // Calls from here on are this turn's, not a cut one's.
                 s.cut_calls = false;
@@ -1094,11 +1178,17 @@ impl App {
             (i.heard.iter()).any(|(t, turn, _)| answers_orb(self, t, turn.as_deref()).is_none())
         });
         if barge {
-            // A sentence heard while the Hireling acts is a barge in, as
-            // the talk chord was: the run stops first (its interrupt is in
-            // the inbox now), then the sentence is said. "Stop" is a
-            // sentence too, and a reflex.
+            // A sentence heard or typed while the Hireling acts is a barge
+            // in, as the talk chord was: the run stops first (its
+            // interrupt is in the inbox now), then the sentence is said.
+            // "Stop" is a sentence too, and a reflex.
             crate::hireling_touch::chord_down();
+            // And the talker's turn, run or no run: what it still says or
+            // does answers words the human has moved on from.
+            self.hireling_supersede();
+        }
+        if inbox(|i| std::mem::take(&mut i.hush)) {
+            hush_now();
         }
         let (said, heard, failed, interrupt, pause) = inbox(|i| {
             (
@@ -1156,7 +1246,7 @@ impl App {
                 trace::mark(t, "heard", Some(text.len() as u64), "open");
             }
             // The pause ended on the words the talker already has.
-            if self.hireling_ahead_confirm(&text, from) {
+            if from != Said::Typed && self.hireling_ahead_confirm(&text, from) {
                 continue;
             }
             with(|s| s.chord_turn = turn);
@@ -1461,6 +1551,14 @@ impl App {
     }
 }
 
+/// Whether a sentence of the human's stops the talker's turn now: one is
+/// out (`turn_out`) that the human sees, so not one gone ahead of its
+/// pause (`ahead`), which the sentence cuts or confirms itself, and not
+/// one already cut (`cut_out`) or stopped (`superseded`) and still ending.
+fn supersedes(turn_out: bool, ahead: bool, cut_out: bool, superseded: bool) -> bool {
+    turn_out && !ahead && !cut_out && !superseded
+}
+
 /// Whether sentences waiting since `since` have waited past
 /// [`NOT_TAKEN_WITHIN`] at `now`. None waits for nothing.
 fn waited_too_long(since: Option<Instant>, now: Instant) -> bool {
@@ -1508,6 +1606,18 @@ mod tests {
         let turn = trace::new_turn("app", asked);
         assert_eq!(turn_began(&turn), Some(asked));
         assert_eq!(turn_began("no time in it"), None);
+    }
+
+    #[test]
+    fn a_new_sentence_stops_only_a_turn_the_human_sees() {
+        assert!(supersedes(true, false, false, false));
+        // Nothing out, nothing to stop: the sentence just goes.
+        assert!(!supersedes(false, false, false, false));
+        // Gone ahead of its pause, the ear's words confirm or cut it.
+        assert!(!supersedes(true, true, false, false));
+        // Already ending: stopping it again would lose nothing but time.
+        assert!(!supersedes(true, false, true, false));
+        assert!(!supersedes(true, false, false, true));
     }
 
     #[test]
