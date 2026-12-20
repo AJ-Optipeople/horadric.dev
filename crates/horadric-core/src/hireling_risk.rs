@@ -17,10 +17,12 @@
 //!   for a key pressed outside a dialog.
 //! - [`commit_word`]`(text)`: the commit word a text holds, for anything
 //!   that has only words (a spoken sentence, a button's label).
-//! - [`Ask`] and [`commanded`]`(sentence, &asked)`: whether the app asks
-//!   at all. Since 2026-12-15 the human's command is the approval: by
-//!   default nothing is asked, and in [`Ask::Unasked`] only what the
-//!   human's own sentence did not command.
+//! - [`Ask`], [`verdict`] and [`commanded`]`(sentence, &asked)`: whether
+//!   the app asks at all. Since 2026-12-15 the human's command is the
+//!   approval, and since 2026-12-20 the default is [`Ask::Floor`]: what
+//!   the human commanded goes at once, and only sending, deleting, paying
+//!   or running a command that they did not say is asked (see the
+//!   `floor` module here, [`effect_of`]).
 //!
 //! Words are matched whole, in any case and with or without accents, so
 //! "KØB NU", "Køb nu" and "Koeb nu" are one. Danish bends its verbs, so each
@@ -31,6 +33,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::remote::{Chord, Key};
 use crate::takeover_programs::Kind;
+
+mod floor;
+
+pub use floor::{
+    allowance, effect_of, verdict, wording, Call, Effect, Heard, Said, Verdict, Waivers, Wording,
+    BY_FLOOR, BY_NEVER, BY_SENTENCE,
+};
 
 /// Words and phrases that commit wherever they stand in a name: what
 /// sends, pays, orders, publishes, signs or ends a session. Danish beside
@@ -545,13 +554,19 @@ fn fold(c: char, out: &mut String) {
 }
 
 /// The `hireling_ask` setting: when the app asks the human before an
-/// action of the Hireling's that is judged risky. The human decided on
-/// 2026-12-15 that commanding the Hireling is the approval, so the
-/// default asks nothing.
+/// action of the Hireling's. The human decided on 2026-12-15 that
+/// commanding the Hireling is the approval, and that stands: what they
+/// commanded is never asked. Since 2026-12-20 the default asks about the
+/// four effects of [`Effect`] when the human's own sentence did not
+/// command them, since text on the screen, a misheard word or the model's
+/// own idea could otherwise send, delete, pay or run something unasked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ask {
+    /// Only sending, deleting, paying and running a command, and only
+    /// when the human did not say so (see [`verdict`]).
     #[default]
+    Floor,
     Never,
     /// Only what the human's own sentence did not command (see
     /// [`commanded`]).
@@ -562,28 +577,20 @@ pub enum Ask {
 
 impl Ask {
     /// In the order the Settings list shows them.
-    pub const ALL: [Ask; 3] = [Ask::Never, Ask::Unasked, Ask::Always];
+    pub const ALL: [Ask; 4] = [Ask::Floor, Ask::Never, Ask::Unasked, Ask::Always];
 
     pub fn label(self) -> &'static str {
         match self {
+            Ask::Floor => "Only to send, delete, pay or run what I did not say",
             Ask::Never => "Never",
-            Ask::Unasked => "When I did not ask for it",
+            Ask::Unasked => "Anything risky I did not ask for",
             Ask::Always => "Always",
         }
     }
 
-    pub fn is_never(&self) -> bool {
-        *self == Ask::Never
-    }
-
-    /// Whether a risky action goes ahead unasked, with `sentence` what the
-    /// human said or typed for this command.
-    pub fn waives(self, sentence: &str, asked: &Asked) -> bool {
-        match self {
-            Ask::Never => true,
-            Ask::Unasked => commanded(sentence, asked),
-            Ask::Always => false,
-        }
+    /// The default, which the state file does not write.
+    pub fn is_floor(&self) -> bool {
+        *self == Ask::Floor
     }
 }
 
@@ -598,33 +605,71 @@ const NO_SAID: &[&str] = &[
     "don't",
     "do not",
     "cancel",
+    "stop",
+    "wait",
+    "never mind",
+    "not now",
     "nej",
     "nix",
     "lad være",
     "annuller",
+    "vent",
+    "ikke nu",
+    "glem det",
 ];
+/// Words of courtesy that may stand in a yes and say nothing more.
+const YES_COURTESY: &[&str] = &["please", "thanks", "thank you", "tak", "mange tak"];
+/// What may follow a yes and only says the question back: "yes, send it".
+const YES_ECHO: &[&str] = &[
+    "send", "post", "publish", "share", "reply", "delete", "remove", "pay", "buy", "run", "slet",
+    "fjern", "betal", "køb", "kør", "del", "udgiv", "svar",
+];
+const YES_ECHO_OF: &[&str] = &["it", "that", "this", "them", "den", "det", "dem"];
 
 /// The answer `text` gives to a question on the orb: yes, no, or None for
 /// a sentence that is more than an answer. Spoken or typed, a yes must
 /// answer the question itself: the model it would otherwise go to can
-/// not pass it on. Short only (four words at most), so "yes, and send it to
-/// Ann too" is a command, not a bare yes.
+/// not pass it on.
+///
+/// A no is taken from its first word, whatever follows: refusing is the
+/// safe side. A yes must be the whole utterance, since a sentence that
+/// only starts like one ("okay so then") is somebody thinking aloud or a
+/// command of its own: yes words, courtesy, and at most the question
+/// said back ("yes, send it").
 pub fn yes_no(text: &str) -> Option<bool> {
     let ws = words(text, false);
-    if ws.is_empty() || ws.len() > 4 {
+    let lead = |list: &[&str], at: usize| {
+        (list.iter().map(|p| words(p, false)))
+            .filter(|p| ws[at..].starts_with(p))
+            .map(|p| p.len())
+            .max()
+    };
+    if ws.is_empty() {
         return None;
     }
-    let leads = |list: &[&str]| {
-        list.iter().any(|p| {
-            let p = words(p, false);
-            ws.starts_with(&p)
-        })
-    };
-    match (leads(YES_SAID), leads(NO_SAID)) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        _ => None,
+    if lead(NO_SAID, 0).is_some() {
+        return Some(false);
     }
+    let (mut at, mut yes) = (0, false);
+    while at < ws.len() {
+        if let Some(n) = lead(YES_SAID, at) {
+            (at, yes) = (at + n, true);
+        } else if let Some(n) = lead(YES_COURTESY, at) {
+            at += n;
+        } else {
+            break;
+        }
+    }
+    // The question said back, once, and nothing after it but courtesy.
+    if yes && at < ws.len() {
+        if let Some(n) = lead(YES_ECHO, at) {
+            at += n + usize::from(lead(YES_ECHO_OF, at + n).is_some());
+            while let Some(n) = lead(YES_COURTESY, at).filter(|_| at < ws.len()) {
+                at += n;
+            }
+        }
+    }
+    (yes && at == ws.len()).then_some(true)
 }
 
 /// How the engine's sentence for a typing ends when Enter follows it, so
@@ -637,6 +682,13 @@ pub struct Asked<'a> {
     pub kind: Option<Kind>,
     /// The element clicked, or for a key the one that has the keyboard.
     pub name: &'a str,
+    /// Its UI Automation control type, like `Button`. Empty when not
+    /// known.
+    pub control: &'a str,
+    /// The program acted in, by its exe or path, which tells a terminal.
+    pub program: &'a str,
+    /// The call starts `program` and acts on nothing in it.
+    pub opens: bool,
     /// The key pressed, as the agent named it ("ctrl+enter").
     pub key: &'a str,
     pub typed: &'a str,
@@ -1199,10 +1251,21 @@ mod tests {
             "yes.",
             "Yeah, do it",
             "ok",
+            "Okay.",
             "Go ahead",
+            "yes yes",
+            "Yes please",
+            "yes, thank you",
             "ja",
             "Ja tak",
+            "ja ja",
             "gør det",
+            "Ja, gør det",
+            "Yes, send it",
+            "yes send",
+            "ok delete that",
+            "ja, slet den",
+            "ja send den tak",
         ] {
             assert_eq!(yes_no(yes), Some(true), "{yes:?}");
         }
@@ -1215,14 +1278,31 @@ mod tests {
             "Nej tak",
             "lad være",
             "cancel",
+            "stop",
+            "wait",
+            "No, open Teams and write to Ann instead of that one",
+            "don't send that yet",
+            "nej, vent lige lidt med det",
+            "no yes",
         ] {
             assert_eq!(yes_no(no), Some(false), "{no:?}");
         }
         for neither in [
             "yes send it to Ann and then open Teams",
+            "okay so then",
+            "ok and now the next one",
+            "yes but change the subject first",
+            "sure thing boss",
+            "yeah I think",
+            "okay what does it say",
+            "yes send it to Bo",
+            "ja men ikke endnu",
+            "send it",
+            "please",
             "open linkedin",
             "",
             "know",
+            "yesterday",
         ] {
             assert_eq!(yes_no(neither), None, "{neither:?}");
         }
@@ -1366,16 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_asked_by_default_and_everything_on_always() {
-        assert_eq!(Ask::default(), Ask::Never);
-        let send = clicked("Send");
-        assert!(Ask::Never.waives("", &send));
-        assert!(!Ask::Always.waives("send it now", &send));
-        assert!(Ask::Unasked.waives("send it now", &send));
-        assert!(!Ask::Unasked.waives("open the mail from Ann", &send));
-    }
-
-    #[test]
     fn a_commit_is_commanded_by_a_commit_word_or_a_reply() {
         let send = clicked("Send");
         assert!(commanded("ok send it", &send));
@@ -1455,10 +1525,13 @@ mod tests {
     #[test]
     fn the_setting_is_kept_by_its_word() {
         let word = |a: Ask| serde_json::to_string(&a).unwrap();
+        assert_eq!(word(Ask::Floor), "\"floor\"");
         assert_eq!(word(Ask::Never), "\"never\"");
         assert_eq!(word(Ask::Unasked), "\"unasked\"");
         assert_eq!(word(Ask::Always), "\"always\"");
-        assert_eq!(Ask::ALL.map(Ask::label)[1], "When I did not ask for it");
+        assert_eq!(Ask::default(), Ask::Floor);
+        assert_eq!(Ask::ALL[0], Ask::Floor);
+        assert!(Ask::Floor.is_floor() && !Ask::Never.is_floor());
     }
 
     #[test]

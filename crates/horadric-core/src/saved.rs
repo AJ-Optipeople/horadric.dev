@@ -254,9 +254,12 @@ pub struct SavedState {
     /// never said is on too; only turning it off in Settings writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_instant: Option<bool>,
-    /// When the Hireling asks before a risky action, from Settings.
-    /// Never, the default, is not written.
-    #[serde(default, skip_serializing_if = "crate::hireling_risk::Ask::is_never")]
+    /// When the Hireling asks before an action, from Settings. Floor, the
+    /// default since 2026-12-20, is not written. Never was the default
+    /// before and was not written either, so a file without the field
+    /// can not tell "never chose" from "chose Never": both read as Floor,
+    /// the safer of the two, and Never chosen again is written from then.
+    #[serde(default, skip_serializing_if = "crate::hireling_risk::Ask::is_floor")]
     pub hireling_ask: crate::hireling_risk::Ask,
     /// How long the Hireling waits before it answers, from Settings.
     /// Normal, the default, is not written.
@@ -936,7 +939,14 @@ mod tests {
         use crate::hireling_risk::Ask;
         let old = SavedState::from_json(br#"{"version":1,"sessions":[]}"#);
         assert_eq!(old.hireling_instant, None);
-        assert_eq!(old.hireling_ask, Ask::Never);
+        assert_eq!(old.hireling_ask, Ask::Floor);
+        let never = SavedState {
+            hireling_ask: Ask::Never,
+            ..SavedState::default()
+        };
+        let kept = serde_json::to_string(&never).unwrap();
+        assert!(kept.contains(r#""hireling_ask":"never""#));
+        assert_eq!(SavedState::from_json(kept.as_bytes()).hireling_ask, Ask::Never);
         let on = SavedState::from_json(br#"{"version":1,"hireling_instant":true}"#);
         assert_eq!(on.hireling_instant, Some(true));
         let set = SavedState {
