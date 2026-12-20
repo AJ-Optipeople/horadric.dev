@@ -11,8 +11,9 @@
 //! - [`verdict`]`(ask, &heard, &call, &mut waivers)`: whether the action
 //!   goes or is asked, for every value of the `hireling_ask` setting.
 //! - [`allowance`]`(sentence, effect, &asked)`: how many actions of an
-//!   effect a sentence commands. [`Waivers`] counts them off, so one
-//!   "send it" covers one send.
+//!   effect a sentence commands. A clause that says not to, or asks,
+//!   commands none. [`Waivers`] counts them off, so one "send it" covers
+//!   one send, and `give_back` returns one when the action failed.
 //! - [`wording`]`(effect, &asked, program)`: the question, built only
 //!   from local facts, never from the model's own description.
 //!
@@ -90,11 +91,17 @@ impl Effect {
                 "checkout",
                 "check out",
                 "place order",
+                "place your order",
+                "place the order",
+                "submit order",
                 "order now",
                 "complete order",
                 "donate",
                 "place bid",
                 "place bet",
+                // Free or not is not told by the button, and it renews.
+                "subscribe",
+                "abonner",
                 "betal",
                 "betaler",
                 "køb",
@@ -104,6 +111,7 @@ impl Effect {
                 "gennemfør betaling",
                 "gennemfør ordre",
                 "afgiv ordre",
+                "afgiv bestilling",
                 "afgiv bud",
                 "doner",
             ],
@@ -122,9 +130,12 @@ impl Effect {
                 "flyt til papirkurv",
             ],
             // Not "Reply" or "Forward", which open a draft, nor "Submit",
-            // which sends an ordinary form.
+            // which sends an ordinary form. "Share now" ends a share where
+            // a bare "Share" only opens it.
             Effect::Send => &[
                 "send",
+                "share now",
+                "del nu",
                 "publish",
                 "repost",
                 "tweet",
@@ -147,7 +158,10 @@ impl Effect {
     /// a button's verb stands: "Post", "Remove account", "Run query".
     fn label_leads(self) -> &'static [&'static str] {
         match self {
-            Effect::Pay => &["renew", "upgrade", "rent", "forny", "opgrader", "lej"],
+            Effect::Pay => &[
+                "renew", "upgrade", "rent", "transfer", "forny", "opgrader", "lej", "overfør",
+                "overføre",
+            ],
             Effect::Delete => &["empty", "remove", "wipe", "tøm", "fjern"],
             Effect::Send => &["post", "share", "comment", "del", "kommenter"],
             Effect::Run => &["run", "execute", "kør", "udfør", "afvikl"],
@@ -158,14 +172,15 @@ impl Effect {
     /// stands mid sentence: "Do you want to remove these items?".
     fn text_words(self) -> &'static [&'static str] {
         match self {
-            Effect::Pay => &[],
+            Effect::Pay => &["payment", "betaling", "overførsel"],
             Effect::Delete => &["remove", "empty", "fjerne", "tømme"],
             Effect::Send => &[],
             Effect::Run => &["want to run", "vil du køre"],
         }
     }
 
-    /// What a human says for it, anywhere in a clause.
+    /// What a human says for it, anywhere in a clause. "Check out" is
+    /// not among them: it is read by what follows it, see `checks_out`.
     fn said_words(self) -> &'static [&'static str] {
         match self {
             Effect::Pay => &[
@@ -173,12 +188,14 @@ impl Effect {
                 "buy",
                 "purchase",
                 "checkout",
-                "check out",
                 "donate",
                 "renew",
                 "upgrade",
                 "rent",
                 "subscribe",
+                "transfer",
+                "overfør",
+                "overføre",
                 "betal",
                 "betale",
                 "køb",
@@ -230,6 +247,8 @@ impl Effect {
                 "svare",
                 "besvar",
                 "inviter",
+                "message to",
+                "besked til",
             ],
             Effect::Run => &[
                 "run",
@@ -277,6 +296,7 @@ impl Effect {
                 "skriv tilbage",
                 "sig",
                 "spørg",
+                "fortæl",
             ],
             Effect::Run => &["start"],
         }
@@ -368,15 +388,128 @@ fn leads_with(ws: &[String], leads: &[&str]) -> bool {
     })
 }
 
-/// The effect a button's name says it has.
-fn label_effect(name: &str) -> Option<Effect> {
-    let ws = words(name, false);
+/// Leads of a name that only send from a real button: as a link or a tab,
+/// "Comment" opens the comments.
+const COMMENT_LEADS: &[&str] = &["comment", "kommenter"];
+
+/// Leads of a name that send only inside a dialog: a "Share" button on a
+/// page opens the dialog where the sharing is done.
+const SHARE_LEADS: &[&str] = &["share", "del"];
+
+/// What follows "Transfer" where no money moves.
+const TRANSFER_NOT_MONEY: &[&str] = &[
+    "file", "files", "call", "data", "ownership", "fil", "filer", "opkald",
+];
+
+/// Leads of a name that confirm whatever the window is about, so the
+/// effect is read off the window: "Confirm" in a checkout pays.
+const CONFIRM_LEADS: &[&str] = &["confirm", "approve", "bekræft", "bekræfte", "godkend", "godkende"];
+
+/// What a window or a name says when a confirmation in it moves money.
+const PAY_CONTEXT: &[&str] = &[
+    "payment",
+    "pay",
+    "checkout",
+    "purchase",
+    "order",
+    "transfer",
+    "amount",
+    "betaling",
+    "betal",
+    "overførsel",
+    "overfør",
+    "køb",
+    "ordre",
+    "bestilling",
+    "beløb",
+];
+
+/// Leads of a name that answer an invitation, which tells its sender.
+const ANSWER_LEADS: &[&str] = &["accept", "accepter", "decline", "tentative", "afvis"];
+
+/// What a window or a name says when such an answer is to a meeting.
+const MEETING_CONTEXT: &[&str] = &[
+    "meeting",
+    "invitation",
+    "invite",
+    "appointment",
+    "event",
+    "møde",
+    "mødet",
+    "mødeindkaldelse",
+    "indkaldelse",
+    "invitationen",
+    "aftale",
+    "begivenhed",
+];
+
+/// Mail programs by exe name, where "Accept" stands on an invitation and
+/// the window's title is only the folder's.
+const MAIL_PROGRAMS: &[&str] = &["outlook", "olk", "hxoutlook", "thunderbird"];
+
+/// The program's exe name, lower case and without its ending.
+fn exe(a: &Asked) -> String {
+    let file = a.program.rsplit(['\\', '/']).next().unwrap_or_default();
+    let exe = file.trim().to_lowercase();
+    exe.strip_suffix(".exe").unwrap_or(&exe).to_string()
+}
+
+/// The effect a name that only confirms or answers takes from what is
+/// around it: its own other words, the window's title, a dialog's text.
+/// Bare, with nothing around it saying so, it has none, or every
+/// "Confirm" and "Accept" would ask.
+fn context_effect(a: &Asked, ws: &[String]) -> Option<Effect> {
+    let around: Vec<Vec<String>> = std::iter::once(a.window)
+        .chain(a.texts.iter().map(String::as_str))
+        .map(|t| words(t, false))
+        .collect();
+    let says = |list: &[&str]| holds_any(ws, list) || around.iter().any(|t| holds_any(t, list));
+    if leads_with(ws, ANSWER_LEADS) {
+        let mail = MAIL_PROGRAMS.contains(&exe(a).as_str());
+        return (mail || says(MEETING_CONTEXT)).then_some(Effect::Send);
+    }
+    if !leads_with(ws, CONFIRM_LEADS) {
+        return None;
+    }
+    if says(PAY_CONTEXT) {
+        return Some(Effect::Pay);
+    }
+    let said: Vec<Effect> = std::iter::once(a.window)
+        .chain(a.texts.iter().map(String::as_str))
+        .filter_map(text_effect)
+        .collect();
+    Effect::ALL.into_iter().find(|e| said.contains(e))
+}
+
+/// The effect the name of the element says a press on it has.
+fn label_effect(a: &Asked) -> Option<Effect> {
+    let ws = words(a.name, false);
     if ws.is_empty() || ws.len() > LABEL_MOST {
         return None;
     }
+    let button = matches!(a.control, "Button" | "SplitButton");
+    let in_dialog = !a.texts.is_empty();
+    let leads = |e: Effect| match e {
+        Effect::Send => {
+            let opens = leads_with(&ws, COMMENT_LEADS) || leads_with(&ws, SHARE_LEADS);
+            let sends = button && (in_dialog || !leads_with(&ws, SHARE_LEADS));
+            leads_with(&ws, e.label_leads()) && (!opens || sends)
+        }
+        Effect::Pay => {
+            let moved = ws.get(1).is_none_or(|w| !one_of(w, TRANSFER_NOT_MONEY));
+            leads_with(&ws, e.label_leads()) && moved
+        }
+        _ => leads_with(&ws, e.label_leads()),
+    };
     Effect::ALL
         .into_iter()
-        .find(|e| holds_any(&ws, e.label_words()) || leads_with(&ws, e.label_leads()))
+        .find(|e| holds_any(&ws, e.label_words()) || leads(*e))
+        .or_else(|| context_effect(a, &ws))
+}
+
+/// Whether `word`, folded as [`words`] folds, is one of `list`.
+fn one_of(word: &str, list: &[&str]) -> bool {
+    list.iter().any(|l| words(l, false).join(" ") == word)
 }
 
 /// The effect a line of a dialog's text asks about.
@@ -413,10 +546,7 @@ fn is_enter(base: &str) -> bool {
 /// Whether the keyboard is in a terminal: the program is one, or the
 /// focused element is named as one.
 fn terminal(a: &Asked) -> bool {
-    let file = a.program.rsplit(['\\', '/']).next().unwrap_or_default();
-    let exe = file.trim().to_lowercase();
-    let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
-    TERMINALS.contains(&exe) || holds_any(&words(a.name, false), TERMINAL_WORDS)
+    TERMINALS.contains(&exe(a).as_str()) || holds_any(&words(a.name, false), TERMINAL_WORDS)
 }
 
 fn run_box(a: &Asked) -> bool {
@@ -466,10 +596,13 @@ fn key_effect(a: &Asked) -> Option<Effect> {
             .or_else(|| {
                 PRESSABLE
                     .contains(&a.control)
-                    .then(|| label_effect(a.name))
+                    .then(|| label_effect(a))
                     .flatten()
             }),
-        "space" if PRESSABLE.contains(&a.control) => label_effect(a.name),
+        "space" if PRESSABLE.contains(&a.control) => label_effect(a),
+        // A terminal reads Ctrl+M as carriage return and Ctrl+J as line
+        // feed: either ends the line as Enter does.
+        "m" | "j" if ctrl && !alt && terminal(a) => Some(Effect::Run),
         "s" if alt && !ctrl => Some(Effect::Send),
         // In a field it takes one character away, which is editing.
         "delete" | "del" if !field => Some(Effect::Delete),
@@ -503,7 +636,7 @@ fn presses_in_dialog(a: &Asked) -> bool {
 /// From local facts alone, so text the model wrote can not talk it down.
 pub fn effect_of(a: &Asked) -> Option<Effect> {
     let own = match a.kind {
-        Some(Kind::Click) if LABELLED.contains(&a.control) => label_effect(a.name),
+        Some(Kind::Click) if LABELLED.contains(&a.control) => label_effect(a),
         Some(Kind::Click) => None,
         Some(Kind::Type) => enter_borne(a).then(|| enter_effect(a)).flatten(),
         Some(Kind::Press) => key_effect(a),
@@ -527,31 +660,295 @@ pub fn effect_of(a: &Asked) -> Option<Effect> {
         .find(|e| own == Some(*e) || asks == Some(*e))
 }
 
-/// Whether one clause of the human's sentence commands the effect.
-fn clause_commands(clause: &str, e: Effect) -> bool {
-    let ws: Vec<String> = clause.split(' ').map(str::to_string).collect();
+/// What says not to: "don't send it yet" commands no send. An apostrophe
+/// ends a word, so "don't" is read as "don t".
+const NEGATIONS: &[&str] = &[
+    "not",
+    "don t",
+    "dont",
+    "doesn t",
+    "didn t",
+    "won t",
+    "wouldn t",
+    "shouldn t",
+    "mustn t",
+    "can t",
+    "cannot",
+    "never",
+    "ikke",
+    "lad være",
+    "aldrig",
+    "undlad",
+];
+
+/// What a clause that asks starts with. It commands nothing: "what did
+/// Ann send me" is no send.
+const QUESTION_STARTS: &[&str] = &[
+    "what", "who", "whom", "whose", "when", "where", "why", "how", "which", "did", "does",
+    "do i", "do you", "do we", "do they", "has", "have", "had", "is", "are", "was", "were", "am",
+    "should", "shall", "may", "might", "can", "could", "would", "will", "hvad", "hvem", "hvor",
+    "hvornår", "hvorfor", "hvordan", "hvilken", "hvilket", "hvilke", "har", "er", "var", "skal",
+    "må", "kan", "vil", "gjorde", "fik", "blev",
+];
+
+/// Words that turn what follows them into something asked about, not
+/// commanded: "show me how to delete it".
+const ASKING: &[&str] = &[
+    "what", "how", "why", "where", "whether", "who", "which", "hvad", "hvordan", "hvorfor",
+    "hvor", "hvem", "hvilken", "hvilket", "hvilke",
+];
+
+/// What may stand before a command's verb beside the fillers, and makes
+/// it no question and no negation: "can you send it", "don't forget to
+/// send it".
+const POLITE: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "please",
+    "you can",
+    "you may",
+    "i want you to",
+    "i would like you to",
+    "i d like you to",
+    "go ahead",
+    "remember to",
+    "don t forget to",
+    "do not forget to",
+    "kan du",
+    "vil du",
+    "gider du",
+    "husk at",
+    "glem ikke at",
+    "lige",
+    "godt",
+];
+
+/// Verbs that, said to the Hireling itself, ask it to speak or show:
+/// "tell me what this page says" sends nothing to anyone.
+const TO_ME_VERBS: &[&str] = &[
+    "tell", "say", "ask", "explain", "read", "show", "sig", "spørg", "fortæl", "forklar", "læs",
+    "vis",
+];
+const ME: &[&str] = &["me", "mig", "us", "os"];
+
+/// Words before a verb's look-alike that make it a noun: "the send
+/// button", "a reply".
+const DETERMINERS: &[&str] = &["the", "a", "an", "my", "your", "our"];
+
+/// What may stand between a verb and its "not": "send it not yet", and
+/// the Danish order, "send den ikke".
+const OBJECT_PRONOUNS: &[&str] = &["it", "that", "this", "them", "den", "det", "dem"];
+
+/// Leads that send only to a person named next: "tell Ann", not "tell me".
+const TELL_LEADS: &[&str] = &["tell", "ask", "spørg", "fortæl"];
+/// Leads that send only with whom it is said to: "say hi to Ann", not
+/// "say that again".
+const SAY_LEADS: &[&str] = &["say", "sig"];
+const TO: &[&str] = &["to", "til"];
+/// Leads of a dictated message: "write hello to Ann" sends it, where a
+/// bare "write hello" only types.
+const WRITE_LEADS: &[&str] = &["write", "skriv"];
+/// What a text is written to that is no person.
+const WRITTEN_TO_THINGS: &[&str] = &[
+    "file", "document", "doc", "notepad", "word", "field", "box", "page", "note", "notes",
+    "clipboard", "terminal", "console", "disk", "log", "cell", "sheet", "fil", "filen",
+    "dokument", "dokumentet", "felt", "feltet", "side", "siden", "noten", "noter",
+];
+
+/// What is booked for money: "book a table", not "book a meeting".
+const BOOKED: &[&str] = &[
+    "table", "flight", "flights", "hotel", "room", "ticket", "tickets", "trip", "taxi", "cab",
+    "car", "seat", "seats", "train", "bord", "bordet", "fly", "flyet", "hotellet", "værelse",
+    "værelset", "billet", "billetter", "billetten", "rejse", "rejsen", "taxa", "tog",
+];
+
+/// What is cleared and gone for good: "clear the history", not "clear
+/// the search box".
+const CLEARED: &[&str] = &[
+    "history", "cache", "cookies", "data", "trash", "bin", "inbox", "folder", "downloads",
+    "notifications", "everything", "all", "historik", "historikken", "cachen", "papirkurv",
+    "papirkurven", "indbakken", "mappen", "alt",
+];
+
+/// What is started as a command: "start the server", not "start a new
+/// document".
+const STARTED: &[&str] = &[
+    "server", "script", "build", "job", "service", "test", "tests", "container", "pipeline",
+    "process", "command", "installer", "installation", "install", "update", "deploy",
+    "deployment", "serveren", "scriptet", "bygget", "tjenesten", "testen", "testene",
+    "kommandoen", "installationen", "opdateringen",
+];
+
+/// What may follow "check out" when it pays: nothing, or the basket.
+/// "Check out this article" is a look.
+const CHECKED_OUT: &[&str] = &[
+    "now", "please", "cart", "basket", "order", "with", "kurv", "kurven",
+];
+
+/// What a human says in front of a terminal for a command to be run
+/// there: "list the files". The Hireling can only do it by typing a line
+/// and Enter, so the sentence commands that run.
+const TERMINAL_LEADS: &[&str] = &[
+    "list", "show", "print", "check", "find", "count", "make", "create", "go to", "cd",
+    "change to", "switch to", "pull", "push", "commit", "fetch", "clone", "stash", "merge",
+    "ping", "kill", "stop", "copy", "move", "rename", "delete", "remove", "update", "upgrade",
+    "download", "unzip", "zip", "clear", "vis", "tjek", "tæl", "lav", "opret", "gå til",
+    "skift til", "hent", "kopier", "flyt", "omdøb", "slet", "fjern", "opdater", "ryd",
+];
+
+/// How many words the longest of `list` that stands at `ws[at..]` has.
+fn phrase_at(ws: &[String], at: usize, list: &[&str]) -> Option<usize> {
+    let rest = ws.get(at..)?;
+    (list.iter().map(|p| words(p, false)))
+        .filter(|p| !p.is_empty() && rest.starts_with(p))
+        .map(|p| p.len())
+        .max()
+}
+
+fn any_of(ws: &[String], list: &[&str]) -> bool {
+    ws.iter().any(|w| one_of(w, list))
+}
+
+/// Whether the verb at `ws[at]`, `len` words long, is said not to be
+/// done: a negation before it, or right after it or its pronoun. One
+/// further on is part of what is said to somebody ("tell Ann not to
+/// wait", "reply that I can not come").
+fn negated(ws: &[String], at: usize, len: usize) -> bool {
+    let before = (0..at).any(|i| phrase_at(ws, i, NEGATIONS).is_some());
+    let end = at + len;
+    let pronoun = ws.get(end).is_some_and(|w| one_of(w, OBJECT_PRONOUNS));
+    let after = phrase_at(ws, end, NEGATIONS).is_some()
+        || (pronoun && phrase_at(ws, end + 1, NEGATIONS).is_some());
+    before || after
+}
+
+/// Whether what follows a lead word fits the effect, for the leads that
+/// are everyday harmless verbs too.
+fn lead_fits(e: Effect, lead: &str, rest: &[String]) -> bool {
+    let next = rest.first().map(String::as_str);
+    match (e, lead) {
+        (Effect::Pay, "book") => any_of(rest, BOOKED),
+        (Effect::Pay, "order") => next != Some("by"),
+        (Effect::Delete, "clear" | "ryd") => any_of(rest, CLEARED),
+        (Effect::Run, "start") => any_of(rest, STARTED),
+        (Effect::Send, l) if TELL_LEADS.contains(&l) => {
+            next.is_some_and(|n| !one_of(n, ME) && !one_of(n, ASKING))
+        }
+        (Effect::Send, l) if SAY_LEADS.contains(&l) => any_of(rest, TO),
+        _ => true,
+    }
+}
+
+/// Whether the clause dictates a text to a person: "write hello to Ann
+/// in Teams", "skriv hej til Ann".
+fn writes_to_someone(ws: &[String]) -> bool {
+    let writes = ws.first().is_some_and(|w| one_of(w, WRITE_LEADS));
+    writes
+        && (1..ws.len()).any(|i| {
+            let whom = &ws[(i + 1).min(ws.len())..(i + 4).min(ws.len())];
+            one_of(&ws[i], TO) && !whom.is_empty() && !any_of(whom, WRITTEN_TO_THINGS)
+        })
+}
+
+/// Whether "check out" at `ws[at]` is the paying kind.
+fn checks_out(ws: &[String], at: usize) -> bool {
+    let mut after = ws[(at + 2).min(ws.len())..].iter();
+    let next = after.find(|w| !one_of(w, DETERMINERS));
+    next.is_none_or(|w| one_of(w, CHECKED_OUT))
+}
+
+/// Where in the clause the verb that commands `e` stands and how many
+/// words it is, none when nothing commands it. A mention is no command:
+/// not as a noun ("the send button"), nor asked about ("how to delete
+/// it").
+fn verb_at(ws: &[String], e: Effect) -> Option<(usize, usize)> {
     // Any next word may follow a spoken verb: "post in the channel".
-    let leads = (e.said_leads().iter()).any(|lead| ws.starts_with(&words(lead, false)));
-    holds_any(&ws, e.said_words()) || leads
+    let lead = e.said_leads().iter().find_map(|lead| {
+        let n = phrase_at(ws, 0, &[*lead])?;
+        lead_fits(e, lead, &ws[n..]).then_some((0, n))
+    });
+    if lead.is_some() {
+        return lead;
+    }
+    if e == Effect::Send && writes_to_someone(ws) {
+        return Some((0, 1));
+    }
+    (0..ws.len()).find_map(|i| {
+        let noun = i > 0 && one_of(&ws[i - 1], DETERMINERS);
+        if noun || any_of(&ws[..i], ASKING) {
+            return None;
+        }
+        let checks = e == Effect::Pay && phrase_at(ws, i, &["check out"]).is_some();
+        match checks && checks_out(ws, i) {
+            true => Some((i, 2)),
+            false => phrase_at(ws, i, e.said_words()).map(|n| (i, n)),
+        }
+    })
+}
+
+/// A clause's words from its verb on, the courtesy before it left off.
+fn from_verb(clause: &str) -> Vec<String> {
+    let ws: Vec<String> = clause.split(' ').map(str::to_string).collect();
+    let mut at = 0;
+    while let Some(n) = phrase_at(&ws, at, POLITE) {
+        at += n;
+    }
+    ws[at..].to_vec()
+}
+
+/// Whether the clause is a question, or speech to the Hireling itself.
+/// Neither commands anything.
+fn only_asks(ws: &[String]) -> bool {
+    let to_me = ws.len() > 1 && one_of(&ws[0], TO_ME_VERBS) && one_of(&ws[1], ME);
+    ws.is_empty() || to_me || phrase_at(ws, 0, QUESTION_STARTS).is_some()
+}
+
+/// Whether the clause commands a line in the terminal the action is in.
+fn commands_terminal(ws: &[String], a: &Asked) -> bool {
+    let question = phrase_at(ws, 0, QUESTION_STARTS).is_some() || any_of(ws, ASKING);
+    let lead = phrase_at(ws, 0, TERMINAL_LEADS);
+    terminal(a) && !question && lead.is_some_and(|n| !negated(ws, 0, n))
+}
+
+/// Whether one clause of the human's sentence commands the effect. A
+/// clause that says not to, or asks, gives nothing; it takes nothing
+/// away from another clause either.
+fn clause_commands(clause: &str, e: Effect, a: &Asked) -> bool {
+    let ws = from_verb(clause);
+    if e == Effect::Run && commands_terminal(&ws, a) {
+        return true;
+    }
+    !only_asks(&ws) && verb_at(&ws, e).is_some_and(|(at, n)| !negated(&ws, at, n))
 }
 
 /// How many actions with `effect` the human's sentence commands: one for
 /// each clause that says it ("send it to Ann and send it to Bo" is two).
 /// Failing that, one when the sentence names the element itself ("click
-/// Yes") or says to press Enter and the action is that Enter.
+/// Yes") or says to press Enter and the action is that Enter. The action
+/// tells which program is in front: before a terminal, "list the files"
+/// commands the line that lists them.
 pub fn allowance(sentence: &str, effect: Effect, a: &Asked) -> usize {
-    let said = (clauses(sentence).iter())
-        .filter(|c| clause_commands(c, effect))
-        .count();
+    let all = clauses(sentence);
+    let said = all.iter().filter(|c| clause_commands(c, effect, a)).count();
     if said > 0 {
         return said;
     }
-    let ws = words(sentence, false);
+    // "Don't click Send" names the button and commands nothing.
+    let plain: Vec<String> = (all.into_iter())
+        .filter(|c| {
+            let ws = from_verb(c);
+            !only_asks(&ws) && !(0..ws.len()).any(|i| phrase_at(&ws, i, NEGATIONS).is_some())
+        })
+        .collect();
+    let plain = plain.join(", ");
+    let ws = words(&plain, false);
     let by_enter = enter_borne(a) && holds_any(&ws, &["enter", "return", "retur"]);
     // A name said is leave for what that element does by its own name,
     // not for another effect the model declares on top: "send it" names
     // a Send button and does not command a delete.
-    let by_name = named(sentence, a) && effect_of(a).is_none_or(|own| own == effect);
+    let by_name = named(&plain, a) && effect_of(a).is_none_or(|own| own == effect);
     usize::from(by_name || by_enter)
 }
 
@@ -610,6 +1007,9 @@ pub struct Waivers {
     sentence: String,
     turn: Option<String>,
     used: [usize; 4],
+    /// The dialogs still to come that confirm an action already counted
+    /// off: "delete it" and the "Are you sure?" it raises are one delete.
+    owed: [usize; 4],
 }
 
 impl Waivers {
@@ -625,6 +1025,7 @@ impl Waivers {
         let new_turn = turn.is_some() && turn != self.turn.as_deref();
         if !(joined || (sentence == self.sentence && !new_turn)) {
             self.used = [0; 4];
+            self.owed = [0; 4];
         }
         self.sentence = sentence.to_string();
         if let Some(turn) = turn {
@@ -633,17 +1034,40 @@ impl Waivers {
     }
 
     /// Whether the sentence still covers an action with all of `effects`,
-    /// counting it off when it does.
+    /// counting it off when it does. The dialog that asks whether a
+    /// counted action is meant goes with that action and is not counted
+    /// again, or every commanded delete would be asked about after all.
     pub fn take(&mut self, heard: &Heard, effects: &[Effect], a: &Asked) -> bool {
         self.follow(heard.sentence, heard.turn);
+        let confirms = !a.texts.is_empty() && presses_in_dialog(a);
+        if confirms && !effects.is_empty() && effects.iter().all(|e| self.owed[e.at()] > 0) {
+            for e in effects {
+                self.owed[e.at()] -= 1;
+            }
+            return true;
+        }
         let free = (effects.iter())
             .all(|e| self.used[e.at()] < allowance(heard.sentence, *e, a));
         if free {
             for e in effects {
                 self.used[e.at()] += 1;
+                if !confirms {
+                    self.owed[e.at()] += 1;
+                }
             }
         }
         free
+    }
+
+    /// Gives back the waiver an action with `effect` took, for one that
+    /// was let through and then failed: nothing was sent or deleted, so
+    /// the sentence still commands it and the next try is not asked. The
+    /// confirming dialog the failed action would have raised is no longer
+    /// awaited either.
+    pub fn give_back(&mut self, effect: Effect) {
+        let at = effect.at();
+        self.used[at] = self.used[at].saturating_sub(1);
+        self.owed[at] = self.owed[at].saturating_sub(1);
     }
 }
 
@@ -878,9 +1302,15 @@ mod tests {
                     "Checkout",
                     "Proceed to checkout",
                     "Place order",
+                    "Place your order",
                     "Order now",
                     "Donate",
                     "Place bid",
+                    "Subscribe",
+                    "Abonner",
+                    "Transfer",
+                    "Transfer now",
+                    "Overfør",
                     "Renew subscription",
                     "Upgrade to Pro",
                     "Rent",
@@ -929,8 +1359,7 @@ mod tests {
                     "Post",
                     "Post comment",
                     "Publish",
-                    "Share",
-                    "Share link",
+                    "Share now",
                     "Tweet",
                     "Repost",
                     "Comment",
@@ -939,8 +1368,7 @@ mod tests {
                     "Udgiv",
                     "Publicer",
                     "Offentliggør",
-                    "Del",
-                    "Del link",
+                    "Del nu",
                     "Kommenter",
                     "Inviter",
                 ],
@@ -977,7 +1405,9 @@ mod tests {
             "Reply",
             "Forward",
             "Videresend",
-            "Subscribe",
+            "Unsubscribe",
+            "Transfer files",
+            "Godkend",
             "Join meeting",
             "Sent items",
             "Sender",
@@ -1296,6 +1726,299 @@ mod tests {
         assert_eq!(verdict(Ask::Floor, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
         assert_eq!(verdict(Ask::Always, &h, &c, &mut w), Verdict::Asks(Some(Effect::Run)));
         assert_eq!(verdict(Ask::Never, &h, &c, &mut w), Verdict::Goes(Some(BY_NEVER)));
+    }
+
+    #[test]
+    fn a_mention_is_no_command() {
+        let any = Asked::default();
+        let table: &[(Effect, &[&str])] = &[
+            (
+                Effect::Send,
+                &[
+                    "don't send it yet",
+                    "do not send that",
+                    "never send it",
+                    "send it not yet",
+                    "send den ikke endnu",
+                    "lad være med at sende den",
+                    "don't click send",
+                    "tell me what this page says",
+                    "say that again",
+                    "sig mig hvad der står",
+                    "spørg mig først",
+                    "fortæl mig hvad Ann skrev",
+                    "what did Ann send me",
+                    "did Ann reply",
+                    "har Ann svaret",
+                    "hvad skal jeg svare",
+                    "should I send it",
+                    "show me the send button",
+                    "show me how to send it",
+                    "can you tell me what Ann sent",
+                    "ask me before you send it",
+                ],
+            ),
+            (Effect::Pay, &["book a meeting", "check out this article", "don't buy it"]),
+            (
+                Effect::Delete,
+                &["clear the search box", "ryd feltet", "how do I delete it", "slet den ikke"],
+            ),
+            (Effect::Run, &["start a new document", "start a new chat", "don't run it"]),
+        ];
+        for (effect, sentences) in table {
+            for s in *sentences {
+                assert_eq!(allowance(s, *effect, &any), 0, "{effect:?} not by {s:?}");
+            }
+        }
+        // A click named in a clause that says not to is no leave either.
+        let send = click("Button", "Send");
+        assert_eq!(allowance("don't click send", Effect::Send, &send), 0);
+        assert_eq!(allowance("what does send do", Effect::Send, &send), 0);
+        assert_eq!(allowance("click send", Effect::Send, &send), 1);
+        // A clause that says not to gives nothing and takes nothing away.
+        assert_eq!(allowance("send it\nwait, don't send that", Effect::Send, &any), 1);
+        assert_eq!(allowance("don't send that, send the other one", Effect::Send, &any), 1);
+    }
+
+    #[test]
+    fn a_command_still_commands_with_courtesy_or_a_no_in_what_is_said() {
+        let any = Asked::default();
+        let table: &[(Effect, &[&str])] = &[
+            (
+                Effect::Send,
+                &[
+                    "send it",
+                    "reply that Thursday works",
+                    "reply that I can not come on Thursday",
+                    "tell Ann not to wait",
+                    "tell Ann I can't make it",
+                    "svar at jeg ikke kan komme",
+                    "can you send it",
+                    "could you please reply to Ann",
+                    "kan du sende den",
+                    "don't forget to send it",
+                    "husk at sende den",
+                    "write hello to Ann in Teams",
+                    "skriv hej til Ann",
+                    "skriv en besked til Ann om at jeg kommer",
+                    "besked til Ann at jeg er forsinket",
+                ],
+            ),
+            (Effect::Pay, &["pay the invoice", "check out", "check out now", "go to checkout"]),
+            (Effect::Pay, &["book a table for two", "book the flight", "overfør 500 kr til Ann"]),
+            (Effect::Delete, &["delete it", "slet den", "clear the history", "ryd historikken"]),
+            (Effect::Run, &["run dir", "start the build", "you can run it now"]),
+        ];
+        for (effect, sentences) in table {
+            for s in *sentences {
+                assert_eq!(allowance(s, *effect, &any), 1, "{effect:?} by {s:?}");
+            }
+        }
+        // Written into something, it is typed and sent to nobody.
+        for s in ["write hello to the document", "write it to a file", "write hello"] {
+            assert_eq!(allowance(s, Effect::Send, &any), 0, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_dictated_message_and_its_enter_are_one_commanded_send() {
+        let chat = typed("hello", true, "Document", "Type a message");
+        assert_eq!(effect_of(&chat), Some(Effect::Send));
+        let c = call(chat, true, None);
+        for s in ["write hello to Ann in Teams", "skriv hej til Ann"] {
+            let h = heard(Said::SpokenQuiet, s, Some("t"));
+            let v = verdict(Ask::Floor, &h, &c, &mut Waivers::default());
+            assert_eq!(v, Verdict::Goes(Some(BY_SENTENCE)), "{s:?}");
+        }
+        let h = heard(Said::SpokenQuiet, "read me the chat", Some("t"));
+        let v = verdict(Ask::Floor, &h, &c, &mut Waivers::default());
+        assert_eq!(v, Verdict::Asks(Some(Effect::Send)));
+    }
+
+    #[test]
+    fn before_a_terminal_an_everyday_command_commands_its_line() {
+        let line = Asked {
+            program: "WindowsTerminal.exe",
+            ..typed("dir", true, "Document", "")
+        };
+        for s in ["list the files", "show me the files", "vis filerne", "go to the src folder"] {
+            assert_eq!(allowance(s, Effect::Run, &line), 1, "{s:?}");
+        }
+        // Not a question, not a no, and not what no line answers.
+        for s in [
+            "what is in this folder",
+            "don't list the files",
+            "show me what this error means",
+            "summarize this page",
+            "tell me a joke",
+        ] {
+            assert_eq!(allowance(s, Effect::Run, &line), 0, "{s:?}");
+        }
+        // Only where the action is in a terminal.
+        let elsewhere = typed("dir", true, "Edit", "Search");
+        assert_eq!(allowance("list the files", Effect::Run, &elsewhere), 0);
+        // And only a run: the same words command no send or delete.
+        assert_eq!(allowance("list the files", Effect::Send, &line), 0);
+    }
+
+    #[test]
+    fn ctrl_m_and_ctrl_j_run_the_line_in_a_terminal() {
+        for key in ["Ctrl+M", "ctrl+j", "Control+M"] {
+            let in_terminal = Asked {
+                program: "pwsh.exe",
+                ..press(key, "Document", "")
+            };
+            assert_eq!(effect_of(&in_terminal), Some(Effect::Run), "{key}");
+            assert_eq!(effect_of(&press(key, "Document", "")), None, "{key}");
+        }
+        let alt = Asked {
+            program: "pwsh.exe",
+            ..press("Ctrl+Alt+M", "Document", "")
+        };
+        assert_eq!(effect_of(&alt), None);
+    }
+
+    #[test]
+    fn share_and_comment_send_only_where_a_press_sends() {
+        // On a page they open the dialog or the comments.
+        for name in ["Share", "Share link", "Del", "Del link"] {
+            assert_eq!(effect_of(&click("Button", name)), None, "{name:?}");
+        }
+        for control in ["Hyperlink", "MenuItem", "Text", "Custom", "TabItem"] {
+            assert_eq!(effect_of(&click(control, "Comment")), None, "{control}");
+            assert_eq!(effect_of(&click(control, "Share")), None, "{control}");
+        }
+        assert_eq!(effect_of(&click("Button", "Comment")), Some(Effect::Send));
+        assert_eq!(effect_of(&press("Enter", "Button", "Kommenter")), Some(Effect::Send));
+        assert_eq!(effect_of(&press("Space", "Hyperlink", "Comment")), None);
+        // In the dialog the same name is the send.
+        let texts = vec!["Ann and Bo will get a link.".to_string()];
+        for name in ["Share", "Del"] {
+            let inside = Asked {
+                texts: &texts,
+                ..click("Button", name)
+            };
+            assert_eq!(effect_of(&inside), Some(Effect::Send), "{name:?}");
+        }
+        // A link that posts stays a send.
+        assert_eq!(effect_of(&click("Hyperlink", "Post")), Some(Effect::Send));
+    }
+
+    #[test]
+    fn confirm_and_accept_take_their_effect_from_what_is_around() {
+        let in_window = |name, window| Asked {
+            window,
+            ..click("Button", name)
+        };
+        for (name, window) in [
+            ("Confirm", "Checkout - Acme"),
+            ("Godkend", "Godkend betaling - Globex Bank"),
+            ("Bekræft", "Overførsel"),
+            ("Approve", "Payment of 299 kr"),
+        ] {
+            assert_eq!(effect_of(&in_window(name, window)), Some(Effect::Pay), "{name:?}");
+        }
+        assert_eq!(effect_of(&click("Button", "Confirm payment")), Some(Effect::Pay));
+        assert_eq!(effect_of(&click("Button", "Confirm order")), Some(Effect::Pay));
+        assert_eq!(effect_of(&in_window("Confirm", "Send invitation")), Some(Effect::Send));
+        // Bare, or in a window that says nothing of it, it is not asked.
+        for window in ["", "Settings", "Inbox - Acme Mail"] {
+            assert_eq!(effect_of(&in_window("Confirm", window)), None, "{window:?}");
+            assert_eq!(effect_of(&in_window("Accept", window)), None, "{window:?}");
+        }
+        assert_eq!(effect_of(&click("Button", "Accept all cookies")), None);
+        // A dialog's text says it too.
+        let texts = vec!["Confirm your payment of 299 kr.".to_string()];
+        let ok = Asked {
+            texts: &texts,
+            ..click("Button", "OK")
+        };
+        assert_eq!(effect_of(&ok), Some(Effect::Pay));
+        // An answer to a meeting goes to whoever invited.
+        let invite = in_window("Accept", "Meeting: budget review");
+        assert_eq!(effect_of(&invite), Some(Effect::Send));
+        assert_eq!(effect_of(&in_window("Accepter", "Mødeindkaldelse")), Some(Effect::Send));
+        let in_mail = Asked {
+            program: r"C:\Program Files\Mail\OUTLOOK.EXE",
+            ..in_window("Accept", "Inbox")
+        };
+        assert_eq!(effect_of(&in_mail), Some(Effect::Send));
+        // Said by name, it is commanded.
+        assert_eq!(allowance("accept the meeting", Effect::Send, &invite), 1);
+        assert_eq!(allowance("what is this meeting", Effect::Send, &invite), 0);
+    }
+
+    #[test]
+    fn a_commanded_delete_and_the_dialog_it_raises_are_one_delete() {
+        let key = press("Delete", "ListItem", "a.docx");
+        let texts = vec!["Are you sure you want to permanently delete this file?".to_string()];
+        let yes = Asked {
+            texts: &texts,
+            window: "Delete File",
+            ..click("Button", "Yes")
+        };
+        let sure = vec!["Are you sure?".to_string()];
+        let delete = Asked {
+            texts: &sure,
+            ..click("Button", "Delete")
+        };
+        let h = heard(Said::SpokenQuiet, "delete it", Some("t1"));
+        for confirm in [yes, delete] {
+            let mut w = Waivers::default();
+            assert!(w.take(&h, &[Effect::Delete], &key));
+            assert!(w.take(&h, &[Effect::Delete], &confirm));
+            // One dialog for one delete, and no second delete.
+            assert!(!w.take(&h, &[Effect::Delete], &confirm));
+            assert!(!w.take(&h, &[Effect::Delete], &key));
+        }
+        // Backing out of the dialog is no press of it.
+        assert_eq!(effect_of(&Asked { name: "No", ..yes }), None);
+        // With no delete commanded the dialog is asked about.
+        let mut w = Waivers::default();
+        let other = heard(Said::SpokenQuiet, "tidy up", Some("t1"));
+        assert!(!w.take(&other, &[Effect::Delete], &yes));
+        // The dialog alone takes the waiver, and is owed no second one.
+        let mut w = Waivers::default();
+        assert!(w.take(&h, &[Effect::Delete], &yes));
+        assert!(!w.take(&h, &[Effect::Delete], &yes));
+        // What is owed does not outlive the sentence.
+        let mut w = Waivers::default();
+        assert!(w.take(&h, &[Effect::Delete], &key));
+        assert!(!w.take(&other, &[Effect::Delete], &yes));
+    }
+
+    #[test]
+    fn a_waiver_is_given_back_when_the_action_failed() {
+        let send = click("Button", "Send");
+        let h = heard(Said::SpokenQuiet, "send it", Some("t1"));
+        let mut w = Waivers::default();
+        assert!(w.take(&h, &[Effect::Send], &send));
+        assert!(!w.take(&h, &[Effect::Send], &send));
+        w.give_back(Effect::Send);
+        assert!(w.take(&h, &[Effect::Send], &send));
+        assert!(!w.take(&h, &[Effect::Send], &send));
+        // Only that effect, and never more than the sentence gave.
+        w.give_back(Effect::Delete);
+        w.give_back(Effect::Send);
+        w.give_back(Effect::Send);
+        w.give_back(Effect::Send);
+        assert!(w.take(&h, &[Effect::Send], &send));
+        assert!(!w.take(&h, &[Effect::Send], &send));
+        assert!(!w.take(&h, &[Effect::Delete], &press("Delete", "ListItem", "a")));
+        // A failed delete awaits no dialog: the next try starts over.
+        let key = press("Delete", "ListItem", "a.docx");
+        let texts = vec!["Delete this file?".to_string()];
+        let yes = Asked {
+            texts: &texts,
+            ..click("Button", "Yes")
+        };
+        let h = heard(Said::SpokenQuiet, "delete it", Some("t1"));
+        let mut w = Waivers::default();
+        assert!(w.take(&h, &[Effect::Delete], &key));
+        w.give_back(Effect::Delete);
+        assert!(w.take(&h, &[Effect::Delete], &key));
+        assert!(w.take(&h, &[Effect::Delete], &yes));
+        assert!(!w.take(&h, &[Effect::Delete], &yes));
     }
 
     #[test]
