@@ -175,13 +175,16 @@ fn write(path: &Path, settings: &Value) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // Write beside and rename, so a crash mid write cannot leave Claude Code
-    // with half a settings file.
-    let tmp = path.with_extension("json.horadric-tmp");
     let mut text = serde_json::to_string_pretty(settings)?;
     text.push('\n');
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    horadric_core::claude_file::replace(path, text.as_bytes())
+}
+
+/// Held across a read, change and write of the settings file, so two
+/// sessions putting their keys back at once do not drop each other's.
+fn hold_settings() -> std::sync::MutexGuard<'static, ()> {
+    static SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SETTINGS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The plugins the user's settings turn on, by the name `enabledPlugins`
@@ -203,6 +206,7 @@ fn plugins_on(settings: &Value) -> Vec<String> {
 /// Installs the hooks and the mod beside the user's settings file.
 /// Idempotent.
 pub fn install(path: &Path, port: u16) -> io::Result<()> {
+    let _held = hold_settings();
     let mut settings = read(path)?;
     install_into(&mut settings, port);
     let dir = mod_dir(path);
@@ -214,6 +218,7 @@ pub fn install(path: &Path, port: u16) -> io::Result<()> {
 /// Removes the hooks and the mod from beside the user's settings file.
 /// Idempotent.
 pub fn uninstall(path: &Path) -> io::Result<()> {
+    let _held = hold_settings();
     let mut settings = read(path)?;
     remove_from(&mut settings);
     remove_mod(&mut settings);
@@ -461,6 +466,7 @@ pub fn snapshot(path: &Path, keys: &[&str]) -> io::Result<Vec<Option<Value>>> {
 /// Puts `keys` in the user's settings file back as a [`snapshot`] had
 /// them, writing only when something changed.
 pub fn restore(path: &Path, keys: &[&str], was: &[Option<Value>]) -> io::Result<()> {
+    let _held = hold_settings();
     let mut settings = read(path)?;
     if put_back(&mut settings, keys, was) {
         write(path, &settings)?;

@@ -98,6 +98,7 @@ pub fn trust(config: &mut Value, key: &str) -> bool {
 /// writing is left alone.
 pub fn trust_folder(home: &std::path::Path, dir: &std::path::Path) {
     let path = home.join(".claude.json");
+    let _held = crate::claude_file::lock_config();
     let mut config: Value = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(v) => v,
@@ -107,11 +108,8 @@ pub fn trust_folder(home: &std::path::Path, dir: &std::path::Path) {
     };
     let key = project_key(&dir.to_string_lossy());
     if trust(&mut config, &key) {
-        let tmp = path.with_extension("json.horadric-tmp");
         let text = serde_json::to_string_pretty(&config).unwrap_or_default();
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::claude_file::replace(&path, text.as_bytes());
     }
 }
 

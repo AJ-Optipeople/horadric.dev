@@ -27,6 +27,7 @@ pub mod brothers;
 pub mod changes;
 pub mod checkpoint;
 pub mod chronicle;
+pub mod claude_file;
 pub mod cloud;
 pub mod context;
 pub mod cube;

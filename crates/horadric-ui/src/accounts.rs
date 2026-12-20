@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use horadric_core::accounts::{self, Account, Accounts};
-use horadric_core::trust;
+use horadric_core::{claude_file, trust};
 use serde_json::Value;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
@@ -102,11 +102,9 @@ fn read_json(path: &Path) -> io::Result<Value> {
 
 /// Written beside and renamed over, so Claude Code never reads half a file.
 fn write_json(path: &Path, value: &Value) -> io::Result<()> {
-    let tmp = path.with_extension("json.horadric-tmp");
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    claude_file::replace(path, text.as_bytes())
 }
 
 /// Tells Claude Code it may trust `dir`, so a session started where no one
@@ -120,6 +118,7 @@ pub fn trust(dir: &Path) -> io::Result<()> {
     let path = config_path_for(dir)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
     let key = trust::project_key(&dir.to_string_lossy());
+    let _held = claude_file::lock_config();
     for _ in 0..5 {
         let before = match fs::read(&path) {
             Ok(b) => Some(b),
@@ -135,15 +134,11 @@ pub fn trust(dir: &Path) -> io::Result<()> {
         if !trust::trust(&mut config, &key) {
             return Ok(());
         }
-        let tmp = path.with_extension("json.horadric-tmp");
         let mut text = serde_json::to_string_pretty(&config)?;
         text.push('\n');
-        fs::write(&tmp, text)?;
-        if fs::read(&path).ok() != before {
-            let _ = fs::remove_file(&tmp);
-            continue;
+        if claude_file::replace_if(&path, text.as_bytes(), || fs::read(&path).ok() == before)? {
+            return Ok(());
         }
-        return fs::rename(&tmp, &path);
     }
     Err(io::Error::other("Claude Code kept writing its settings"))
 }
@@ -156,6 +151,7 @@ pub fn forget_old_browser_bridge() -> io::Result<Vec<String>> {
     let path =
         config_path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
     let ports: Vec<u16> = legacy_devtools_port().into_iter().collect();
+    let _held = claude_file::lock_config();
     for _ in 0..5 {
         let before = match fs::read(&path) {
             Ok(b) => b,
@@ -168,20 +164,10 @@ pub fn forget_old_browser_bridge() -> io::Result<Vec<String>> {
         let Some((after, gone)) = horadric_core::old_bridge::forget(text, &ports) else {
             return Ok(Vec::new());
         };
-        // Not trust's temp name: this runs on its own thread at start while
-        // resumed sessions call trust, and one writing the shared temp file
-        // as the other renames it would put half a file in place.
-        let tmp = path.with_extension("json.horadric-bridge-tmp");
-        fs::write(&tmp, after)?;
-        if fs::read(&path).ok().as_deref() != Some(before.as_slice()) {
-            let _ = fs::remove_file(&tmp);
-            continue;
+        let unchanged = || fs::read(&path).ok().as_deref() == Some(before.as_slice());
+        if claude_file::replace_if(&path, after.as_bytes(), unchanged)? {
+            return Ok(gone);
         }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        return Ok(gone);
     }
     Err(io::Error::other("Claude Code kept writing its settings"))
 }
@@ -233,6 +219,7 @@ pub fn put(account: &Account) -> io::Result<()> {
     let missing = || io::Error::new(io::ErrorKind::NotFound, "no home folder");
     let credentials_path = credentials_path().ok_or_else(missing)?;
     let config_path = config_path().ok_or_else(missing)?;
+    let _held = claude_file::lock_config();
     let mut credentials = read_json(&credentials_path).unwrap_or(Value::Null);
     let mut config = read_json(&config_path)?;
     account.put_credentials(&mut credentials);
