@@ -225,6 +225,7 @@ fn mono_float() -> WAVEFORMATEX {
 mod dsp {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows::core::{Interface, GUID, HRESULT};
     use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, PROPERTYKEY, S_OK};
@@ -268,11 +269,21 @@ mod dsp {
     /// read each turn.
     const BUFFER_BYTES: usize = RATE as usize / 10 * 4;
 
+    /// How often the default output is looked up again. The DSP takes out
+    /// the sound of the one output it was opened on: when the sound moves
+    /// to another, it hears no echo to take out and hands over nothing.
+    const RECHECK: Duration = Duration::from_secs(2);
+
     pub(super) struct Dsp {
         dmo: IMediaObject,
         buffer: IMediaBuffer,
         /// Samples are 16 bit, the DSP having refused floats.
         pcm16: bool,
+        /// What it was opened on, to open it again when the output moves.
+        mic: IMMDevice,
+        devices: IMMDeviceEnumerator,
+        output: String,
+        checked: Instant,
     }
 
     impl Dsp {
@@ -287,8 +298,9 @@ mod dsp {
             let output = devices
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| format!("no output: {e}"))?;
-            let render = index(devices, eRender, &device_id(&output).unwrap_or_default())
-                .ok_or("the output is not in Windows' list")?;
+            let output = device_id(&output).unwrap_or_default();
+            let render =
+                index(devices, eRender, &output).ok_or("the output is not in Windows' list")?;
             let dmo: IMediaObject = CoCreateInstance(&CWMAudioAEC, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("not on this Windows: {e}"))?;
             let props: IPropertyStore = dmo.cast().map_err(|e| e.to_string())?;
@@ -316,12 +328,36 @@ mod dsp {
                 dmo,
                 buffer: Buffer::new(BUFFER_BYTES),
                 pcm16,
+                mic: mic.clone(),
+                devices: devices.clone(),
+                output,
+                checked: Instant::now(),
             })
+        }
+
+        /// Opens it again on the default output when that is no longer
+        /// the one it listens to. Kept as it is when that fails, and
+        /// tried again at the next look.
+        unsafe fn follow(&mut self) {
+            if self.checked.elapsed() < RECHECK {
+                return;
+            }
+            self.checked = Instant::now();
+            let now = (self.devices.GetDefaultAudioEndpoint(eRender, eConsole).ok())
+                .and_then(|d| device_id(&d));
+            if now.is_none_or(|id| id == self.output) {
+                return;
+            }
+            if let Ok(moved) = Dsp::open(&self.mic, &self.devices) {
+                *self = moved;
+                super::super::echo_traced("on, voice capture dsp, moved with the output");
+            }
         }
 
         /// # Safety
         /// On the thread that opened it.
         pub(super) unsafe fn read(&mut self, chunk: &mut Vec<f32>) -> Result<(), String> {
+            self.follow();
             loop {
                 self.buffer.SetLength(0).map_err(|e| e.to_string())?;
                 let mut out = [DMO_OUTPUT_DATA_BUFFER {

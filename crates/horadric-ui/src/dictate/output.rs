@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use horadric_core::hireling_said::Sample;
 use windows::core::Interface;
-use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, AudioSessionStateActive, Headphones, Headset, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -58,9 +58,25 @@ struct Endpoint {
     kind: Kind,
     /// None when Windows would not give its meter.
     meter: Option<IAudioMeterInformation>,
+    /// Its volume and mute. None when Windows would not give them.
+    volume: Option<IAudioEndpointVolume>,
     /// Its sessions, one per program playing on it. None when Windows
     /// would not give them.
     sessions: Option<IAudioSessionManager2>,
+}
+
+impl Endpoint {
+    /// Whether it is muted or turned all the way down. The meters read
+    /// what the programs play before the device's own volume, so they go
+    /// on reading loud while the room hears nothing.
+    fn muted(&self) -> bool {
+        let Some(v) = &self.volume else { return false };
+        // SAFETY: a live COM pointer made on this thread.
+        unsafe {
+            v.GetMute().is_ok_and(|m| m.as_bool())
+                || v.GetMasterVolumeLevelScalar().is_ok_and(|level| level <= 0.0)
+        }
+    }
 }
 
 /// The PC's output, followed as the default device moves.
@@ -98,12 +114,19 @@ impl Output {
         if e.kind != Kind::Speakers {
             return Sample::Private;
         }
+        if e.muted() {
+            return Sample::Speakers(0.0);
+        }
         // SAFETY: the meter is a live COM pointer made on this thread.
         match e.meter.as_ref().map(|m| unsafe { m.GetPeakValue() }) {
             Some(Ok(peak)) => Sample::Speakers(peak),
-            // Asked again at the next look, should it have gone stale.
+            // Asked for anew at the next look: a meter gone stale would
+            // else be kept for as long as the device is the same.
             _ => {
                 self.checked = None;
+                if let Some(e) = &mut self.now {
+                    e.meter = None;
+                }
                 Sample::Unknown
             }
         }
@@ -120,6 +143,9 @@ impl Output {
             let sessions = self.now.as_ref().and_then(|e| e.sessions.as_ref());
             // SAFETY: a live COM pointer made on this thread.
             self.others = sessions.and_then(|s| unsafe { other_meters(s) });
+        }
+        if self.now.as_ref().is_some_and(Endpoint::muted) {
+            return Some(0.0);
         }
         let meters = self.others.as_ref()?;
         let mut loudest = 0.0f32;
@@ -155,9 +181,10 @@ impl Output {
             return;
         }
         // SAFETY: as above.
-        let (kind, meter, sessions) = unsafe {
+        let (kind, meter, volume, sessions) = unsafe {
             (
                 kind(&device),
+                device.Activate(CLSCTX_ALL, None).ok(),
                 device.Activate(CLSCTX_ALL, None).ok(),
                 device.Activate(CLSCTX_ALL, None).ok(),
             )
@@ -166,6 +193,7 @@ impl Output {
             id,
             kind,
             meter,
+            volume,
             sessions,
         });
         // The other programs are listed again on the new device.
