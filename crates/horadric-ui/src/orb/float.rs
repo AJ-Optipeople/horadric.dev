@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
 };
@@ -82,7 +83,8 @@ use windows_numerics::Matrix3x2;
 
 use super::cube::{Pen, Scene};
 use super::stone::{self, Stone};
-use crate::render::Gpu;
+use crate::render::{little_stone, Gpu, Mini, Stones};
+use crate::theme::Color;
 
 /// The orb's class since before the cube: the Hireling's guards, the read
 /// of the window in front and the list of Horadric's popups know it.
@@ -106,6 +108,39 @@ const SHAPE_S: f32 = 0.1;
 /// While the real stone's shader compiles, how often a still cube looks
 /// whether it is ready.
 const SHADER_POLL_S: f32 = 0.5;
+
+/// While a task is handed over to the doer, little stones circle the cube
+/// as a tile's do for its subagents, so the human sees the Hireling still
+/// at it though the talker has gone quiet: this many, evenly spaced.
+const DOER_STONES: usize = 3;
+/// Their ring, across and up and down, in DIPs of the crop at the cube's
+/// own scale: over its top and under it, clear of the line.
+const DOER_REACH: (f32, f32) = (13.0, 40.0);
+/// A little stone's frame, in DIPs.
+const DOER_STONE: f32 = 15.0;
+/// Once round the ring, and once round about itself, in seconds.
+const DOER_ORBIT_S: f64 = 4.8;
+const DOER_SPIN_S: f64 = 3.0;
+/// Rising out of the cube at the hand over, and falling back in at its
+/// end, in seconds.
+const DOER_RISE_S: f32 = 0.6;
+/// The little stones' frame rate: the baked frames blend, so this glides.
+const DOER_FRAME_S: f32 = 1.0 / 30.0;
+
+thread_local! {
+    /// A task is with the doer, kept apart from any one window so a cube
+    /// shown again mid task picks it up.
+    static HANDED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a task is handed over to the doer now: the little stones rise
+/// out of the cube, or fall back in. Called every tick; only a change
+/// costs a frame, and nothing is drawn for it while no task is out.
+pub fn set_handed(on: bool) {
+    if HANDED.with(|h| h.replace(on)) != on {
+        super::with_float(|f| f.handed_changed(on));
+    }
+}
 
 /// What the human did on the cube.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +180,20 @@ struct Gfx {
     /// Direct2D bitmap, kept while its size holds.
     stone: Option<Stone>,
     stone_bitmap: Option<(ID2D1Bitmap1, u32)>,
+    /// The tile's baked stone frames made on this target, for the little
+    /// stones circling while the doer works, and the brush that lights
+    /// their runes.
+    stones: RefCell<Stones>,
+    brush: ID2D1SolidColorBrush,
+}
+
+/// The little stones to draw this frame, and what draws them.
+struct Littles<'a> {
+    stones: &'a RefCell<Stones>,
+    brush: &'a ID2D1SolidColorBrush,
+    minis: &'a [Mini],
+    /// The cube's scale this frame, so the ring grows and shrinks with it.
+    scale: f32,
 }
 
 unsafe fn d3d(hardware: bool) -> Result<ID3D11Device> {
@@ -206,6 +255,7 @@ impl Gfx {
         target.SetRoot(&root)?;
         let rt: ID2D1RenderTarget = dc.cast()?;
         let pen = Pen::new(&rt, &gpu.dw)?;
+        let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
         let hardware = stone::on_hardware(&d3d);
         Ok(Gfx {
             comp,
@@ -218,6 +268,8 @@ impl Gfx {
             hardware,
             stone: None,
             stone_bitmap: None,
+            stones: RefCell::new(Stones::new()),
+            brush,
         })
     }
 
@@ -270,6 +322,7 @@ impl Gfx {
         scene: &Scene,
         look: Look,
         p: &stone::Params,
+        minis: &[Mini],
     ) -> Result<()> {
         let real = match look {
             Look::Real => self.stone(frame, p)?,
@@ -278,6 +331,12 @@ impl Gfx {
         let real: Option<ID2D1Bitmap> = real.map(|b| b.into());
         let mut at = POINT::default();
         let dxgi: IDXGISurface = self.surface.BeginDraw(None, &mut at)?;
+        let littles = Littles {
+            stones: &self.stones,
+            brush: &self.brush,
+            minis,
+            scale: frame.scale,
+        };
         let drawn = paint_on(
             &self.dc,
             &self.pen,
@@ -287,6 +346,7 @@ impl Gfx {
             frame,
             scene,
             real.as_ref(),
+            (!minis.is_empty()).then_some(&littles),
         );
         self.surface.EndDraw()?;
         drawn?;
@@ -296,7 +356,7 @@ impl Gfx {
 
 /// One frame onto a surface of the compositor's, which may be a part of a
 /// larger one: drawn where `at` says, with the real stone's picture when
-/// given.
+/// given, and the little stones when the doer works.
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_on(
     dc: &ID2D1DeviceContext,
@@ -307,6 +367,7 @@ unsafe fn paint_on(
     frame: &Frame,
     scene: &Scene,
     stone: Option<&ID2D1Bitmap>,
+    littles: Option<&Littles>,
 ) -> Result<()> {
     let dpi = 96.0 * scale;
     let bitmap = dc.CreateBitmapFromDxgiSurface(
@@ -336,6 +397,20 @@ unsafe fn paint_on(
         windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
     );
     dc.Clear(Some(&D2D1_COLOR_F::default()));
+    // The far side of the ring goes behind the cube and its fog, the near
+    // side over them.
+    let little = |behind: bool| {
+        let Some(l) = littles else {
+            return;
+        };
+        let reach = (DOER_REACH.0 * l.scale, DOER_REACH.1 * l.scale);
+        let size = DOER_STONE * l.scale;
+        for m in l.minis {
+            let at = (CROP_W / 2.0, CUBE_Y);
+            little_stone(&rt, l.brush, l.stones, at, reach, size, m, 1.0, behind);
+        }
+    };
+    little(true);
     let drawn = pen.draw(
         &rt,
         D2D_RECT_F {
@@ -349,6 +424,7 @@ unsafe fn paint_on(
         scene,
         stone,
     );
+    little(false);
     rt.PopAxisAlignedClip();
     let ended = dc.EndDraw(None, None);
     dc.SetTarget(None);
@@ -399,6 +475,9 @@ pub struct Float {
     shaped: RefCell<(Vec<[i32; 2]>, f32)>,
     /// The frame timer is set, and for how long.
     timer: Cell<Option<u32>>,
+    /// Whether a task is with the doer, and when that last changed, by
+    /// [`Float::now`]: the little stones rise or fall from then.
+    handed: Cell<(bool, f64)>,
     /// The timer's shortest wait: a frame of the screen's.
     frame_ms: u32,
     on_event: Box<dyn Fn(Event)>,
@@ -541,6 +620,8 @@ impl Float {
                 press: Cell::new(None),
                 shaped: RefCell::new((Vec::new(), -1.0)),
                 timer: Cell::new(None),
+                // Already out when shown: the stones are up, not rising.
+                handed: Cell::new((HANDED.with(Cell::get), f64::from(-DOER_RISE_S))),
                 frame_ms: (1000 / refresh_hz()).max(1),
                 on_event,
             });
@@ -771,6 +852,38 @@ impl Float {
         cube::inside(&outline, p)
     }
 
+    /// The task went to the doer, or came back: the little stones rise or
+    /// fall from now.
+    fn handed_changed(&self, on: bool) {
+        self.handed.set((on, self.now()));
+        self.kick();
+    }
+
+    /// The little stones circling the cube at `t`, their runes in the
+    /// cube's own ink; none once a task is back and they have fallen in.
+    fn doer_minis(&self, t: f64, ink: Color) -> Vec<Mini> {
+        let (on, since) = self.handed.get();
+        let age = ((t - since) as f32 / DOER_RISE_S).max(0.0);
+        let gather = match on {
+            true => 1.0 - crate::motion::ease_out(age.min(1.0)),
+            false if age >= 1.0 => return Vec::new(),
+            false => crate::motion::ease_in_out(age),
+        };
+        let turn = (t / DOER_ORBIT_S).fract() as f32;
+        let spin = 360.0 * (t / DOER_SPIN_S).fract() as f32;
+        (0..DOER_STONES)
+            .map(|k| {
+                let part = k as f32 / DOER_STONES as f32;
+                Mini {
+                    ink,
+                    turn: turn + part,
+                    gather,
+                    spin: spin + 360.0 * part,
+                }
+            })
+            .collect()
+    }
+
     /// Draws soon: something changed.
     fn kick(&self) {
         self.schedule(Some(0.0));
@@ -851,6 +964,13 @@ impl Float {
             fog: if scene.fog { frame.fog_alpha } else { 0.0 },
             time: t,
         };
+        let ink = Color {
+            r: (frame.ink.col[0] / 255.0).clamp(0.0, 1.0),
+            g: (frame.ink.col[1] / 255.0).clamp(0.0, 1.0),
+            b: (frame.ink.col[2] / 255.0).clamp(0.0, 1.0),
+            a: 1.0,
+        };
+        let minis = self.doer_minis(t, ink);
         let mut waiting = false;
         let painted = match self.gpu_gfx.borrow_mut().as_mut() {
             Some(g) => {
@@ -859,7 +979,7 @@ impl Float {
                     && g.hardware
                     && !self.simple.get()
                     && stone::shader() == Shader::Pending;
-                unsafe { g.paint(scale, &frame, &scene, look, &params) }
+                unsafe { g.paint(scale, &frame, &scene, look, &params, &minis) }
             }
             None => Err(windows::core::Error::empty()),
         };
@@ -878,6 +998,13 @@ impl Float {
             return;
         }
         let wait = self.cube.borrow().interval(HALF * scale, self.fog.get());
+        // Circling stones move every frame; once they have fallen in the
+        // cube's own pace holds again.
+        let wait = match (wait, minis.is_empty()) {
+            (w, true) => w,
+            (None, false) => Some(DOER_FRAME_S),
+            (Some(w), false) => Some(w.min(DOER_FRAME_S)),
+        };
         // The real stone's shader still compiling: looked for again soon,
         // so it takes over from the flat cube even while all is still.
         let wait = match (wait, waiting) {
@@ -1365,7 +1492,8 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
                         } else {
                             None
                         };
-                        let drawn = paint_on(&dc, &pen, &dxgi, at, scale, &frame, &scene, stone);
+                        let drawn =
+                            paint_on(&dc, &pen, &dxgi, at, scale, &frame, &scene, stone, None);
                         surface.EndDraw().map_err(err)?;
                         drawn.map_err(err)?;
                         comp.Commit().map_err(err)?;

@@ -245,6 +245,7 @@ impl App {
         });
         self.hireling_doer_send();
         super::with(|s| s.handed = true);
+        orb::float::set_handed(true);
         orb::set_state(OrbState::Acting);
         orb::set_line(&line);
         let names: Vec<String> = lent.iter().map(loans::Program::name).collect();
@@ -465,8 +466,15 @@ impl App {
 
     /// Once a tick: the doer's life, and while a task is handed over its
     /// new lines to the orb, and the loan's end when its turn ends, it is
-    /// stopped, it has been quiet too long or the PC is locked.
+    /// stopped, it has been quiet too long or the PC is locked. Then the
+    /// orb's little stones circle for as long as a task is out, since the
+    /// talker goes quiet once it has handed one over.
     pub(crate) fn hireling_doer_tend(&mut self) {
+        self.hireling_doer_tend_task();
+        orb::float::set_handed(self.hireling_doer_acting().is_some());
+    }
+
+    fn hireling_doer_tend_task(&mut self) {
         self.hireling_doer_life();
         let Some(doer) = self.takeover.loan().map(|h| h.doer.clone()) else {
             return;
@@ -587,6 +595,7 @@ impl App {
             End::Locked => "The PC locked, so the doer was stopped.".to_string(),
             End::Gone => "The doer's session closed.".to_string(),
         };
+        orb::float::set_handed(false);
         orb::set_state(OrbState::Thinking);
         orb::set_line(&shown);
         let told = loans::back_line(end, &h.task, said);

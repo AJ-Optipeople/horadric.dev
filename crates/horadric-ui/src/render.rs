@@ -74,6 +74,7 @@ use crate::settings::Control;
 use crate::theme::{self, Color};
 
 mod keycube;
+pub(crate) use keycube::{little_stone, Mini};
 mod shade;
 pub(crate) use shade::Shading;
 mod shine;

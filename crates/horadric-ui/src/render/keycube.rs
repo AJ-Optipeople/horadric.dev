@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::time::{Duration, SystemTime};
 
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1Bitmap, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
 };
 
@@ -47,13 +47,41 @@ pub(super) fn has_stone(s: &Session) -> bool {
     !s.shell && s.ssh.is_none()
 }
 
-/// A little stone this frame: its runes' colour, where on its ring, and
-/// how far it has fallen in.
-struct Mini {
-    ink: Color,
-    turn: f32,
-    gather: f32,
-    spin: f32,
+/// A little stone this frame: its runes' colour, where on its ring, how
+/// far it has fallen in, and how far it has spun about itself in degrees.
+pub(crate) struct Mini {
+    pub ink: Color,
+    pub turn: f32,
+    pub gather: f32,
+    pub spin: f32,
+}
+
+/// Little stone `m` on the ring round a big stone standing at `(cx, cy)`,
+/// `size` across out on the ring, the ring `reach` wide and high. Drawn
+/// only when it is on the `behind` side, so the caller draws the far ones
+/// before the big stone and the near ones after. The tile's subagents and
+/// the orb's doer at work are the same little stones.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn little_stone(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    stones: &RefCell<Stones>,
+    (cx, cy): (f32, f32),
+    reach: (f32, f32),
+    size: f32,
+    m: &Mini,
+    opacity: f32,
+    behind: bool,
+) {
+    let o = tilecube::orbit(m.turn, reach, m.gather);
+    if o.behind != behind {
+        return;
+    }
+    let size = size * o.scale * (1.0 - 0.5 * m.gather);
+    let at = Rect::new(cx + o.dx - size / 2.0, cy + o.dy - size / 2.0, size, size);
+    let fade = if behind { 0.8 } else { 1.0 };
+    let pose = frames(tilecube::Pose::Spun(tilecube::Stand { up: 0, yaw: m.spin }));
+    rune_stone(rt, brush, stones, pose, &at, m.ink, opacity * fade);
 }
 
 impl Painter<'_> {
@@ -115,73 +143,68 @@ impl Painter<'_> {
             let pose = frames(stone);
             let minis = minis(s, scene.now);
             let small = |m: &Mini, behind: bool| {
-                let o = tilecube::orbit(m.turn, REACH, m.gather);
-                if o.behind != behind {
-                    return;
-                }
-                let size = MINI * o.scale * (1.0 - 0.5 * m.gather);
-                let at = Rect::new(cx + o.dx - size / 2.0, cy + o.dy - size / 2.0, size, size);
-                let fade = if behind { 0.8 } else { 1.0 };
-                let pose = frames(tilecube::Pose::Spun(tilecube::Stand { up: 0, yaw: m.spin }));
-                self.rune_stone(stones, pose, &at, m.ink, presence.max(0.6) * fade);
+                let opacity = presence.max(0.6);
+                let (rt, brush) = (self.rt, self.brush);
+                little_stone(rt, brush, stones, (cx, cy), REACH, MINI, m, opacity, behind);
             };
             for m in &minis {
                 small(m, true);
             }
             let at = Rect::new(cx - STONE / 2.0, cy - STONE / 2.0, STONE, STONE);
-            self.rune_stone(stones, pose, &at, ink, presence);
+            rune_stone(self.rt, self.brush, stones, pose, &at, ink, presence);
             for m in &minis {
                 small(m, false);
             }
         }
     }
+}
 
-    /// The baked stone between frames `a` and `b`, `k` of the way to `b`,
-    /// filling `at`, its runes lit in `ink`. Blending the two frames
-    /// either side makes a slow spin glide rather than tick.
-    unsafe fn rune_stone(
-        &self,
-        stones: &RefCell<Stones>,
-        (a, b, k): (usize, usize, f32),
-        at: &Rect,
-        ink: Color,
-        opacity: f32,
-    ) {
-        let frame = |f| super::stone_frame(self.rt, stones, f);
-        let (Some((stone_a, light_a)), Some((stone_b, light_b))) = (frame(a), frame(b)) else {
-            return;
-        };
-        let dest = rect(at);
-        let draw = |stone: &ID2D1Bitmap, o: f32| {
-            if o > 0.0 {
-                self.rt.DrawBitmap(
-                    stone,
-                    Some(&dest),
-                    o,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
-        };
-        draw(&stone_a, opacity);
-        draw(&stone_b, opacity * k);
-        // An opacity mask draws only without antialiasing.
-        self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-        for (light, o) in [(&light_a, 1.0 - k), (&light_b, k)] {
-            if o <= 0.0 {
-                continue;
-            }
-            self.brush.SetColor(&color(ink.fade(opacity * o)));
-            self.rt.FillOpacityMask(
-                light,
-                self.brush,
-                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+/// The baked stone between frames `a` and `b`, `k` of the way to `b`,
+/// filling `at`, its runes lit in `ink`. Blending the two frames either
+/// side makes a slow spin glide rather than tick.
+unsafe fn rune_stone(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    stones: &RefCell<Stones>,
+    (a, b, k): (usize, usize, f32),
+    at: &Rect,
+    ink: Color,
+    opacity: f32,
+) {
+    let frame = |f| super::stone_frame(rt, stones, f);
+    let (Some((stone_a, light_a)), Some((stone_b, light_b))) = (frame(a), frame(b)) else {
+        return;
+    };
+    let dest = rect(at);
+    let draw = |stone: &ID2D1Bitmap, o: f32| {
+        if o > 0.0 {
+            rt.DrawBitmap(
+                stone,
                 Some(&dest),
+                o,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
-        self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    };
+    draw(&stone_a, opacity);
+    draw(&stone_b, opacity * k);
+    // An opacity mask draws only without antialiasing.
+    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    for (light, o) in [(&light_a, 1.0 - k), (&light_b, k)] {
+        if o <= 0.0 {
+            continue;
+        }
+        brush.SetColor(&color(ink.fade(opacity * o)));
+        rt.FillOpacityMask(
+            light,
+            brush,
+            D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+            Some(&dest),
+            None,
+        );
     }
+    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
 
 /// The two baked frames a stone in `pose` falls between, and how far to
