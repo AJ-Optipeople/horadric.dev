@@ -1217,7 +1217,12 @@ fn facts(a: &Asked, program: &str, most: usize, speak: bool) -> String {
                 false => format!("Pressing {key} {at} {}", quoted(&name)),
             }
         }
-        None if a.opens => "Starting it".to_string(),
+        // The arguments are the command: "Run this?" with no command in
+        // it gives the human nothing to judge.
+        None if a.opens => match a.typed.trim().is_empty() {
+            true => "Starting it".to_string(),
+            false => format!("Starting it with {}", quoted(&visible(a.typed, most, speak))),
+        },
         _ => {
             let kind = match a.control {
                 "Button" | "SplitButton" => "The button",
