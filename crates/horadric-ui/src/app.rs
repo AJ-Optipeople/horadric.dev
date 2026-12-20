@@ -54,6 +54,7 @@ use horadric_core::chronicle;
 use horadric_core::diff::{self as changes, Diff, FileDiff, Recount};
 use horadric_core::fleet::{self, Device};
 use horadric_core::journal::{Entry, What};
+use horadric_core::local_llm::Reach;
 use horadric_core::overlap::Overlap;
 use horadric_core::presence;
 use horadric_core::release::{self, Manifest};
@@ -307,6 +308,9 @@ const WM_HORADRIC_CONTEXT: u32 = WM_APP + 60;
 /// Ask about the desktop calls waiting in the app's `takeover`, outside the
 /// app's borrow since asking runs a loop of its own.
 const WM_HORADRIC_TAKEOVER: u32 = WM_APP + 61;
+/// A session waits on the local LLM: it answered or it did not, see
+/// [`App::local_gate`].
+const WM_HORADRIC_LOCAL: u32 = WM_APP + 62;
 
 /// What the list of a row of the Settings window offers.
 struct SettingsList {
@@ -1270,6 +1274,8 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             frozen: false,
             pick_from: None,
             start_failed: None,
+            local_retry: None,
+            automated: HashSet::new(),
             takeover: takeover::Takeover::default(),
             menu_for: None,
             stone_for: None,
@@ -1562,6 +1568,10 @@ unsafe extern "system" fn app_proc(
         WM_HORADRIC_PICK => {
             let start = with_app(|app| app.pick_from.take()).flatten();
             pick_and_start(hwnd, start);
+            return LRESULT(0);
+        }
+        WM_HORADRIC_LOCAL => {
+            local_waited();
             return LRESULT(0);
         }
         WM_HORADRIC_START_FAILED => {
@@ -2696,6 +2706,88 @@ pub(crate) fn ask_aside_releasable(d: &Dialog, aside: &dialog::Aside) -> Option<
 
 /// Asks beside the cluster of project `key`, outside the app's borrow: the
 /// question runs a modal loop that dispatches the app's messages.
+/// A session start held back until the local LLM answers.
+type LocalRetry = Box<dyn FnOnce(&mut App) -> Result<(), String>>;
+
+/// What a start held back by [`App::local_gate`] answers. Not a failure:
+/// it starts, or the human chooses, once the server is asked.
+const LOCAL_WAITS: &str = "waiting on the local LLM";
+
+/// The server was asked about a session held back for it: starts it if it
+/// answered, else asks the human whether to switch back to Claude, start
+/// anyway, or leave it.
+fn local_waited() {
+    let Some(Some((host, again))) = with_app(|app| app.local_retry.take()) else {
+        return;
+    };
+    let why = match local_llm::reach() {
+        Reach::Answering => {
+            with_app(|app| {
+                let started = again(app);
+                report_retry(app, started)
+            });
+            return;
+        }
+        Reach::Down(why) => why,
+        Reach::Unknown => "it did not answer in time".to_string(),
+    };
+    with_app(|app| {
+        app.toasts.show(
+            Kind::Failed,
+            &format!("Local LLM at {host} is not answering"),
+            &why,
+        )
+    });
+    let text = format!(
+        "Nothing answers at {host} ({why}), so a session started on it would \
+         only wait and fail. Is the server running?"
+    );
+    let pressed = ask(&Dialog {
+        tone: Tone::Warning,
+        title: &format!("Local LLM at {host} is not answering"),
+        text: &text,
+        buttons: &["Use Claude", "Start anyway", "Cancel"],
+        // Either of the others changes something and starts a session, so
+        // a stray Enter must not.
+        default: 2,
+        check: None,
+    });
+    match pressed {
+        Some(0) => {
+            if let Err(e) = local_llm::set_enabled(false) {
+                with_app(|app| app.toasts.show(Kind::Failed, "Cannot switch back", &e));
+                return;
+            }
+            with_app(|app| {
+                if let Some(u) = &app.usage_window {
+                    u.invalidate();
+                }
+                {
+                    let started = again(app);
+                    report_retry(app, started)
+                }
+            });
+        }
+        Some(1) => {
+            local_llm::pass();
+            with_app(|app| {
+                let started = again(app);
+                report_retry(app, started)
+            });
+        }
+        _ => {}
+    }
+}
+
+fn report_retry(app: &mut App, started: Result<(), String>) {
+    match started {
+        Err(e) if e != LOCAL_WAITS => app
+            .toasts
+            .show(Kind::Failed, "Cannot start the session", &e),
+        _ => {}
+    }
+}
+
 fn ask_beside(key: Option<&str>, question: &ask::Ask) -> Option<ask::Answer> {
     let (shared, beside) = with_app(|app| {
         let beside = key
@@ -4390,6 +4482,13 @@ struct App {
     pick_from: Option<PathBuf>,
     /// Why the last session asked for did not start, until it is said.
     start_failed: Option<String>,
+    /// A session held back until the local LLM answers, with the server's
+    /// host, started again once it does or the human says.
+    local_retry: Option<(String, LocalRetry)>,
+    /// Sessions automation started (quest runs, Warriv, errands, the
+    /// chronicler), which keep their Claude model unless the Local LLM
+    /// says it is for them too.
+    automated: HashSet<String>,
     /// What each session may do in which desktop program, and the calls
     /// waiting for the human to say.
     takeover: takeover::Takeover,
@@ -5172,6 +5271,13 @@ impl App {
         let folder = folder_name(&cwd);
         let base = name.clone().unwrap_or_else(|| folder.clone());
         let id = self.unique_id(&base);
+        if agent == Agent::Claude {
+            let again = (name.clone(), cwd.clone(), args.clone());
+            self.local_gate(false, move |app: &mut App| {
+                let (name, cwd, args) = again;
+                app.start_in(name, cwd, args, agent, own_tree).map(|_| ())
+            })?;
+        }
         let branch = name.as_deref().unwrap_or("session").to_string();
         let shown = name.unwrap_or(folder);
         let cwd = self.own_tree(&id, &branch, cwd, &args, agent, own_tree);
@@ -5873,7 +5979,12 @@ impl App {
             crate::vault::identity::note_started(id, &cwd);
         }
         if !attach && !shell && console::is_claude(&program) {
-            env.extend(self.claude_env());
+            // A new session passed the gate in `start_in` or
+            // `start_session`; a tile resumed comes straight here.
+            if fresh.is_none() {
+                self.local_refuse(id)?;
+            }
+            env.extend(self.claude_env(id)?);
             env.push(secret_key(id));
         }
         let serial = self.next_serial;
@@ -5962,13 +6073,13 @@ impl App {
         // The quest's model counts as the session's own choice, so the
         // default model stays out.
         // On a local model Claude's model names would beat the server's.
-        let local = local_llm::active_model().is_some();
+        let local = self.local_for(id);
         let model = match local {
-            true => Vec::new(),
-            false => self.quest_model_args(id, args),
+            Some(_) => Vec::new(),
+            None => self.quest_model_args(id, args),
         };
         let own: Vec<String> = args.iter().chain(&model).cloned().collect();
-        let mut extra = self.claude_defaults().flags_for(&own, bypass);
+        let mut extra = self.claude_defaults(id).flags_for(&own, bypass);
         extra.extend(model);
         if !has_flag(args, "--settings") {
             // A quest's session starts without the claude.ai connectors its
@@ -5997,7 +6108,11 @@ impl App {
         if !hireling::is_folder(cwd) {
             extra.extend(self.task_args(id, program, cwd));
         }
-        self.record_launch(id, args, &extra);
+        match &local {
+            // Not a Claude model, so not one Warriv learns of.
+            Some(l) => self.record_agent_launch(id, &l.launch_name()),
+            None => self.record_launch(id, args, &extra),
+        }
         ClaudeStart {
             flags: extra,
             prompt: self.tasks.prompts.remove(id),
@@ -6007,21 +6122,95 @@ impl App {
     /// The usage window's defaults as a starting Claude session takes
     /// them: on a local model, without Claude's model names, which the
     /// server does not know.
-    fn claude_defaults(&self) -> horadric_core::usage::Defaults {
+    fn claude_defaults(&self, id: &str) -> horadric_core::usage::Defaults {
         let defaults = self.shared.defaults();
-        match local_llm::active_model() {
+        match self.local_for(id) {
             Some(_) => horadric_core::local_llm::without_models(&defaults),
             None => defaults,
         }
     }
 
-    /// What a starting Claude session gets in its environment from the
-    /// defaults and the Account menu's Local LLM, terminal or Folio alike.
-    /// Running sessions keep what they started with.
-    fn claude_env(&self) -> Vec<(String, String)> {
-        let mut env = self.claude_defaults().env();
-        env.extend(local_llm::session_env());
-        env
+    /// What starting Claude session `id` gets in its environment from the
+    /// defaults and the Account menu's Local LLM, terminal or Folio alike,
+    /// or why it cannot start on the local model. Running sessions keep
+    /// what they started with.
+    fn claude_env(&self, id: &str) -> Result<Vec<(String, String)>, String> {
+        let mut env = self.claude_defaults(id).env();
+        if let Some(l) = self.local_for(id) {
+            env.extend(local_llm::session_env(&l)?);
+        }
+        Ok(env)
+    }
+
+    /// Whether automation started session `id`: a quest run, Warriv or a
+    /// reviewer, an errand, or another started quietly.
+    fn is_automated(&self, id: &str) -> bool {
+        horadric_core::warriv::is_warriv(id)
+            || horadric_core::runeword::is_errand(id)
+            || self.holds_quest(id)
+            || self.automated.contains(id)
+    }
+
+    /// The local LLM session `id` starts on, None for Claude.
+    fn local_for(&self, id: &str) -> Option<horadric_core::local_llm::LocalLlm> {
+        let l = local_llm::current();
+        l.for_session(self.is_automated(id)).then_some(l)
+    }
+
+    /// Whether a session, `automated` or the human's, may start now, as far
+    /// as the local LLM goes. A server that is not answering would leave
+    /// the session waiting on it and failing, so it does not start:
+    /// automation's is skipped and
+    /// tried again on its next round, the human's is held back while the
+    /// server is asked, with `again` to start it once it answers or the
+    /// human chooses.
+    fn local_gate(
+        &mut self,
+        automated: bool,
+        again: impl FnOnce(&mut App) -> Result<(), String> + 'static,
+    ) -> Result<(), String> {
+        let l = local_llm::current();
+        if !l.for_session(automated) || local_llm::passed() {
+            return Ok(());
+        }
+        local_llm::watch();
+        let host = horadric_core::local_llm::host_of(&l.url).to_string();
+        let reach = local_llm::reach();
+        if reach == Reach::Answering {
+            return Ok(());
+        }
+        if automated {
+            return Err(match reach {
+                Reach::Down(why) => format!("the local LLM at {host} is not answering: {why}"),
+                _ => format!("the local LLM at {host} has not answered yet"),
+            });
+        }
+        self.local_retry = Some((host.clone(), Box::new(again)));
+        match reach {
+            Reach::Down(_) => post(self.notify.0 as isize, WM_HORADRIC_LOCAL, 0),
+            _ => local_llm::check_then(self.notify.0 as isize, WM_HORADRIC_LOCAL),
+        }
+        Err(LOCAL_WAITS.to_string())
+    }
+
+    /// [`App::local_gate`] for a tile resumed: no start held back, since
+    /// its tile stays paused and a click starts it again.
+    fn local_refuse(&mut self, id: &str) -> Result<(), String> {
+        let l = local_llm::current();
+        if !l.for_session(self.is_automated(id)) || local_llm::passed() {
+            return Ok(());
+        }
+        local_llm::watch();
+        let Reach::Down(why) = local_llm::reach() else {
+            return Ok(());
+        };
+        let host = horadric_core::local_llm::host_of(&l.url);
+        self.toasts.show(
+            Kind::Failed,
+            &format!("Local LLM at {host} is not answering"),
+            "Start it, or switch back to Claude in the Account menu, then click the tile again.",
+        );
+        Err(format!("the local LLM at {host} is not answering: {why}"))
     }
 
     /// A setting picked in the usage window. Sessions take it as they
@@ -9233,6 +9422,7 @@ impl App {
     /// run of its own, so moving one from a terminal to a Folio is
     /// `spec.chat`.
     pub(crate) fn start_session(&mut self, spec: SessionSpec) -> Result<String, String> {
+        let again = spec.clone();
         let SessionSpec {
             id,
             name,
@@ -9252,6 +9442,13 @@ impl App {
         }
         let folder = folder_name(&dir);
         let id = id.unwrap_or_else(|| self.unique_id(name.as_deref().unwrap_or(&folder)));
+        if quiet {
+            self.automated.insert(id.clone());
+        }
+        let automated = self.is_automated(&id);
+        self.local_gate(automated, move |app: &mut App| {
+            app.start_session(again).map(|_| ())
+        })?;
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
@@ -9283,7 +9480,7 @@ impl App {
             if let Some((w, _)) = self.new_trees.remove(&id) {
                 worktree::remove(w);
             }
-            if !chat && !quiet {
+            if !chat && !quiet && e != LOCAL_WAITS {
                 // Said outside the borrow. Otherwise nothing shows it
                 // failed: the folder picker only closes, and no tile appears.
                 self.start_failed = Some(e.clone());
@@ -9380,7 +9577,7 @@ impl App {
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
             "1".into(),
         ));
-        env_set.extend(self.claude_env());
+        env_set.extend(self.claude_env(id)?);
         env_set.extend(hireling::env_for(&dir));
         // The host, claude and `horadric mcp` all mark in the turn, and in
         // this app's file whatever their own state folder would be.

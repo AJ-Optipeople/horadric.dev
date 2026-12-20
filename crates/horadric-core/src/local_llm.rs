@@ -40,8 +40,8 @@ pub const AUTO_COMPACT_MIN: u64 = 100_000;
 /// The kinds of server the guide knows, each with where it usually is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// LM Studio's server on this PC, on the port this machine's copy
-    /// was set to (LM Studio's own default is 1234).
+    /// LM Studio's server on this PC, on its default port. A copy set to
+    /// another port is typed in.
     LmStudio,
     Ollama,
     /// Any other address, typed whole.
@@ -54,7 +54,7 @@ impl Preset {
     /// The port a bare host gets. None leaves it to the scheme.
     pub fn port(self) -> Option<u16> {
         match self {
-            Preset::LmStudio => Some(1235),
+            Preset::LmStudio => Some(1234),
             Preset::Ollama => Some(11434),
             Preset::Custom => None,
         }
@@ -63,7 +63,7 @@ impl Preset {
     /// What the address field starts with.
     pub fn address(self) -> &'static str {
         match self {
-            Preset::LmStudio => "localhost:1235",
+            Preset::LmStudio => "localhost:1234",
             Preset::Ollama => "localhost:11434",
             Preset::Custom => "",
         }
@@ -82,12 +82,15 @@ impl Preset {
     /// on the same button. With none kept, LM Studio on this PC, the one
     /// that needs nothing set up on another machine.
     pub fn of(url: &str) -> Preset {
-        let host = host_of(url);
+        let host = host_of(url).split('/').next().unwrap_or_default();
+        let lm_studio = ["localhost", "127.0.0.1"]
+            .iter()
+            .any(|h| ["1234", "1235"].iter().any(|p| host == format!("{h}:{p}")));
         if url.is_empty() {
             Preset::LmStudio
         } else if host.ends_with(":11434") {
             Preset::Ollama
-        } else if host == Preset::LmStudio.address() || host == "127.0.0.1:1235" {
+        } else if lm_studio {
             Preset::LmStudio
         } else {
             Preset::Custom
@@ -112,6 +115,12 @@ pub struct LocalLlm {
     /// server's limit before compacting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    /// Whether quest runs, Warriv and errands start on it too. Off, they
+    /// keep their Claude model, whatever the human runs by hand: they run
+    /// unwatched, and Warriv's record of which model does what only means
+    /// something on Claude.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automated: bool,
 }
 
 impl LocalLlm {
@@ -119,6 +128,20 @@ impl LocalLlm {
     /// something to ask for.
     pub fn active(&self) -> bool {
         self.enabled && self.saved()
+    }
+
+    /// Whether a session starts on it: one the human started when it is
+    /// active, an `automated` one (a quest run, Warriv, an errand) only
+    /// when the human said so too.
+    pub fn for_session(&self, automated: bool) -> bool {
+        self.active() && (!automated || self.automated)
+    }
+
+    /// What a quest's run is recorded as launched on, and its `Outcome:`
+    /// line says: no Claude model, so Warriv leaves it out of what it
+    /// learns of each. One word, as that line reads it.
+    pub fn launch_name(&self) -> String {
+        format!("local:{}", self.model.replace([' ', ','], "_"))
     }
 
     /// Whether a server and model are kept, on or off.
@@ -196,7 +219,11 @@ pub fn normalize(typed: &str, port: Option<u16>) -> Result<String, String> {
         Some((s, _)) => return Err(format!("{s}:// is not http or https.")),
         None => ("http", typed),
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
     if authority.contains('@') {
         return Err("Put the token in its own field, not in the address.".into());
     }
@@ -222,10 +249,57 @@ pub fn normalize(typed: &str, port: Option<u16>) -> Result<String, String> {
         return Err(format!("{typed} names no host."));
     }
     let host = host.to_ascii_lowercase();
+    let base = base_path(path);
     Ok(match given.or(port) {
-        Some(p) => format!("{scheme}://{host}:{p}"),
-        None => format!("{scheme}://{host}"),
+        Some(p) => format!("{scheme}://{host}:{p}{base}"),
+        None => format!("{scheme}://{host}{base}"),
     })
+}
+
+/// The path a server sits under, behind a proxy say, with what Claude Code
+/// adds itself taken off the end: `/v1` or `/v1/messages`, copied with
+/// the address. No slash at the end, so paths join on.
+fn base_path(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    let lower = path.to_ascii_lowercase();
+    let cut = ["/v1/messages", "/v1"]
+        .iter()
+        .find(|end| lower.ends_with(*end))
+        .map_or(0, |end| end.len());
+    path[..path.len() - cut].trim_end_matches('/')
+}
+
+/// Whether a session can start on the server, from the last look at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    Answering,
+    /// It did not answer, with why.
+    Down(String),
+    /// Not looked at lately, or at another address.
+    Unknown,
+}
+
+/// How long a look at the server stands for it.
+pub const FRESH_SECS: u64 = 15;
+
+/// What the look at `looked` `age` seconds ago, which failed with `down`
+/// or answered, says of the server at `url` now.
+pub fn reach(url: &str, looked: &str, age: u64, down: Option<&str>) -> Reach {
+    if url != looked || age > FRESH_SECS {
+        return Reach::Unknown;
+    }
+    match down {
+        Some(why) => Reach::Down(why.to_string()),
+        None => Reach::Answering,
+    }
+}
+
+/// The text typed into the model field, when it names a model whole and
+/// is not one the server listed: taken as typed rather than as the first
+/// listed one with those letters in it.
+pub fn typed_model<'a>(models: &[Model], typed: &'a str) -> Option<&'a str> {
+    let typed = typed.trim();
+    (!typed.is_empty() && !models.iter().any(|m| m.name == typed)).then_some(typed)
 }
 
 /// The host and port of a normalised address, for a label.
@@ -545,7 +619,7 @@ mod tests {
         );
         assert_eq!(
             normalize(" LocalHost ", Preset::LmStudio.port()).unwrap(),
-            "http://localhost:1235"
+            "http://localhost:1234"
         );
         assert_eq!(
             normalize("gpu-box", Preset::Custom.port()).unwrap(),
@@ -566,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_path_is_dropped() {
+    fn what_claude_code_adds_is_dropped_from_a_copied_path() {
         assert_eq!(
             normalize("http://10.0.0.5:8080/v1/messages", None).unwrap(),
             "http://10.0.0.5:8080"
@@ -575,6 +649,31 @@ mod tests {
             normalize("localhost:1235/v1", None).unwrap(),
             "http://localhost:1235"
         );
+        assert_eq!(
+            normalize("localhost:1235/V1/", None).unwrap(),
+            "http://localhost:1235"
+        );
+    }
+
+    #[test]
+    fn a_base_path_is_kept() {
+        assert_eq!(
+            normalize("https://gw.lan/llm/anthropic", None).unwrap(),
+            "https://gw.lan/llm/anthropic"
+        );
+        assert_eq!(
+            normalize("https://gw.lan/llm/anthropic/v1/messages", None).unwrap(),
+            "https://gw.lan/llm/anthropic"
+        );
+        assert_eq!(
+            normalize("gw:8000/proxy/v1/?beta=true", None).unwrap(),
+            "http://gw:8000/proxy"
+        );
+        assert_eq!(
+            normalize("gw:8000/api/v10", None).unwrap(),
+            "http://gw:8000/api/v10"
+        );
+        assert_eq!(Preset::of("http://localhost:1234/proxy"), Preset::LmStudio);
     }
 
     #[test]
@@ -613,7 +712,10 @@ mod tests {
 
     #[test]
     fn a_kept_address_finds_its_preset() {
+        assert_eq!(Preset::of("http://localhost:1234"), Preset::LmStudio);
         assert_eq!(Preset::of("http://localhost:1235"), Preset::LmStudio);
+        assert_eq!(Preset::of("http://127.0.0.1:1234"), Preset::LmStudio);
+        assert_eq!(Preset::of("http://localhost:1236"), Preset::Custom);
         assert_eq!(Preset::of("http://192.168.1.104:11434"), Preset::Ollama);
         assert_eq!(Preset::of("http://gpu:8000"), Preset::Custom);
         assert_eq!(Preset::of(""), Preset::LmStudio);
@@ -808,7 +910,66 @@ mod tests {
             url: "http://localhost:1235".into(),
             model: "meta/muse-glimmer-1.5".into(),
             context: None,
+            automated: false,
         }
+    }
+
+    #[test]
+    fn a_fresh_look_at_the_same_server_says_whether_it_answers() {
+        let url = "http://localhost:1234";
+        assert_eq!(reach(url, url, 3, None), Reach::Answering);
+        assert_eq!(
+            reach(url, url, 3, Some("timed out")),
+            Reach::Down("timed out".into())
+        );
+        assert_eq!(reach(url, url, FRESH_SECS + 1, None), Reach::Unknown);
+        assert_eq!(reach(url, "http://gpu:8000", 0, None), Reach::Unknown);
+    }
+
+    #[test]
+    fn a_name_typed_whole_wins_over_the_list() {
+        let models = vec![Model {
+            name: "qwen3.5:9b".into(),
+            detail: String::new(),
+            embedding: false,
+        }];
+        assert_eq!(typed_model(&models, " qwen3.5 "), Some("qwen3.5"));
+        assert_eq!(typed_model(&models, "qwen3.5:9b"), None);
+        assert_eq!(typed_model(&models, "  "), None);
+    }
+
+    #[test]
+    fn quests_and_warriv_stay_on_claude_unless_asked() {
+        let mut l = on();
+        assert!(l.for_session(false));
+        assert!(!l.for_session(true));
+        l.automated = true;
+        assert!(l.for_session(true));
+        l.enabled = false;
+        assert!(!l.for_session(false) && !l.for_session(true));
+    }
+
+    #[test]
+    fn a_local_run_is_recorded_apart_from_claudes_models() {
+        let l = LocalLlm {
+            model: "qwen3.5:9b".into(),
+            ..on()
+        };
+        assert_eq!(l.launch_name(), "local:qwen3.5:9b");
+        let spaced = LocalLlm {
+            model: "my model, v2".into(),
+            ..on()
+        };
+        assert_eq!(spaced.launch_name(), "local:my_model__v2");
+        let run = crate::escalate::Run {
+            model: l.launch_name(),
+            escalated: false,
+            minutes: Some(3),
+            ending: crate::escalate::Ending::Blocked,
+            tokens: None,
+        };
+        let back = crate::escalate::Run::read(&run.line()).unwrap();
+        assert_eq!(back.model, "local:qwen3.5:9b");
     }
 
     #[test]
@@ -981,6 +1142,12 @@ mod tests {
         };
         assert_eq!(parse(&to_text(&l)), l);
         assert!(!to_text(&on()).contains("context"));
+        assert!(!to_text(&on()).contains("automated"));
+        let both = LocalLlm {
+            automated: true,
+            ..on()
+        };
+        assert_eq!(parse(&to_text(&both)), both);
         let old = r#"{"enabled":true,"url":"http://localhost:1235","model":"m"}"#;
         assert_eq!(parse(old).context, None);
     }

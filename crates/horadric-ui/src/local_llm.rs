@@ -2,11 +2,13 @@
 //! folder with its token in Credential Manager, the steps that set it up,
 //! and what a new Claude Code session gets from it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use horadric_core::local_llm::{self, Found, LocalLlm, Model, Preset};
+use horadric_core::local_llm::{self, Found, LocalLlm, Model, Preset, Reach};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
@@ -62,7 +64,19 @@ fn save(l: &LocalLlm) -> Result<(), String> {
 }
 
 fn token() -> Option<String> {
-    credential::read(&target()).and_then(|(_, s)| String::from_utf8(s).ok())
+    token_or_why().ok().flatten()
+}
+
+/// The kept token, None when there is none, or why it cannot be read: a
+/// session sent to the server with the placeholder instead would only be
+/// refused, and say less about why.
+fn token_or_why() -> Result<Option<String>, String> {
+    match credential::read_or_why(&target())? {
+        None => Ok(None),
+        Some((_, s)) => String::from_utf8(s)
+            .map(Some)
+            .map_err(|_| "the local LLM's token in Credential Manager is not text".into()),
+    }
 }
 
 fn keep_token(token: &str) -> Result<(), String> {
@@ -79,21 +93,128 @@ pub(crate) fn active_model() -> Option<String> {
     l.active().then_some(l.model)
 }
 
-/// What a new Claude Code session adds to its environment: nothing
-/// unless the local model is on.
-pub(crate) fn session_env() -> Vec<(String, String)> {
-    let l = current();
-    if !l.active() {
-        return Vec::new();
-    }
-    l.env(token().as_deref())
+/// What a new Claude Code session on `l` adds to its environment, or why
+/// it cannot start on it.
+pub(crate) fn session_env(l: &LocalLlm) -> Result<Vec<(String, String)>, String> {
+    Ok(l.env(token_or_why()?.as_deref()))
 }
 
 /// Turns the kept server on or off, keeping it either way.
 pub(super) fn set_enabled(on: bool) -> Result<(), String> {
     let mut l = current();
     l.enabled = on;
-    save(&l)
+    save(&l)?;
+    if on {
+        check_soon();
+    }
+    Ok(())
+}
+
+/// What the last look at the server found: its address, when, and why it
+/// did not answer.
+struct Health {
+    url: String,
+    at: Instant,
+    down: Option<String>,
+}
+
+static HEALTH: Mutex<Option<Health>> = Mutex::new(None);
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Until when "Start anyway" lets sessions start on a server that is not
+/// answering.
+static PASS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long a look at the server may take. One on this PC or the local
+/// network answers in milliseconds.
+const CHECK_MS: i32 = 2000;
+
+/// How often the server is looked at while sessions start on it.
+const EVERY: Duration = Duration::from_secs(5);
+
+/// Looks at the server now, off the UI thread, then every few seconds
+/// while the local model is on, so a session about to start knows at
+/// once whether anything answers there. Started once.
+pub(crate) fn watch() {
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("local-llm-watch".into())
+        .spawn(|| loop {
+            let l = current();
+            if l.active() {
+                look(&l.url);
+            }
+            std::thread::sleep(EVERY);
+        });
+    if spawned.is_err() {
+        WATCHING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Looks at the server in a thread of its own, now rather than at the
+/// watcher's next turn, and posts `message` to `window` when it knows.
+pub(crate) fn check_then(window: isize, message: u32) {
+    let url = current().url;
+    std::thread::spawn(move || {
+        look(&url);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), message, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn check_soon() {
+    let url = current().url;
+    std::thread::spawn(move || look(&url));
+}
+
+/// Whether anything answers at `url`: any HTTP reply at all does, a 401
+/// or a 404 too, since the server is there to say so.
+fn look(url: &str) {
+    let got = crate::net::request_within(
+        "GET",
+        &format!("{url}/v1/models"),
+        &[],
+        &[],
+        1 << 20,
+        CHECK_MS,
+    );
+    if let Ok(mut h) = HEALTH.lock() {
+        *h = Some(Health {
+            url: url.to_string(),
+            at: Instant::now(),
+            down: got.err(),
+        });
+    }
+}
+
+/// What is known now of the kept server.
+pub(crate) fn reach() -> Reach {
+    let url = current().url;
+    let Ok(h) = HEALTH.lock() else {
+        return Reach::Unknown;
+    };
+    match h.as_ref() {
+        Some(h) => local_llm::reach(&url, &h.url, h.at.elapsed().as_secs(), h.down.as_deref()),
+        None => Reach::Unknown,
+    }
+}
+
+/// "Start anyway": sessions start on the server for a little while
+/// whatever it answers, long enough for the one asked for.
+pub(crate) fn pass() {
+    if let Ok(mut p) = PASS.lock() {
+        *p = Some(Instant::now() + Duration::from_secs(20));
+    }
+}
+
+pub(crate) fn passed() -> bool {
+    PASS.lock()
+        .ok()
+        .and_then(|p| *p)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 /// Asks the server at `url` for its models, then whether it has the
@@ -211,7 +332,12 @@ fn test(url: &str, token: &str) -> Option<Result<Found, String>> {
         },
         &opened,
     );
-    let answer = shared.lock().ok()?.answer.take();
+    // The window is gone, and its handle may soon be another's: a result
+    // that comes late must not close that.
+    let answer = shared.lock().ok().and_then(|mut w| {
+        w.hwnd = None;
+        w.answer.take()
+    });
     match pressed {
         Some(_) => None,
         None => answer,
@@ -307,6 +433,7 @@ pub(super) fn setup() {
     let mut found: Option<Found> = None;
     let mut model = saved.model.clone();
     let mut context = saved.context;
+    let automated = Cell::new(saved.automated);
     let mut step = Step::Preset;
     loop {
         step = match step {
@@ -474,7 +601,7 @@ pub(super) fn setup() {
                     text: &text,
                     buttons: &["Use it", "Back", "Cancel"],
                     default: 0,
-                    check: None,
+                    check: Some(("Also for quests and Warriv", &automated)),
                 });
                 match pressed {
                     Some(0) => break,
@@ -489,6 +616,7 @@ pub(super) fn setup() {
         url,
         model,
         context,
+        automated: automated.get(),
     };
     let done = keep_token(&secret).and_then(|()| save(&l));
     super::with_app(|app| {
@@ -523,13 +651,24 @@ fn ordered(models: &[Model], before: &str) -> Vec<Model> {
 /// name typed, slashes and colons as they are.
 fn pick_model(url: &str, found: &Found, models: &[Model]) -> Option<String> {
     let suggest = |text: &str| {
-        local_llm::matching(models, text, ask::LIST_ROWS)
+        let listed = local_llm::matching(models, text, ask::LIST_ROWS)
             .into_iter()
             .map(|m| ask::Suggestion {
                 label: m.name.clone(),
                 detail: m.detail.clone(),
                 value: m.name.clone(),
-            })
+            });
+        // A name typed whole is taken as typed, not as the first model
+        // with those letters in it. Down picks from the list instead.
+        let typed = local_llm::typed_model(models, text).map(|t| ask::Suggestion {
+            label: t.to_string(),
+            detail: "as typed".into(),
+            value: t.to_string(),
+        });
+        typed
+            .into_iter()
+            .chain(listed)
+            .take(ask::LIST_ROWS)
             .collect()
     };
     let check = |text: &str| {
