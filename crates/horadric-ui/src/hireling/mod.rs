@@ -370,6 +370,12 @@ fn say_from(app: &mut App, text: String, from: Said) {
     if let Some((id, yes)) = answers_orb(app, &text) {
         with(|s| s.chord_turn = None);
         orb::set_heard(&text);
+        // A video or a call can say yes as well as the human can. A no is
+        // taken from anywhere, since it can only hold the Hireling back.
+        if yes && matches!(from, Said::SpokenOverOutput) {
+            tell("I heard a yes over other sound. Type yes to go on.");
+            return;
+        }
         app.takeover_orb_answer(id, yes);
         // "No, stop" is the answer and a stop as well: the run the
         // question held must not carry on past it.
