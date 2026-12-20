@@ -86,6 +86,15 @@ pub enum Command {
     SwitchTo(String),
     /// "stop", "stands": halt the Hireling. Touches no program.
     Stop,
+    /// "where is X", "point to X", "hvor er X": X is framed on screen and
+    /// nothing is done to it (see [`point`]).
+    Point(Target),
+    /// "show me X", "vis mig X": a control is framed, a place (a folder, a
+    /// tab, a link) is gone to.
+    Show(Target),
+    /// "show numbers" and "hide numbers": a number beside each control of
+    /// the window in front, to click by.
+    Numbers(bool),
 }
 
 /// Lower case, the access key's `&` and apostrophes dropped, every other
@@ -310,7 +319,6 @@ const OPEN: &[&[&str]] = &[
     &["go", "to"],
     &["gå", "til"],
     &["gå", "ind", "på"],
-    &["show", "me"],
     &["vis"],
 ];
 
@@ -478,6 +486,10 @@ pub fn parse(text: &str) -> Option<Command> {
     }
     if STOP.iter().any(|p| is(ws, p)) {
         return Some(Command::Stop);
+    }
+    // Before the verbs: "vis tal" is no element called tal to open.
+    if let Some(c) = point::parse(ws) {
+        return Some(c);
     }
     if BACK.iter().any(|p| is(ws, p)) {
         return Some(Command::Back);
@@ -697,6 +709,12 @@ pub enum Act {
     /// The window at this index of those given.
     Switch(usize),
     Stop,
+    /// A frame round the element at this index, and nothing done to it.
+    Point {
+        element: usize,
+    },
+    /// The numbers put up, or taken down.
+    Numbers(bool),
 }
 
 /// Why a command is left to the talker.
@@ -943,16 +961,43 @@ fn fits(role: &str, hint: RoleHint) -> bool {
     }
 }
 
+/// Roles "show me X" goes to, where any other is pointed at: showing a
+/// folder, a tab or a link means opening it, showing a button never means
+/// pressing it.
+const PLACES: &[&str] = &["TabItem", "ListItem", "TreeItem", "DataItem", "Hyperlink"];
+
 /// The one element `t` names among `els`, by the rules at the top.
 pub fn find(t: &Target, els: &[Element], roles: &[&str]) -> Result<usize, Refused> {
-    let able = |e: &Element| roles.contains(&e.role.as_str());
+    find_where(t, els, &|e| roles.contains(&e.role.as_str()), false)
+}
+
+/// The one element on screen `t` names, of any role, to frame it. One step
+/// looser than [`find`], and only when its steps found nothing: a name
+/// that holds the words said in a row, so "export" finds "Export to PDF".
+/// A frame round the wrong control costs a glance; a click on it would
+/// cost more, which is why only pointing takes a part of a name.
+pub fn find_shown(t: &Target, els: &[Element]) -> Result<usize, Refused> {
+    find_where(t, els, &|e| e.on_screen, true)
+}
+
+fn find_where(
+    t: &Target,
+    els: &[Element],
+    able: &dyn Fn(&Element) -> bool,
+    part: bool,
+) -> Result<usize, Refused> {
     // With a ref the engine aims at this very element, so one on screen
     // is enough; by name it takes the first of that name.
     let counts = |e: &Element| able(e) && (e.on_screen || e.ref_id.is_none());
     type Tier<'a> = &'a dyn Fn(&Element, &str) -> bool;
-    let tiers: [Tier; 2] = [&|e, n| norm(&e.name) == n, &|e, n| {
+    let whole: [Tier; 2] = [&|e, n| norm(&e.name) == n, &|e, n| {
         loose(&e.name).is_some_and(|l| l == n)
     }];
+    let holds: Tier = &|e, n| format!(" {} ", norm(&e.name)).contains(&format!(" {n} "));
+    let tiers: Vec<Tier> = match part {
+        true => vec![whole[0], whole[1], holds],
+        false => whole.to_vec(),
+    };
     let wanted: Vec<(&str, Option<RoleHint>)> = t
         .whole
         .iter()
@@ -963,7 +1008,7 @@ pub fn find(t: &Target, els: &[Element], roles: &[&str]) -> Result<usize, Refuse
         if name.is_empty() {
             continue;
         }
-        for tier in tiers {
+        for tier in &tiers {
             let hits: Vec<usize> = (0..els.len())
                 .filter(|&i| counts(&els[i]) && tier(&els[i], name))
                 .collect();
@@ -1116,19 +1161,31 @@ pub fn decide_with(
         whole: None,
         role: None,
     };
+    let open = |t: &Target| -> Result<Act, Refused> {
+        let i = pick(t, OPENABLE)?;
+        let low = els[i].name.trim().to_lowercase();
+        if RUNS.iter().any(|r| low.ends_with(r)) {
+            return Err(Refused::Runs);
+        }
+        Ok(Act::Click {
+            element: i,
+            double: OPENED_TWICE.contains(&els[i].role.as_str()),
+        })
+    };
     match cmd {
         Command::Click(t) => pick(t, CLICKABLE).map(click),
-        Command::Open(t) => {
-            let i = pick(t, OPENABLE)?;
-            let low = els[i].name.trim().to_lowercase();
-            if RUNS.iter().any(|r| low.ends_with(r)) {
-                return Err(Refused::Runs);
+        Command::Open(t) => open(t),
+        // Nothing is done to what is pointed at, so neither its name nor
+        // whether it is enabled is judged.
+        Command::Point(t) => find_shown(t, els).map(|i| Act::Point { element: i }),
+        Command::Show(t) => {
+            let i = find_shown(t, els)?;
+            match PLACES.contains(&els[i].role.as_str()) {
+                true => open(t),
+                false => Ok(Act::Point { element: i }),
             }
-            Ok(Act::Click {
-                element: i,
-                double: OPENED_TWICE.contains(&els[i].role.as_str()),
-            })
         }
+        Command::Numbers(on) => Ok(Act::Numbers(*on)),
         Command::Next => pick(&named("next", "næste"), CLICKABLE).map(click),
         Command::Previous => pick(&named("previous", "forrige"), CLICKABLE).map(click),
         Command::Scroll(d) => Ok(Act::Scroll(*d)),
@@ -1180,6 +1237,17 @@ pub fn told(act: &Act, els: &[Element], wins: &[Win], program: &str) -> String {
             );
         }
         Act::Stop => return "done by reflex: stopped".into(),
+        Act::Point { element } => {
+            let name = els.get(*element).map_or("", |e| e.name.as_str());
+            format!(
+                "framed {} on screen to show where it is, without clicking it",
+                name.trim()
+            )
+        }
+        Act::Numbers(true) => "numbered the controls on screen, so the human can say a number \
+                               to click one"
+            .into(),
+        Act::Numbers(false) => "took the numbers off the screen".into(),
     };
     if program.is_empty() {
         format!("done by reflex: {what}")
@@ -1190,6 +1258,7 @@ pub fn told(act: &Act, els: &[Element], wins: &[Win], program: &str) -> String {
 
 pub mod early;
 pub mod everyday;
+pub mod point;
 
 #[cfg(test)]
 #[path = "reflex_tests.rs"]

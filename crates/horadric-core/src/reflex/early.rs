@@ -53,7 +53,13 @@ fn meant(text: &str) -> Option<Meant> {
 /// Whether `m` names nothing and is undone by its own opposite.
 fn harmless(m: &Meant) -> bool {
     match m {
-        Meant::Plain(c) => matches!(c, Command::Scroll(_) | Command::Back),
+        // The numbers name nothing and the other word takes them away.
+        // Asking where something is names it, and the name may go on, so
+        // pointing waits out the pause.
+        Meant::Plain(c) => matches!(
+            c,
+            Command::Scroll(_) | Command::Back | Command::Numbers(_)
+        ),
         Meant::Everyday(everyday::Command::Window(d)) => matches!(
             d,
             Deed::NextTab
@@ -82,6 +88,11 @@ fn phrasings() -> impl Iterator<Item = &'static [&'static str]> {
         super::OPEN,
         super::TYPE,
         super::SWITCH,
+        super::point::WHERE,
+        super::point::WHERE_LONG,
+        super::point::SHOW,
+        super::point::NUMBERS_ON,
+        super::point::NUMBERS_OFF,
         everyday::PRESS,
         everyday::SEARCH_WEB,
         everyday::SEARCH,
@@ -200,7 +211,26 @@ mod tests {
             "press enter",
             "control s",
             "start Notepad",
+            // Pointing is harmless, but its name may go on: "where is
+            // save" before "as".
+            "where is save",
+            "Where is the export button?",
+            "show me Save",
+            "point to the search field",
+            "hvor er gem",
+            "peg på søgefeltet",
         ] {
+            assert!(!complete(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_numbers_go_up_and_down_at_a_breath() {
+        for text in ["show numbers", "Show the numbers.", "vis tal", "Vis numre.", "hide numbers"] {
+            assert!(complete(text), "{text}");
+        }
+        // A number itself is a click, and waits like one.
+        for text in ["click 7", "7", "seven"] {
             assert!(!complete(text), "{text}");
         }
     }

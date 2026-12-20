@@ -22,6 +22,10 @@ fn short(c: Option<Command>) -> String {
         Some(Command::Close) => "close".into(),
         Some(Command::SwitchTo(w)) => format!("switch:{w}"),
         Some(Command::Stop) => "stop".into(),
+        Some(Command::Point(x)) => format!("point:{}", t(&x)),
+        Some(Command::Show(x)) => format!("show:{}", t(&x)),
+        Some(Command::Numbers(true)) => "numbers:on".into(),
+        Some(Command::Numbers(false)) => "numbers:off".into(),
     }
 }
 
@@ -87,7 +91,7 @@ const SAID: &[(&str, &str)] = &[
     ("go to the sent items folder", "open:sent items@folder"),
     ("open budget.xlsx", "open:budget xlsx"),
     ("open the mail from bob and reply", "-"),
-    ("show me drafts", "open:drafts"),
+    ("show me drafts", "show:drafts"),
     // Next and previous.
     ("next", "next"),
     ("Next.", "next"),

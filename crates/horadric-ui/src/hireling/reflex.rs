@@ -254,6 +254,10 @@ fn said_as(c: &Command) -> String {
         Command::Close => "close".into(),
         Command::SwitchTo(w) => format!("switch to {w}"),
         Command::Stop => "stop".into(),
+        Command::Point(t) => format!("where is {}", t.whole.as_ref().unwrap_or(&t.names[0])),
+        Command::Show(t) => format!("show {}", t.whole.as_ref().unwrap_or(&t.names[0])),
+        Command::Numbers(true) => "show numbers".into(),
+        Command::Numbers(false) => "hide numbers".into(),
     }
 }
 
@@ -417,7 +421,11 @@ fn run(job: Job) {
             "takeover_press",
             json!({ "window": window, "key": k, "reason": reason }),
         )),
-        Act::Switch(_) | Act::Stop => None,
+        Act::Switch(_) | Act::Stop | Act::Numbers(_) => None,
+        Act::Point { element } => Some((
+            "takeover_point",
+            json!({ "window": window, "ref": items[*element].key, "reason": reason }),
+        )),
     };
     trace::mark(
         turn,
@@ -479,6 +487,9 @@ fn act_word(a: &Act) -> &'static str {
         Act::Keys(_) => "keys",
         Act::Switch(_) => "switch",
         Act::Stop => "stop",
+        Act::Point { .. } => "point",
+        Act::Numbers(true) => "numbers",
+        Act::Numbers(false) => "numbers off",
     }
 }
 
