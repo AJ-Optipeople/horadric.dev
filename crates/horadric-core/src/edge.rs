@@ -41,26 +41,28 @@ pub const SHARE: f32 = 0.4;
 /// The narrowest the band is, in DIPs, so a small screen still shows
 /// the waves; never wider than the monitor.
 pub const NARROWEST: f32 = 480.0;
-/// The share of the band's width, at each end, over which its depth
-/// tapers to nothing.
-pub const TAPER: f32 = 0.22;
+/// The share of the band's width, at each end, over which its depth and
+/// its rim taper to nothing. Long, so the ends sink into the edge rather
+/// than stop.
+pub const TAPER: f32 = 0.38;
 
 /// How wide the band is on a monitor `monitor` DIPs wide.
 pub fn span(monitor: f32) -> f32 {
     (monitor * SHARE).max(NARROWEST).min(monitor.max(0.0))
 }
 
-/// How much of the depth is kept at `x` along a band `width` wide: none
-/// at the ends, all of it past the taper. Smoothstep, so the outline
-/// leaves the edge flat and meets the full depth flat.
-fn taper(x: f32, width: f32) -> f32 {
+/// How much of the depth and the rim's light is kept at `x` along a band
+/// `width` wide: none at the ends, all of it past the taper.
+/// Smootherstep, so at the tip the value, slope and bend are all nothing
+/// and the outline slides out of the edge with no visible start.
+pub fn taper(x: f32, width: f32) -> f32 {
     if width <= 0.0 {
         return 1.0;
     }
     let u = (x / width).clamp(0.0, 1.0);
     let s = |v: f32| {
         let v = (v / TAPER).clamp(0.0, 1.0);
-        v * v * (3.0 - 2.0 * v)
+        v * v * v * (v * (6.0 * v - 15.0) + 10.0)
     };
     s(u) * s(1.0 - u)
 }
@@ -371,8 +373,12 @@ mod tests {
         let o = own.outline(W, 2.0);
         assert_eq!(o.first().unwrap()[1], 0.0);
         assert_eq!(o.last().unwrap()[1], 0.0);
-        // Rising from the ends without a step.
-        assert!(o[1][1] < 0.1 && o[o.len() - 2][1] < 0.1);
+        // Rising from the ends without a step, and the rim with them.
+        assert!(o[1][1] < 0.01 && o[o.len() - 2][1] < 0.01);
+        assert_eq!(taper(0.0, W), 0.0);
+        assert_eq!(taper(W, W), 0.0);
+        assert_eq!(taper(W / 2.0, W), 1.0);
+        assert!(taper(W * 0.01, W) < 0.001);
     }
 
     #[test]
@@ -412,10 +418,12 @@ mod tests {
         let mut e = after(busy);
         assert!(e.moving());
         let peak = |e: &Edge| {
-            // A hump's top, within one spacing past the left taper.
-            let from = (W * TAPER).ceil() as usize;
+            // A hump's top, within one spacing past the left taper of a
+            // band wide enough to hold a whole spacing untapered.
+            let wide = 4.0 * W;
+            let from = (wide * TAPER).ceil() as usize;
             (from..from + BUSY_APART as usize)
-                .map(|x| (x, e.depth(x as f32, W)))
+                .map(|x| (x, e.depth(x as f32, wide)))
                 .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a })
                 .0 as f32
         };

@@ -24,18 +24,21 @@ use std::time::Instant;
 
 use horadric_core::cube::Mood;
 use horadric_core::cube::Rgb;
-use horadric_core::edge::{span, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW};
+use horadric_core::edge::{
+    span, taper, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, TAPER, WINDOW,
+};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D_RECT_F,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
@@ -80,6 +83,9 @@ const STEP: f32 = 3.0;
 /// How many strokes the rim's falloff is stacked from: enough that a
 /// step is a pixel or so at twice the scale.
 const FALL_STEPS: usize = 6;
+/// How many stops trace the rim's fade over each taper: enough that the
+/// straight runs between them follow the curve.
+const FADE_STOPS: usize = 12;
 
 /// The rim this frame: how bright, 0 to 1, and its colour.
 #[derive(Clone, Copy)]
@@ -97,8 +103,6 @@ struct Gfx {
     surface: IDCompositionSurface,
     factory: ID2D1Factory,
     black: ID2D1SolidColorBrush,
-    /// The rim's, recoloured each frame.
-    light: ID2D1SolidColorBrush,
     /// Round joins: a wide stroke along sharp ripples would spike with
     /// mitred ones.
     round: ID2D1StrokeStyle,
@@ -127,7 +131,6 @@ impl Gfx {
             },
             None,
         )?;
-        let light = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
         let round = gpu.d2d.CreateStrokeStyle(
             &D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_FLAT,
@@ -148,7 +151,6 @@ impl Gfx {
             surface,
             factory: gpu.d2d.clone(),
             black,
-            light,
             round,
         })
     }
@@ -236,23 +238,54 @@ impl Gfx {
         } else {
             None
         };
-        let ink = |a: f32| D2D1_COLOR_F {
-            r: (rim.ink[0] / 255.0).clamp(0.0, 1.0),
-            g: (rim.ink[1] / 255.0).clamp(0.0, 1.0),
-            b: (rim.ink[2] / 255.0).clamp(0.0, 1.0),
-            a: a.clamp(0.0, 1.0),
+        // The rim's light fades along the band as its depth does, so it
+        // thins to nothing at the tips instead of stopping in a cut where
+        // the window ends. Opacity carries how bright it is this frame.
+        let light = if lit {
+            let ink = |a: f32| D2D1_COLOR_F {
+                r: (rim.ink[0] / 255.0).clamp(0.0, 1.0),
+                g: (rim.ink[1] / 255.0).clamp(0.0, 1.0),
+                b: (rim.ink[2] / 255.0).clamp(0.0, 1.0),
+                a,
+            };
+            let mut stops = Vec::with_capacity(2 * FADE_STOPS + 2);
+            for i in 0..=FADE_STOPS {
+                let u = TAPER * i as f32 / FADE_STOPS as f32;
+                stops.push(D2D1_GRADIENT_STOP {
+                    position: u,
+                    color: ink(taper(u, 1.0)),
+                });
+            }
+            for i in (0..=FADE_STOPS).rev() {
+                let u = TAPER * i as f32 / FADE_STOPS as f32;
+                stops.push(D2D1_GRADIENT_STOP {
+                    position: 1.0 - u,
+                    color: ink(taper(u, 1.0)),
+                });
+            }
+            let stops =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            Some(rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                    endPoint: Vector2 { X: width, Y: 0.0 },
+                },
+                None,
+                &stops,
+            )?)
+        } else {
+            None
         };
         // The falloff first, so the black covers its upper half and the
         // light only falls below the edge. Strokes of one colour stacked
         // from wide to narrow, crowded toward the line so it fades fast
         // and ends softly.
-        if let Some(e) = &edge {
-            self.light
-                .SetColor(&ink(rim.alpha * RIM_GLOW / FALL_STEPS as f32));
+        if let (Some(e), Some(light)) = (&edge, &light) {
+            light.SetOpacity((rim.alpha * RIM_GLOW / FALL_STEPS as f32).clamp(0.0, 1.0));
             for i in (1..=FALL_STEPS).rev() {
                 let k = i as f32 / FALL_STEPS as f32;
                 let reach = RIM_LINE * 0.5 + RIM_FALL * k * k;
-                rt.DrawGeometry(e, &self.light, reach * 2.0, &self.round);
+                rt.DrawGeometry(e, light, reach * 2.0, &self.round);
             }
         }
         let g = self.factory.CreatePathGeometry()?;
@@ -265,9 +298,9 @@ impl Gfx {
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         rt.FillGeometry(&g, &self.black, None);
-        if let Some(e) = &edge {
-            self.light.SetColor(&ink(rim.alpha));
-            rt.DrawGeometry(e, &self.light, RIM_LINE, &self.round);
+        if let (Some(e), Some(light)) = (&edge, &light) {
+            light.SetOpacity(rim.alpha.clamp(0.0, 1.0));
+            rt.DrawGeometry(e, light, RIM_LINE, &self.round);
         }
         Ok(())
     }
