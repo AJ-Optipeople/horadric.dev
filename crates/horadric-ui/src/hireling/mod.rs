@@ -89,6 +89,24 @@ const NOT_TAKEN: &str = "The Hireling's session did not get ready, so nothing wa
 /// say how the second ended.
 const HELD_LONGEST: Duration = Duration::from_secs(30);
 
+/// How long a stopped turn may take to end before it is taken for one
+/// whose end never comes ([`App::hireling_unstick`]). A stopped CLI turn
+/// ends within a second or two.
+const SUPERSEDED_LONGEST: Duration = Duration::from_secs(6);
+
+/// How long after the orb's question went up a yes must have begun to be
+/// its answer, in microseconds: one begun before it, or with it, answers
+/// something else. Nobody reads a question and answers it this fast.
+const ANSWER_AFTER: u64 = 300_000;
+
+/// How many sentences taken on by reflexes are remembered for where they
+/// came from. One is at work at a time, with a few said behind it.
+const REFLEXED_MOST: usize = 8;
+
+/// How many cut turns are remembered, to refuse a call of theirs that
+/// comes late.
+const CUT_TURNS_MOST: usize = 8;
+
 /// What the orb says when the talker's process went away under a command.
 const GONE: &str = "The Hireling's session stopped before it answered. Say it again and a \
     new one starts.";
@@ -149,7 +167,9 @@ struct State {
     marked: bool,
     /// A task was handed to the doer since the human's last sentence. One
     /// per sentence: the doer's report is a turn of the talker's, which
-    /// could otherwise hand over again and again with nobody asking.
+    /// could otherwise hand over again and again with nobody asking. The
+    /// words the doer works under are kept with its loan, apart from
+    /// `sentence` (`Takeover::lend` in `takeover.rs`).
     handed: bool,
     /// The talker's turn now was brought by the human's own words, not by
     /// the app's report of the doer: only such a turn may start a session,
@@ -169,6 +189,14 @@ struct State {
     /// The turn the human's second half cut is still ending: its output
     /// is not the human's to see, and nothing is sent until it has.
     superseded: bool,
+    /// Since when that was first seen to be so, for a turn whose end
+    /// never comes.
+    superseded_since: Option<Instant>,
+    /// Where each sentence a reflex took on came from, for the one it
+    /// gives back: by then `said` may be a later sentence's.
+    reflexed: Vec<(String, Said)>,
+    /// The trace turns of the turns that were cut, the newest last.
+    cut_turns: Vec<String>,
     /// The sentence the talker has before its pause is over ([`ahead`]):
     /// its turn is nobody's command until the pause ends on the same
     /// words.
@@ -202,14 +230,50 @@ pub(crate) fn set_ask(ask: Ask) {
 
 /// What the human said for the command at hand, for [`Ask::Unasked`].
 pub(crate) fn sentence() -> String {
-    with(|s| s.sentence.clone())
+    vouched().sentence
 }
 
 /// Where [`sentence`] came from. With no sentence of the human's at hand
 /// nobody vouches for anything, which is what spoken over output means to
 /// the rules.
 pub(crate) fn said() -> Said {
-    with(|s| s.said).unwrap_or(Said::SpokenOverOutput)
+    vouched().said
+}
+
+/// The words of the human's that vouch for what the Hireling does: what
+/// a risky action is judged by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Vouched {
+    pub sentence: String,
+    /// Where the sentence came from.
+    pub said: Said,
+    /// The turn it began, none once that ended.
+    pub turn: Option<String>,
+}
+
+impl Vouched {
+    /// Nobody's words: no sentence, and nothing waived.
+    pub(crate) fn nobody() -> Vouched {
+        Vouched {
+            sentence: String::new(),
+            said: Said::SpokenOverOutput,
+            turn: None,
+        }
+    }
+}
+
+/// What vouches for the talker's calls now. Nothing while its sentence
+/// still waits for its pause ([`ahead`]): those words are no command yet,
+/// and the sentence before them is not this turn's.
+pub(crate) fn vouched() -> Vouched {
+    with(|s| match (s.ahead.is_some(), s.said) {
+        (false, Some(said)) if !s.sentence.is_empty() => Vouched {
+            sentence: s.sentence.clone(),
+            said,
+            turn: trace::current(),
+        },
+        _ => Vouched::nobody(),
+    })
 }
 
 /// Whether the talker's turn now carries the human's words. A turn the
@@ -367,9 +431,16 @@ fn say_from(app: &mut App, text: String, from: Said) {
     // A yes or no while the orb asks is the answer, not a command: the
     // talker it would go to can not pass it on, and the question would
     // wait out its time.
-    if let Some((id, yes)) = answers_orb(app, &text) {
+    let began = with(|s| s.chord_turn.clone());
+    if let Some(OrbReply { id, yes, early }) = answers_orb(app, &text, began.as_deref()) {
         with(|s| s.chord_turn = None);
         orb::set_heard(&text);
+        // A yes begun before the question went up answers nothing: an
+        // "Okay." to something else must not let a send or a delete go.
+        // The question stays up for the yes that is meant for it.
+        if yes && early {
+            return;
+        }
         // A video or a call can say yes as well as the human can. A no is
         // taken from anywhere, since it can only hold the Hireling back.
         if yes && matches!(from, Said::SpokenOverOutput) {
@@ -434,6 +505,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
         .flatten()
     {
         trace::mark(&turn, "reflex.taken", None, &done.what);
+        with(|s| reflex_took(&mut s.reflexed, &text, from));
         return;
     }
     app.hireling_rotate();
@@ -453,11 +525,61 @@ fn say_from(app: &mut App, text: String, from: Said) {
     crate::hireling_touch::watch(true);
 }
 
+/// A sentence that answers the orb's question.
+struct OrbReply {
+    /// The question's id.
+    id: u64,
+    yes: bool,
+    /// It began before the question was up long enough to be answered.
+    early: bool,
+}
+
 /// The orb's question `text` answers, and how, when one is up and `text`
-/// is a bare yes or no.
-fn answers_orb(app: &App, text: &str) -> Option<(u64, bool)> {
-    let id = app.takeover_orb_asking()?;
-    horadric_core::hireling_risk::yes_no(text).map(|yes| (id, yes))
+/// is a bare yes or no. `turn` is the trace turn of the phrase it was
+/// spoken in, none for typed words.
+fn answers_orb(app: &App, text: &str, turn: Option<&str>) -> Option<OrbReply> {
+    let up = app.takeover_orb_up()?;
+    // SEAM: `yes_no_to(text, up.effect)` once it is in horadric-core, so
+    // the question's own words read back are no yes.
+    let yes = horadric_core::hireling_risk::yes_no(text)?;
+    let early = answered_early(up.asked, turn.and_then(turn_began), trace::now());
+    Some(OrbReply {
+        id: up.id,
+        yes,
+        early,
+    })
+}
+
+/// When trace turn `turn` began, in microseconds since 1970, read off its
+/// id ([`trace::new_turn`]). The ear makes a phrase's turn while the
+/// phrase is still being said, so this is close to when its words began.
+fn turn_began(turn: &str) -> Option<u64> {
+    u64::from_str_radix(turn.rsplit('-').next()?, 16).ok()
+}
+
+/// Whether words are too early to answer a question put up at `asked`:
+/// `began` when their phrase began, and for typed words, which have no
+/// phrase, `now` when they came. All in microseconds since 1970.
+fn answered_early(asked: u64, began: Option<u64>, now: u64) -> bool {
+    began.unwrap_or(now) < asked.saturating_add(ANSWER_AFTER)
+}
+
+/// Remembers that a reflex took on `text`, come from `from`.
+fn reflex_took(kept: &mut Vec<(String, Said)>, text: &str, from: Said) {
+    if kept.len() >= REFLEXED_MOST {
+        kept.remove(0);
+    }
+    kept.push((text.to_string(), from));
+}
+
+/// Where the sentence `text` a reflex gives back came from, taken out of
+/// `kept`. One not known there is vouched for by nobody: never typed,
+/// which would let a video's words waive a question.
+fn given_back(kept: &mut Vec<(String, Said)>, text: &str) -> Said {
+    match kept.iter().position(|(t, _)| t == text) {
+        Some(i) => kept.remove(i).1,
+        None => Said::SpokenOverOutput,
+    }
 }
 
 /// What the orb says when its microphone cannot open because the speech
@@ -605,13 +727,12 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                 st.last_turn = Some(Instant::now());
                 // The sentence does not outlive its turn: a later turn
                 // nobody spoke for is not judged by it. What still waits
-                // is the next turn's command, and a task handed over is
-                // worked on by the doer under the same words.
-                if !st.handed {
-                    st.sentence = st.waiting.join("\n");
-                    if st.sentence.is_empty() {
-                        st.said = None;
-                    }
+                // is the next turn's command. A task handed over is worked
+                // on under the words it was handed with, which its loan
+                // keeps, so a sentence said since can not take them away.
+                st.sentence = st.waiting.join("\n");
+                if st.sentence.is_empty() {
+                    st.said = None;
                 }
                 st.turn.take()
             });
@@ -969,7 +1090,9 @@ impl App {
         }
         self.hireling_ahead_tend();
         // A yes or no to the orb's question is its answer, never a stop.
-        let barge = inbox(|i| (i.heard.iter()).any(|(t, ..)| answers_orb(self, t).is_none()));
+        let barge = inbox(|i| {
+            (i.heard.iter()).any(|(t, turn, _)| answers_orb(self, t, turn.as_deref()).is_none())
+        });
         if barge {
             // A sentence heard while the Hireling acts is a barge in, as
             // the talk chord was: the run stops first (its interrupt is in
@@ -1024,8 +1147,8 @@ impl App {
         }
         for text in said {
             // A reflex gave back the sentence it was handed: it came from
-            // where that one did.
-            let from = with(|s| s.said).unwrap_or(Said::Typed);
+            // where that one did, whatever was said since.
+            let from = with(|s| given_back(&mut s.reflexed, &text));
             say_from(self, text, from);
         }
         for (text, turn, from) in heard {
@@ -1042,6 +1165,7 @@ impl App {
         reflex::tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
+        self.hireling_unstick();
         self.hireling_send();
         self.hireling_rest_if_idle();
         // For how long a quiet ends what the human says next.
@@ -1129,7 +1253,18 @@ impl App {
         if !waited_too_long(since, Instant::now()) {
             return false;
         }
-        let stuck = !crate::folio::ready(id) && !with(|s| s.turn_out);
+        // A stopped turn whose end never came holds every sentence back:
+        // that talker is ended too, and its turn is out no longer.
+        let superseded = with(|s| {
+            let was = std::mem::take(&mut s.superseded);
+            s.superseded_since = None;
+            if was {
+                s.cut_out = false;
+                s.turn_out = false;
+            }
+            was
+        });
+        let stuck = superseded || (!crate::folio::ready(id) && !with(|s| s.turn_out));
         let turn = with(|s| {
             s.waiting.clear();
             s.waiting_since = None;
@@ -1157,12 +1292,58 @@ impl App {
         true
     }
 
+    /// Lets go of a stopped turn whose end never comes. Nothing is sent
+    /// while one still ends, and every sentence the human goes on from
+    /// stops a turn, so a result line lost once would hold the Hireling
+    /// mute until its session was started anew. A turn that stopped goes
+    /// on with the same talker; one that still runs can not be told from
+    /// the next, so that talker is ended as a rotation ends one and what
+    /// waits goes to a fresh one.
+    fn hireling_unstick(&mut self) {
+        let now = Instant::now();
+        let stuck = with(|s| {
+            if !s.superseded {
+                s.superseded_since = None;
+                return false;
+            }
+            ended_too_late(Some(*s.superseded_since.get_or_insert(now)), now)
+        });
+        if !stuck {
+            return;
+        }
+        let id = with(|s| {
+            s.superseded = false;
+            s.superseded_since = None;
+            s.cut_out = false;
+            s.turn_out = false;
+            s.last_turn = Some(now);
+            if let Some(t) = &s.turn {
+                trace::mark(t, "unstuck", None, "the stopped turn never ended");
+            }
+            s.talker.clone()
+        });
+        let Some(id) = id.filter(|id| crate::folio::busy(id)) else {
+            return;
+        };
+        self.end(&id);
+        let waits = with(|s| {
+            s.talker = None;
+            s.rotated = Some(id);
+            s.current = None;
+            !s.waiting.is_empty()
+        });
+        if waits {
+            self.hireling_summon();
+        }
+    }
+
     /// Once a second, beside the wakes: a sentence that waited, a talker
     /// that went away, and the stops' rest once a turn's last hook is in.
     pub(crate) fn hireling_tick(&mut self) {
         self.hireling_ahead_tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
+        self.hireling_unstick();
         self.hireling_send();
         self.hireling_rest_if_idle();
         // The voice starts and ends on threads of its own: a second late
@@ -1286,9 +1467,57 @@ fn waited_too_long(since: Option<Instant>, now: Instant) -> bool {
     since.is_some_and(|t| now.saturating_duration_since(t) >= NOT_TAKEN_WITHIN)
 }
 
+/// Whether a turn stopped at `since` has taken past
+/// [`SUPERSEDED_LONGEST`] to end at `now`. None is no stopped turn.
+fn ended_too_late(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|t| now.saturating_duration_since(t) >= SUPERSEDED_LONGEST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_a_reflex_gives_back_keeps_where_it_came_from() {
+        let mut kept = Vec::new();
+        reflex_took(&mut kept, "click send", Said::SpokenOverOutput);
+        reflex_took(&mut kept, "open the mail", Said::Typed);
+        // Whatever was said last, each comes back as it went.
+        assert_eq!(given_back(&mut kept, "click send"), Said::SpokenOverOutput);
+        assert_eq!(given_back(&mut kept, "open the mail"), Said::Typed);
+        // Given back once: a second time nobody vouches for it.
+        assert_eq!(given_back(&mut kept, "open the mail"), Said::SpokenOverOutput);
+        // One never taken on is never taken for typed.
+        assert!(!given_back(&mut kept, "delete it").may_waive());
+        for n in 0..REFLEXED_MOST + 3 {
+            reflex_took(&mut kept, &format!("click {n}"), Said::SpokenQuiet);
+        }
+        assert_eq!(kept.len(), REFLEXED_MOST);
+    }
+
+    #[test]
+    fn a_yes_from_before_the_question_is_no_answer() {
+        let asked = 10_000_000;
+        // Its phrase began before the question went up, or with it.
+        assert!(answered_early(asked, Some(asked - 800_000), asked + 900_000));
+        assert!(answered_early(asked, Some(asked + 100_000), asked + 900_000));
+        assert!(!answered_early(asked, Some(asked + ANSWER_AFTER), asked + 900_000));
+        // Typed words have no phrase and go by when they came.
+        assert!(answered_early(asked, None, asked + 50_000));
+        assert!(!answered_early(asked, None, asked + 2_000_000));
+        let turn = trace::new_turn("app", asked);
+        assert_eq!(turn_began(&turn), Some(asked));
+        assert_eq!(turn_began("no time in it"), None);
+    }
+
+    #[test]
+    fn a_stopped_turn_is_let_go_only_past_its_time() {
+        let now = Instant::now();
+        let since = now.checked_sub(SUPERSEDED_LONGEST).expect("the clock runs");
+        assert!(ended_too_late(Some(since), now));
+        assert!(!ended_too_late(Some(since + Duration::from_secs(1)), now));
+        assert!(!ended_too_late(None, now));
+    }
 
     #[test]
     fn sentences_are_given_up_only_past_the_wait() {

@@ -82,9 +82,11 @@ use std::time::Duration;
 
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
 use horadric_core::hireling_risk::{
-    self as floor, Ask, Asked, Call, Effect, Heard, Said, Verdict, Waivers, AND_ENTER,
+    self as floor, Ask, Asked, Call, Effect, Heard, Verdict, Waivers, AND_ENTER,
 };
 use horadric_core::hireling_trace as trace;
+
+use super::hireling::Vouched;
 use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
 };
@@ -573,9 +575,34 @@ pub(super) fn hireling_verdict(
     floor::verdict(ask, heard, &call_of(r), waivers)
 }
 
+/// Whose words a call of the Hireling's is judged by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JudgedBy {
+    /// The talker's sentence now.
+    Talker,
+    /// The sentence the doer's task was handed over with.
+    Handed,
+    /// Nobody's: every effect on the floor is asked.
+    Nobody,
+}
+
+/// Whose words judge a call: `on_loan` when it comes from the doer the
+/// loan is on, `doer` when from any doer. The doer never hears the human,
+/// so it is never judged by what the talker was told since its task
+/// began, and a doer with no task has no words at all.
+pub(super) fn judged_by(on_loan: bool, doer: bool) -> JudgedBy {
+    match (on_loan, doer) {
+        (true, _) => JudgedBy::Handed,
+        (false, true) => JudgedBy::Nobody,
+        (false, false) => JudgedBy::Talker,
+    }
+}
+
 /// Where the tests' sentences came from: spoken with nothing sounding.
 /// A real one's comes from `hireling::said`, so a sentence heard over the
 /// machine's own sound waives nothing.
+#[cfg(test)]
+use horadric_core::hireling_risk::Said;
 #[cfg(test)]
 const SAID_UNTIL_TOLD: Said = Said::SpokenQuiet;
 
@@ -897,6 +924,12 @@ pub(super) struct Takeover {
     /// What the human's sentence has let the Hireling do unasked so far:
     /// one "send it" covers one send.
     waived: Waivers,
+    /// The words a task was handed to the doer under, kept for as long as
+    /// its loan: the talker's own sentence moves on when the human says
+    /// something else meanwhile, and the doer's task does not.
+    handed: Option<Vouched>,
+    /// What those words have let the doer do unasked so far.
+    handed_waived: Waivers,
     /// The stops' word for the Hireling's last hard stop, as it was when
     /// the Hireling was last seen not paused, for [`stopped_hard`].
     stop_seen: u64,
@@ -907,8 +940,23 @@ pub(super) struct Takeover {
 struct OrbAsk {
     id: u64,
     question: Question,
+    /// The effect it asks about, none when it is risky by no effect.
+    effect: Option<Effect>,
+    /// When it went up, in microseconds since 1970, the trace's clock.
+    asked: u64,
     /// When it is taken for unanswered.
     until: Instant,
+}
+
+/// The question up on the orb, as an answer's taker reads it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OrbUp {
+    pub id: u64,
+    /// The effect asked about: its word said back is no yes.
+    pub effect: Option<Effect>,
+    /// When it went up, in microseconds since 1970: a yes begun before
+    /// then answers something else.
+    pub asked: u64,
 }
 
 /// Why the Hireling's action is refused after the human stopped it.
@@ -996,6 +1044,10 @@ impl Takeover {
             .collect();
         let lent = loans::lent(named, &grants, &holding);
         self.loan = Some(HandOver::new(talker, task, lent.clone(), Instant::now()));
+        // The hand over is a call of the talker's own turn, so what
+        // vouches for that turn now vouches for the task.
+        self.handed = Some(super::hireling::vouched());
+        self.handed_waived = Waivers::default();
         lent
     }
 
@@ -1010,6 +1062,12 @@ impl Takeover {
     /// Ends the hand over: the programs the doer drove are the talker's
     /// to drive again at once, not once the doer's turn is seen to end.
     pub(super) fn loan_end(&mut self) -> Option<HandOver> {
+        // The words the task was handed with end with the loan, however
+        // it ends: done, stopped, quiet too long, locked, gone or
+        // replaced by a newer task. A doer still acting after that has
+        // nobody's word for it.
+        self.handed = None;
+        self.handed_waived = Waivers::default();
         let h = self.loan.take()?;
         for p in &h.lent {
             let key = program_key("", &p.program);
@@ -1690,17 +1748,27 @@ impl App {
         let mut risky = r.risky && pre.is_none() && !p.verified;
         if risky && self.hireling_owns(&p.session) {
             let ask = super::hireling::ask_setting();
-            let sentence = super::hireling::sentence();
-            // The turn the human's sentence began, none once it ended: a
-            // sentence that outlived its turn is given no new waivers.
-            let turn = trace::current();
-            let said: Said = super::hireling::said();
+            let on_loan = (self.takeover.loan.as_ref()).is_some_and(|h| h.doer == p.session);
+            let by = judged_by(on_loan, super::hireling::doer::is_doer(&p.session));
+            // The talker's turn is the one the human's sentence began,
+            // none once it ended: a sentence that outlived its turn is
+            // given no new waivers.
+            let vouched = match by {
+                JudgedBy::Handed => self.takeover.handed.clone(),
+                JudgedBy::Talker => Some(super::hireling::vouched()),
+                JudgedBy::Nobody => None,
+            }
+            .unwrap_or_else(Vouched::nobody);
             let heard = Heard {
-                said,
-                sentence: &sentence,
-                turn: turn.as_deref(),
+                said: vouched.said,
+                sentence: &vouched.sentence,
+                turn: vouched.turn.as_deref(),
             };
-            let verdict = hireling_verdict(ask, &heard, r, &mut self.takeover.waived);
+            let waived = match by {
+                JudgedBy::Handed => &mut self.takeover.handed_waived,
+                _ => &mut self.takeover.waived,
+            };
+            let verdict = hireling_verdict(ask, &heard, r, waived);
             if let Verdict::Goes(by) = verdict {
                 if let Some(by) = by {
                     let name = self.name_of(&p.session);
@@ -2038,7 +2106,8 @@ impl App {
         let r = &q.pending.request;
         let program = shown_program(program_name(&r.exe), q.pending.elevated);
         let call = call_of(r);
-        let words = floor::wording(call.effects().first().copied(), &call.asked, &program);
+        let effect = call.effects().first().copied();
+        let words = floor::wording(effect, &call.asked, &program);
         self.takeover.orb_next += 1;
         let id = self.takeover.orb_next;
         crate::orb::show();
@@ -2049,6 +2118,8 @@ impl App {
         self.takeover.orb = Some(OrbAsk {
             id,
             question: q,
+            effect,
+            asked: trace::now(),
             until: Instant::now() + left,
         });
         None
@@ -2057,6 +2128,16 @@ impl App {
     /// The id of the question up on the orb, if one is.
     pub(super) fn takeover_orb_asking(&self) -> Option<u64> {
         self.takeover.orb.as_ref().map(|a| a.id)
+    }
+
+    /// The question up on the orb, if one is, for whoever takes a spoken
+    /// or typed answer to it.
+    pub(super) fn takeover_orb_up(&self) -> Option<OrbUp> {
+        (self.takeover.orb.as_ref()).map(|a| OrbUp {
+            id: a.id,
+            effect: a.effect,
+            asked: a.asked,
+        })
     }
 
     /// The orb's Yes or No to its question `id`.
@@ -3075,6 +3156,51 @@ mod tests {
         line["risky"] = json!(false);
         let line = parse(&line).unwrap();
         assert_eq!(call_of(&line).effects(), vec![Effect::Run]);
+    }
+
+    #[test]
+    fn the_doer_is_judged_by_the_sentence_it_was_handed() {
+        let send = parse(&json!({
+            "op": "desktop.allow",
+            "window": { "hwnd": 1, "title": "Inbox", "exe": "olk.exe" },
+            "action": "operate", "what": "click Button \"Send\"", "risky": true,
+            "act": { "kind": "click", "control": "Button", "name": "Send" },
+        }))
+        .unwrap();
+        let goes = |v: &Vouched, waived: &mut Waivers| {
+            let heard = Heard {
+                said: v.said,
+                sentence: &v.sentence,
+                turn: v.turn.as_deref(),
+            };
+            matches!(
+                hireling_verdict(Ask::Floor, &heard, &send, waived),
+                Verdict::Goes(_)
+            )
+        };
+        let handed = Vouched {
+            sentence: "send the report to Ann".into(),
+            said: Said::SpokenQuiet,
+            turn: Some("t1".into()),
+        };
+        // What the human typed to the talker while the doer worked.
+        let since = Vouched {
+            sentence: "what time is it".into(),
+            said: Said::Typed,
+            turn: Some("t2".into()),
+        };
+        assert_eq!(judged_by(true, true), JudgedBy::Handed);
+        assert_eq!(judged_by(false, true), JudgedBy::Nobody);
+        assert_eq!(judged_by(false, false), JudgedBy::Talker);
+        // The doer's send goes on the words it was handed, once, whatever
+        // the talker was told since, and the talker's count is its own.
+        let (mut doer, mut talker) = (Waivers::default(), Waivers::default());
+        assert!(!goes(&since, &mut talker));
+        assert!(goes(&handed, &mut doer));
+        assert!(!goes(&since, &mut talker));
+        assert!(!goes(&handed, &mut doer), "one send it covers one send");
+        // Its loan over, nobody's words are left to it.
+        assert!(!goes(&Vouched::nobody(), &mut Waivers::default()));
     }
 
     #[test]

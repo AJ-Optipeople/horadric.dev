@@ -23,11 +23,11 @@
 //!   refused, and the talker's next prompt says the words were cut short
 //!   and are replaced, since its session keeps every prompt it got.
 //!
-//! Nothing goes ahead until a call has passed [`App::hireling_hold_call`]
-//! ([`WIRED`]): without that hold in the calls' way, an early turn could
-//! act before its pause is over.
+//! The hold is in the way of every keyed call (`App::browser_call`), a
+//! look that draws on the screen included: a frame or numbers of words
+//! the human did not finish would be seen as much as a click would.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -67,9 +67,6 @@ pub(super) enum Early {
 }
 
 thread_local! {
-    /// A call has passed [`App::hireling_hold_call`] since the app began,
-    /// so the hold is in the calls' way.
-    static WIRED: Cell<bool> = const { Cell::new(false) };
     /// The talker's calls held until its sentence's pause is over.
     static PARKED: RefCell<Vec<BrowserCall>> = const { RefCell::new(Vec::new()) };
 }
@@ -127,6 +124,15 @@ pub(super) fn keep(h: Heard, v: &Value) -> Option<Heard> {
     })
 }
 
+/// Whether a call marked with trace turn `of` is a cut turn's: its turn is
+/// among `cut` and is not the turn `now`. The ear gives a phrase one turn
+/// however often it is written anew, so a sentence that replaces a cut one
+/// can carry the same mark, and then the mark tells nothing. An unmarked
+/// call tells nothing either.
+fn of_cut_turn(cut: &[String], now: Option<&str>, of: &str) -> bool {
+    !of.is_empty() && now != Some(of) && cut.iter().any(|c| c == of)
+}
+
 /// The calls held, taken.
 fn parked() -> Vec<BrowserCall> {
     PARKED.with(|p| std::mem::take(&mut *p.borrow_mut()))
@@ -148,30 +154,36 @@ pub(super) fn forget() {
 }
 
 impl App {
-    /// Holds `call` when it is the talker's, would act, and the talker's
-    /// sentence still waits for its pause: None, and the call is judged
-    /// once the pause is over, or refused if the human goes on. Every
-    /// other call comes straight back. In the way of every call, before
-    /// anything is judged (`App::browser_call`).
+    /// Holds `call` when it is the talker's, would act or draw, and the
+    /// talker's sentence still waits for its pause: None, and the call is
+    /// judged once the pause is over, or refused if the human goes on.
+    /// Every other call comes straight back. In the way of every keyed
+    /// call, before anything is judged (`App::browser_call`).
     pub(crate) fn hireling_hold_call(&mut self, call: BrowserCall) -> Option<BrowserCall> {
-        WIRED.set(true);
+        let word = |key: &str| call.body.get(key).and_then(Value::as_str).unwrap_or("");
         let (talker, waits, cut) = with(|s| {
+            // A cut turn's call can come after the next prompt went, when
+            // `cut_calls` no longer says so: the turn it is marked with
+            // still does, where the mark is not also the turn now.
+            let late = of_cut_turn(&s.cut_turns, s.turn.as_deref(), word("trace"));
             (
                 s.talker.as_deref() == Some(call.session.as_str()),
                 s.ahead.as_ref().is_some_and(|a| a.sent.is_some()),
-                s.cut_calls,
+                s.cut_calls || late,
             )
         });
         if !talker || !(waits || cut) {
             return Some(call);
         }
-        let word = |key: &str| call.body.get(key).and_then(Value::as_str).unwrap_or("");
         let by_reflex = call.body.get("reflex") == Some(&json!(true));
-        if !rules::holds(word("op"), word("action"), by_reflex) {
+        // A look that asks for a frame or the numbers draws on the screen.
+        let draws = !by_reflex && call.body.get("show").is_some_and(|s| !s.is_null());
+        if !(draws || rules::holds(word("op"), word("action"), by_reflex)) {
             return Some(call);
         }
-        if !waits {
-            // A call of a turn already cut, still on its way.
+        if cut {
+            // A call of a turn already cut, still on its way: never
+            // parked, or the next sentence's pause would let it through.
             call.reply.send(json!({ "error": rules::CUT_CALL }));
             return None;
         }
@@ -221,7 +233,8 @@ impl App {
         let standing = with(|s| {
             let quiet = s.last_turn.map_or(0, |t| t.elapsed().as_secs());
             rules::Standing {
-                wired: WIRED.get(),
+                // The hold is in `App::browser_call` for good.
+                wired: true,
                 ready,
                 // A cut turn still ending is no one's: the next waits for
                 // its end as a second half does.
@@ -272,7 +285,7 @@ impl App {
         let fits = with(|s| s.ahead.as_ref().is_some_and(|a| rules::same(&a.words, text)));
         // An answer to the orb's question and a window the Hireling does
         // nothing in are `say`'s to tell.
-        if !fits || super::answers_orb(self, text).is_some() || guard::front_refused().is_some() {
+        if !fits || super::answers_orb(self, text, None).is_some() || guard::front_refused().is_some() {
             return false;
         }
         let Some(a) = with(|s| s.ahead.take()) else {
@@ -358,6 +371,12 @@ impl App {
             s.current = None;
             s.cut_short.push(a.words.clone());
             s.cut_calls = true;
+            if let Some(t) = &turn {
+                if s.cut_turns.len() >= super::CUT_TURNS_MOST {
+                    s.cut_turns.remove(0);
+                }
+                s.cut_turns.push(t.clone());
+            }
             if out {
                 s.superseded = true;
                 s.cut_out = true;
@@ -376,5 +395,21 @@ impl App {
             trace::mark(t, trace::AHEAD_WASTED, Some(ran), &note);
             trace::end_current(t);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_call_is_a_cut_turn_s_only_by_a_mark_of_its_own() {
+        let cut = vec!["app-1".to_string(), "app-2".to_string()];
+        assert!(of_cut_turn(&cut, Some("app-3"), "app-1"));
+        assert!(of_cut_turn(&cut, None, "app-2"));
+        // The same phrase written anew keeps its turn: not told apart.
+        assert!(!of_cut_turn(&cut, Some("app-2"), "app-2"));
+        assert!(!of_cut_turn(&cut, Some("app-3"), "app-3"));
+        assert!(!of_cut_turn(&cut, Some("app-3"), ""));
     }
 }
