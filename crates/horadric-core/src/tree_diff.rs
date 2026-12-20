@@ -540,6 +540,8 @@ pub const HORADRIC_POPUPS: &[&str] = &[
     "HoradricCube",
     // The orb as a band at the screen's top edge (orb/edge.rs).
     "HoradricEdge",
+    // The tag hanging from the band while it asks for the talk keys.
+    "HoradricEdgeTag",
     "HoradricGhost",
     "HoradricAsk",
     "HoradricDialog",

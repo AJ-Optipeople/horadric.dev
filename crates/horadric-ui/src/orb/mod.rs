@@ -67,6 +67,9 @@
 //! on the cube: no click, no drag, no menu, no typing, no line of words.
 //! The chord brings it up and puts it away, the mute shortcut mutes, a
 //! question is answered by voice, and Settings turns the cube back on.
+//! While it asks for the talk keys a tag hangs from its middle
+//! ([`tag::Tag`]) with the asking's line and hint, taking the keyboard
+//! and a click as the cube does then.
 
 pub mod cube;
 pub mod cube_shot;
@@ -75,6 +78,7 @@ pub mod float;
 mod place;
 mod spots;
 pub mod stone;
+mod tag;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -431,7 +435,7 @@ pub fn window() -> Option<HWND> {
 /// hand that takes the mouse and the keyboard, or the band.
 pub fn owns(h: HWND) -> bool {
     with_float(|f| f.hwnd() == h || f.hand() == h).unwrap_or(false)
-        || with_edge(|e| e.hwnd() == h).unwrap_or(false)
+        || with_edge(|e| e.hwnd() == h || e.owns_tag(h)).unwrap_or(false)
 }
 
 pub fn set_state(state: OrbState) {
@@ -553,12 +557,13 @@ pub fn set_talk(name: Option<String>) {
 /// front, and gives it back after.
 pub fn set_pick(pick: Option<(String, &'static str)>, listen: bool) {
     with_model(|m| m.pick = pick);
-    if listen && with_float(|_| ()).is_some() {
+    // Shown first: the edge's tag is made by it, and takes the keyboard.
+    refresh();
+    if listen && window().is_some() {
         take_keys();
     } else if !listen && with_model(|m| m.typed.is_empty() && m.question.is_none()) {
         give_back();
     }
-    refresh();
 }
 
 /// Whether the cube asks for the talk keys now.
@@ -808,6 +813,24 @@ fn refresh() {
     if was.mood != Some(mood) {
         with_edge(|e| e.set_mood(mood));
     }
+    let pick = with_model(|m| m.pick.clone());
+    with_edge(|e| e.set_pick(pick.as_ref().map(|(l, h)| (l.as_str(), *h))));
+}
+
+/// What the human did on the edge's tag: what they do on the cube while
+/// it asks for the talk keys.
+fn on_tag(e: tag::TagEvent) {
+    match e {
+        tag::TagEvent::Click => {
+            if picking() {
+                take_keys();
+                send(Event::PickKeys);
+            }
+        }
+        tag::TagEvent::KeysLost => {
+            with_model(|m| m.keys = None);
+        }
+    }
 }
 
 fn start_pulse() {
@@ -918,6 +941,7 @@ fn take_keys() {
     });
     refresh();
     with_float(Float::take_keys);
+    with_edge(Edge::take_keys);
 }
 
 /// The keyboard back to the window that had it.

@@ -435,6 +435,15 @@ shows the stages named.
    instance: it does not ask again. Then delete the three lines once
    more, start it, chord, press Esc: "Pick keys from my menu", nothing
    talks, and the next chord asks again.
+   **The same on the edge.** Delete the three lines again, start it,
+   switch Settings, Hireling to the edge, chord. Pass: a small black tag
+   hangs from the middle of the band, "Press your talk key" over the
+   hint, and title bars beside it still take clicks. Repeat the steps
+   above on the tag: A and Left Ctrl refused on the tag, Mouse 4 then
+   Scroll Lock taken, a click on the tag asks again, Esc skips key 2 or,
+   before key 1, means later (the tag goes). Click another window while
+   it asks, then press Mouse 4: still taken; press a key: not, until the
+   tag is clicked. Hold Mouse 4 and talk: the tag goes.
 1. **A desktop program.** Notepad in front. Hold Mouse 4, say "type
    hello in Notepad", let go. Pass: the cube comes up as the key goes
    down and listens while held, the sentence goes the moment you let go

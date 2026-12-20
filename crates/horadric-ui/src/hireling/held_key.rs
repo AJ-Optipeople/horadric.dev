@@ -257,12 +257,12 @@ impl App {
         self.refresh_settings();
     }
 
-    /// The cube came up: at its first start in push to talk, with no key
-    /// chosen, it asks for one before anything else. The edge has no line
-    /// to ask on, so it waits for the cube.
+    /// The orb came up: at its first start in push to talk, with no key
+    /// chosen, it asks for one before anything else, on the cube or on the
+    /// edge's tag.
     pub(crate) fn talk_first_start(&mut self) {
         let must = keys::must_pick(watch::mode(), watch::chosen());
-        if must && orb::face() == orb::Face::Cube && with(|t| t.pick.is_none()) {
+        if must && with(|t| t.pick.is_none()) {
             self.pick_show(Some(Pick::start()));
         }
     }

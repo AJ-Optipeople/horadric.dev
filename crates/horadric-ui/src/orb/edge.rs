@@ -8,7 +8,9 @@
 //! hover ever lands on it: title bars and tabs under it work as if it
 //! were not there. It never takes the keyboard, and has no hand as the
 //! cube has, so nothing is done on it; the chord, the mute shortcut and
-//! Settings are how the human reaches the Hireling in this face.
+//! Settings are how the human reaches the Hireling in this face. The one
+//! exception is its tag ([`super::tag`]), hung from its middle only while
+//! it asks for the talk keys.
 //!
 //! It is only as tall as the deepest swell, and draws only while the
 //! outline moves: at rest it is a still strip and costs nothing.
@@ -53,6 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::float::{devices, premultiplied};
+use super::tag::Tag;
 use crate::render::Gpu;
 
 /// Known to the Hireling's guards and the list of Horadric's popups
@@ -258,6 +261,8 @@ pub struct Edge {
     /// The frame timer is set, and for how long.
     timer: Cell<Option<u32>>,
     on_painted: Box<dyn Fn()>,
+    /// The tag while it asks for the talk keys.
+    tag: RefCell<Option<Box<Tag>>>,
 }
 
 fn register_class() {
@@ -303,6 +308,7 @@ impl Edge {
             place: Cell::new(place),
             timer: Cell::new(None),
             on_painted,
+            tag: RefCell::new(None),
         });
         unsafe {
             let instance = GetModuleHandleW(None)?;
@@ -362,6 +368,38 @@ impl Edge {
         if self.handed.replace(on) != on {
             self.kick();
         }
+    }
+
+    /// The asking for the talk keys, its line and hint, on the tag; None
+    /// takes the tag down.
+    pub fn set_pick(&self, pick: Option<(&str, &str)>) {
+        let Some((line, hint)) = pick else {
+            self.tag.borrow_mut().take();
+            return;
+        };
+        if let Some(tag) = self.tag.borrow().as_ref() {
+            tag.set_text(line, hint);
+            return;
+        }
+        let place = self.place.get();
+        let anchor = (place.left + place.width / 2, place.top);
+        let gpu = unsafe { &*self.gpu };
+        match Tag::new(gpu, anchor, place.scale, line, hint, super::on_tag) {
+            Ok(tag) => *self.tag.borrow_mut() = Some(tag),
+            Err(e) => eprintln!("horadric: the edge's tag: {e}"),
+        }
+    }
+
+    /// The tag takes the keyboard, while there is one.
+    pub fn take_keys(&self) {
+        if let Some(tag) = self.tag.borrow().as_ref() {
+            tag.take_keys();
+        }
+    }
+
+    /// Whether `h` is the tag's window.
+    pub fn owns_tag(&self, h: HWND) -> bool {
+        self.tag.borrow().as_ref().is_some_and(|t| t.hwnd() == h)
     }
 
     /// Back above the other topmost windows.

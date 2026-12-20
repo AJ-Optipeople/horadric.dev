@@ -597,7 +597,12 @@ tried by a human.
   menu, Choose talk keys, and a click on it while it shows the keys,
   ask again. State keeps `hireling_talk_key_chosen`; a file from before
   it counts as chosen when it names a key, which only Settings wrote.
-  The edge has no line to ask on, so it waits for the cube.
+  On the edge the asking hangs from the band's middle as a tag
+  (`orb/tag.rs`), a small black plate with the same line and, under
+  it, the hint the cube shows on hover: the band itself takes no input,
+  so the tag is its own small window, up only while it asks, taking the
+  keyboard and a click as the cube does then. Once the first talk has
+  gone, choosing again on the edge is Settings.
 - **The keys.** Two slots, Settings, Hireling, Talk key 1 and Talk key
   2, either one talks, each set by clicking it and pressing the key or mouse
   button wanted (Esc keeps it, Backspace clears it). Suggested: Mouse 5
