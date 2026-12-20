@@ -3,15 +3,17 @@
 //! A hard black band along the top edge of the screen, a few pixels tall
 //! at rest so it reads as the monitor's bezel, whose lower outline moves
 //! with whoever speaks, as if something lives just outside the screen and
-//! looks in. No fog, no glow, no gradient: only the outline moves.
+//! looks in. No fog and no wide gradient: only the outline moves, and a
+//! thin lit rim traces it, since black alone is lost on a dark program.
 //!
 //! This is the shape alone: given what the Hireling does, the level heard
 //! or spoken and the time, how far down the black reaches at each point
-//! along the edge. The window that draws it is `orb/edge.rs` in the UI.
+//! along the edge, and how bright its rim is. The window that draws it is
+//! `orb/edge.rs` in the UI.
 
 use serde::{Deserialize, Serialize};
 
-use crate::cube::Mood;
+use crate::cube::{Mood, Rgb};
 
 /// Which face the Hireling shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,23 +34,53 @@ impl Face {
 }
 
 /// The band at rest, in DIPs: thin enough to pass for the bezel.
-pub const REST: f32 = 3.0;
+pub const REST: f32 = 4.0;
 /// Muted, thinner still and never moving: the one sign it does not hear.
 pub const MUTED: f32 = 1.5;
 /// How much further the black comes down while the Hireling speaks,
 /// before its waves.
-pub const SWELL: f32 = 7.0;
+pub const SWELL: f32 = 12.0;
 /// The Hireling's own waves at a full voice, on top of the swell.
-pub const OWN: f32 = 14.0;
+pub const OWN: f32 = 26.0;
 /// The human's ripples at a full voice.
-pub const HUMAN: f32 = 6.0;
+pub const HUMAN: f32 = 12.0;
 /// The humps that drift along while a task is being worked on.
-pub const BUSY: f32 = 4.0;
+pub const BUSY: f32 = 7.0;
 /// The slow breath while it waits on a yes or no.
-pub const ASK: f32 = 5.0;
-/// The deepest the black ever reaches: the window is this tall and no
-/// taller, so it covers as little as it can.
-pub const TALLEST: f32 = REST + SWELL + OWN + HUMAN + BUSY;
+pub const ASK: f32 = 7.0;
+/// The deepest the black ever reaches, which is the Hireling speaking
+/// with a task out. The human's ripples are left out: the two voices
+/// only overlap for the moment one fades into the other, and the depth
+/// is held to this.
+pub const TALLEST: f32 = REST + SWELL + OWN + BUSY;
+
+/// The rim: a thin line of the runes' colour along the outline, so the
+/// band is found on a black screen. Its alpha is 0 to 1; these are the
+/// parts it is summed from.
+/// At rest, barely there.
+pub const RIM_REST: f32 = 0.2;
+/// Added at a full voice, the human's or the Hireling's own.
+pub const RIM_VOICE: f32 = 0.5;
+/// Added while it is the Hireling's turn, between its words too.
+pub const RIM_TURN: f32 = 0.08;
+/// Added at the top of the slow pulse while a task is worked on.
+pub const RIM_BUSY: f32 = 0.25;
+/// Added at the top of a question's breath.
+pub const RIM_ASK: f32 = 0.3;
+/// The brightest the rim ever is.
+pub const RIM_MOST: f32 = 0.8;
+/// One pulse of the rim while working, in seconds.
+pub const RIM_PULSE_S: f32 = 2.6;
+/// The line's width, in DIPs.
+pub const RIM_LINE: f32 = 1.0;
+/// How far under the line its light falls off to nothing, in DIPs. Kept
+/// to a few: it is the edge of the dark faintly lit, not a glow over the
+/// screen.
+pub const RIM_FALL: f32 = 4.0;
+/// The falloff's alpha right under the line, as a share of the line's.
+pub const RIM_GLOW: f32 = 0.45;
+/// The window's height: the deepest black and the falloff under it.
+pub const WINDOW: f32 = TALLEST + RIM_FALL + RIM_LINE;
 
 /// The Hireling's waves: long and slow, so they roll.
 const OWN_WAVES: [(f32, f32); 2] = [(430.0, 0.42), (270.0, -0.27)];
@@ -71,9 +103,14 @@ const OWN_S: f32 = 0.16;
 const PART_S: f32 = 0.3;
 /// Nearer its goal than this, a part is there.
 const NEAR: f32 = 0.002;
+/// The same for the band's height in DIPs and the rim's colour in parts
+/// of 255, which are far coarser than the eye: without these the band
+/// would keep drawing for seconds after it looks still.
+const NEAR_DIP: f32 = 0.01;
+const NEAR_INK: f32 = 0.5;
 
 /// What moves the band now.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drive {
     /// The microphone is closed.
     pub muted: bool,
@@ -87,6 +124,23 @@ pub struct Drive {
     pub busy: bool,
     /// It waits on a yes or no.
     pub asking: bool,
+    /// The rim's colour: the runes' for the mood.
+    pub ink: Rgb,
+}
+
+impl Default for Drive {
+    /// Nothing moves, and the rim keeps the colour it has at rest.
+    fn default() -> Drive {
+        Drive {
+            muted: false,
+            human: 0.0,
+            own: 0.0,
+            speaking: false,
+            busy: false,
+            asking: false,
+            ink: Mood::Listening.ink(),
+        }
+    }
 }
 
 impl Drive {
@@ -102,6 +156,7 @@ impl Drive {
             speaking: mood == Mood::Speaking,
             busy: handed || matches!(mood, Mood::Thinking | Mood::Acting),
             asking: mood == Mood::Asking,
+            ink: mood.ink(),
         }
     }
 }
@@ -116,6 +171,7 @@ pub struct Edge {
     swell: f32,
     busy: f32,
     asking: f32,
+    ink: Rgb,
     settled: bool,
 }
 
@@ -129,6 +185,7 @@ impl Edge {
             swell: 0.0,
             busy: 0.0,
             asking: 0.0,
+            ink: Mood::Listening.ink(),
             settled: true,
         }
     }
@@ -140,17 +197,21 @@ impl Edge {
         self.at = t;
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         let mut settled = true;
-        let mut ease = |v: &mut f32, goal: f32, over: f32| {
+        let mut ease = |v: &mut f32, goal: f32, over: f32, near: f32| {
             let next = *v + (goal - *v) * (1.0 - (-dt / over).exp());
-            *v = if (goal - next).abs() < NEAR { goal } else { next };
+            *v = if (goal - next).abs() < near { goal } else { next };
             settled &= *v == goal;
         };
-        ease(&mut self.base, if drive.muted { MUTED } else { REST }, PART_S);
-        ease(&mut self.human, drive.human, HUMAN_S);
-        ease(&mut self.own, drive.own, OWN_S);
-        ease(&mut self.swell, on(drive.speaking), PART_S);
-        ease(&mut self.busy, on(drive.busy && !drive.muted), PART_S);
-        ease(&mut self.asking, on(drive.asking), PART_S);
+        let base = if drive.muted { MUTED } else { REST };
+        ease(&mut self.base, base, PART_S, NEAR_DIP);
+        ease(&mut self.human, drive.human, HUMAN_S, NEAR);
+        ease(&mut self.own, drive.own, OWN_S, NEAR);
+        ease(&mut self.swell, on(drive.speaking), PART_S, NEAR);
+        ease(&mut self.busy, on(drive.busy && !drive.muted), PART_S, NEAR);
+        ease(&mut self.asking, on(drive.asking), PART_S, NEAR);
+        for (c, goal) in self.ink.iter_mut().zip(drive.ink) {
+            ease(c, goal, PART_S, NEAR_INK);
+        }
         self.settled = settled;
     }
 
@@ -183,7 +244,7 @@ impl Edge {
             1.0
         };
         let hump = 0.5 + 0.5 * (tau * (x - t * BUSY_SPEED) / BUSY_APART).sin();
-        let breath = 0.5 - 0.5 * (tau * t / ASK_S).cos();
+        let breath = self.breath();
         let depth = self.base
             + lean * (self.swell * SWELL + self.own * OWN * waves(&OWN_WAVES))
             + self.human * HUMAN * waves(&HUMAN_WAVES)
@@ -191,6 +252,31 @@ impl Edge {
             + self.busy * BUSY * hump * hump
             + self.asking * ASK * breath;
         depth.clamp(0.0, TALLEST)
+    }
+
+    /// A question's breath now, 0 to 1.
+    fn breath(&self) -> f32 {
+        0.5 - 0.5 * (std::f32::consts::TAU * self.at as f32 / ASK_S).cos()
+    }
+
+    /// How bright the rim is now, 0 to [`RIM_MOST`]: faint at rest, up
+    /// with whichever voice is heard, a slow pulse while working, the
+    /// breath of a question, and dark when muted, so muted reads as
+    /// asleep.
+    pub fn rim(&self) -> f32 {
+        let awake = ((self.base - MUTED) / (REST - MUTED)).clamp(0.0, 1.0);
+        let pulse = 0.5 - 0.5 * (std::f32::consts::TAU * self.at as f32 / RIM_PULSE_S).cos();
+        let lit = RIM_REST
+            + RIM_VOICE * self.human.max(self.own)
+            + RIM_TURN * self.swell
+            + RIM_BUSY * self.busy * pulse
+            + RIM_ASK * self.asking * self.breath();
+        awake * lit.min(RIM_MOST)
+    }
+
+    /// The rim's colour now, each part 0 to 255 as the cube's ink is.
+    pub fn ink(&self) -> Rgb {
+        self.ink
     }
 
     /// The lower outline from left to right, a point every `step` DIPs
@@ -262,6 +348,7 @@ mod tests {
             speaking: true,
             busy: true,
             asking: true,
+            ink: Mood::Speaking.ink(),
         });
         assert!(all.outline(W, 1.0).iter().all(|p| p[1] <= TALLEST));
 
@@ -285,5 +372,45 @@ mod tests {
             e.advance(3.0 + i as f64 / 60.0, &Drive::default());
         }
         assert!(!e.moving());
+    }
+
+    #[test]
+    fn the_rim_is_faint_at_rest_brighter_with_a_voice_and_dark_when_muted() {
+        let rest = after(Drive::of(Mood::Listening, 0.9, false));
+        assert_eq!(rest.rim(), RIM_REST);
+        assert_eq!(rest.ink(), Mood::Listening.ink());
+        assert_eq!(after(Drive::of(Mood::Muted, 0.0, true)).rim(), 0.0);
+
+        let quiet = after(Drive::of(Mood::Hearing, 0.2, false)).rim();
+        let loud = after(Drive::of(Mood::Hearing, 1.0, false)).rim();
+        assert!(rest.rim() < quiet && quiet < loud && loud <= RIM_MOST);
+        // Between its words the Hireling's rim stays a little up, and
+        // has taken the colour of its voice.
+        let pause = after(Drive::of(Mood::Speaking, 0.0, false));
+        assert!((pause.rim() - (RIM_REST + RIM_TURN)).abs() < 0.01);
+        assert_eq!(pause.ink(), Mood::Speaking.ink());
+
+        // Working, it pulses between rest and a little over.
+        let busy = Drive::of(Mood::Listening, 0.0, true);
+        let mut e = after(busy);
+        let (mut low, mut high) = (1.0f32, 0.0f32);
+        for i in 1..=240 {
+            e.advance(2.0 + i as f64 / 60.0, &busy);
+            low = low.min(e.rim());
+            high = high.max(e.rim());
+        }
+        assert!((low - RIM_REST).abs() < 0.01, "{low}");
+        assert!((high - (RIM_REST + RIM_BUSY)).abs() < 0.01, "{high}");
+
+        // Everything at once is still held under the cap.
+        let all = after(Drive {
+            human: 1.0,
+            own: 1.0,
+            speaking: true,
+            busy: true,
+            asking: true,
+            ..Drive::default()
+        });
+        assert!(all.rim() <= RIM_MOST);
     }
 }

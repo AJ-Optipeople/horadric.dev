@@ -1,6 +1,7 @@
 //! The window of the Hireling's edge face: a hard black band along the
 //! top of one monitor whose lower outline moves with whoever speaks
-//! (the shape is `horadric_core::edge`).
+//! (the shape is `horadric_core::edge`), traced by a thin lit rim in the
+//! runes' colour so it is found on a dark program too.
 //!
 //! One window, a DirectComposition surface drawn through Direct2D with
 //! per pixel alpha, as the cube's picture is. Layered and transparent and
@@ -12,7 +13,8 @@
 //! exception is its tag ([`super::tag`]), hung from its middle only while
 //! it asks for the talk keys.
 //!
-//! It is only as tall as the deepest swell, and draws only while the
+//! It is only as tall as the deepest swell and the rim's short falloff
+//! under it, and draws only while the
 //! outline moves: at rest it is a still strip and costs nothing.
 
 use std::cell::{Cell, RefCell};
@@ -20,16 +22,19 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use horadric_core::cube::Mood;
-use horadric_core::edge::{Drive, Edge as Band, TALLEST};
+use horadric_core::cube::Rgb;
+use horadric_core::edge::{Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_ROUND,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
@@ -71,6 +76,16 @@ const RETRY_MS: u32 = 250;
 /// A point of the outline every this many DIPs: the shortest ripple is
 /// about thirty long, so this keeps it round.
 const STEP: f32 = 3.0;
+/// How many strokes the rim's falloff is stacked from: enough that a
+/// step is a pixel or so at twice the scale.
+const FALL_STEPS: usize = 6;
+
+/// The rim this frame: how bright, 0 to 1, and its colour.
+#[derive(Clone, Copy)]
+struct Rim {
+    alpha: f32,
+    ink: Rgb,
+}
 
 /// What draws and composes.
 struct Gfx {
@@ -81,6 +96,11 @@ struct Gfx {
     surface: IDCompositionSurface,
     factory: ID2D1Factory,
     black: ID2D1SolidColorBrush,
+    /// The rim's, recoloured each frame.
+    light: ID2D1SolidColorBrush,
+    /// Round joins: a wide stroke along sharp ripples would spike with
+    /// mitred ones.
+    round: ID2D1StrokeStyle,
 }
 
 impl Gfx {
@@ -106,6 +126,19 @@ impl Gfx {
             },
             None,
         )?;
+        let light = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+        let round = gpu.d2d.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_FLAT,
+                endCap: D2D1_CAP_STYLE_FLAT,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            },
+            None,
+        )?;
         Ok(Gfx {
             comp,
             dc,
@@ -114,15 +147,17 @@ impl Gfx {
             surface,
             factory: gpu.d2d.clone(),
             black,
+            light,
+            round,
         })
     }
 
-    /// Draws the band under `outline` (DIPs, left to right) and hands it
-    /// to the compositor.
-    unsafe fn paint(&self, scale: f32, width: f32, outline: &[[f32; 2]]) -> Result<()> {
+    /// Draws the band under `outline` (DIPs, left to right) with its rim
+    /// and hands it to the compositor.
+    unsafe fn paint(&self, scale: f32, width: f32, outline: &[[f32; 2]], rim: Rim) -> Result<()> {
         let mut at = POINT::default();
         let dxgi: IDXGISurface = self.surface.BeginDraw(None, &mut at)?;
-        let drawn = self.draw(&dxgi, at, scale, width, outline);
+        let drawn = self.draw(&dxgi, at, scale, width, outline, rim);
         self.surface.EndDraw()?;
         drawn?;
         self.comp.Commit()
@@ -135,6 +170,7 @@ impl Gfx {
         scale: f32,
         width: f32,
         outline: &[[f32; 2]],
+        rim: Rim,
     ) -> Result<()> {
         let dpi = 96.0 * scale;
         let bitmap = self.dc.CreateBitmapFromDxgiSurface(
@@ -162,12 +198,12 @@ impl Gfx {
                 left: 0.0,
                 top: 0.0,
                 right: width,
-                bottom: TALLEST,
+                bottom: WINDOW,
             },
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
         dc.Clear(Some(&D2D1_COLOR_F::default()));
-        let filled = self.fill(&rt, width, outline);
+        let filled = self.fill(&rt, width, outline, rim);
         rt.PopAxisAlignedClip();
         let ended = dc.EndDraw(None, None);
         dc.SetTarget(None);
@@ -176,9 +212,47 @@ impl Gfx {
     }
 
     /// The silhouette: the screen's top edge, down the right side, back
-    /// along the outline, filled black. Its one antialiased pixel is all
-    /// the softness it has.
-    unsafe fn fill(&self, rt: &ID2D1RenderTarget, width: f32, outline: &[[f32; 2]]) -> Result<()> {
+    /// along the outline, filled black, with the rim along the outline.
+    unsafe fn fill(
+        &self,
+        rt: &ID2D1RenderTarget,
+        width: f32,
+        outline: &[[f32; 2]],
+        rim: Rim,
+    ) -> Result<()> {
+        let lit = rim.alpha > 0.0 && outline.len() > 1;
+        let edge = if lit {
+            let e = self.factory.CreatePathGeometry()?;
+            let sink = e.Open()?;
+            let p = outline[0];
+            sink.BeginFigure(Vector2 { X: p[0], Y: p[1] }, D2D1_FIGURE_BEGIN_HOLLOW);
+            for p in &outline[1..] {
+                sink.AddLine(Vector2 { X: p[0], Y: p[1] });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            Some(e)
+        } else {
+            None
+        };
+        let ink = |a: f32| D2D1_COLOR_F {
+            r: (rim.ink[0] / 255.0).clamp(0.0, 1.0),
+            g: (rim.ink[1] / 255.0).clamp(0.0, 1.0),
+            b: (rim.ink[2] / 255.0).clamp(0.0, 1.0),
+            a: a.clamp(0.0, 1.0),
+        };
+        // The falloff first, so the black covers its upper half and the
+        // light only falls below the edge. Strokes of one colour stacked
+        // from wide to narrow, crowded toward the line so it fades fast
+        // and ends softly.
+        if let Some(e) = &edge {
+            self.light.SetColor(&ink(rim.alpha * RIM_GLOW / FALL_STEPS as f32));
+            for i in (1..=FALL_STEPS).rev() {
+                let k = i as f32 / FALL_STEPS as f32;
+                let reach = RIM_LINE * 0.5 + RIM_FALL * k * k;
+                rt.DrawGeometry(e, &self.light, reach * 2.0, &self.round);
+            }
+        }
         let g = self.factory.CreatePathGeometry()?;
         let sink = g.Open()?;
         sink.BeginFigure(Vector2 { X: 0.0, Y: 0.0 }, D2D1_FIGURE_BEGIN_FILLED);
@@ -189,6 +263,10 @@ impl Gfx {
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         rt.FillGeometry(&g, &self.black, None);
+        if let Some(e) = &edge {
+            self.light.SetColor(&ink(rim.alpha));
+            rt.DrawGeometry(e, &self.light, RIM_LINE, &self.round);
+        }
         Ok(())
     }
 }
@@ -236,7 +314,7 @@ impl Place {
     }
 
     fn height(&self) -> i32 {
-        (TALLEST * self.scale).ceil() as i32
+        (WINDOW * self.scale).ceil() as i32
     }
 
     /// The edge's length in DIPs.
@@ -448,14 +526,18 @@ impl Edge {
     /// only while the next frame would differ.
     fn tick(&self) {
         let place = self.place.get();
-        let (outline, moving) = {
+        let (outline, rim, moving) = {
             let mut band = self.band.borrow_mut();
             let drive = Drive::of(self.mood.get(), self.level.get(), self.handed.get());
             band.advance(self.now(), &drive);
-            (band.outline(place.dips(), STEP), band.moving())
+            let rim = Rim {
+                alpha: band.rim(),
+                ink: band.ink(),
+            };
+            (band.outline(place.dips(), STEP), rim, band.moving())
         };
         let painted = match self.gfx.borrow().as_ref() {
-            Some(g) => unsafe { g.paint(place.scale, place.dips(), &outline) },
+            Some(g) => unsafe { g.paint(place.scale, place.dips(), &outline, rim) },
             None => Err(windows::core::Error::empty()),
         };
         if painted.is_err() {
