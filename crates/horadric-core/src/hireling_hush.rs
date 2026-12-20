@@ -301,7 +301,13 @@ pub fn hush(text: &str, asked: bool) -> Hush {
     if holds(&words) {
         return Hush::Hold;
     }
-    if let Some(done) = open_end(text, &words) {
+    // A command known word for word is whole whatever word it ends on:
+    // "zoom in" and "sæt ind" end on words a sentence is not finished on.
+    let fixed = matches!(
+        reflex::everyday::parse(text),
+        Some(reflex::everyday::Command::Window(_))
+    ) && !trails_off(text);
+    if let Some(done) = open_end(text, &words).filter(|_| !fixed) {
         return Hush::Done(done);
     }
     // The everyday commands are reflexes too ("go to YouTube", "volume
@@ -406,13 +412,18 @@ fn holds(words: &[String]) -> bool {
     !rest.is_empty() && HOLDS.contains(&rest.join(" ").as_str())
 }
 
+/// Whether `text` is written as going on: a comma, a dash or dots at its
+/// end.
+fn trails_off(text: &str) -> bool {
+    text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}'])
+        || text.ends_with("..")
+}
+
 /// How finished `text` is when it stops where a sentence goes on, None
 /// when it does not. The model writes a full stop after nearly anything,
 /// so a word before the stop still counts.
 fn open_end(text: &str, words: &[String]) -> Option<f32> {
-    if text.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}', '\u{2026}'])
-        || text.ends_with("..")
-    {
+    if trails_off(text) {
         return Some(0.1);
     }
     let n = words.len();

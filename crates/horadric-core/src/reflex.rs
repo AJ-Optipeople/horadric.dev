@@ -1188,6 +1188,7 @@ pub fn told(act: &Act, els: &[Element], wins: &[Win], program: &str) -> String {
     }
 }
 
+pub mod early;
 pub mod everyday;
 
 #[cfg(test)]

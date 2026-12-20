@@ -192,7 +192,7 @@ fn strip_tail(mut ws: &[Word]) -> &[Word] {
     }
 }
 
-const DEEDS: &[(Deed, &[&[&str]])] = &[
+pub(super) const DEEDS: &[(Deed, &[&[&str]])] = &[
     (
         Deed::Minimize,
         &[
@@ -531,7 +531,7 @@ const DEEDS: &[(Deed, &[&[&str]])] = &[
     ),
 ];
 
-const PRESS: &[&[&str]] = &[
+pub(super) const PRESS: &[&[&str]] = &[
     &["press", "on"],
     &["press"],
     &["hit"],
@@ -675,7 +675,7 @@ fn chord(ws: &[&str], bare: bool) -> Option<String> {
     Some(out)
 }
 
-const SEARCH_WEB: &[&[&str]] = &[
+pub(super) const SEARCH_WEB: &[&[&str]] = &[
     &["search", "the", "web", "for"],
     &["search", "the", "internet", "for"],
     &["search", "online", "for"],
@@ -692,7 +692,7 @@ const SEARCH_WEB: &[&[&str]] = &[
     &["søg", "på", "internettet", "efter"],
 ];
 
-const SEARCH: &[&[&str]] = &[
+pub(super) const SEARCH: &[&[&str]] = &[
     &["search", "for"],
     &["do", "a", "search", "for"],
     &["look", "up"],
@@ -725,7 +725,7 @@ const HERE: &[&[&str]] = &[
 
 /// The verbs that open a page: `true` for those that go there, which
 /// navigate a browser in front.
-const SITE_VERBS: &[(&[&str], bool)] = &[
+pub(super) const SITE_VERBS: &[(&[&str], bool)] = &[
     (&["open", "up"], false),
     (&["open"], false),
     (&["pull", "up"], false),
@@ -943,7 +943,7 @@ pub fn parse(text: &str) -> Option<Command> {
     None
 }
 
-const START: &[&[&str]] = &[
+pub(super) const START: &[&[&str]] = &[
     &["start", "up"],
     &["start"],
     &["launch"],
