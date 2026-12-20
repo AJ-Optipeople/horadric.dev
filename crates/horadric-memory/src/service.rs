@@ -487,7 +487,18 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
-            match wait(UNLOAD.get().copied(), keeper.has_model(), used.elapsed()) {
+            // An idle machine sends no message, and the next round of
+            // copies must still come.
+            let next_sweep = swept
+                .filter(|_| ACROSS.load(Ordering::Relaxed))
+                .map(|t| SWEEP_EVERY.saturating_sub(t.elapsed()));
+            let idle = wait(UNLOAD.get().copied(), keeper.has_model(), used.elapsed());
+            let until = match (idle, next_sweep) {
+                (Wait::Forever, Some(d)) => Wait::For(d),
+                (Wait::For(a), Some(d)) => Wait::For(a.min(d)),
+                (w, _) => w,
+            };
+            match until {
                 Wait::Forever => match rx.recv() {
                     Ok(m) => Some(m),
                     Err(_) => return,

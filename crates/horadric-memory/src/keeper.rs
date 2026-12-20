@@ -7,7 +7,6 @@
 //! alone until then. Answers
 //! are inscribed in Horadrim unless the tongue is off.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -253,11 +252,19 @@ impl<E: Embed> Keeper<E> {
                 }
             }
         }
+        // One write for them all: a big lore copied for the first time
+        // would otherwise take a lock and a sync per note.
+        let mut lacking: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut chunks: Vec<Chunk> = Vec::new();
         for &note in notes {
-            if let Entry::Vacant(e) = have.entry(note.id) {
-                e.insert(self.store.add(&copy(project, note), now)?);
+            if !have.contains_key(&note.id) && seen.insert(note.id) {
+                lacking.push(note.id);
+                chunks.push(copy(project, note));
             }
         }
+        let ids = self.store.add_all(&chunks, now)?;
+        have.extend(lacking.into_iter().zip(ids));
         Ok(have)
     }
 
