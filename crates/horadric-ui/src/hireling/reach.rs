@@ -16,6 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use horadric_core::hireling_reach::{self as reach, Candidate, Staged};
+use horadric_core::hireling_risk::Said;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use horadric_memory::speech::words;
 use serde_json::{json, Value};
@@ -41,6 +42,22 @@ const TALKER_ONLY: &str = "Only the Hireling's talker, which hears the human, sh
 /// Why a turn the human did not begin changes nothing.
 const NOT_ASKED: &str = "The human said nothing that asked for this in this turn, so nothing was \
     done. Tell them in a sentence and let them say whether they want it.";
+
+/// Why a session is not started or told anything, and no quest added or
+/// removed, on words heard while the PC itself sounded.
+const NOT_VOUCHED: &str = "The words this turn came in while the PC itself was playing sound, so     they may be a video's or a call's and not the human's; nothing was done. Ask the human to     type it, or to say it again with nothing else sounding.";
+
+/// Whether `op` is refused on a sentence come from `said`: what starts a
+/// session, tells one something or changes a quest log puts words into a
+/// session that has a shell, so it takes a sentence the human vouches for,
+/// as a send or a delete on the desktop does.
+fn unvouched(op: &str, said: Said) -> bool {
+    let reaches = matches!(
+        op,
+        "hireling.start" | "hireling.send" | "hireling.quest_add" | "hireling.quest_remove"
+    );
+    reaches && !said.may_waive()
+}
 
 /// What `hireling_clear` answers: the clear is only asked for here, and
 /// the talker still has its turn to finish.
@@ -89,6 +106,9 @@ impl App {
                 Err(TALKER_ONLY.to_string())
             }
             _ if !super::human_turn() => Err(NOT_ASKED.to_string()),
+            // A video can say "tell the session yes" as well as the human
+            // can, and `send_said` only checks the words were said.
+            _ if unvouched(op, super::said()) => Err(NOT_VOUCHED.to_string()),
             "hireling.show" => self.hireling_show(word(b, "project"), word(b, "session")),
             "hireling.start" => {
                 self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))
@@ -497,5 +517,23 @@ mod tests {
     fn a_long_reply_is_cut_on_one_line() {
         assert_eq!(cut("a\n b", 10), "a b");
         assert_eq!(cut("abcdef", 3), "abc...");
+    }
+
+    #[test]
+    fn words_heard_over_the_pc_s_own_sound_reach_no_session() {
+        for op in [
+            "hireling.start",
+            "hireling.send",
+            "hireling.quest_add",
+            "hireling.quest_remove",
+        ] {
+            assert!(unvouched(op, Said::SpokenOverOutput), "{op}");
+            assert!(!unvouched(op, Said::SpokenQuiet), "{op}");
+            assert!(!unvouched(op, Said::Typed), "{op}");
+        }
+        // Showing a session and learning a word put no words into one.
+        for op in ["hireling.show", "hireling.word_learn", "hireling.clear"] {
+            assert!(!unvouched(op, Said::SpokenOverOutput), "{op}");
+        }
     }
 }
