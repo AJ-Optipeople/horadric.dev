@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, MSG, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WHEEL_DELTA, WINDOW_EX_STYLE, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -268,6 +268,10 @@ impl Menu {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             SetCapture(hwnd);
+            // Windows sends no WM_SETCURSOR to a window holding the
+            // capture, so the class cursor never shows and the last one
+            // (a resize arrow from an edge the mouse crossed) would stay.
+            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
         }
         Ok(())
     }
@@ -736,6 +740,9 @@ impl Menu {
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
             _ if !root => None,
             WM_MOUSEMOVE => {
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                }
                 self.moved(self.screen(lparam));
                 Some(LRESULT(0))
             }
