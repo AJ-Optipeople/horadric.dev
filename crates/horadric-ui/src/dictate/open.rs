@@ -2180,7 +2180,10 @@ mod tests {
         assert_eq!(after[..49], [Hears::Cancelled; 49]);
         assert_eq!(after[49..], [Hears::Plain; 51]);
         // Speakers nobody could measure may sound.
-        assert_eq!(picked(&mut t, Sample::Unknown, false, 1), [Hears::Cancelled]);
+        assert_eq!(
+            picked(&mut t, Sample::Unknown, false, 1),
+            [Hears::Cancelled]
+        );
     }
 
     #[test]
@@ -2202,7 +2205,10 @@ mod tests {
         assert_eq!(t.pick(video, true, ms(20), None), Hears::Deaf);
         // Before the voice's first sample plays, too.
         let mut t = Through::default();
-        assert_eq!(t.pick(Sample::Speakers(0.0), true, ms(20), None), Hears::Deaf);
+        assert_eq!(
+            t.pick(Sample::Speakers(0.0), true, ms(20), None),
+            Hears::Deaf
+        );
     }
 
     #[test]
@@ -2211,16 +2217,26 @@ mod tests {
         let quiet = Sample::Speakers(0.0);
         picked(&mut t, Sample::Speakers(0.2), false, 10);
         // While it sounds, a turn without frames waits for them.
-        assert_eq!(t.pick(Sample::Speakers(0.2), false, ms(20), Some(0)), Hears::Wait);
-        assert_eq!(t.pick(Sample::Speakers(0.2), false, ms(20), Some(ms(40))), Hears::Cancelled);
+        assert_eq!(
+            t.pick(Sample::Speakers(0.2), false, ms(20), Some(0)),
+            Hears::Wait
+        );
+        assert_eq!(
+            t.pick(Sample::Speakers(0.2), false, ms(20), Some(ms(40))),
+            Hears::Cancelled
+        );
         // The sound stopped and the canceller with it: the human is not
         // left unheard for the rest of the second.
-        let after: Vec<_> = (0..5).map(|_| t.pick(quiet, false, ms(20), Some(0))).collect();
+        let after: Vec<_> = (0..5)
+            .map(|_| t.pick(quiet, false, ms(20), Some(0)))
+            .collect();
         assert_eq!(after[..2], [Hears::Wait; 2]);
         assert_eq!(after[2..], [Hears::Plain; 3]);
         // Under the voice it waits however long: its first word is on its way.
         let mut t = Through::default();
-        let waits: Vec<_> = (0..20).map(|_| t.pick(quiet, true, ms(20), Some(0))).collect();
+        let waits: Vec<_> = (0..20)
+            .map(|_| t.pick(quiet, true, ms(20), Some(0)))
+            .collect();
         assert_eq!(waits, [Hears::Wait; 20]);
     }
 
@@ -2230,7 +2246,9 @@ mod tests {
         // meter can not be read: it says "sounds" for as long as it likes.
         for mix in [Sample::Unknown, Sample::Speakers(0.2)] {
             let mut t = Through::default();
-            let heard: Vec<_> = (0..500).map(|_| t.pick(mix, false, ms(20), Some(0))).collect();
+            let heard: Vec<_> = (0..500)
+                .map(|_| t.pick(mix, false, ms(20), Some(0)))
+                .collect();
             assert_eq!(heard[..2], [Hears::Wait; 2], "{mix:?}");
             assert_eq!(heard[2..], [Hears::Plain; 498], "{mix:?}");
             // And the canceller is heard again as soon as it hands over.
@@ -2252,18 +2270,30 @@ mod tests {
         assert_eq!(*fed.take(Hears::Plain, false, &turn(5), none), turn(5)[..]);
         // The canceller's first frames hold what was heard plain already.
         let backlog = [turn(4), turn(5), turn(6)].concat();
-        assert_eq!(*fed.take(Hears::Cancelled, false, &turn(6), &backlog), turn(6)[..]);
+        assert_eq!(
+            *fed.take(Hears::Cancelled, false, &turn(6), &backlog),
+            turn(6)[..]
+        );
         // After a turn of its own without frames, both turns are new.
         assert!(fed.take(Hears::Wait, false, &turn(7), none).is_empty());
         let both = [turn(7), turn(8)].concat();
-        assert_eq!(*fed.take(Hears::Cancelled, false, &turn(8), &both), both[..]);
+        assert_eq!(
+            *fed.take(Hears::Cancelled, false, &turn(8), &both),
+            both[..]
+        );
         // Under the voice the plain sound is its echo: never kept.
         assert!(fed.take(Hears::Wait, true, &turn(9), none).is_empty());
-        assert_eq!(*fed.take(Hears::Plain, false, &turn(10), none), turn(10)[..]);
+        assert_eq!(
+            *fed.take(Hears::Plain, false, &turn(10), none),
+            turn(10)[..]
+        );
         // Going deaf drops what was kept.
         assert!(fed.take(Hears::Wait, false, &turn(11), none).is_empty());
         assert!(fed.take(Hears::Deaf, false, &turn(12), none).is_empty());
-        assert_eq!(*fed.take(Hears::Plain, false, &turn(13), none), turn(13)[..]);
+        assert_eq!(
+            *fed.take(Hears::Plain, false, &turn(13), none),
+            turn(13)[..]
+        );
     }
 
     /// How much speech the ear counted of `secs` of the human talking,

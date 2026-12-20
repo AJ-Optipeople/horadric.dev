@@ -74,7 +74,8 @@ impl Endpoint {
         // SAFETY: a live COM pointer made on this thread.
         unsafe {
             v.GetMute().is_ok_and(|m| m.as_bool())
-                || v.GetMasterVolumeLevelScalar().is_ok_and(|level| level <= 0.0)
+                || v.GetMasterVolumeLevelScalar()
+                    .is_ok_and(|level| level <= 0.0)
         }
     }
 }
