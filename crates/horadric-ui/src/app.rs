@@ -157,6 +157,9 @@ mod shell_tools;
 #[path = "takeover.rs"]
 mod takeover;
 
+#[path = "local_llm.rs"]
+pub(crate) mod local_llm;
+
 #[path = "ghost/mod.rs"]
 mod ghost;
 
@@ -3830,6 +3833,9 @@ fn account_menu() {
     const NOW: usize = 2;
     const PICK: usize = 100;
     const FORGET: usize = 200;
+    const LOCAL_SETUP: usize = 3;
+    const LOCAL_TOGGLE: usize = 4;
+    const LOCAL_OFF: usize = 5;
     let Some((all, live, switching)) = with_app(App::account_choices) else {
         return;
     };
@@ -3871,7 +3877,41 @@ fn account_menu() {
     if !others.is_empty() {
         items.push(Item::Submenu("Forget".into(), others));
     }
+    let local = local_llm::current();
+    items.push(Item::Separator);
+    if local.saved() {
+        items.push(Item::Action {
+            id: LOCAL_TOGGLE,
+            label: format!("Local LLM: {}", local.label()),
+            checked: local.active(),
+            bold: false,
+        });
+        if local.active() {
+            items.push(Item::action(LOCAL_OFF, "Use Claude instead"));
+        }
+        items.push(Item::action(LOCAL_SETUP, "Change local LLM..."));
+    } else {
+        items.push(Item::action(LOCAL_SETUP, "Local LLM..."));
+    }
     let picked = menu::popup(&items);
+    let local_set = match picked {
+        Some(LOCAL_SETUP) => {
+            local_llm::setup();
+            return;
+        }
+        Some(LOCAL_TOGGLE) => local_llm::set_enabled(!local.active()),
+        Some(LOCAL_OFF) => local_llm::set_enabled(false),
+        _ => Ok(()),
+    };
+    with_app(|app| {
+        if let Err(why) = &local_set {
+            app.toasts
+                .show(Kind::Failed, "Cannot keep the local LLM", why);
+        }
+        if let Some(u) = &app.usage_window {
+            u.invalidate();
+        }
+    });
     with_app(|app| match picked {
         Some(ADD) => app.add_account(),
         Some(NOW) => {
@@ -5833,7 +5873,7 @@ impl App {
             crate::vault::identity::note_started(id, &cwd);
         }
         if !attach && !shell && console::is_claude(&program) {
-            env.extend(self.shared.defaults().env());
+            env.extend(self.claude_env());
             env.push(secret_key(id));
         }
         let serial = self.next_serial;
@@ -5921,9 +5961,14 @@ impl App {
         let bypass = self.bypasses_prompts(id);
         // The quest's model counts as the session's own choice, so the
         // default model stays out.
-        let model = self.quest_model_args(id, args);
+        // On a local model Claude's model names would beat the server's.
+        let local = local_llm::active_model().is_some();
+        let model = match local {
+            true => Vec::new(),
+            false => self.quest_model_args(id, args),
+        };
         let own: Vec<String> = args.iter().chain(&model).cloned().collect();
-        let mut extra = self.shared.defaults().flags_for(&own, bypass);
+        let mut extra = self.claude_defaults().flags_for(&own, bypass);
         extra.extend(model);
         if !has_flag(args, "--settings") {
             // A quest's session starts without the claude.ai connectors its
@@ -5957,6 +6002,26 @@ impl App {
             flags: extra,
             prompt: self.tasks.prompts.remove(id),
         }
+    }
+
+    /// The usage window's defaults as a starting Claude session takes
+    /// them: on a local model, without Claude's model names, which the
+    /// server does not know.
+    fn claude_defaults(&self) -> horadric_core::usage::Defaults {
+        let defaults = self.shared.defaults();
+        match local_llm::active_model() {
+            Some(_) => horadric_core::local_llm::without_models(&defaults),
+            None => defaults,
+        }
+    }
+
+    /// What a starting Claude session gets in its environment from the
+    /// defaults and the Account menu's Local LLM, terminal or Folio alike.
+    /// Running sessions keep what they started with.
+    fn claude_env(&self) -> Vec<(String, String)> {
+        let mut env = self.claude_defaults().env();
+        env.extend(local_llm::session_env());
+        env
     }
 
     /// A setting picked in the usage window. Sessions take it as they
@@ -9315,7 +9380,7 @@ impl App {
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
             "1".into(),
         ));
-        env_set.extend(self.shared.defaults().env());
+        env_set.extend(self.claude_env());
         env_set.extend(hireling::env_for(&dir));
         // The host, claude and `horadric mcp` all mark in the turn, and in
         // this app's file whatever their own state folder would be.
