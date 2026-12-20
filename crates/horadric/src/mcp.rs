@@ -1463,7 +1463,10 @@ fn takeover_tools() -> Vec<Value> {
              is expanding (a combo box, a tree node that can not be selected) is expanded or \
              collapsed through UI Automation instead. The user's pointer is put back, and the \
              keyboard goes back to the window they had in front (the answer says so); a \
-             dialog the click opened waits behind it for the next call.",
+             dialog the click opened waits behind it for the next call. For the Hireling, a \
+             plain left click on a checkbox, radio button, tab or row is done through UI \
+             Automation without the pointer or bringing the window forward; if that changes \
+             nothing, sending the same click again makes a real click.",
             with(
                 element("click"),
                 json!({

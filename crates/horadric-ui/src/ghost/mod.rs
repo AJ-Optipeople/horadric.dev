@@ -81,6 +81,7 @@ mod mark;
 mod plate;
 mod rules;
 mod shells;
+mod stopword;
 #[cfg(test)]
 mod tests;
 
@@ -126,6 +127,7 @@ use crate::window::Shared;
 
 pub(super) use self::rules::{turn_ended, turn_of, Turn};
 pub(super) use self::shells::shell_heard;
+pub(super) use self::stopword::last_stop;
 
 const CLASS: PCWSTR = w!("HoradricGhost");
 /// The frames of what moves, beating with the display.
