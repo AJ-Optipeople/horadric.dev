@@ -270,6 +270,14 @@ if a better method makes the experience better:
   up, and it works over a game, where an open mic hears the game.
   The key is watched by low level hooks, not a registered hotkey,
   which many games never let through. See Push to talk.
+- **The Hireling has no open or closed** (2026-12-20, "always open,
+  always on by default, but to speak to it you do push to talk"). The
+  talk key works from the start whether the cube is up or not; the
+  Always ready switch and its saved `hireling_always_on` are gone, and
+  a state file that said off is ignored. The cube coming and going
+  (the chord, Hide) is only whether it is seen. What stays: the mute,
+  since a microphone the human can not shut is a privacy hole, and the
+  open mic as Talk with, where the cube up still means listening.
 
 ## What done feels like
 
@@ -647,13 +655,12 @@ tried by a human.
   output, since the key does not prove the microphone heard only the
   human: a video's "send it" still waives nothing, and its yes answers
   no question.
-- **Always ready.** On by default (Settings, Hireling, Always ready).
-  The hooks are in from the start and the speech model is loaded at
+- **Always ready.** Always, with no switch (see Decided, no open or
+  closed). The hooks are in from the start and the speech model is loaded at
   the start if it is on the machine; the talker starts on the first
   press, not with Horadric, since a `claude` process for every run
   would cost its memory whether used or not, and a sentence takes
-  about as long to say. Off, the key works only while the cube is up.
-  Mute (a click on the cube, its shortcut) holds: the key then shows
+  about as long to say. Mute (a click on the cube, its shortcut) holds: the key then shows
   the cube muted and hears nothing. With the open mic chosen the key is
   not watched.
 - **What it can not hear.** A window of a program that runs as

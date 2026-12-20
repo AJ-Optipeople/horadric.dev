@@ -77,7 +77,6 @@ static CHOSEN: AtomicBool = AtomicBool::new(false);
 /// The settings, kept here so the hook thread, the app and Settings read
 /// one copy.
 static MODE: Mutex<Mode> = Mutex::new(Mode::PushToTalk);
-static ALWAYS: AtomicBool = AtomicBool::new(true);
 static SLOTS: Mutex<[Option<TalkKey>; 2]> = Mutex::new([None, None]);
 
 /// The hook thread, made the first time the keys are watched or captured.
@@ -156,15 +155,6 @@ pub(crate) fn set_mode(mode: Mode) {
     }
 }
 
-/// Whether the talk key is watched while the cube is away.
-pub(crate) fn always_on() -> bool {
-    ALWAYS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn set_always_on(on: bool) {
-    ALWAYS.store(on, Ordering::Relaxed);
-}
-
 /// The two slots' keys.
 pub(crate) fn keys() -> [Option<TalkKey>; 2] {
     SLOTS.lock().map(|s| *s).unwrap_or_default()
@@ -218,8 +208,7 @@ pub(crate) fn capturing() -> Option<usize> {
 }
 
 /// Whether the keys are watched and whether a press opens the microphone,
-/// from the app as the mode, the always on switch, the cube or its mute
-/// change.
+/// from the app as the mode or the cube's mute change.
 pub(crate) fn arm(watch: bool, live: bool) {
     WATCH.store(watch, Ordering::Release);
     LIVE.store(watch && live, Ordering::Release);

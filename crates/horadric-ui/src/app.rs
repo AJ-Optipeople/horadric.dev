@@ -6724,7 +6724,6 @@ impl App {
             ask: hireling::ask_setting().label().to_string(),
             pause: crate::dictate::open::pace().label().to_string(),
             talk_mode: crate::talk_key::mode().label().to_string(),
-            always_on: crate::talk_key::always_on(),
             talk_keys: crate::talk_key::keys().map(|k| k.map(|k| k.name())),
             capturing: crate::talk_key::capturing(),
             talk_note: crate::talk_key::note(),
@@ -7526,15 +7525,6 @@ impl App {
                 crate::orb::set_simple(!crate::orb::simple());
                 self.save();
             }
-            Field::HirelingAlwaysOn => {
-                let on = !crate::talk_key::always_on();
-                crate::talk_key::set_always_on(on);
-                if on && crate::talk_key::mode().is_push() {
-                    crate::dictate::held::prepare();
-                }
-                hireling::held_key::arm();
-                self.save();
-            }
             Field::HirelingTalkKey(slot) => {
                 // Clicked again while it waits, it stops waiting.
                 let again = crate::talk_key::capturing() == Some(slot);
@@ -7681,9 +7671,7 @@ impl App {
                     if mode.is_push() {
                         // The open microphone closes; the key opens it now.
                         self.hireling_deaf();
-                        if crate::talk_key::always_on() {
-                            crate::dictate::held::prepare();
-                        }
+                        crate::dictate::held::prepare();
                     } else {
                         self.hireling_listen();
                     }

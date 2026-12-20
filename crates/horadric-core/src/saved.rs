@@ -269,10 +269,6 @@ pub struct SavedState {
     /// 2026-12-20 and not written, or the open microphone.
     #[serde(default, skip_serializing_if = "crate::talk_key::Mode::is_push")]
     pub hireling_talk_mode: crate::talk_key::Mode,
-    /// Whether the talk key is watched while the cube is away, with the
-    /// speech model loaded at start. None is on, the default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hireling_always_on: Option<bool>,
     /// The talk key and the second talk key by name ("Mouse 5"), as
     /// `talk_key::to_save` writes them: None the default, "" none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

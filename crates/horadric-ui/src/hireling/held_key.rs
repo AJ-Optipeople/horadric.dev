@@ -78,7 +78,6 @@ fn with<R>(f: impl FnOnce(&mut Talk) -> R) -> R {
 pub(crate) fn load(saved: &SavedState) {
     let dev = horadric_hooks::dev();
     watch::set_mode(saved.hireling_talk_mode);
-    watch::set_always_on(saved.hireling_always_on.unwrap_or(true));
     let chosen = keys::chosen_before(
         saved.hireling_talk_key_chosen,
         saved.hireling_talk_key.as_deref(),
@@ -92,7 +91,7 @@ pub(crate) fn load(saved: &SavedState) {
         ],
         false => [None, None],
     });
-    if watch::mode().is_push() && watch::always_on() {
+    if watch::mode().is_push() {
         crate::dictate::held::prepare();
     }
     arm();
@@ -103,7 +102,6 @@ pub(crate) fn save(saved: &mut SavedState) {
     let dev = horadric_hooks::dev();
     let [first, second] = watch::keys();
     saved.hireling_talk_mode = watch::mode();
-    saved.hireling_always_on = (!watch::always_on()).then_some(false);
     saved.hireling_talk_key_chosen = watch::chosen();
     if watch::chosen() {
         saved.hireling_talk_key = keys::to_save(first, TalkKey::default_mouse(dev));
@@ -111,16 +109,16 @@ pub(crate) fn save(saved: &mut SavedState) {
     }
 }
 
-/// Whether the talk key is watched and opens the microphone, as the mode,
-/// the always on switch, the cube and its mute say now. Called whenever
-/// any of them changes.
+/// Whether the talk key is watched and opens the microphone, as the mode
+/// and the cube's mute say now. Called whenever either changes, and as the
+/// cube comes and goes. Watched whether the cube is up or not: the
+/// Hireling has no open or closed (decided 2026-12-20, "always open,
+/// always on, and to speak to it you push to talk").
 pub(crate) fn arm() {
     let push = watch::mode().is_push();
-    let up = orb::window().is_some();
-    let watched = push && (watch::always_on() || up);
     let live = orb::mic_on();
-    watch::arm(watched, live);
-    if !(watched && live) {
+    watch::arm(push, live);
+    if !(push && live) {
         crate::dictate::held::close();
     }
     orb::set_talk(push.then(watch::names).flatten());
@@ -366,9 +364,6 @@ impl App {
             return;
         }
         with(|t| t.told.push(pid));
-        if !watch::always_on() && orb::window().is_none() {
-            return;
-        }
         let turn = trace::new_turn("app", trace::now());
         trace::mark(&turn, "talk.elevated", None, "administrator window in front");
         if full_screen_game() {

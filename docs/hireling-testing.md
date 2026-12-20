@@ -479,10 +479,11 @@ shows the stages named.
    now talks and Mouse 4 no longer does. Click it again and press Mouse
    4: back. Click Talk key 2 and press Backspace: cleared. Put it
    back with Scroll Lock.
-10. **Mute and off.** Click the cube to mute, put it away, hold the key:
-    the cube comes up muted and nothing is heard. Unmute. Turn Always
-    ready off: the key does nothing until the chord puts the cube up.
-    Turn it back on. Set Talk with to Open mic: the chord's cube hears
+10. **Mute, and no off.** Click the cube to mute, put it away, hold the
+    key: the cube comes up muted and nothing is heard. Unmute. Settings,
+    Hireling has no Always ready row, and a state file with
+    `"hireling_always_on": false` still hears the key with the cube
+    away. Set Talk with to Open mic: the chord's cube hears
     every sentence as before and the key is not watched. Back to Push
     to talk.
 11. Section Z.

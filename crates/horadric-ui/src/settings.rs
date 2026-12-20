@@ -180,8 +180,6 @@ pub enum Field {
     HirelingPause,
     /// Push to talk or the open microphone.
     HirelingTalkMode,
-    /// Whether the talk key works while the cube is away.
-    HirelingAlwaysOn,
     /// A talk key, 0 or 1: a click waits for the key or button pressed.
     HirelingTalkKey(usize),
     /// A default for the sessions Horadric starts, the same value the
@@ -286,9 +284,6 @@ impl Field {
             Field::HirelingAsk => "What you say goes at once; this is when it asks about what you did not say",
             Field::HirelingPause => "With the open mic: how long a pause it takes for done",
             Field::HirelingTalkMode => "Hold a key to talk, or it hears every sentence while the cube is up",
-            Field::HirelingAlwaysOn => {
-                "The talk key works in any program, the cube away; off, only while the cube is up"
-            }
             Field::HirelingTalkKey(_) => {
                 "Held, it hears you; games do not see it. Not in programs run as administrator"
             }
@@ -575,7 +570,6 @@ pub struct Hireling {
     pub pause: String,
     /// Push to talk or open mic, by its label.
     pub talk_mode: String,
-    pub always_on: bool,
     /// The two talk keys' names, None for a slot with none.
     pub talk_keys: [Option<String>; 2],
     /// The talk key slot waiting for a key, if one is.
@@ -839,7 +833,6 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let (fog, fc) = switch(h.fog);
             let (simple, sc) = switch(h.simple);
             let (edge, dc) = switch(h.edge);
-            let (always, ac) = switch(h.always_on);
             let talk_key = |slot: usize, label: &'static str| {
                 let capturing = h.capturing == Some(slot);
                 let value = match (&h.talk_note, &h.talk_keys[slot]) {
@@ -861,7 +854,6 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::HirelingTalkMode, "Talk with", &h.talk_mode, Control::List),
                 talk_key(0, "Talk key 1"),
                 talk_key(1, "Talk key 2"),
-                line(Field::HirelingAlwaysOn, "Always ready", always, ac),
                 line(
                     Field::HirelingTalker,
                     "Talker's model",
@@ -2576,7 +2568,6 @@ mod tests {
                 Field::HirelingTalkMode,
                 Field::HirelingTalkKey(0),
                 Field::HirelingTalkKey(1),
-                Field::HirelingAlwaysOn,
                 Field::HirelingTalker,
                 Field::HirelingDoer,
                 Field::Voice,
