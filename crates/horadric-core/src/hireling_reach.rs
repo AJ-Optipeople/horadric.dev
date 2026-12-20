@@ -43,8 +43,11 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     to tell, ask or answer a session, and never answer a session's question or permission for \
     them, not with a yes, a no, a choice or a go ahead they did not say in this turn. When a \
     session waits on an answer the human has not given, read them its question aloud and ask \
-    what to answer; never guess. An answer goes as they said it, in their language; a longer \
-    instruction they dictated may be tidied, never added to. Prefer these \
+    what to answer; never guess. An answer goes as they said it, in their language. Send their \
+    words exactly as they said them, the words after \"tell it\" and nothing else: then the \
+    session gets them as the human's own prompt and may act on them as on anything the human \
+    types, shipping included. Tidied, shortened or added to, they arrive marked as not the \
+    human's, and a session will refuse what needs the human's own go ahead. Prefer these \
     tools to clicking in Horadric's own windows; click there only for what no tool does. Never \
     operate your own orb or Horadric's Settings, which only the human changes (you may open \
     them for the human to look at), and never answer a question Horadric puts to the human, about a \
@@ -421,6 +424,94 @@ pub fn send_said(sentence: &str, text: &str, target: &[&str], waits: bool) -> Re
     ))
 }
 
+/// Words of the human's that, standing outside the words relayed, may turn
+/// them around or make them a question: "don't tell it to ship local", "ask
+/// it whether to ship local", "tell it to ship local unless the tests
+/// fail". With one of them about, the relayed words are not taken as the
+/// human's own instruction.
+const TURNING: &[&str] = &[
+    "not", "dont", "doesnt", "didnt", "never", "no", "nor", "neither", "without", "unless",
+    "except", "but", "whether", "if", "wait", "hold", "maybe", "perhaps", "ikke", "ikk", "aldrig",
+    "ingen", "uden", "medmindre", "undtagen", "men", "om", "hvis", "vent", "måske",
+];
+
+/// What ends a sentence of the human's: words after it belong to another.
+const ENDS: &[char] = &['.', '!', '?', ';', ':', '\n'];
+
+/// The words of `text` with where each stands in it, lower case, an
+/// apostrophe dropped as [`words_of`] drops it.
+fn spans(text: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, ch) in text.char_indices().chain([(text.len(), ' ')]) {
+        let inside = ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}';
+        match (inside, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                let word: String = text[s..i]
+                    .to_lowercase()
+                    .replace(['\'', '\u{2019}'], "");
+                if !word.is_empty() {
+                    out.push((word, s, i));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The human's own words that `text` is, when `hireling_send` relays
+/// them word for word: what then reaches the session as the human's own
+/// prompt, as though typed into its Folio. `heard` is each version of the
+/// sentence the human gave in this turn (as heard, and with dictation's
+/// learned fixes made).
+///
+/// The words must stand in one version in the same order, none left out
+/// and none added, and run to the end of the human's sentence, so no
+/// "after the tests pass" behind them is dropped. Nothing outside them may
+/// turn them around ([`TURNING`]). What comes back is cut from the human's
+/// sentence, not the talker's text, so not a character of it is the
+/// model's. None for anything else, which then goes as Horadric's, marked
+/// as not the human's: a prompt injection that reaches the Hireling can
+/// make it send words, but never the human's own.
+pub fn human_words(heard: &[&str], text: &str) -> Option<String> {
+    if text.trim_start().starts_with('/') {
+        return None;
+    }
+    let sent: Vec<String> = spans(text).into_iter().map(|(w, ..)| w).collect();
+    if sent.is_empty() {
+        return None;
+    }
+    for sentence in heard {
+        let words = spans(sentence);
+        if words.len() < sent.len() {
+            continue;
+        }
+        for at in 0..=words.len() - sent.len() {
+            let run = &words[at..at + sent.len()];
+            if run.iter().zip(&sent).any(|((w, ..), s)| w != s) {
+                continue;
+            }
+            let (from, to) = (run[0].1, run[sent.len() - 1].2);
+            let cut_short = (words.get(at + sent.len()))
+                .is_some_and(|next| !sentence[to..next.1].contains(ENDS));
+            let mut outside = (words[..at].iter()).chain(&words[at + sent.len()..]);
+            if cut_short || outside.any(|(w, ..)| TURNING.contains(&w.as_str())) {
+                continue;
+            }
+            let mut end = to;
+            let stop = sentence[to..].chars().next();
+            if let Some(c) = stop.filter(|c| matches!(c, '.' | '!' | '?')) {
+                end += c.len_utf8();
+            }
+            return Some(sentence[from..end].to_string());
+        }
+    }
+    None
+}
+
 /// The flags `horadric quest add` reads out of its words, which a title or
 /// notes of the model's must not hold, or they would be taken as flags.
 const QUEST_FLAGS: &[&str] = &["--notes", "--after", "--below", "--cloud", "--project"];
@@ -647,6 +738,43 @@ mod tests {
         let e = send_said("what is the website doing", "yes to both", SITE, true).unwrap_err();
         assert!(e.contains("\"yes\"") && e.contains("\"both\"") && e.contains("aloud"));
         assert!(send_said("", "yes", SITE, true).is_err());
+    }
+
+    #[test]
+    fn the_humans_words_word_for_word_go_as_theirs() {
+        let h = |s: &str, t: &str| human_words(&[s], t);
+        assert_eq!(
+            h("Tell horadric to ship local when you're done.", "ship local when you're done"),
+            Some("ship local when you're done.".into())
+        );
+        // Cut from the human's sentence, not the talker's spelling.
+        assert_eq!(h("Sig til den: Ship local!", "ship LOCAL"), Some("Ship local!".into()));
+        assert_eq!(h("tell it yes. Then read me what it says", "Yes"), Some("yes.".into()));
+        // The dictation fixed version counts as well.
+        assert_eq!(
+            human_words(&["tell it to ship horror dick", "tell it to ship horadric"], "ship horadric"),
+            Some("ship horadric".into())
+        );
+    }
+
+    #[test]
+    fn anything_but_the_humans_words_goes_as_the_hirelings() {
+        let h = |s: &str, t: &str| human_words(&[s], t);
+        // Reworded, added to or with words left out.
+        assert_eq!(h("tell it to ship local", "please ship local"), None);
+        assert_eq!(h("tell it to ship local", "ship local and push"), None);
+        assert_eq!(h("tell it to ship local now", "ship now"), None);
+        // A condition behind the words must not be dropped.
+        assert_eq!(h("tell it to ship local after the tests pass", "ship local"), None);
+        assert_eq!(h("tell it to ship local, then stop", "ship local"), None);
+        // Words outside that turn them around.
+        assert_eq!(h("don't tell it to ship local", "ship local"), None);
+        assert_eq!(h("ask it whether to ship local", "ship local"), None);
+        assert_eq!(h("Tell it to ship local. Actually no.", "ship local"), None);
+        // A slash command, and nothing at all.
+        assert_eq!(h("tell it model opus", "/model opus"), None);
+        assert_eq!(h("tell it", ""), None);
+        assert_eq!(human_words(&[], "ship local"), None);
     }
 
     #[test]

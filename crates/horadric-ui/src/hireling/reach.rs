@@ -307,11 +307,13 @@ impl App {
     }
 
     /// `hireling_send`: `text` to the session named, if it is what the
-    /// human said ([`reach::send_said`]). A Folio gets it marked as not
-    /// typed by the human, as every prompt of Horadric's is; a terminal
-    /// has no such mark and gets it as keys.
+    /// human said ([`reach::send_said`]). A Folio gets the human's words
+    /// word for word ([`reach::human_words`]) as the human's own prompt,
+    /// and anything else marked as not typed by the human, as every prompt
+    /// of Horadric's is; a terminal has no such mark and gets it as keys.
     ///
     /// [`reach::send_said`]: horadric_core::hireling_reach::send_said
+    /// [`reach::human_words`]: horadric_core::hireling_reach::human_words
     fn hireling_send_to(
         &mut self,
         session: &str,
@@ -355,7 +357,22 @@ impl App {
             &[c.name.as_str(), c.project.as_str()],
             waits,
         )?;
-        match self.send_prompt(&c.id, text) {
+        // The human's own words reach a Folio as their prompt, so a
+        // session does what they asked as though they typed it. Anything
+        // the talker wrote stays marked as Horadric's, or an injection
+        // that reached the Hireling could speak as the human.
+        let own = (super::said().may_waive() && self.folios.contains_key(&c.id))
+            .then(|| reach::human_words(&[&heard, &fixed], text))
+            .flatten();
+        let went = match &own {
+            Some(words) => crate::folio::prompt_human(&c.id, words),
+            None => self.send_prompt(&c.id, text),
+        };
+        match went {
+            true if own.is_some() => Ok(format!(
+                "Sent to {} in {} as the human's own words.",
+                c.name, c.project
+            )),
             true => Ok(format!("Sent to {} in {}.", c.name, c.project)),
             false => Err(format!("{} in {} did not take it.", c.name, c.project)),
         }

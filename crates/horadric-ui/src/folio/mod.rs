@@ -775,6 +775,19 @@ pub fn prompt(id: &str, text: &str) -> bool {
     went
 }
 
+/// Sends session `id` the human's own words, which they gave elsewhere
+/// (the Hireling relays them word for word): a prompt as though typed into
+/// its composer, unmarked, so Claude takes it as the human's. Only for
+/// words cut from what the human said, never for text a model wrote.
+pub fn prompt_human(id: &str, text: &str) -> bool {
+    let from = composer::From::Human;
+    let went = with(id, |c| composer::prompt(c, text, from)).unwrap_or(false);
+    if went {
+        redraw(id);
+    }
+    went
+}
+
 /// Sends `text` to every Folio of the project `key` that can take it, as
 /// though typed into each, so their answers come side by side on the
 /// stage. Returns how many it went to.
