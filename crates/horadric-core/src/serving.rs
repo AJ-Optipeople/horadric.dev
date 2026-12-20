@@ -142,6 +142,19 @@ pub trait Serve {
     fn display_key(&mut self) {}
     /// Stops the stream, the phone having stopped watching or gone.
     fn display_stop(&mut self) {}
+    /// Whether a phone may talk with the Hireling here by voice. A
+    /// phone's hello says so.
+    fn hireling_offered(&self) -> bool {
+        false
+    }
+    /// Starts the Hireling's voice session with the phone on `ch`. Only
+    /// one phone has it at a time; the server closes the one before first.
+    fn hireling_open(&mut self, _ch: u32) {}
+    /// Ends the voice session with the phone on `ch`: it closed it, went,
+    /// said hello again or lost control.
+    fn hireling_close(&mut self, _ch: u32) {}
+    /// What the phone holding the voice session said in it.
+    fn hireling(&mut self, _ch: u32, _heard: &Hireling) {}
     /// The `quests` message, None where there are no quest logs.
     fn quests(&self) -> Option<Value> {
         None
@@ -399,6 +412,8 @@ struct Client {
     lore: HashMap<String, (Value, Value)>,
     /// The size it watches this PC's screen at most, while it does.
     display: Option<(u32, u32)>,
+    /// It holds the Hireling's voice session.
+    hireling: bool,
 }
 
 impl Client {
@@ -483,6 +498,9 @@ struct Asked {
     display_watches: Vec<(u32, Option<(u32, u32)>)>,
     /// Channels that asked for a keyframe.
     display_keys: Vec<u32>,
+    /// A phone's voice session messages, in the order heard, so audio
+    /// never comes before the open it belongs to.
+    hireling: Vec<(u32, Hireling)>,
 }
 
 /// Every connection one machine serves, and what was sent them.
@@ -513,6 +531,9 @@ pub struct Server {
     /// The channel the screen streams to: one stream at a time, so the
     /// capture and the encoder are never run twice.
     display_ch: Option<u32>,
+    /// The channel holding the Hireling's voice session: one at a time,
+    /// as there is one microphone's worth of Hireling.
+    hireling_ch: Option<u32>,
 }
 
 impl Server {
@@ -580,6 +601,7 @@ impl Server {
             c.usage_sent = None;
             c.lore.clear();
             c.display = None;
+            c.hireling = false;
             asked.hellos.push(ch);
             return Vec::new();
         }
@@ -791,6 +813,12 @@ impl Server {
             }
             "display_unwatch" if c.kind == Kind::Phone => c.display = None,
             "display_key" if c.kind == Kind::Phone => asked.display_keys.push(ch),
+            // Only a phone: the Hireling hears its human, not a brother.
+            t if c.kind == Kind::Phone && t.starts_with("hireling_") => {
+                if let Some(heard) = Hireling::read(msg) {
+                    asked.hireling.push((ch, heard));
+                }
+            }
             "entries" if c.kind == Kind::Brother => {
                 if let (false, Some(b64)) = (msg["project"].is_null(), text("b64")) {
                     asked
@@ -1009,6 +1037,7 @@ impl Server {
         self.streams(serve, &mut out);
         self.look(serve, &mut out);
         self.displaying(serve, asked.display_watches, asked.display_keys, &mut out);
+        self.hirelings(serve, asked.hireling, &mut out);
         out
     }
 
@@ -1021,6 +1050,7 @@ impl Server {
             self.look(serve, &mut out);
         }
         self.displaying(serve, Vec::new(), Vec::new(), &mut out);
+        self.hirelings(serve, Vec::new(), &mut out);
         out
     }
 
@@ -1088,6 +1118,68 @@ impl Server {
         for id in self.held.drain() {
             serve.hold_size(&id, None);
         }
+        if let Some(ch) = self.hireling_ch.take() {
+            serve.hireling_close(ch);
+        }
+    }
+
+    /// Hands the phones' voice session messages to the Hireling, keeping
+    /// the one session with the newest phone to open it, and closes it
+    /// once its phone went, said hello again or may no longer control.
+    fn hirelings(&mut self, serve: &mut impl Serve, heard: Vec<(u32, Hireling)>, out: &mut Out) {
+        let offered = serve.hireling_offered();
+        for (ch, heard) in heard {
+            let Some(c) = self.clients.get_mut(&ch) else {
+                continue;
+            };
+            match heard {
+                Hireling::Open if !offered => {
+                    out.send(ch, hireling_closed("not offered here"));
+                }
+                Hireling::Open => {
+                    c.hireling = true;
+                    if let Some(was) = self.hireling_ch.filter(|&was| was != ch) {
+                        if let Some(c) = self.clients.get_mut(&was).filter(|c| c.hireling) {
+                            c.hireling = false;
+                            out.send(was, hireling_closed("opened on another phone"));
+                        }
+                        serve.hireling_close(was);
+                    }
+                    self.hireling_ch = Some(ch);
+                    serve.hireling_open(ch);
+                }
+                _ if self.hireling_ch != Some(ch) || !c.hireling => {
+                    // Audio comes 25 times a second: one word is enough.
+                    if !matches!(heard, Hireling::Audio(_)) {
+                        out.send(ch, hireling_closed("not open"));
+                    }
+                }
+                Hireling::Close => {
+                    c.hireling = false;
+                    self.hireling_ch = None;
+                    serve.hireling_close(ch);
+                }
+                heard => serve.hireling(ch, &heard),
+            }
+        }
+        let Some(ch) = self.hireling_ch else {
+            return;
+        };
+        let c = self.clients.get_mut(&ch);
+        let why = match &c {
+            Some(c) if c.hello() && c.hireling && !c.control => Some("view only"),
+            Some(c) if c.hello() && c.hireling && !offered => Some("switched off"),
+            Some(c) if c.hello() && c.hireling => return,
+            _ => None,
+        };
+        if let Some(c) = c {
+            c.hireling = false;
+        }
+        if let Some(why) = why {
+            out.send(ch, hireling_closed(why));
+        }
+        self.hireling_ch = None;
+        serve.hireling_close(ch);
     }
 
     fn greet(&mut self, serve: &mut impl Serve, hellos: &[u32], out: &mut Out) {
@@ -1133,6 +1225,9 @@ impl Server {
             }
             if c.kind == Kind::Phone && serve.display_offered() {
                 hello["display"] = json!(true);
+            }
+            if c.kind == Kind::Phone && serve.hireling_offered() {
+                hello["hireling"] = json!(true);
             }
             serve.hello(&mut hello);
             out.send(ch, hello);
@@ -1512,6 +1607,50 @@ pub fn afar_files_error(project: &str, path: &str, why: &str) -> Value {
     json!({"t": "error", "for": what, "project": project, "path": path, "text": why})
 }
 
+/// What a phone says in its voice session with the Hireling. One with a
+/// field missing reads as None and is dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hireling {
+    Open,
+    Close,
+    /// The microphone: base64url of s16le mono at 16 kHz, unpadded.
+    Audio(String),
+    /// A sentence typed rather than said.
+    Say(String),
+    /// `hush`, `stop`, `mic_on` or `mic_off`.
+    Event(String),
+    /// The answer to a yes or no question, by the question's id, which
+    /// the Hireling may have made a number.
+    Answer(String, bool),
+}
+
+impl Hireling {
+    pub fn read(msg: &Value) -> Option<Hireling> {
+        let text = |k: &str| msg[k].as_str().map(str::to_string);
+        Some(match msg["t"].as_str()? {
+            "hireling_open" => Hireling::Open,
+            "hireling_close" => Hireling::Close,
+            "hireling_audio" => Hireling::Audio(text("pcm")?),
+            "hireling_say" => Hireling::Say(text("text")?),
+            "hireling_event" => Hireling::Event(text("e")?),
+            "hireling_answer" => {
+                let id = match &msg["id"] {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return None,
+                };
+                Hireling::Answer(id, msg["yes"].as_bool()?)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Tells a phone its voice session with the Hireling is over.
+pub fn hireling_closed(why: &str) -> Value {
+    json!({"t": "hireling_closed", "why": why})
+}
+
 fn error(text: &str) -> Value {
     json!({"t": "error", "text": text})
 }
@@ -1648,6 +1787,9 @@ mod tests {
         /// It shows its screen, and what the stream was told, in order.
         display: bool,
         displayed: Vec<String>,
+        /// It offers the Hireling by voice, and what the Hireling heard.
+        hireling: bool,
+        hired: Vec<String>,
         /// `s1` is a Folio with these replies.
         replies: Option<Vec<String>>,
         acted: Vec<(String, Act)>,
@@ -1721,6 +1863,18 @@ mod tests {
         }
         fn display_stop(&mut self) {
             self.displayed.push("stop".into());
+        }
+        fn hireling_offered(&self) -> bool {
+            self.hireling
+        }
+        fn hireling_open(&mut self, ch: u32) {
+            self.hired.push(format!("open {ch}"));
+        }
+        fn hireling_close(&mut self, ch: u32) {
+            self.hired.push(format!("close {ch}"));
+        }
+        fn hireling(&mut self, ch: u32, heard: &Hireling) {
+            self.hired.push(format!("{ch} {heard:?}"));
         }
         fn sessions(&self) -> Value {
             json!({"t": "sessions", "list": [{"id": "s1"}]})
@@ -2149,6 +2303,98 @@ mod tests {
         server.close(1);
         server.answer(&mut serve, 0);
         assert_eq!(serve.displayed.len(), 2);
+    }
+
+    #[test]
+    fn the_newest_phone_to_open_the_hireling_takes_it_and_a_hello_ends_it() {
+        let mut serve = Fake {
+            hireling: true,
+            ..Fake::default()
+        };
+        let mut server = Server::default();
+        for ch in [1, 2] {
+            server.open(ch);
+            server.heard(ch, "phone", &json!({"t": "hello", "v": 3}), 0, || {
+                "S".into()
+            });
+        }
+        let out = server.answer(&mut serve, 0);
+        assert!(out
+            .msgs
+            .iter()
+            .all(|(_, m)| m["t"] != "hello" || m["hireling"] == true));
+        let m = |n: u64, v: Value| {
+            let mut v = v;
+            v["s"] = json!("S");
+            v["n"] = json!(n);
+            v
+        };
+        // Audio before any open is dropped without a word.
+        server.heard(
+            1,
+            "phone",
+            &m(1, json!({"t": "hireling_audio", "seq": 0, "pcm": "AAA"})),
+            0,
+            || unreachable!(),
+        );
+        server.heard(
+            1,
+            "phone",
+            &m(2, json!({"t": "hireling_open"})),
+            0,
+            || unreachable!(),
+        );
+        server.heard(
+            1,
+            "phone",
+            &m(3, json!({"t": "hireling_audio", "seq": 1, "pcm": "AAA"})),
+            0,
+            || unreachable!(),
+        );
+        server.heard(
+            1,
+            "phone",
+            &m(4, json!({"t": "hireling_answer", "id": 7, "yes": true})),
+            0,
+            || unreachable!(),
+        );
+        assert!(server.answer(&mut serve, 0).msgs.is_empty());
+        server.heard(
+            2,
+            "phone",
+            &m(1, json!({"t": "hireling_open"})),
+            0,
+            || unreachable!(),
+        );
+        let out = server.answer(&mut serve, 0);
+        assert_eq!(out.msgs.len(), 1);
+        assert_eq!(out.msgs[0].0, 1);
+        assert_eq!(out.msgs[0].1["why"], "opened on another phone");
+        // The phone that lost it is told it is not open.
+        server.heard(
+            1,
+            "phone",
+            &m(5, json!({"t": "hireling_say", "text": "hi"})),
+            0,
+            || unreachable!(),
+        );
+        assert_eq!(
+            server.answer(&mut serve, 0).msgs[0].1["t"],
+            "hireling_closed"
+        );
+        server.heard(2, "phone", &json!({"t": "hello", "v": 3}), 0, || "T".into());
+        server.answer(&mut serve, 0);
+        assert_eq!(
+            serve.hired,
+            [
+                "open 1",
+                "1 Audio(\"AAA\")",
+                "1 Answer(\"7\", true)",
+                "close 1",
+                "open 2",
+                "close 2",
+            ]
+        );
     }
 
     fn of<'a>(msgs: &'a [Value], t: &str) -> Vec<&'a Value> {

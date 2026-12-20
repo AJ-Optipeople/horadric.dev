@@ -754,6 +754,52 @@ PC's screen on the phone" in the Town Portal key's menu (kept as
 A PC before 0.46 ignores all three; the page never sends them without
 `display` in hello.
 
+## Added in 0.49: the Hireling by voice
+
+The phone talks with the Hireling, the PC's voice assistant, as if at
+the PC's microphone: the phone records, the PC hears, thinks and acts,
+and its spoken answer plays on the phone. Only a phone, and only one at
+a time. Every message the phone sends here needs control, so none is
+taken while "Phones can type here" is off.
+
+- The hello answer gains `"hireling":true` when this PC offers it. The
+  page shows nothing of the feature otherwise.
+- `{"t":"hireling_open"}` starts the voice session for this phone. A
+  second phone opening takes it over; the first hears
+  `hireling_closed` "opened on another phone".
+- `{"t":"hireling_audio","seq":<n>,"pcm":"<b64url>"}`: the microphone,
+  s16le mono at 16000 Hz, b64url without padding, normally 40 ms (1280
+  bytes) a frame. Dropped without a word while no session is open.
+- `{"t":"hireling_close"}` ends it. A new hello, the phone leaving or
+  control being switched off ends it too.
+- `{"t":"hireling_say","text"}`: a sentence typed rather than said.
+- `{"t":"hireling_event","e":"hush"|"stop"|"mic_on"|"mic_off"}`.
+- `{"t":"hireling_answer","id","yes":true|false}` answers a
+  `hireling_ask`. `id` is as the ask sent it.
+
+What the PC sends the phone holding the session:
+
+- `{"t":"hireling_state","state":"idle"|"listening"|"thinking"|"acting"|"speaking"|"paused"|"asking"|"error","locked":true|false}`
+- `{"t":"hireling_heard","text","final":true|false}`: what it heard,
+  the draft so far until `final`.
+- `{"t":"hireling_line","text"}`: a line it says.
+- `{"t":"hireling_ask","id","text"}`: a yes or no question.
+- `{"t":"hireling_voice","seq":<n>,"rate":24000,"pcm":"<b64url>"}`: its
+  speech, s16le mono.
+- `{"t":"hireling_voice_end"}`: the reply is over.
+- `{"t":"hireling_voice_stop"}`: hushed or barged in on; drop what is
+  buffered.
+- `{"t":"hireling_closed","why":"<a few words>"}`: the session is over:
+  "opened on another phone", "not open" (a message other than audio
+  with no session), "view only", "switched off", "not offered here".
+
+The speech and its end and stop go ahead of everything else the PC
+sends, screen keyframes included, in order among themselves. Speech
+that waited 3 seconds for the relay is dropped, so `seq` may skip.
+
+A PC before 0.49 ignores them all; the page never sends them without
+`hireling` in hello.
+
 ## Protocol v3: raw streams
 
 For another PC of the same human (a brother, see

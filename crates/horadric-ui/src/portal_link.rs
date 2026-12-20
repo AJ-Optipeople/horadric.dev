@@ -7,6 +7,7 @@
 //! [`crate::brothers`] before anything reaches the phones' side.
 //! The protocol is in `docs/PORTAL.md`.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -54,10 +55,20 @@ pub enum Incoming {
 /// The relay's frames are at most 1 MB.
 const MAX_FRAME: usize = 1 << 20;
 
-/// A frame for the writer: (is text, bytes).
 /// A frame for the writer: whether it is text, its bytes, and what counts
-/// it while it waits, so a sender can tell when it went.
+/// it while it waits, so a sender can tell when it went. One with no bytes
+/// only wakes the writer to look at the voice lane.
 type Out = (bool, Vec<u8>, Option<Arc<AtomicUsize>>);
+
+/// The voice lane: sealed frames of the Hireling's talk with a phone,
+/// with when each was queued, None for one that is never dropped. The writer empties it before every frame of
+/// the main queue, so speech never waits behind a screen's keyframes.
+type Voice = Arc<Mutex<VecDeque<(Option<Instant>, Vec<u8>)>>>;
+
+/// How old speech may get in the lane before it is dropped: speech
+/// that late is better skipped than played late, and a link too slow to
+/// keep up must not grow the lane without end.
+const VOICE_STALE: Duration = Duration::from_secs(3);
 
 /// A WinHTTP handle that may cross threads. Whoever takes it out of the
 /// shared slot closes it, so it is closed exactly once.
@@ -106,6 +117,7 @@ pub struct Link {
     stop: Arc<AtomicBool>,
     slot: Slot,
     out: Option<Sender<Out>>,
+    voice: Voice,
     /// Which link this is to [`crate::brothers`].
     generation: u64,
 }
@@ -123,6 +135,7 @@ impl Link {
         let stop = Arc::new(AtomicBool::new(false));
         let slot: Slot = Arc::new(Mutex::new(None));
         let (out, rx) = mpsc::channel::<Out>();
+        let voice = Voice::default();
         let generation = {
             let out = out.clone();
             crate::brothers::start(
@@ -155,10 +168,10 @@ impl Link {
         };
         let dialed = Arc::new(AtomicU64::new(0));
         {
-            let slot = slot.clone();
+            let (slot, voice) = (slot.clone(), voice.clone());
             std::thread::Builder::new()
                 .name("portal-send".into())
-                .spawn(move || write_loop(rx, slot))
+                .spawn(move || write_loop(rx, &voice, slot))
                 .ok();
         }
         {
@@ -202,6 +215,7 @@ impl Link {
             stop,
             slot,
             out: Some(out),
+            voice,
             generation,
         }
     }
@@ -231,19 +245,43 @@ impl Link {
     /// A way to send that another thread can keep, for an answer that
     /// takes a while to find. Sends nothing once the link is gone.
     pub fn outbox(&self) -> Outbox {
-        Outbox(self.out.clone())
+        Outbox {
+            out: self.out.clone(),
+            voice: self.voice.clone(),
+        }
     }
 }
 
 /// Sends to phones from any thread, as [`Link::send`] does.
-pub struct Outbox(Option<Sender<Out>>);
+pub struct Outbox {
+    out: Option<Sender<Out>>,
+    voice: Voice,
+}
 
 impl Outbox {
     pub fn send(&self, ch: u32, key: &[u8; 32], msg: &serde_json::Value) {
         let sealed = seal(key, msg.to_string().as_bytes());
-        if let Some(out) = &self.0 {
+        if let Some(out) = &self.out {
             let _ = out.send((false, frame(ch, &sealed), None));
         }
+    }
+
+    /// Sends ahead of everything [`Outbox::send`] queued, in order with
+    /// the other voice frames: the Hireling's speech and what must keep
+    /// its place among it, such as the word to stop playing.
+    pub fn send_voice(&self, ch: u32, key: &[u8; 32], msg: &serde_json::Value) {
+        let Some(out) = &self.out else {
+            return;
+        };
+        // Only the speech itself goes stale; the word that it ended or
+        // must stop is never skipped.
+        let speech = msg["t"] == "hireling_voice";
+        let sealed = seal(key, msg.to_string().as_bytes());
+        self.voice
+            .lock()
+            .unwrap()
+            .push_back((speech.then(Instant::now), frame(ch, &sealed)));
+        let _ = out.send((false, Vec::new(), None));
     }
 
     /// Sends as [`Outbox::send`] does, with `flight` one higher until the
@@ -258,7 +296,7 @@ impl Outbox {
     ) {
         let sealed = seal(key, msg.to_string().as_bytes());
         flight.fetch_add(1, Ordering::SeqCst);
-        let sent = self.0.as_ref().is_some_and(|out| {
+        let sent = self.out.as_ref().is_some_and(|out| {
             out.send((false, frame(ch, &sealed), Some(flight.clone())))
                 .is_ok()
         });
@@ -295,8 +333,8 @@ fn ms(origin: Instant) -> u64 {
     origin.elapsed().as_millis() as u64
 }
 
-fn write_loop(rx: Receiver<Out>, slot: Slot) {
-    for (text, frame, flight) in rx {
+fn write_loop(rx: Receiver<Out>, voice: &Voice, slot: Slot) {
+    let write = |text: bool, frame: &[u8]| {
         let socket = slot.lock().unwrap().clone();
         if let Some(s) = socket.filter(|s| !s.closed.load(Ordering::SeqCst)) {
             let kind = if text {
@@ -305,8 +343,24 @@ fn write_loop(rx: Receiver<Out>, slot: Slot) {
                 WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
             };
             unsafe {
-                WinHttpWebSocketSend(s.ws, kind, Some(&frame));
+                WinHttpWebSocketSend(s.ws, kind, Some(frame));
             }
+        }
+    };
+    for (text, frame, flight) in rx {
+        // Taken one at a time, so a voice frame queued while another is
+        // written still goes before the next main frame.
+        loop {
+            let next = voice.lock().unwrap().pop_front();
+            let Some((queued, frame)) = next else {
+                break;
+            };
+            if queued.is_none_or(|at| at.elapsed() <= VOICE_STALE) {
+                write(false, &frame);
+            }
+        }
+        if !frame.is_empty() {
+            write(text, &frame);
         }
         if let Some(flight) = flight {
             flight.fetch_sub(1, Ordering::SeqCst);
