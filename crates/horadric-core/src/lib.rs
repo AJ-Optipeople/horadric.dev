@@ -80,6 +80,7 @@ pub mod mesh;
 pub mod naming;
 pub mod node;
 pub mod nodes;
+pub mod old_bridge;
 pub mod overlap;
 pub mod pack;
 pub mod phoning;

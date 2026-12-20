@@ -1096,6 +1096,23 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // running the status line from wherever it pointed.
     let status_settings = store::write_status_settings(&console::host_program());
     let mcp_config = store::write_mcp_config(&console::host_program());
+    // Every update ends in this start, so a bridge an older plan suggested
+    // goes before it times out another session. A dev instance leaves the
+    // user's Claude settings alone, as it does the hooks.
+    if !horadric_hooks::dev() {
+        std::thread::spawn(|| match crate::accounts::forget_old_browser_bridge() {
+            Ok(gone) if !gone.is_empty() => {
+                eprintln!(
+                    "horadric: took the old browser bridge out of .claude.json: {}",
+                    gone.join(", ")
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("horadric: could not check .claude.json for the old browser bridge: {e}")
+            }
+        });
+    }
     town::set(saved.towns());
     town::make();
     town::start(&saved.home_usage);

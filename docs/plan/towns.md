@@ -106,7 +106,7 @@ at on a dev instance.
    and which connectors it has.
 2. **A browser profile per town.** WebView2 profiles in the one user
    data folder (`ICoreWebView2ControllerOptions` with a `ProfileName`),
-   so one environment and one DevTools port serve every profile.
+   so one environment serves every profile.
    Projects keep the default profile. The browser tools already go
    through Horadric, so an agent in a town drives its town's profile.
 3. **A Claude home per town.** The town's sessions start with

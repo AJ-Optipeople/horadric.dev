@@ -50,9 +50,11 @@ read from code.
    `exe` spawns that program (`listener.rs:97`, `app.rs:2955`);
    `/horadric/new` starts an agent anywhere. Web pages are kept out by the
    Origin check; other local processes and other Windows users are not.
-4. **Fixed: an unauthenticated DevTools port.** WebView2 no longer starts
-   with a remote debugging port. It only reopens one for a single run when
-   a browser started by an older build still holds the shared profile.
+4. **Fixed: an unauthenticated DevTools port.** WebView2 never starts
+   with a remote debugging port, and an older build's port is never
+   joined. A Chrome DevTools MCP once bridged to that port has nothing to
+   reach, so Horadric takes such a bridge out of `~/.claude.json` at
+   start; the built-in browser tools replace it.
    `browser_devtools` now takes only an allowlist of CDP methods, and
    `Network.getCookies` answers only for the tab's own page.
 5. **Medium: guessable session ids.** Ids are `<name>-<seconds since

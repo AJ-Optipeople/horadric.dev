@@ -148,6 +148,50 @@ pub fn trust(dir: &Path) -> io::Result<()> {
     Err(io::Error::other("Claude Code kept writing its settings"))
 }
 
+/// Takes the old browser bridge out of `.claude.json` (see
+/// [`horadric_core::old_bridge`]) and says what it took. Only those keys
+/// are cut from the text, and the file is read again just before the
+/// rename as [`trust`] does, so nothing claude.exe wrote meanwhile is lost.
+pub fn forget_old_browser_bridge() -> io::Result<Vec<String>> {
+    let path =
+        config_path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
+    let ports: Vec<u16> = legacy_devtools_port().into_iter().collect();
+    for _ in 0..5 {
+        let before = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let Ok(text) = std::str::from_utf8(&before) else {
+            return Ok(Vec::new());
+        };
+        let Some((after, gone)) = horadric_core::old_bridge::forget(text, &ports) else {
+            return Ok(Vec::new());
+        };
+        let tmp = path.with_extension("json.horadric-tmp");
+        fs::write(&tmp, after)?;
+        if fs::read(&path).ok().as_deref() != Some(before.as_slice()) {
+            let _ = fs::remove_file(&tmp);
+            continue;
+        }
+        fs::rename(&tmp, &path)?;
+        return Ok(gone);
+    }
+    Err(io::Error::other("Claude Code kept writing its settings"))
+}
+
+/// The DevTools port a Horadric from before 2026-11-04 opened on the pane,
+/// if its file is still there: a bridge by another name that points at it
+/// is the old bridge too.
+fn legacy_devtools_port() -> Option<u16> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let file = Path::new(&local)
+        .join("Horadric")
+        .join("web")
+        .join("devtools-port");
+    fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
 /// Whether Claude Code would start in `dir` without asking whether to
 /// trust it.
 pub fn trusted(dir: &Path) -> bool {
