@@ -3,9 +3,12 @@
 //! like Hireling to be always on and just be able to press a button to
 //! speak to it always, no matter what program or game I'm in").
 //!
-//! What a key is and its name ([`TalkKey`]), which keys may be one
-//! ([`TalkKey::refused`]), the two ways of talking ([`Mode`]), and what a
-//! press comes to: a hold that sends, or a tap ([`Presses`], [`tap_does`]).
+//! What a key is and its name ([`TalkKey`]), a talk key made of
+//! modifiers and at most one key ([`Combo`]), which may be one
+//! ([`Combo::refused`]), how a combo is picked by holding it ([`Build`])
+//! and heard while held ([`Matcher`]), the two ways of talking ([`Mode`]),
+//! and what a press comes to: a hold that sends, or a tap ([`Presses`],
+//! [`tap_does`]).
 //! No Win32 here: keys are virtual key codes and mouse buttons as numbers,
 //! as a low level hook reports them.
 
@@ -239,20 +242,377 @@ fn key_name(vk: u16) -> String {
     }
 }
 
+/// The modifiers a [`Combo`] holds, either side alike, as bits.
+pub const CTRL: u8 = 1;
+pub const SHIFT: u8 = 2;
+pub const ALT: u8 = 4;
+
+/// The modifier bit of a virtual key, left, right or either; 0 for a key
+/// that is not one.
+pub fn mod_bit(vk: u16) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => SHIFT,
+        0x11 | 0xA2 | 0xA3 => CTRL,
+        0x12 | 0xA4 | 0xA5 => ALT,
+        _ => 0,
+    }
+}
+
+/// A talk key as the human holds it (decided 2026-12-20, "talk keys must
+/// take combinations", Discord style): modifiers, either side, and at
+/// most one other key or mouse button. Two shapes are kept apart so one
+/// combo has one form: a lone modifier is its key, sided ("Right Ctrl",
+/// `mods` 0), and a combo of modifiers only has two or more and no key
+/// ("Ctrl + Shift").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Combo {
+    pub mods: u8,
+    pub key: Option<TalkKey>,
+}
+
+/// Why a combo can not be a talk key, short enough for the cube's line.
+const OWN_CHORD: &str = "That is my own chord";
+const SHORTCUT: &str = "That is a common shortcut";
+const TYPES: &str = "That key types";
+
+impl Combo {
+    /// One key or button alone, as every talk key was before combos.
+    pub fn single(key: TalkKey) -> Combo {
+        Combo {
+            mods: 0,
+            key: Some(key),
+        }
+    }
+
+    /// "Ctrl + Shift + Mouse 5", "Right Ctrl", "Ctrl + Shift".
+    pub fn name(self) -> String {
+        let mut parts: Vec<String> = [(CTRL, "Ctrl"), (SHIFT, "Shift"), (ALT, "Alt")]
+            .iter()
+            .filter(|(b, _)| self.mods & b != 0)
+            .map(|(_, n)| n.to_string())
+            .collect();
+        parts.extend(self.key.map(TalkKey::name));
+        parts.join(" + ")
+    }
+
+    /// A combo as [`Combo::name`] writes it, any case; a single key's name
+    /// as state.json has always kept it reads as that key alone.
+    pub fn parse(s: &str) -> Option<Combo> {
+        let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+        if parts.len() == 1 {
+            return TalkKey::parse(parts[0]).map(Combo::single);
+        }
+        let mut mods = 0u8;
+        let mut key = None;
+        for (i, p) in parts.iter().enumerate() {
+            let bit = match p.to_ascii_lowercase().as_str() {
+                "ctrl" => CTRL,
+                "shift" => SHIFT,
+                "alt" => ALT,
+                _ => 0,
+            };
+            match bit {
+                0 if i + 1 == parts.len() => key = Some(TalkKey::parse(p)?),
+                0 => return None,
+                b => mods |= b,
+            }
+        }
+        let c = Combo { mods, key };
+        c.well_formed().then_some(c)
+    }
+
+    /// The one form: a key, or two modifiers or more without one, and
+    /// never a modifier key beside modifiers.
+    fn well_formed(self) -> bool {
+        match self.key {
+            None => self.mods.count_ones() >= 2,
+            Some(TalkKey::Key(vk)) if mod_bit(vk) != 0 => self.mods == 0,
+            Some(_) => true,
+        }
+    }
+
+    /// Packed into one number for a hook to read without a lock: the key
+    /// as [`TalkKey::pack`] packs it, the modifiers above. 0 is none.
+    pub fn pack(c: Option<Combo>) -> u32 {
+        c.map_or(0, |c| TalkKey::pack(c.key) | (u32::from(c.mods) << 24))
+    }
+
+    pub fn unpack(n: u32) -> Option<Combo> {
+        if n == 0 {
+            return None;
+        }
+        let key = TalkKey::unpack(n & 0xFF_FFFF);
+        Some(Combo {
+            mods: (n >> 24) as u8 & (CTRL | SHIFT | ALT),
+            key,
+        })
+    }
+
+    /// Whether `other` lies inside this combo: its modifiers and its key.
+    fn holds(self, other: Combo) -> bool {
+        self.mods & other.mods == other.mods && self.key == other.key
+    }
+
+    /// Why this can not be a talk key, None when it can, short enough for
+    /// the cube's line. The key part is swallowed while held, so a combo
+    /// that types or is a shortcut everyone uses would be lost to every
+    /// program; and one holding the Hireling's own chord (`chord`) would
+    /// fight it.
+    pub fn refused(self, chord: Option<Combo>) -> Option<&'static str> {
+        if chord.is_some_and(|c| self.holds(c)) {
+            return Some(OWN_CHORD);
+        }
+        let Some(key) = self.key else {
+            return None;
+        };
+        if self.mods == 0 {
+            return brief_refusal(key);
+        }
+        let TalkKey::Key(vk) = key else {
+            return None;
+        };
+        let types = matches!(vk, 0x08 | 0x09 | 0x0D | 0x20 | 0x30..=0x39 | 0x41..=0x5A);
+        match vk {
+            0x1B => Some("Esc is my stop key"),
+            0x5B | 0x5C => Some("That is Windows' key"),
+            _ if types && self.mods == SHIFT => Some(TYPES),
+            // Copy, paste, cut, undo, redo, select all, save.
+            0x41 | 0x43 | 0x53 | 0x56 | 0x58 | 0x59 | 0x5A if self.mods & CTRL != 0 => {
+                Some(SHORTCUT)
+            }
+            // Alt+Tab, Alt+F4, Ctrl+Alt+Delete.
+            0x09 | 0x73 | 0x2E if self.mods & ALT != 0 => Some(SHORTCUT),
+            _ => None,
+        }
+    }
+
+    /// Whether holding it swallows its key: only a key that is not a
+    /// modifier is swallowed, so Windows and other programs never see a
+    /// Ctrl or Shift stuck down or missing.
+    pub fn swallows(self) -> bool {
+        match self.key {
+            Some(TalkKey::Key(vk)) => mod_bit(vk) == 0,
+            Some(TalkKey::Mouse(_)) => true,
+            None => false,
+        }
+    }
+}
+
+/// What a hook saw: a key by its virtual key code, or a mouse button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Key(u16),
+    Button(Button),
+}
+
+impl Input {
+    fn is(self, key: TalkKey) -> bool {
+        match (self, key) {
+            (Input::Key(a), TalkKey::Key(b)) => a == b,
+            (Input::Button(a), TalkKey::Mouse(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn mod_bit(self) -> u8 {
+        match self {
+            Input::Key(vk) => mod_bit(vk),
+            Input::Button(_) => 0,
+        }
+    }
+
+    /// The key or button it is.
+    pub fn key(self) -> TalkKey {
+        match self {
+            Input::Key(vk) => TalkKey::Key(vk),
+            Input::Button(b) => TalkKey::Mouse(b),
+        }
+    }
+}
+
+impl From<TalkKey> for Input {
+    fn from(k: TalkKey) -> Input {
+        match k {
+            TalkKey::Key(vk) => Input::Key(vk),
+            TalkKey::Mouse(b) => Input::Button(b),
+        }
+    }
+}
+
+/// What a talk key's press did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// The whole combo of slot `n` is down: talking starts.
+    Down(usize),
+    /// A part of it came up: what was said goes.
+    Up(usize),
+    /// Another key went down while a combo that swallows nothing was held:
+    /// it was a shortcut, not talking (Ctrl + Shift, then T), so nothing
+    /// is sent.
+    Cancel(usize),
+}
+
+/// The talk keys heard while held, on the hook's thread: which combo is
+/// down, and which swallowed key's up is still to be swallowed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Matcher {
+    held: Option<usize>,
+    swallowing: [bool; 2],
+}
+
+impl Matcher {
+    /// `input` went down or up with `mods` held just before it. Whether
+    /// to swallow it, and what it did.
+    pub fn event(
+        &mut self,
+        combos: [Option<Combo>; 2],
+        input: Input,
+        down: bool,
+        mods: u8,
+    ) -> (bool, Option<Act>) {
+        let bit = input.mod_bit();
+        let after = match (bit, down) {
+            (0, _) => mods,
+            (b, true) => mods | b,
+            (b, false) => mods & !b,
+        };
+        for (slot, c) in combos.iter().enumerate() {
+            let Some(c) = *c else { continue };
+            let main = c.key.is_some_and(|k| input.is(k));
+            if down && main {
+                if self.held == Some(slot) || self.swallowing[slot] {
+                    // A held key's repeat.
+                    return (self.swallowing[slot], None);
+                }
+                if after & c.mods == c.mods && self.held.is_none() {
+                    self.held = Some(slot);
+                    self.swallowing[slot] = c.swallows();
+                    return (c.swallows(), Some(Act::Down(slot)));
+                }
+                continue;
+            }
+            if down && c.key.is_none() && bit != 0 {
+                let whole = after & c.mods == c.mods && mods & c.mods != c.mods;
+                if whole && self.held.is_none() {
+                    self.held = Some(slot);
+                    return (false, Some(Act::Down(slot)));
+                }
+                continue;
+            }
+            if !down && main {
+                let swallow = std::mem::take(&mut self.swallowing[slot]);
+                let act = (self.held == Some(slot)).then(|| {
+                    self.held = None;
+                    Act::Up(slot)
+                });
+                return (swallow, act);
+            }
+            if !down && bit & c.mods != 0 && self.held == Some(slot) {
+                self.held = None;
+                return (false, Some(Act::Up(slot)));
+            }
+            if down && bit == 0 && self.held == Some(slot) && !c.swallows() {
+                self.held = None;
+                return (false, Some(Act::Cancel(slot)));
+            }
+        }
+        (false, None)
+    }
+
+    /// Let go of without an up, as [`Presses::forget`].
+    pub fn forget(&mut self) {
+        *self = Matcher::default();
+    }
+}
+
+/// A combo being picked by holding it: everything pressed is gathered,
+/// and the combo is taken as the first part of it is let go, so Ctrl,
+/// then Shift, then letting go takes Ctrl + Shift.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Build {
+    /// The modifier keys pressed, sided, in order.
+    mods: Vec<u16>,
+    key: Option<TalkKey>,
+}
+
+/// What a press or a release did to a [`Build`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Built {
+    Nothing,
+    /// Esc alone: keep what was there.
+    Keep,
+    /// Backspace alone: no key at all.
+    Clear,
+    /// It grew, to show as it is held.
+    Growing(Combo),
+    /// A part was let go: this is the combo.
+    Took(Combo),
+}
+
+impl Build {
+    /// `input` went down or up. Whether to swallow it, and what it did.
+    /// Modifiers are never swallowed; the key is, down and up.
+    pub fn event(&mut self, input: Input, down: bool) -> (bool, Built) {
+        let empty = self.mods.is_empty() && self.key.is_none();
+        let bit = input.mod_bit();
+        match (down, input) {
+            (true, Input::Key(0x1B)) if empty => return (true, Built::Keep),
+            (true, Input::Key(0x08)) if empty => return (true, Built::Clear),
+            (true, Input::Key(vk)) if bit != 0 => {
+                if !self.mods.contains(&vk) {
+                    self.mods.push(vk);
+                }
+                return (false, Built::Growing(self.combo()));
+            }
+            (true, _) => {
+                self.key = Some(input.key());
+                return (true, Built::Growing(self.combo()));
+            }
+            _ => {}
+        }
+        let part = match input {
+            Input::Key(vk) if bit != 0 => self.mods.contains(&vk),
+            _ => self.key.is_some_and(|k| input.is(k)),
+        };
+        if !part {
+            return (false, Built::Nothing);
+        }
+        let took = self.combo();
+        *self = Build::default();
+        (bit == 0, Built::Took(took))
+    }
+
+    /// The combo held so far, in its one form.
+    pub fn combo(&self) -> Combo {
+        let mods = self.mods.iter().fold(0, |m, vk| m | mod_bit(*vk));
+        match self.key {
+            Some(key) => Combo {
+                mods,
+                key: Some(key),
+            },
+            None if mods.count_ones() >= 2 => Combo { mods, key: None },
+            None => Combo {
+                mods: 0,
+                key: self.mods.first().map(|vk| TalkKey::Key(*vk)),
+            },
+        }
+    }
+}
+
 /// A talk key slot as state.json keeps it: None is the default, an empty
 /// name is none at all, else the key. A name no longer understood is the
 /// default.
-pub fn saved(slot: Option<&str>, default: TalkKey) -> Option<TalkKey> {
+pub fn saved(slot: Option<&str>, default: Combo) -> Option<Combo> {
     match slot {
         None => Some(default),
         Some("") => None,
-        Some(name) => Some(TalkKey::parse(name).unwrap_or(default)),
+        Some(name) => Some(Combo::parse(name).unwrap_or(default)),
     }
 }
 
 /// What state.json keeps of a slot holding `key`: nothing when it is the
 /// default.
-pub fn to_save(key: Option<TalkKey>, default: TalkKey) -> Option<String> {
+pub fn to_save(key: Option<Combo>, default: Combo) -> Option<String> {
     match key {
         Some(k) if k == default => None,
         Some(k) => Some(k.name()),
@@ -283,17 +643,27 @@ pub enum Pick {
     First { refused: Option<&'static str> },
     /// Key 1 taken and ready to try; a second may be pressed.
     Second {
-        first: TalkKey,
+        first: Combo,
         refused: Option<&'static str>,
     },
+    /// A combo being held, not yet let go, shown as it grows; `then` is
+    /// the step it is for.
+    Holding { combo: Combo, then: Step },
     /// Both steps done: the line says how to talk until the first talk.
     Done {
-        first: TalkKey,
-        second: Option<TalkKey>,
+        first: Combo,
+        second: Option<Combo>,
     },
     /// Esc before key 1: nothing chosen, and the line says a click picks
     /// one, right there, until the cube goes (asked again next start).
     Later,
+}
+
+/// The step a held combo is for, kept while it is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    First,
+    Second(Combo),
 }
 
 impl Pick {
@@ -304,8 +674,8 @@ impl Pick {
     /// The slot a press is taken for now, None once done.
     pub fn slot(&self) -> Option<usize> {
         match self {
-            Pick::First { .. } => Some(0),
-            Pick::Second { .. } => Some(1),
+            Pick::First { .. } | Pick::Holding { then: Step::First, .. } => Some(0),
+            Pick::Second { .. } | Pick::Holding { .. } => Some(1),
             Pick::Done { .. } | Pick::Later => None,
         }
     }
@@ -315,10 +685,37 @@ impl Pick {
         matches!(self, Pick::Second { .. } | Pick::Done { .. })
     }
 
-    /// `key` was pressed. A refused one is said why and listened past.
-    pub fn pressed(self, key: TalkKey) -> Pick {
-        let why = brief_refusal(key);
+    /// The step it is at, while it listens.
+    fn step(self) -> Option<Step> {
         match self {
+            Pick::First { .. } => Some(Step::First),
+            Pick::Second { first, .. } => Some(Step::Second(first)),
+            Pick::Holding { then, .. } => Some(then),
+            _ => None,
+        }
+    }
+
+    /// A combo is being held and has grown to `combo`.
+    pub fn holding(self, combo: Combo) -> Pick {
+        match self.step() {
+            Some(then) => Pick::Holding { combo, then },
+            None => self,
+        }
+    }
+
+    /// `key` was let go of, `chord` the Hireling's own. A refused one is
+    /// said why and listened past.
+    pub fn pressed(self, key: Combo, chord: Option<Combo>) -> Pick {
+        let why = key.refused(chord);
+        let at = match self.step() {
+            Some(Step::First) => Pick::First { refused: None },
+            Some(Step::Second(first)) => Pick::Second {
+                first,
+                refused: None,
+            },
+            None => self,
+        };
+        match at {
             Pick::First { .. } => match why {
                 Some(why) => Pick::First { refused: Some(why) },
                 None => Pick::Second {
@@ -352,6 +749,16 @@ impl Pick {
                 first,
                 second: None,
             },
+            Pick::Holding {
+                then: Step::First, ..
+            } => Pick::Later,
+            Pick::Holding {
+                then: Step::Second(first),
+                ..
+            } => Pick::Done {
+                first,
+                second: None,
+            },
             done => done,
         }
     }
@@ -359,9 +766,9 @@ impl Pick {
     /// The two slots as this leaves them, from what they are `now`. Key 1
     /// replaces slot 1; slot 2 keeps its key unless a new one was pressed
     /// or it would now be key 1 twice.
-    pub fn keys(&self, now: [Option<TalkKey>; 2]) -> [Option<TalkKey>; 2] {
+    pub fn keys(&self, now: [Option<Combo>; 2]) -> [Option<Combo>; 2] {
         let (first, second) = match *self {
-            Pick::First { .. } | Pick::Later => return now,
+            Pick::First { .. } | Pick::Later | Pick::Holding { .. } => return now,
             Pick::Second { first, .. } | Pick::Done { first, second: None } => (first, None),
             Pick::Done { first, second } => (first, second),
         };
@@ -380,9 +787,11 @@ impl Pick {
             Pick::First { refused: Some(why) } | Pick::Second { refused: Some(why), .. } => {
                 why.to_string()
             }
-            Pick::Second { first, .. } | Pick::Done { first, second: None } => {
-                fit(format!("Hold {} to talk", first.name()), "Hold it to talk")
-            }
+            Pick::Second { first, .. } | Pick::Done { first, second: None } => fit(
+                format!("Hold {} to talk", first.name()),
+                &fit(first.name(), "Hold it to talk"),
+            ),
+            Pick::Holding { combo, .. } => fit(combo.name(), "Let go to take it"),
             Pick::Done {
                 second: Some(k), ..
             } => fit(format!("{} talks too", k.name()), "Both keys talk now"),
@@ -397,6 +806,7 @@ impl Pick {
             Pick::First { .. } => "press another key or button, esc: later",
             Pick::Second { refused: None, .. } => "press a second key to add one, esc skips",
             Pick::Second { .. } => "press another, esc skips",
+            Pick::Holding { .. } => "let go to take it",
             Pick::Done { .. } => "click me to choose again",
             Pick::Later => "click me, then press the key",
         }
@@ -423,6 +833,9 @@ pub enum Release {
     Send,
     /// A tap: nothing is sent.
     Tap,
+    /// It turned out a shortcut ([`Act::Cancel`]): nothing is sent and
+    /// nothing else is done.
+    Cancel,
 }
 
 /// The talk keys' presses, from the hook: which key holds the
@@ -541,14 +954,20 @@ mod tests {
 
     #[test]
     fn a_slot_keeps_its_default_unwritten_and_none_as_empty() {
-        let d = TalkKey::default_mouse(false);
+        let d = Combo::single(TalkKey::default_mouse(false));
+        let f13 = Combo::single(TalkKey::Key(0x7C));
         assert_eq!(saved(None, d), Some(d));
         assert_eq!(saved(Some(""), d), None);
-        assert_eq!(saved(Some("F13"), d), Some(TalkKey::Key(0x7C)));
+        assert_eq!(saved(Some("F13"), d), Some(f13));
         assert_eq!(saved(Some("nonsense"), d), Some(d));
         assert_eq!(to_save(Some(d), d), None);
         assert_eq!(to_save(None, d), Some(String::new()));
-        assert_eq!(to_save(Some(TalkKey::Key(0x7C)), d).as_deref(), Some("F13"));
+        assert_eq!(to_save(Some(f13), d).as_deref(), Some("F13"));
+        // Old single key values read unchanged; a combo round trips.
+        assert_eq!(saved(Some("Right Ctrl"), d), Some(Combo::single(TalkKey::Key(0xA3))));
+        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        assert_eq!(to_save(Some(cs), d).as_deref(), Some("Ctrl + Shift"));
+        assert_eq!(saved(Some("Ctrl + Shift"), d), Some(cs));
     }
 
     #[test]
@@ -596,8 +1015,8 @@ mod tests {
         assert!(!must_pick(Mode::OpenMic, false));
         assert!(!must_pick(Mode::PushToTalk, true));
 
-        let m5 = TalkKey::Mouse(Button::Forward);
-        let f13 = TalkKey::Key(0x7C);
+        let m5 = Combo::single(TalkKey::Mouse(Button::Forward));
+        let f13 = Combo::single(TalkKey::Key(0x7C));
         let p = Pick::start();
         assert_eq!(p.slot(), Some(0));
         // Esc before key 1 is later, with nothing chosen.
@@ -605,15 +1024,19 @@ mod tests {
         assert!(!Pick::Later.taken());
         assert_eq!(Pick::Later.keys([None, None]), [None, None]);
         // A typing key is refused, said why, and listened past.
-        let p = p.pressed(TalkKey::Key(0x41));
+        let p = p.pressed(Combo::single(TalkKey::Key(0x41)), None);
         assert_eq!(p, Pick::First { refused: Some("That key types") });
-        let p = p.pressed(m5);
+        // Held, it shows as it grows, and is for the same step.
+        let held = p.holding(m5);
+        assert_eq!(held.slot(), Some(0));
+        assert_eq!(held.line(), "Mouse 5");
+        let p = held.pressed(m5, None);
         assert_eq!(p.slot(), Some(1));
         assert_eq!(p.line(), "Hold Mouse 5 to talk");
         assert_eq!(p.keys([None, None]), [Some(m5), None]);
         // Key 2 may not be key 1 again.
-        assert_eq!(p.pressed(m5).line(), "That is key 1 already");
-        let done = p.pressed(f13);
+        assert_eq!(p.pressed(m5, None).line(), "That is key 1 already");
+        let done = p.holding(f13).pressed(f13, None);
         assert_eq!(done, Pick::Done { first: m5, second: Some(f13) });
         assert_eq!(done.keys([None, None]), [Some(m5), Some(f13)]);
         assert_eq!(done.line(), "F13 talks too");
@@ -625,9 +1048,98 @@ mod tests {
         for p in [Pick::start(), Pick::Later, p, done, Pick::First { refused: Some("Shortcuts need that key") }] {
             assert!(p.line().chars().count() <= crate::cube::LINE_CHARS, "{}", p.line());
         }
-        let long = Pick::start().pressed(TalkKey::Mouse(Button::Middle));
-        // "Hold Middle mouse to talk" would not fit the line.
-        assert_eq!(long.line(), "Hold it to talk");
+        let long = Pick::start().pressed(Combo::single(TalkKey::Mouse(Button::Middle)), None);
+        // "Hold Middle mouse to talk" would not fit the line: the name does.
+        assert_eq!(long.line(), "Middle mouse");
+    }
+
+    #[test]
+    fn combos_name_parse_and_pack_in_one_form() {
+        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        let c_m5 = Combo { mods: CTRL, key: Some(TalkKey::Mouse(Button::Forward)) };
+        for c in [cs, c_m5, Combo::single(TalkKey::Key(0xA3)), Combo { mods: ALT | SHIFT, key: Some(TalkKey::Key(0x7C)) }] {
+            assert_eq!(Combo::parse(&c.name()), Some(c), "{}", c.name());
+            assert_eq!(Combo::unpack(Combo::pack(Some(c))), Some(c));
+        }
+        assert_eq!(cs.name(), "Ctrl + Shift");
+        assert_eq!(c_m5.name(), "Ctrl + Mouse 5");
+        assert_eq!(Combo::parse("shift+ctrl"), Some(cs));
+        // A lone modifier is its sided key, never one bit alone.
+        assert_eq!(Combo::parse("Ctrl + Right Shift"), None);
+        assert_eq!(Combo::parse("Ctrl + A + B"), None);
+        assert_eq!(Combo::unpack(Combo::pack(None)), None);
+    }
+
+    #[test]
+    fn combos_that_type_are_shortcuts_or_hold_the_chord_are_refused() {
+        let chord = Combo { mods: CTRL | SHIFT, key: Some(TalkKey::Key(0x20)) };
+        let k = |mods, vk| Combo { mods, key: Some(TalkKey::Key(vk)) };
+        assert_eq!(Combo { mods: CTRL | SHIFT, key: None }.refused(Some(chord)), None);
+        assert_eq!(chord.refused(Some(chord)), Some(OWN_CHORD));
+        assert_eq!(k(CTRL | SHIFT | ALT, 0x20).refused(Some(chord)), Some(OWN_CHORD));
+        assert_eq!(k(SHIFT, 0x41).refused(None), Some(TYPES));
+        assert_eq!(k(CTRL, 0x43).refused(None), Some(SHORTCUT));
+        assert_eq!(k(CTRL, 0x56).refused(None), Some(SHORTCUT));
+        assert_eq!(k(ALT, 0x09).refused(None), Some(SHORTCUT));
+        assert!(k(CTRL, 0x1B).refused(None).is_some());
+        assert!(k(CTRL, 0x5B).refused(None).is_some());
+        // A lone left modifier fires on every shortcut; a right one is fine.
+        assert!(Combo::single(TalkKey::Key(0xA2)).refused(None).is_some());
+        assert_eq!(Combo::single(TalkKey::Key(0xA3)).refused(None), None);
+        assert_eq!(k(CTRL, 0x7C).refused(None), None);
+        assert_eq!(k(ALT, 0x51).refused(None), None);
+    }
+
+    #[test]
+    fn a_combo_talks_while_whole_and_swallows_only_its_key() {
+        let c_m5 = Combo { mods: CTRL, key: Some(TalkKey::Mouse(Button::Forward)) };
+        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        let m5 = Input::Button(Button::Forward);
+        let mut m = Matcher::default();
+        // Mouse 5 alone is the browser's, not swallowed.
+        assert_eq!(m.event([Some(c_m5), None], m5, true, 0), (false, None));
+        assert_eq!(m.event([Some(c_m5), None], m5, false, 0), (false, None));
+        // Ctrl held, Mouse 5 talks and is swallowed; Ctrl up ends it but
+        // passes, and the button's later up is still swallowed.
+        assert_eq!(m.event([Some(c_m5), None], Input::Key(0xA2), true, 0), (false, None));
+        assert_eq!(m.event([Some(c_m5), None], m5, true, CTRL), (true, Some(Act::Down(0))));
+        assert_eq!(m.event([Some(c_m5), None], Input::Key(0xA2), false, CTRL), (false, Some(Act::Up(0))));
+        assert_eq!(m.event([Some(c_m5), None], m5, false, 0), (true, None));
+        // Ctrl + Shift: down as the second goes down, nothing swallowed.
+        let both = [None, Some(cs)];
+        assert_eq!(m.event(both, Input::Key(0xA2), true, 0), (false, None));
+        assert_eq!(m.event(both, Input::Key(0xA0), true, CTRL), (false, Some(Act::Down(1))));
+        assert_eq!(m.event(both, Input::Key(0xA0), false, CTRL | SHIFT), (false, Some(Act::Up(1))));
+        // Ctrl + Shift, then T: a shortcut, cancelled, T passes.
+        assert_eq!(m.event(both, Input::Key(0xA0), true, CTRL), (false, Some(Act::Down(1))));
+        assert_eq!(m.event(both, Input::Key(0x54), true, CTRL | SHIFT), (false, Some(Act::Cancel(1))));
+        assert_eq!(m.event(both, Input::Key(0xA0), false, CTRL | SHIFT), (false, None));
+        // Right Ctrl alone talks and is never swallowed.
+        let rc = [Some(Combo::single(TalkKey::Key(0xA3))), None];
+        let mut m = Matcher::default();
+        assert_eq!(m.event(rc, Input::Key(0xA3), true, 0), (false, Some(Act::Down(0))));
+        assert_eq!(m.event(rc, Input::Key(0xA3), true, CTRL), (false, None));
+        assert_eq!(m.event(rc, Input::Key(0xA3), false, CTRL), (false, Some(Act::Up(0))));
+    }
+
+    #[test]
+    fn a_combo_is_picked_as_its_first_part_is_let_go() {
+        let mut b = Build::default();
+        assert_eq!(b.event(Input::Key(0xA2), true), (false, Built::Growing(Combo::single(TalkKey::Key(0xA2)))));
+        let cs = Combo { mods: CTRL | SHIFT, key: None };
+        assert_eq!(b.event(Input::Key(0xA0), true), (false, Built::Growing(cs)));
+        // An up of something not held (the chord's Space) changes nothing.
+        assert_eq!(b.event(Input::Key(0x20), false), (false, Built::Nothing));
+        assert_eq!(b.event(Input::Key(0xA0), false), (false, Built::Took(cs)));
+        assert_eq!(b, Build::default());
+        // A key is swallowed, down and up.
+        let c_f13 = Combo { mods: CTRL, key: Some(TalkKey::Key(0x7C)) };
+        b.event(Input::Key(0xA3), true);
+        assert_eq!(b.event(Input::Key(0x7C), true), (true, Built::Growing(c_f13)));
+        assert_eq!(b.event(Input::Key(0x7C), false), (true, Built::Took(c_f13)));
+        // Esc or Backspace alone keep or clear.
+        assert_eq!(b.event(Input::Key(0x1B), true), (true, Built::Keep));
+        assert_eq!(b.event(Input::Key(0x08), true), (true, Built::Clear));
     }
 
     #[test]

@@ -38,7 +38,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use horadric_core::hireling_stops as stops;
-use horadric_core::talk_key::{Mode, Presses, Release, TalkKey};
+use horadric_core::talk_key::{
+    Act, Build, Built, Button, Combo, Input, Matcher, Mode, Presses, Release, TalkKey, ALT, CTRL,
+    SHIFT,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -51,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-/// The two talk keys, packed ([`TalkKey::pack`]), for the hooks to read
+/// The two talk keys, packed ([`Combo::pack`]), for the hooks to read
 /// without a lock.
 static KEYS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// The keys are watched and swallowed.
@@ -79,7 +82,7 @@ static CHOSEN: AtomicBool = AtomicBool::new(false);
 /// The settings, kept here so the hook thread, the app and Settings read
 /// one copy.
 static MODE: Mutex<Mode> = Mutex::new(Mode::PushToTalk);
-static SLOTS: Mutex<[Option<TalkKey>; 2]> = Mutex::new([None, None]);
+static SLOTS: Mutex<[Option<Combo>; 2]> = Mutex::new([None, None]);
 
 /// The hook thread, made the first time the keys are watched or captured.
 static PUMP: Mutex<Option<u32>> = Mutex::new(None);
@@ -121,12 +124,18 @@ pub(crate) enum Heard {
         got: Captured,
         cube: bool,
     },
+    /// The combo held for `slot` grew to this, not yet let go.
+    Growing {
+        slot: usize,
+        combo: Combo,
+        cube: bool,
+    },
 }
 
 /// A key pressed while Settings waits for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Captured {
-    Key(TalkKey),
+    Key(Combo),
     /// Esc: the key stays as it was.
     Keep,
     /// Backspace: the slot has no key.
@@ -158,16 +167,16 @@ pub(crate) fn set_mode(mode: Mode) {
 }
 
 /// The two slots' keys.
-pub(crate) fn keys() -> [Option<TalkKey>; 2] {
+pub(crate) fn keys() -> [Option<Combo>; 2] {
     SLOTS.lock().map(|s| *s).unwrap_or_default()
 }
 
-pub(crate) fn set_keys(keys: [Option<TalkKey>; 2]) {
+pub(crate) fn set_keys(keys: [Option<Combo>; 2]) {
     if let Ok(mut s) = SLOTS.lock() {
         *s = keys;
     }
     for (slot, key) in keys.iter().enumerate() {
-        KEYS[slot].store(TalkKey::pack(*key), Ordering::Release);
+        KEYS[slot].store(Combo::pack(*key), Ordering::Release);
     }
     // A key of the other kind may need the other hook now.
     poke();
@@ -267,7 +276,9 @@ fn poke() {
 enum Event {
     Down(usize),
     Up(usize),
+    Cancel(usize),
     Captured(Captured),
+    Growing(Combo),
 }
 
 thread_local! {
@@ -278,6 +289,8 @@ thread_local! {
     static KEY_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static PRESSES: RefCell<Presses> = RefCell::new(Presses::default());
+    static MATCHER: Cell<Matcher> = Cell::new(Matcher::default());
+    static BUILD: RefCell<Build> = RefCell::new(Build::default());
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static BORN: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_BEAT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -325,10 +338,14 @@ fn run(ready: mpsc::Sender<u32>) {
 fn settle() {
     let watch = WATCH.load(Ordering::Acquire);
     let capture = CAPTURE.load(Ordering::Acquire) != 0;
+    if !capture {
+        BUILD.with(|b| *b.borrow_mut() = Build::default());
+    }
     if !watch {
         // A press under way when the watch ended is let go unsaid.
         let held = PRESSES.with(|p| p.borrow().holding());
         PRESSES.with(|p| p.borrow_mut().forget());
+        MATCHER.set(Matcher::default());
         if held {
             crate::dictate::held::release(false);
             tell(Heard::Up {
@@ -337,14 +354,15 @@ fn settle() {
             });
         }
     }
-    let set = |mouse: bool| {
-        (0..2).any(|slot| {
-            let key = TalkKey::unpack(KEYS[slot].load(Ordering::Acquire));
-            key.is_some_and(|k| matches!(k, TalkKey::Mouse(_)) == mouse)
-        })
-    };
-    hook(&KEY_HOOK, capture || (watch && set(false)), WH_KEYBOARD_LL);
-    hook(&MOUSE_HOOK, capture || (watch && set(true)), WH_MOUSE_LL);
+    // The keyboard's hook for any combo, since its modifiers are keys; the
+    // mouse's only for one with a button.
+    let any = combos().iter().any(Option::is_some);
+    let mouse = combos()
+        .iter()
+        .flatten()
+        .any(|c| matches!(c.key, Some(TalkKey::Mouse(_))));
+    hook(&KEY_HOOK, capture || (watch && any), WH_KEYBOARD_LL);
+    hook(&MOUSE_HOOK, capture || (watch && mouse), WH_MOUSE_LL);
 }
 
 /// Puts the hook of kind `kind` in or takes it out, as `wanted`.
@@ -397,6 +415,7 @@ fn beat() {
         .is_some_and(|t| now.saturating_sub(t) > LONGEST_HOLD_MS);
     if stuck && too_long {
         handle(Event::Up(HELD_SLOT.get()));
+        MATCHER.set(Matcher::default());
     }
     let late = LAST_BEAT
         .replace(Some(Instant::now()))
@@ -448,6 +467,23 @@ fn handle(e: Event) {
             crate::dictate::held::release(release == Release::Send);
             tell(Heard::Up { release, held_ms });
         }
+        Event::Cancel(slot) => {
+            let Some((_, held_ms)) = PRESSES.with(|p| p.borrow_mut().up(slot, now_ms())) else {
+                return;
+            };
+            HELD_SINCE.set(None);
+            crate::dictate::held::release(false);
+            tell(Heard::Up {
+                release: Release::Cancel,
+                held_ms,
+            });
+        }
+        Event::Growing(combo) => {
+            if let Some(slot) = capturing() {
+                let cube = FROM_CUBE.load(Ordering::Acquire);
+                tell(Heard::Growing { slot, combo, cube });
+            }
+        }
         Event::Captured(got) => {
             let Some(slot) = capturing() else { return };
             CAPTURE.store(0, Ordering::Release);
@@ -487,48 +523,113 @@ fn fresh(vk: u32) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) >= 0 }
 }
 
-/// Whether the cube's capture lets this press through to talk: it is a
-/// talk key already, watched, and the cube asks for the other one.
-fn talking_past(is: impl Fn(TalkKey) -> bool) -> bool {
-    FROM_CUBE.load(Ordering::Acquire) && WATCH.load(Ordering::Acquire) && slot_of(is).is_some()
+/// The modifiers held just before the event the hook is called for: a
+/// low level hook runs before the key's state changes.
+fn mods_now() -> u8 {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    [(0x11, CTRL), (0x10, SHIFT), (0x12, ALT)]
+        .iter()
+        .filter(|(vk, _)| down(*vk))
+        .fold(0, |m, (_, b)| m | b)
 }
 
-/// Which talk key slot `is` matches, if any.
-fn slot_of(is: impl Fn(TalkKey) -> bool) -> Option<usize> {
-    (0..2).find(|&slot| TalkKey::unpack(KEYS[slot].load(Ordering::Acquire)).is_some_and(&is))
+fn combos() -> [Option<Combo>; 2] {
+    [0, 1].map(|slot| Combo::unpack(KEYS[slot].load(Ordering::Acquire)))
+}
+
+/// Whether the cube's capture lets this press through to talk: it starts
+/// a talk key already set, and the cube asks for the other one, so key 1
+/// can be tried while key 2 is asked for.
+fn talking_past(input: Input, mods: u8) -> bool {
+    if !(FROM_CUBE.load(Ordering::Acquire) && WATCH.load(Ordering::Acquire)) {
+        return false;
+    }
+    let mut probe = MATCHER.get();
+    matches!(probe.event(combos(), input, true, mods).1, Some(Act::Down(_)))
+}
+
+/// What the capture does with `input`, while one waits: true when it
+/// swallows it. A down counts only with `front` (the capture's window in
+/// front, or any window for the cube's mouse buttons) and only when fresh,
+/// not a repeat of a key held as it began; an up of a part held always
+/// counts, so the combo is taken wherever the human let go.
+fn captured(input: Input, down: bool, front: bool, fresh: bool, mods: u8) -> bool {
+    if CAPTURE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if down && (!front || talking_past(input, mods)) {
+        return false;
+    }
+    if down && !fresh {
+        // A repeat of the key being held is swallowed as its down was.
+        return BUILD.with(|b| b.borrow().combo().key.is_some_and(|k| Input::from(k) == input));
+    }
+    let (swallow, built) = BUILD.with(|b| b.borrow_mut().event(input, down));
+    let key = TalkKey::pack(Some(input.key()));
+    if swallow && down {
+        CAPTURED_UP.store(key, Ordering::Release);
+    } else if swallow && CAPTURED_UP.load(Ordering::Acquire) == key {
+        CAPTURED_UP.store(0, Ordering::Release);
+    }
+    match built {
+        Built::Nothing => {}
+        Built::Keep => heard(Event::Captured(Captured::Keep)),
+        Built::Clear => heard(Event::Captured(Captured::Clear)),
+        Built::Growing(c) => heard(Event::Growing(c)),
+        Built::Took(c) => heard(Event::Captured(Captured::Key(c))),
+    }
+    swallow
+}
+
+/// An up whose down the capture swallowed after the capture ended.
+fn captured_up(input: Input) -> bool {
+    let key = TalkKey::pack(Some(input.key()));
+    if CAPTURED_UP.load(Ordering::Acquire) == key {
+        CAPTURED_UP.store(0, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// What a talk key does with `input`: true when it swallows it.
+fn watched(input: Input, down: bool, mods: u8) -> bool {
+    if !WATCH.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut m = MATCHER.get();
+    let (swallow, act) = m.event(combos(), input, down, mods);
+    MATCHER.set(m);
+    match act {
+        Some(Act::Down(slot)) => heard(Event::Down(slot)),
+        Some(Act::Up(slot)) => heard(Event::Up(slot)),
+        Some(Act::Cancel(slot)) => heard(Event::Cancel(slot)),
+        None => {}
+    }
+    swallow
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if !stops::key_injected(k.flags.0) {
-            let msg = wparam.0 as u32;
-            let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-            if CAPTURE.load(Ordering::Acquire) != 0
-                && down
-                && ours_in_front()
-                && fresh(k.vkCode)
-                && !talking_past(|t| t.is_key(k.vkCode))
-            {
-                let got = match k.vkCode {
-                    0x1B => Captured::Keep,
-                    0x08 => Captured::Clear,
-                    vk => Captured::Key(TalkKey::Key(vk as u16)),
-                };
-                CAPTURED_UP.store(TalkKey::pack(Some(TalkKey::Key(k.vkCode as u16))), Ordering::Release);
-                heard(Event::Captured(got));
-                return LRESULT(1);
+        let msg = wparam.0 as u32;
+        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        if !stops::key_injected(k.flags.0) && (down || up) {
+            let input = Input::Key(k.vkCode as u16);
+            let mods = mods_now();
+            let front = down && ours_in_front();
+            let fresh = down && fresh(k.vkCode);
+            let mut swallow = captured(input, down, front, fresh, mods);
+            if !swallow && up {
+                swallow = captured_up(input);
             }
-            if up && CAPTURED_UP.load(Ordering::Acquire) == TalkKey::pack(Some(TalkKey::Key(k.vkCode as u16))) {
-                CAPTURED_UP.store(0, Ordering::Release);
-                return LRESULT(1);
+            // Watched even when the capture took it, unless it swallowed
+            // it: a modifier passes to both.
+            if !swallow {
+                swallow = watched(input, down, mods);
             }
-            if WATCH.load(Ordering::Acquire) && (down || up) {
-                if let Some(slot) = slot_of(|t| t.is_key(k.vkCode)) {
-                    heard(if down { Event::Down(slot) } else { Event::Up(slot) });
-                    return LRESULT(1);
-                }
+            if swallow {
+                return LRESULT(1);
             }
         }
     }
@@ -542,42 +643,31 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
             msg,
             WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
         );
-        if button {
-            let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            if !stops::mouse_injected(m.flags) {
-                let middle = matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP);
-                let x = (m.mouseData >> 16) as u16;
+        let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        if button && !stops::mouse_injected(m.flags) {
+            let middle = matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP);
+            let b = match (middle, (m.mouseData >> 16) as u16) {
+                (true, _) => Some(Button::Middle),
+                (false, 1) => Some(Button::Back),
+                (false, 2) => Some(Button::Forward),
+                _ => None,
+            };
+            if let Some(b) = b {
+                let input = Input::Button(b);
                 let down = matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN);
-                let anywhere = FROM_CUBE.load(Ordering::Acquire);
-                if CAPTURE.load(Ordering::Acquire) != 0
-                    && down
-                    && (anywhere || ours_in_front())
-                    && !talking_past(|t| t.is_button(middle, x))
-                {
-                    use horadric_core::talk_key::Button;
-                    let b = match (middle, x) {
-                        (true, _) => Some(Button::Middle),
-                        (false, 1) => Some(Button::Back),
-                        (false, 2) => Some(Button::Forward),
-                        _ => None,
-                    };
-                    if let Some(b) = b {
-                        let key = TalkKey::Mouse(b);
-                        CAPTURED_UP.store(TalkKey::pack(Some(key)), Ordering::Release);
-                        heard(Event::Captured(Captured::Key(key)));
-                        return LRESULT(1);
-                    }
+                let mods = mods_now();
+                // The cube asked for a button, which types nothing: taken
+                // whichever window is in front.
+                let front = down && (FROM_CUBE.load(Ordering::Acquire) || ours_in_front());
+                let mut swallow = captured(input, down, front, down, mods);
+                if !swallow && !down {
+                    swallow = captured_up(input);
                 }
-                let captured = TalkKey::unpack(CAPTURED_UP.load(Ordering::Acquire));
-                if !down && captured.is_some_and(|c| c.is_button(middle, x)) {
-                    CAPTURED_UP.store(0, Ordering::Release);
+                if !swallow {
+                    swallow = watched(input, down, mods);
+                }
+                if swallow {
                     return LRESULT(1);
-                }
-                if WATCH.load(Ordering::Acquire) {
-                    if let Some(slot) = slot_of(|t| t.is_button(middle, x)) {
-                        heard(if down { Event::Down(slot) } else { Event::Up(slot) });
-                        return LRESULT(1);
-                    }
                 }
             }
         }

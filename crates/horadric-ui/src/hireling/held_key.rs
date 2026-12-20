@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use horadric_core::saved::SavedState;
-use horadric_core::talk_key::{self as keys, Mode, Pick, Release, TalkKey, TapDoes};
+use horadric_core::talk_key::{self as keys, Combo, Mode, Pick, Release, TalkKey, TapDoes};
 use horadric_core::hireling_trace as trace;
 use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -86,8 +86,8 @@ pub(crate) fn load(saved: &SavedState) {
     watch::set_chosen(chosen);
     watch::set_keys(match chosen {
         true => [
-            keys::saved(saved.hireling_talk_key.as_deref(), TalkKey::default_mouse(dev)),
-            keys::saved(saved.hireling_talk_key2.as_deref(), TalkKey::default_key(dev)),
+            keys::saved(saved.hireling_talk_key.as_deref(), default_mouse(dev)),
+            keys::saved(saved.hireling_talk_key2.as_deref(), default_key(dev)),
         ],
         false => [None, None],
     });
@@ -104,9 +104,18 @@ pub(crate) fn save(saved: &mut SavedState) {
     saved.hireling_talk_mode = watch::mode();
     saved.hireling_talk_key_chosen = watch::chosen();
     if watch::chosen() {
-        saved.hireling_talk_key = keys::to_save(first, TalkKey::default_mouse(dev));
-        saved.hireling_talk_key2 = keys::to_save(second, TalkKey::default_key(dev));
+        saved.hireling_talk_key = keys::to_save(first, default_mouse(dev));
+        saved.hireling_talk_key2 = keys::to_save(second, default_key(dev));
     }
+}
+
+/// The slots' defaults, which a chosen slot equal to them is saved as.
+fn default_mouse(dev: bool) -> Combo {
+    Combo::single(TalkKey::default_mouse(dev))
+}
+
+fn default_key(dev: bool) -> Combo {
+    Combo::single(TalkKey::default_key(dev))
 }
 
 /// Whether the talk key is watched and opens the microphone, as the mode
@@ -148,6 +157,14 @@ impl App {
                     opened,
                 } => self.talk_down(&turn, speaking, opened),
                 Heard::Up { release, held_ms } => self.talk_up(release, held_ms),
+                Heard::Growing {
+                    combo, cube: true, ..
+                } => self.pick_growing(combo),
+                Heard::Growing { slot, combo, .. } => {
+                    // Settings shows the combo as it is held.
+                    watch::set_note(Some((slot, combo.name())));
+                    self.refresh_settings();
+                }
                 Heard::Captured { got, cube: true, .. } => self.pick_captured(got),
                 Heard::Captured { slot, got, .. } => self.talk_captured(slot, got),
             }
@@ -204,6 +221,12 @@ impl App {
         let (spoke, busy) = with(|t| (t.spoke, t.busy));
         let turn = trace::new_turn("app", trace::now());
         match release {
+            Release::Cancel => {
+                trace::mark(&turn, "talk.up", Some(held_ms), "a shortcut, dropped");
+                if full_screen_game() {
+                    crate::dictate::tick_close();
+                }
+            }
             Release::Send => {
                 trace::mark(&turn, "talk.up", Some(held_ms), "sent");
                 if full_screen_game() {
@@ -236,7 +259,7 @@ impl App {
                 keys[slot] = None;
                 None
             }
-            Captured::Key(k) => match k.refused() {
+            Captured::Key(k) => match k.refused(self.summon_combo()) {
                 Some(why) => Some(why.to_string()),
                 None if other == Some(k) => Some(format!("{} is the other talk key already", k.name())),
                 None => {
@@ -291,8 +314,8 @@ impl App {
         let next = match got {
             Captured::Keep => pick.skipped(),
             // Backspace types: refused like any key that does.
-            Captured::Clear => pick.pressed(TalkKey::Key(0x08)),
-            Captured::Key(k) => pick.pressed(k),
+            Captured::Clear => pick.pressed(Combo::single(TalkKey::Key(0x08)), None),
+            Captured::Key(k) => pick.pressed(k, self.summon_combo()),
         };
         let now = watch::keys();
         let keys = next.keys(now);
@@ -304,6 +327,33 @@ impl App {
             self.refresh_settings();
         }
         self.pick_show(Some(next));
+    }
+
+    /// The combo held for the cube grew: it shows it as it is held.
+    fn pick_growing(&mut self, combo: Combo) {
+        let Some(pick) = with(|t| t.pick) else {
+            return;
+        };
+        let p = pick.holding(combo);
+        with(|t| t.pick = Some(p));
+        orb::set_pick(Some((p.line(), p.hint())), true);
+    }
+
+    /// The Hireling's own chord as a combo, which no talk key may hold.
+    /// One with the Windows key can never be held inside a talk key.
+    fn summon_combo(&self) -> Option<Combo> {
+        let c = self.keys[crate::hotkey::Action::Hireling.index()];
+        if c.mods.win {
+            return None;
+        }
+        let mods = [(c.mods.ctrl, keys::CTRL), (c.mods.shift, keys::SHIFT), (c.mods.alt, keys::ALT)]
+            .iter()
+            .filter(|(on, _)| *on)
+            .fold(0, |m, (_, b)| m | b);
+        Some(Combo {
+            mods,
+            key: Some(TalkKey::Key(c.key)),
+        })
     }
 
     /// The cube asks as `pick` says, and the capture waits for its slot.

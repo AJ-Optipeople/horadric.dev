@@ -624,11 +624,27 @@ tried by a human.
   Danish and German layouts); a slot chosen as its default is not
   written. A dev instance's are Mouse 4 and Scroll Lock, so the two
   never take each other's key. Keys that type, Esc,
-  the left modifiers and the Windows keys are refused.
-- **Swallowed.** The talk key, down and up, never reaches the program
-  in front: a game must not also act on it. That is why typing keys are
-  refused, and what Right Ctrl costs: Right Ctrl with another key does
-  nothing while it is the talk key.
+  the left modifiers alone and the Windows keys are refused.
+- **Combos** (decided 2026-12-20, "talk keys must take combinations",
+  Discord style; `horadric_core::talk_key::Combo`). A talk key is
+  modifiers (Ctrl, Shift, Alt, either side) and at most one other key
+  or mouse button; modifiers only, like Ctrl + Shift, are fine, a lone
+  left modifier is not (it would fire on every shortcut), a lone right
+  one is. Picked by holding it, shown as it grows ("Ctrl + Shift"),
+  taken as the first part is let go (`Build`). It talks once the whole
+  combo is down and sends as any part comes up (`Matcher`). Refused:
+  Shift with a typing key, Ctrl with A, C, S, V, X, Y or Z, Alt with Tab,
+  F4 or Delete, Esc or Windows in it, and anything holding the
+  Hireling's own chord. state.json keeps the name ("Ctrl + Shift"), and
+  an old single key's name reads as before. Why "taken" came up: a
+  lone Left Ctrl or Left Shift got "Shortcuts need that key", since
+  each press took one key and Ctrl + Shift could never be held.
+- **Swallowed, only the key.** The combo's key or button, down and up,
+  never reaches the program in front: a game must not also act on it.
+  Modifiers are never swallowed, so Windows and other programs never
+  see a Ctrl stuck or missing; a combo of modifiers only, or a lone
+  right modifier, swallows nothing, and another key pressed while it is
+  held drops the talk (Ctrl + Shift, then T, is a shortcut).
 - **Watched everywhere.** A low level keyboard hook, and a low level
   mouse hook only while a mouse button is a talk key, on a thread of
   their own (`hireling-talk-key`) doing nothing but pump messages, so a

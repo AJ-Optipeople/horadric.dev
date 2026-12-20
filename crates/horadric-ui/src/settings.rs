@@ -836,7 +836,9 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
             let talk_key = |slot: usize, label: &'static str| {
                 let capturing = h.capturing == Some(slot);
                 let value = match (&h.talk_note, &h.talk_keys[slot]) {
-                    _ if capturing => "Press a key or mouse button\u{2026}".to_string(),
+                    // Held so far, while it is held.
+                    (Some((s, held)), _) if capturing && *s == slot => held.clone(),
+                    _ if capturing => "Hold a key, a button or a combo\u{2026}".to_string(),
                     (Some((s, note)), _) if *s == slot => note.clone(),
                     (_, Some(name)) => name.clone(),
                     (_, None) => "None".to_string(),
@@ -844,7 +846,7 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 let l = line(Field::HirelingTalkKey(slot), label, &value, Control::Button);
                 match capturing {
                     true => Line {
-                        help: "Esc keeps it, Backspace clears it",
+                        help: "Let go to take it. Esc keeps it, Backspace clears it",
                         ..l
                     },
                     false => l,

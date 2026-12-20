@@ -483,6 +483,15 @@ shows the stages named.
    now talks and Mouse 4 no longer does. Click it again and press Mouse
    4: back. Click Talk key 2 and press Backspace: cleared. Put it
    back with Scroll Lock.
+9a. **Combos.** Click Talk key 2, hold Ctrl, then Shift: the row shows
+   "Ctrl + Shift" as it grows; let go: taken. In Notepad hold Ctrl +
+   Shift and speak: it talks, and Notepad saw no stuck Ctrl after. Hold
+   Ctrl + Shift and press T: no sentence sent, the shortcut works. Set
+   Talk key 2 to Ctrl + Mouse 4: Mouse 4 alone still goes back in a
+   browser, Ctrl + Mouse 4 talks. Try Shift + A, Ctrl + C, Alt + Tab
+   and the Hireling's chord: each refused with a short reason. Put it
+   back with Scroll Lock. On the cube (Choose talk keys), hold Ctrl,
+   then Shift: the cube shows "Ctrl + Shift" and takes it on letting go.
 10. **Mute, and no off.** Click the cube to mute, put it away, hold the
     key: the cube comes up muted and nothing is heard. Unmute. Settings,
     Hireling has no Always ready row, and a state file with
