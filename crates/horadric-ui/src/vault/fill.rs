@@ -146,6 +146,13 @@ thread_local! {
     /// The sites the app cleared since the agent's code last ran on them,
     /// each with the documents that showed it at the clear (`since_clear`).
     static CLEARED: RefCell<HashMap<String, HashSet<String>>> = RefCell::new(HashMap::new());
+    /// How often the agent's code ran on each site, so a clear that was
+    /// under way while it ran is not taken for a clean site (`cleared`).
+    static TAINTS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
+
+fn taints_of(site: &str) -> u64 {
+    TAINTS.with(|t| t.borrow().get(site).copied().unwrap_or(0))
 }
 
 fn with_tab<T>(tab: u64, f: impl FnOnce(&mut TabState) -> T) -> T {
@@ -821,6 +828,7 @@ fn checked(
         Since::Look => {}
     }
     let tainted = TAINTED.with(|t| t.borrow().contains(&job.origin));
+    let seen = taints_of(&job.origin);
     let params = json!({ "origin": job.origin }).to_string();
     let k = job.key.clone();
     web::devtools(&k, tab, "Storage.getUsageAndQuota", &params, move |r| {
@@ -865,7 +873,7 @@ fn checked(
                     }
                 });
             }
-            clear_site(job, showing);
+            clear_site(job, showing, seen);
         });
     });
 }
@@ -896,8 +904,9 @@ fn since_clear(site: &str, loader: &str) -> Since {
 
 /// Clears the site's storage but cookies, and asks for a reload. `showing`
 /// are the documents of the site open anywhere now, which a fill must not
-/// go into: they were loaded before the clear.
-fn clear_site(job: Job, showing: HashSet<String>) {
+/// go into: they were loaded before the clear. `seen` is the site's taint
+/// count when the fill looked at it.
+fn clear_site(job: Job, showing: HashSet<String>, seen: u64) {
     let tab = job.tab;
     let params = json!({ "origin": job.origin, "storageTypes": CLEARED_TYPES }).to_string();
     let k = job.key.clone();
@@ -905,7 +914,12 @@ fn clear_site(job: Job, showing: HashSet<String>) {
         if r.is_err() {
             return job.fail("this site's storage could not be cleared");
         }
-        cleared(&job.origin, showing);
+        if !cleared(&job.origin, showing, seen) {
+            return job.fail(
+                "your own code ran on this site while Horadric cleared it, so the clear does \
+                 not count; close the tabs you ran code in and fill again",
+            );
+        }
         log(&job.req, &job.origin, "fill stopped: site storage cleared");
         job.reply.send(error(
             "Horadric cleared this site's storage and service workers (not its cookies), \
@@ -993,14 +1007,23 @@ fn taint_origin(url: &str) {
         return;
     };
     CLEARED.with(|c| c.borrow_mut().remove(&o));
+    TAINTS.with(|t| *t.borrow_mut().entry(o.clone()).or_default() += 1);
     TAINTED.with(|t| t.borrow_mut().insert(o));
 }
 
 /// Records that `site` was cleared with the documents `showing` open: its
 /// storage is clean again, until the agent's code runs on it once more.
-fn cleared(site: &str, showing: HashSet<String>) {
+/// Not when the code ran after the fill looked (`seen` taints): the clear
+/// is sent and answered while other tabs go on, so that code may have run
+/// after it and left storage the clear never saw. False then, and the
+/// site stays tainted.
+fn cleared(site: &str, showing: HashSet<String>, seen: u64) -> bool {
+    if taints_of(site) != seen {
+        return false;
+    }
     TAINTED.with(|t| t.borrow_mut().remove(site));
     CLEARED.with(|c| c.borrow_mut().insert(site.to_string(), showing));
+    true
 }
 
 /// Asks the human, unless the login is allowed here for good, and fills.
@@ -1170,6 +1193,14 @@ impl Job {
 fn next(mut job: Job) {
     if !job.reply.wanted() {
         return job.fail("the agent stopped waiting");
+    }
+    // The site was clean when the fill was checked, but the human's answer
+    // can take minutes, in which the agent's code may run on it elsewhere.
+    if TAINTED.with(|t| t.borrow().contains(&job.origin)) {
+        return job.fail(
+            "your own code ran on this site while the fill waited, so it is held back; \
+             fill again",
+        );
     }
     if job.fields.is_empty() {
         return finish(job);
@@ -1371,7 +1402,7 @@ mod tests {
     #[test]
     fn a_site_tainted_again_is_cleared_again_in_every_tab() {
         let site = "https://taint.example";
-        cleared(site, HashSet::from(["L1".to_string()]));
+        assert!(cleared(site, HashSet::from(["L1".to_string()]), taints_of(site)));
         assert_eq!(since_clear(site, "L2"), Since::Go);
         taint_origin("https://taint.example/login");
         assert!(TAINTED.with(|t| t.borrow().contains(site)));
@@ -1383,7 +1414,8 @@ mod tests {
         let site = "https://pwa.example";
         assert_eq!(since_clear(site, "L1"), Since::Look);
         taint_origin("https://pwa.example/x");
-        cleared(site, HashSet::from(["L1".to_string(), "OTHER".to_string()]));
+        let showing = HashSet::from(["L1".to_string(), "OTHER".to_string()]);
+        assert!(cleared(site, showing, taints_of(site)));
         assert!(!TAINTED.with(|t| t.borrow().contains(site)));
         // Every page open at the clear reloads first, whichever tab or
         // session it is in; any page loaded since fills without a new
@@ -1392,6 +1424,17 @@ mod tests {
         assert_eq!(since_clear(site, "OTHER"), Since::Reload);
         assert_eq!(since_clear(site, "L2"), Since::Go);
         assert_eq!(since_clear(site, "FROM_ANOTHER_TAB"), Since::Go);
+    }
+
+    #[test]
+    fn code_run_while_a_clear_is_under_way_keeps_the_site_tainted() {
+        let site = "https://race.example";
+        taint_origin("https://race.example/");
+        let seen = taints_of(site);
+        taint_origin("https://race.example/login");
+        assert!(!cleared(site, HashSet::from(["L1".to_string()]), seen));
+        assert!(TAINTED.with(|t| t.borrow().contains(site)));
+        assert_eq!(since_clear(site, "L2"), Since::Look);
     }
 
     fn login(name: &str, origins: &[&str]) -> WebLogin {
