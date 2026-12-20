@@ -1134,7 +1134,7 @@ impl Server {
             };
             match heard {
                 Hireling::Open if !offered => {
-                    out.send(ch, hireling_closed("not offered here"));
+                    out.send(ch, error_for("hireling_open", "not offered here"));
                 }
                 Hireling::Open => {
                     c.hireling = true;
@@ -1649,6 +1649,10 @@ impl Hireling {
 /// Tells a phone its voice session with the Hireling is over.
 pub fn hireling_closed(why: &str) -> Value {
     json!({"t": "hireling_closed", "why": why})
+}
+
+fn error_for(t: &str, text: &str) -> Value {
+    json!({"t": "error", "text": text, "for": t})
 }
 
 fn error(text: &str) -> Value {

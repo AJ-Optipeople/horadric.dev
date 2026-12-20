@@ -791,7 +791,14 @@ What the PC sends the phone holding the session:
   buffered.
 - `{"t":"hireling_closed","why":"<a few words>"}`: the session is over:
   "opened on another phone", "not open" (a message other than audio
-  with no session), "view only", "switched off", "not offered here".
+  with no session), "view only" or "switched off" (control or the
+  Hireling went while it was open).
+
+A message the PC refuses outright is answered
+`{"t":"error","for":"hireling_<kind>","text":"<a few words>"}`, as any
+refused message is: "view only" while "Phones can type here" is off,
+and "not offered here" for a `hireling_open` on a PC that does not
+offer the Hireling.
 
 The speech and its end and stop go ahead of everything else the PC
 sends, screen keyframes included, in order among themselves. Speech

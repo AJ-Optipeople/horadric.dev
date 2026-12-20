@@ -28,13 +28,14 @@ use horadric_core::mesh;
 use horadric_core::phoning::{self, Keyed, Keys};
 use horadric_core::portal::{b64url, unb64url, Config, Kind, Paired};
 use horadric_core::said::Signer;
-use horadric_core::serving::{answers, Job, Out, Running, Serve, Server};
+use horadric_core::serving::{answers, Hireling, Job, Out, Running, Serve, Server};
 use horadric_core::webpush;
 use horadric_core::{Phase, Session};
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer};
 
+use super::hireling::phone;
 use super::{unix_now, App, PORTAL_TIMER, WM_HORADRIC_PORTAL};
 use crate::brothers;
 use crate::console::GridSize;
@@ -1460,6 +1461,49 @@ impl Serve for Here<'_> {
     fn display_stop(&mut self) {
         if let Some(p) = self.0.portal.as_mut() {
             p.cast = None;
+        }
+    }
+
+    fn hireling_offered(&self) -> bool {
+        self.0.portal.is_some()
+    }
+
+    /// Only a paired phone's channel has a key to seal frames with; the
+    /// server opens no brother's.
+    fn hireling_open(&mut self, ch: u32) {
+        let Some(p) = self.0.portal.as_ref() else {
+            return;
+        };
+        let Some(Some((_, key))) = p.phones.get(&ch) else {
+            return;
+        };
+        let (key, outbox) = (*key, p.link.outbox());
+        let send: phone::PhoneSend = Arc::new(move |msg, voice| match voice {
+            true => outbox.send_voice(ch, &key, &msg),
+            false => outbox.send(ch, &key, &msg),
+        });
+        phone::open(ch, send);
+    }
+
+    fn hireling_close(&mut self, ch: u32) {
+        phone::close(ch);
+    }
+
+    fn hireling(&mut self, ch: u32, heard: &Hireling) {
+        match heard {
+            Hireling::Audio(pcm) => {
+                if let Some(bytes) = unb64url(pcm) {
+                    let pcm = bytes
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                        .collect();
+                    phone::audio(ch, pcm);
+                }
+            }
+            Hireling::Say(text) => phone::say(ch, text.clone()),
+            Hireling::Event(e) => phone::event(ch, e),
+            Hireling::Answer(id, yes) => phone::answer(ch, id, *yes),
+            Hireling::Open | Hireling::Close => {}
         }
     }
 
