@@ -369,6 +369,25 @@ pub fn without_input(verdict: Result<(), Refusal>) -> Result<(), Refusal> {
     }
 }
 
+/// What an action that sends no input does to the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// A click done by a pattern: a box ticked, a row picked, a list
+    /// expanded, a button invoked.
+    Click,
+    /// A field's value set whole.
+    Value,
+}
+
+/// Whether the human's touch leaves an action that sends no input alone.
+/// Only a click by a pattern: it lands on one control and takes nothing
+/// from the human. A value set replaces what a field holds, and a touch
+/// may well be the human typing in that very field, so it waits for them
+/// as typed keys do.
+pub fn spared_by_touch(what: Unsent) -> bool {
+    what == Unsent::Click
+}
+
 /// [`may_send`] for an action that sends no input and moves no pointer
 /// ([`without_input`]).
 pub fn may_act(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
@@ -760,6 +779,13 @@ mod tests {
             may_act(flag(yes + 1, 0, now), now + 5, now),
             Err(Refusal::Clock)
         );
+    }
+
+    #[test]
+    fn a_touch_spares_a_pattern_click_and_not_a_value_set() {
+        assert!(spared_by_touch(Unsent::Click));
+        // The human may be typing in the field it would overwrite.
+        assert!(!spared_by_touch(Unsent::Value));
     }
 
     #[test]
