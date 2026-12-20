@@ -28,6 +28,9 @@ relay's frames. Windows keeps CNG and WinHTTP; the crate is used there only
 by a test that holds the two to the same bytes. `p256` has its `ecdsa`
 feature too, for the signatures a brother's word carries (decided
 2026-10-25), which brings `ecdsa`, `rfc6979`, `sha2` and `signature`.
+The same verifier checks a release's signature when a node updates
+itself (2026-12-20), so that took no new crate; it unpacks the archive
+with the system's `tar`.
 Not a crate but vendored: `conpty.dll` and `OpenConsole.exe` from
 Microsoft's ConPTY package, the pseudo console that passes `CSI c`
 through so OSC 7501 works (see

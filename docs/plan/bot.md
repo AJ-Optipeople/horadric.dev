@@ -185,6 +185,45 @@ is not control (PORTAL.md, "Requests from a session"):
   no deeper than a task queued by a task queued by a human's.
 - Each one is an audit line and, when taken, a push to the human.
 
+## Keeping itself up to date
+
+Decided by the human on 2026-12-20: the node on the VPS keeps itself
+updated when a release is published, rather than waiting for someone
+to run `install.sh` again. Built in `horadric_core::node_update` (the
+rules, tested) and `crates/horadric/src/node_update.rs`.
+
+- **It looks itself.** The node is a long running user service, so a
+  thread in it reads `latest.json` two minutes after a start and every
+  six hours. No timer unit, no cron. Only a node systemd runs
+  (`INVOCATION_ID` set) and no dev instance updates itself.
+- **The same trust as Windows.** `latest.json` now carries the SHA-256
+  of `Horadric-linux-x86_64.tar.gz`, signed with the one updater key
+  (`horadric release add-linux`, RELEASING.md step 7). The node checks
+  the signature with `horadric-link`'s P-256, which already speaks the
+  `r || s` CNG signs, so no new crate. It downloads the archive by its
+  tag, checks the hash before tar reads it, and runs the new binary's
+  `--version`, which must say the offered version.
+- **No work cut off.** It restarts only when no session is working or
+  waiting on its human, no task is starting, working or waiting, and
+  none is queued unless the bot is held. The hosts outlive a restart
+  anyway; this keeps hooks from being lost and a starting task from
+  being failed at boot. It waits a minute between looks, for hours if
+  it must.
+- **Atomic, and back if it breaks.** The old binary is kept as
+  `horadric.old` (a hard link), the new one is renamed over the path the
+  unit runs, and `systemctl --user --no-block restart` restarts it (or,
+  when that fails, the node leaves with exit 75 and `Restart=on-failure`
+  brings it back). The old build stays running as `horadric node
+  update-watch`: a new build that is not up a minute within five minutes
+  is put back, restarted, and that version is written to
+  `node-update-refused` and never tried again.
+- **On by default.** `horadric node update off` (a file in the state
+  folder) stops it, `on` starts it again, no word says where it stands.
+- **Its limit.** It replaces the binary the unit runs and nothing else.
+  A binary in a folder `botnode` cannot write is left alone, and the
+  journal says so at each look. A node installed before this needs one
+  run of `install.sh` (or the binary copied by hand) to get the updater.
+
 ## Rails from stage 1
 
 Learned from the cloud feature's two reviews. They hold from the first
@@ -193,7 +232,10 @@ stage, not from a later hardening.
 - **Write ahead.** An intent is recorded as starting before the launch.
   A repeated intent answers the same and starts nothing. A starting
   entry found at boot is failed, never retried.
-- **No helper on a timer.** State moves on hook events only.
+- **No helper on a timer.** State moves on hook events only. The one
+  timer is the node's own updater (see "Keeping itself up to date"),
+  which moves no task and runs in the node, not as a timer unit or a
+  cron job; `bot` still may not have either.
 - **A cap.** At most 2 working or waiting, and 8 queued.
 - **A usage hold.** It is set when a session stops on a rate limit, and
   only a controller clears it.

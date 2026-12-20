@@ -105,10 +105,29 @@ and only reloads this machine.
    the archive in the run's artifacts, to upload by hand with `gh
    release upload v0.2.0 Horadric-linux-x86_64.tar.gz`). `install.sh`
    downloads exactly that name from the latest release, so a release
-   published without it leaves new Linux installs on the old node. A
-   node has no updater and nothing is signed. See that it is on the
-   draft (`gh release view v0.2.0 --json assets --jq '.assets[].name'`).
-   No ssh trial: CI's smoke run already starts the node.
+   published without it leaves new Linux installs on the old node. See
+   that it is on the draft (`gh release view v0.2.0 --json assets --jq
+   '.assets[].name'`). No ssh trial: CI's smoke run already starts the
+   node.
+
+   Then sign the archive into the manifest, so running nodes take the
+   release (section 3). It comes second because CI builds the archive
+   after this machine signed the Windows files. Fetch it into a folder
+   of its own, so no archive of an older release is signed in by
+   mistake, add it, and put the new `latest.json` on the draft in place
+   of the first:
+
+   ```powershell
+   Remove-Item -Recurse -Force target\linux -ErrorAction SilentlyContinue
+   gh release download v0.2.0 --pattern Horadric-linux-x86_64.tar.gz --dir target\linux
+   target\release\horadric.exe release add-linux target\release target\linux\Horadric-linux-x86_64.tar.gz
+   gh release upload v0.2.0 target\release\latest.json --clobber
+   ```
+
+   `add-linux` keeps the notes and the Windows files, checks the
+   manifest is this build's version and signed by the key, and signs
+   again. Skipped, Windows installs update as before and nodes stay on
+   the old release until the next one carries its archive.
 
    Never build the node, or anything for Linux, on this machine. CI
    does it on the tag.
@@ -147,6 +166,25 @@ Whisper), and only then hands over through `reload`, the same way
 `horadric reload` does from a checkout. Sessions keep running in their
 hosts, and a build that does not come up in 20 seconds is rolled back by
 itself. What happened is in `%APPDATA%\Horadric\reload.log`.
+
+A Linux node (`horadric node`, the bot on the VPS) updates itself with
+no one at it. It reads the same `latest.json` two minutes after it
+starts and every six hours, and takes a release only when the manifest
+carries `Horadric-linux-x86_64.tar.gz` (section 2, step 7) and the
+signature is the updater key's. It downloads the archive by its tag,
+checks its SHA-256 against the manifest, unpacks it beside the running
+binary as `horadric.new` and has it say its version, which must be the
+release's. Then it waits until no session is working or waiting on its
+human and no bot task is active or queued, keeps the old binary as
+`horadric.old`, renames the new one over the running one and restarts
+its unit through `systemctl --user`. Session hosts outlive the restart
+as they always do. The old build stays behind watching: a new build
+that has not been up a minute within five is put back, restarted, and
+that version is never tried again (`node-update-refused` in the state
+folder). `horadric node update` says where it stands, `horadric node
+update off` stops it. A node installed before this, or one systemd does
+not run, never updates itself: run `install.sh` again once. What
+happened is in `journalctl --user -u horadric.service`.
 
 A bad release cannot be taken back from installs that already took it.
 The fix is a new release with a higher version. Deleting or turning a

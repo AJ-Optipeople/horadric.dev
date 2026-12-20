@@ -260,6 +260,26 @@ sudo nft list table inet horadric_bot
 sudo -l -U botnode
 ```
 
+## Updates
+
+The node updates itself: it reads the signed `latest.json` at its start
+and every six hours, takes a release whose manifest signs its Linux
+archive, and restarts once no session or task is mid work. A build that
+does not come up is put back by itself. Details in
+[docs/plan/bot.md](../docs/plan/bot.md), "Keeping itself up to date".
+It replaces the binary its unit runs, so that binary must be in a
+folder `botnode` can write (`~botnode/.local/bin`, where `install.sh`
+puts it). A node at 0.48.1 or older has no updater: install it once
+more as `botnode` and it keeps itself current from then on.
+
+```sh
+# where it stands, and turning it off or on
+cd /tmp && sudo -u botnode env XDG_RUNTIME_DIR=/run/user/$(id -u botnode) HORADRIC_PORT=43100 horadric node update
+cd /tmp && sudo -u botnode env XDG_RUNTIME_DIR=/run/user/$(id -u botnode) HORADRIC_PORT=43100 horadric node update off
+# what it did
+sudo journalctl _UID=$(id -u botnode) | grep 'update'
+```
+
 ## Left by hand
 
 - Log `claude` in: `sudo -u bot -i claude`, then `/login`.
