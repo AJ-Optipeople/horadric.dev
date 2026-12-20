@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::desk_apps::{self, Kind, Way};
-use horadric_core::takeover_programs::is_horadric;
+use horadric_core::takeover_programs::{is_horadric, Act};
 use serde_json::{json, Value};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_SUCCESS};
@@ -38,7 +38,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use super::{
-    allow_body, allowed, list_windows, reach_of, report, short, window_json, windows_text,
+    act_json, allow_body, allowed, list_windows, reach_of, report, short, window_json, windows_text,
     Takeover, Window,
 };
 use crate::mcp::text;
@@ -229,6 +229,23 @@ const RUNNERS: &[&str] = &[
 /// Whether starting `exe` with `args` is asked about as risky.
 pub fn start_risk(exe: &str, args: &[String]) -> bool {
     !args.is_empty() && RUNNERS.contains(&stem(exe).as_str())
+}
+
+/// What the question about a start is told beside its sentence when the
+/// start `runs` its arguments as a command: the effect, "run", and the
+/// arguments whole as the text of an act of no kind. The app only knows a
+/// script by its file's ending, and `takeover_open` takes no script, so
+/// without this a shell started with a command would be asked about by
+/// nobody. The whole text, where the sentence holds 200 characters of it:
+/// what is past the cut is what a command hides in.
+pub fn runs_command(runs: bool, args: &[String]) -> Option<(&'static str, Value)> {
+    runs.then(|| {
+        let act = Act {
+            typed: desk_apps::arguments(args),
+            ..Act::default()
+        };
+        ("run", act_json(&act))
+    })
 }
 
 /// The arguments of a call: a list of strings, or one command line tail.
@@ -725,10 +742,15 @@ impl Takeover {
             class: String::new(),
         };
         let what = what_of(&plan);
-        let risky = args.get("risky") == Some(&json!(true)) || start_risk(&plan.exe, &plan.args);
+        let runs = start_risk(&plan.exe, &plan.args);
+        let risky = args.get("risky") == Some(&json!(true)) || runs;
         let mut body = allow_body(&asking, "operate", &what, risky, None, reason);
         body["open"] = json!(true);
         body["app_id"] = json!(plan.app_id);
+        if let Some((effect, act)) = runs_command(runs, &plan.args) {
+            body["effect"] = json!(effect);
+            body["act"] = act;
+        }
         allowed(app(body)?, &what)?;
         let before: Vec<isize> = list_windows().iter().map(|w| w.hwnd).collect();
         let started = {
@@ -919,6 +941,22 @@ mod tests {
         assert!(start_risk(r"C:\W\PowerShell.EXE", &args(&["-c", "x"])));
         assert!(!start_risk("cmd.exe", &[]));
         assert!(!start_risk("excel.exe", &args(&[r"C:\x\book.xlsx"])));
+    }
+
+    #[test]
+    fn a_shell_started_with_a_command_is_told_as_a_run_with_its_whole_text() {
+        let long = "x".repeat(400);
+        let line = vec!["-Command".to_string(), format!("Remove-Item {long}")];
+        let (effect, act) = runs_command(start_risk("powershell.exe", &line), &line).unwrap();
+        assert_eq!(effect, "run");
+        // Not cut as the sentence is: the question shows all of it.
+        let typed = act["typed"].as_str().unwrap();
+        assert!(typed.starts_with("-Command") && typed.contains(&long), "{typed}");
+        assert!(act["kind"].is_null());
+        // A program that only opens what its arguments name says nothing.
+        let book = vec![r"C:\x\book.xlsx".to_string()];
+        assert_eq!(runs_command(start_risk("excel.exe", &book), &book), None);
+        assert_eq!(runs_command(start_risk("cmd.exe", &[]), &[]), None);
     }
 
     #[test]
