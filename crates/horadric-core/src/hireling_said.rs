@@ -141,6 +141,19 @@ pub fn joined(a: Said, b: Said) -> Said {
     }
 }
 
+/// Where a sentence said with the talk key held came from, `over` what
+/// the PC played under its speech. The key proves the human meant to
+/// speak to the Hireling, so in a quiet room it is as sure as typing. It
+/// does not prove whose words the microphone heard: a video playing
+/// through speakers while the key is held is heard as well, so then it
+/// stays spoken over output, and commands nothing on the floor.
+pub fn keyed(over: &Over) -> Said {
+    match over.said() {
+        Said::SpokenOverOutput => Said::SpokenOverOutput,
+        _ => Said::Typed,
+    }
+}
+
 /// The word for `said` in the trace.
 pub fn word(said: Said) -> &'static str {
     match said {
@@ -213,6 +226,19 @@ mod tests {
         let unknown = apart(Sample::Speakers(0.4), None);
         assert_eq!(said(&[unknown; 50], 20), Said::SpokenOverOutput);
         assert_eq!(apart(Sample::Private, None), Sample::Private);
+    }
+
+    #[test]
+    fn said_with_the_key_held_is_typed_unless_the_pc_sounded() {
+        let mut quiet = Over::default();
+        quiet.add(Sample::Speakers(0.0), 2000);
+        assert_eq!(keyed(&quiet), Said::Typed);
+        let mut headset = Over::default();
+        headset.add(Sample::Private, 2000);
+        assert_eq!(keyed(&headset), Said::Typed);
+        let mut video = Over::default();
+        video.add(Sample::Speakers(0.3), 2000);
+        assert_eq!(keyed(&video), Said::SpokenOverOutput);
     }
 
     #[test]

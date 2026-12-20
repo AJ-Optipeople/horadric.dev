@@ -265,6 +265,20 @@ pub struct SavedState {
     /// Normal, the default, is not written.
     #[serde(default, skip_serializing_if = "crate::hireling_hush::Pace::is_normal")]
     pub hireling_pause: crate::hireling_hush::Pace,
+    /// How the Hireling hears: push to talk, the default since
+    /// 2026-12-20 and not written, or the open microphone.
+    #[serde(default, skip_serializing_if = "crate::talk_key::Mode::is_push")]
+    pub hireling_talk_mode: crate::talk_key::Mode,
+    /// Whether the talk key is watched while the cube is away, with the
+    /// speech model loaded at start. None is on, the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_always_on: Option<bool>,
+    /// The talk key and the second talk key by name ("Mouse 5"), as
+    /// `talk_key::to_save` writes them: None the default, "" none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_talk_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hireling_talk_key2: Option<String>,
     /// Whether sessions may take over programs on the human's own desktop,
     /// from the tray menu's Takeover. Asking, the default, is not written.
     #[serde(
