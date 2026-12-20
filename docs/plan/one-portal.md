@@ -3,7 +3,7 @@
 Asked for on 2026-10-27: with Horadric on a desktop, a laptop and a VPS,
 the phone sees every brother and every session, as tabs. Built on
 2026-11-01: pairing v3 with the phone's key pair and derived keys,
-vouching on pair, forgetting by signed word, a Linux node serving vouched
+vouching on pair, forgetting by signed word, the bot's node serving vouched
 phones, the `brothers` list, the upgrade, the typing switch, the page's
 socket per brother, the Town Portal key as the menu of brothers and
 phones with "Forget everywhere", and push for every brother's waiting

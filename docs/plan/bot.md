@@ -19,7 +19,28 @@ premise, on purpose. **Cloud quests and cloud stones stay as they are.**
 The bot is a second way for work to run with the PC off, not a
 replacement.
 
-## The node today
+## The one Linux offering
+
+Decided by the human on 2026-12-20: Horadric on Linux is the bot and
+nothing else. The plain node, a Linux box that joined the brotherhood
+only to run a PC's ordinary sessions, is removed. `horadric node` stays
+as the bot's plumbing, under the same name, flags, unit and
+`install.sh`, so the bot on the VPS is untouched.
+
+- A node never told `horadric node bot on` still serves, signs in,
+  links and updates itself, but starts no session: a viewer's `start`
+  or `horadric new` is answered with how to make it the bot
+  (`fn start` in `crates/horadric/src/node.rs`). `install.sh` says so
+  after installing.
+- The PC's tray names it "The bot" (Other PCs), with "Join the bot over
+  ssh..." where it said "Join a Linux node...". Reaching it over ssh
+  (`nodes.json`, `far_node.rs`) is how the PC reaches the bot, and
+  stays.
+- Kept, though a plain node used them too, since the bot may: taking
+  over a silent brother's sessions (`keeper`), handing sessions to and
+  from a PC, and resuming sessions it already had.
+
+## The node under the bot
 
 `horadric node` is a headless server for sessions, installed as a
 systemd user unit. What it does:

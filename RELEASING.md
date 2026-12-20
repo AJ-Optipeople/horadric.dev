@@ -97,7 +97,7 @@ and only reloads this machine.
    microsoft/winget-pkgs) needs the new version, URL and the zip's
    SHA-256: `(Get-FileHash target/release/horadric-x64.zip).Hash`.
 
-7. Check the Linux node. The tag also runs `release-linux.yml`, which
+7. Check the bot's Linux build. The tag also runs `release-linux.yml`, which
    builds `horadric node` as one static musl binary, checks that it
    links nothing shared and answers `--help`, packs it as
    `Horadric-linux-x86_64.tar.gz` and uploads that to the draft (it
@@ -167,7 +167,7 @@ Whisper), and only then hands over through `reload`, the same way
 hosts, and a build that does not come up in 20 seconds is rolled back by
 itself. What happened is in `%APPDATA%\Horadric\reload.log`.
 
-A Linux node (`horadric node`, the bot on the VPS) updates itself with
+The bot's node (`horadric node` on the VPS, the only Linux install) updates itself with
 no one at it. It reads the same `latest.json` two minutes after it
 starts and every six hours, and takes a release only when the manifest
 carries `Horadric-linux-x86_64.tar.gz` (section 2, step 7) and the

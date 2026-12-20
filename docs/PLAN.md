@@ -39,8 +39,9 @@ are tested. `horadric-pty` has a
 test that runs `cmd.exe` in a real pseudo console. Everything else is
 verified on screen.
 
-Windows is the product. On Linux the binary is a headless node for
-linked machines, with no tiles. The macOS port was removed on 2026-12-03:
+Windows is the product. On Linux the binary is only the bot's headless
+node, with no tiles ([the bot](plan/bot.md), decided 2026-12-20: there
+is no plain Linux node). The macOS port was removed on 2026-12-03:
 nobody used it, and it could not be looked at without a Mac on the desk.
 It is in git history.
 
