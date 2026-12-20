@@ -57,6 +57,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_ahead as ahead_rules;
+use horadric_core::hireling_doer as doers;
 use horadric_core::hireling_risk::{Ask, Said};
 use horadric_core::hireling_said;
 use horadric_core::hireling_talk::{self as talk, Heard, Memory, Reply};
@@ -229,6 +230,9 @@ struct State {
     before: Option<talk::Before>,
     /// What the orb's next "On it." starts with: a new thread began.
     mark: Option<&'static str>,
+    /// What the doer reported of its tasks that no talker has been told
+    /// yet, the oldest first ([`report`]).
+    reports: Vec<DoerReport>,
     /// The human went on speaking right after a sentence ([`resumed`]):
     /// what waits is not sent until the rest of it comes, or since when.
     held: Option<Instant>,
@@ -261,6 +265,17 @@ struct State {
     /// lifts once its stream has been quiet a moment, which a tool call
     /// is, so the next sentence after it would be heard again.
     hushed: bool,
+}
+
+/// The doer's report of a task, kept until a talker takes it.
+struct DoerReport {
+    /// What the talker is told.
+    told: String,
+    /// The task and the doer's last words, for the carried lines when no
+    /// talker comes to be told.
+    task: String,
+    said: String,
+    since: Instant,
 }
 
 thread_local! {
@@ -903,6 +918,37 @@ fn on_it() -> String {
     }
 }
 
+/// The doer ended a task: `told` is for the talker to say, whichever
+/// talker is there by then ([`App::hireling_report`]). `task` and what
+/// the doer `said` last are kept beside it.
+pub(super) fn report(told: String, task: &str, said: &str) {
+    with(|s| {
+        s.reports.push(DoerReport {
+            told,
+            task: task.trim().to_string(),
+            said: said.trim().to_string(),
+            since: Instant::now(),
+        })
+    });
+}
+
+/// A talker is gone, by whoever's doing: what it asked for itself, and
+/// what was meant for it alone, goes with it. Left behind, a
+/// `hireling_fresh` or `hireling_back` of a talker ended for another
+/// reason would end the one that replaced it, and a talker that never
+/// got back into its thread would leave the next, fresh one told that it
+/// is back in it.
+pub(super) fn talker_ended() {
+    with(|s| {
+        s.fresh = None;
+        s.back = false;
+        if std::mem::take(&mut s.went_back) {
+            s.handoff = None;
+            s.mark = None;
+        }
+    });
+}
+
 /// A prompt of the app's own went to the talker (the doer's report): its
 /// turn is out as a sentence's would be.
 fn prompted() {
@@ -1071,8 +1117,11 @@ impl App {
             if crate::folio::running(&id) {
                 return;
             }
-            // It ended under us: the next one starts fresh.
+            // It ended under us: the next one starts fresh, and what
+            // the old one said is still kept.
+            self.hireling_keep(&id);
             with(|s| s.talker = None);
+            talker_ended();
         }
         if let Some(id) = self.hireling_find_talker() {
             with(|s| {
@@ -1213,6 +1262,55 @@ impl App {
             for line in told {
                 reflex::tell_again(line);
             }
+        }
+    }
+
+    /// Tells the talker the oldest report of the doer's that waits. The
+    /// talker that handed the task over may be gone (a new topic in the
+    /// same turn, a rotation) with the next one still starting: the report
+    /// waits for it, and with no talker to come it goes into the carried
+    /// lines, so the next one is told. Never dropped.
+    pub(super) fn hireling_report(&mut self) {
+        let Some(since) = with(|s| s.reports.first().map(|r| r.since)) else {
+            return;
+        };
+        let talker = with(|s| s.talker.clone());
+        let ready = talker.as_deref().map(crate::folio::ready);
+        let waited = since.elapsed();
+        match (doers::report(ready, waited), talker) {
+            (doers::Report::Tell, Some(id)) => {
+                let told = with(|s| s.reports[0].told.clone());
+                if self.send_prompt(&id, &told) {
+                    with(|s| s.reports.remove(0));
+                    prompted();
+                    return;
+                }
+                // Not taken though it takes prompts: tried again, for as
+                // long as a talker coming up is waited for.
+                if doers::report(Some(false), waited) == doers::Report::Wait {
+                    return;
+                }
+            }
+            (doers::Report::Wait, _) => return,
+            _ => {}
+        }
+        let idle = with(|s| {
+            let r = s.reports.remove(0);
+            let said = match r.said.is_empty() {
+                true => "the doer said nothing".to_string(),
+                false => format!("the doer reported: {}", r.said),
+            };
+            s.memory
+                .remember(&format!("(a task handed to the doer) {}", r.task), &said);
+            talker::carry_save(&s.memory);
+            // A talker that is up but never took it is told the lines
+            // with the human's next sentence.
+            s.carry = true;
+            !s.turn_out && s.waiting.is_empty()
+        });
+        if idle {
+            // Nobody to say it: the orb's line is all there is for now.
+            orb::set_state(OrbState::Idle);
         }
     }
 
@@ -1372,6 +1470,7 @@ impl App {
         self.hireling_fresh_if_asked();
         self.hireling_unstick();
         self.hireling_send();
+        self.hireling_report();
         self.hireling_rest_if_idle();
         // For how long a quiet ends what the human says next.
         let acting = with(|s| s.turn_out && s.answered) || self.hireling_doer_acting().is_some();
@@ -1434,9 +1533,12 @@ impl App {
         }
         // The CLI would not carry the thread before on: a fresh talker
         // takes what waits, told the carried lines, and the human is told.
+        // `went_back` is left for the end itself to take: gone later than
+        // this, it still never got back into its thread, and the words
+        // meant for it are not the next talker's ([`talker_ended`]).
         let no_way_back = with(|s| {
             let early = s.started.is_some_and(|t| t.elapsed() < BACK_FAILS_WITHIN);
-            std::mem::take(&mut s.went_back) && early
+            s.went_back && early
         });
         if no_way_back {
             self.hireling_end(&id);
@@ -1454,6 +1556,10 @@ impl App {
             self.hireling_summon();
             return;
         }
+        // Gone by itself: no hook is left to keep its last turn, and the
+        // registry still knows where its transcript is.
+        self.hireling_keep(&id);
+        talker_ended();
         let lost = with(|s| {
             let lost = s.turn_out || !s.waiting.is_empty();
             s.talker = None;
@@ -1574,6 +1680,7 @@ impl App {
         self.hireling_fresh_if_asked();
         self.hireling_unstick();
         self.hireling_send();
+        self.hireling_report();
         self.hireling_rest_if_idle();
         // The voice starts and ends on threads of its own: a second late
         // is soon enough for Esc twice to be heard or let go.
@@ -1619,14 +1726,16 @@ impl App {
         let before = (quiet.then(|| self.hireling_conversation(&id)).flatten())
             .and_then(|c| talk::Before::of(&c));
         self.hireling_end(&id);
-        if quiet {
-            talker::before_save(before.as_ref());
+        // One whose conversation is not known yet is no thread to go
+        // back to: the thread before it stays the one.
+        if let Some(b) = before.as_ref().filter(|_| quiet) {
+            talker::before_save(Some(b));
         }
         with(|s| {
             s.talker = None;
             s.rotated = Some(id);
             if quiet {
-                s.before = before;
+                s.before = before.or(s.before.take());
                 s.mark = Some(NEW_THREAD);
             }
         });
@@ -1665,6 +1774,13 @@ impl App {
             .filter(|c| talker::has_transcript(c));
         let lost = back && resume.is_none();
         let before = held.as_deref().and_then(talk::Before::of);
+        // Left for a new topic with its conversation not known yet, the
+        // thread before it stays the one to go back to. Gone back from,
+        // there is none: the thread before is the one carried on now.
+        let before = match back {
+            true => before,
+            false => before.or(with(|s| s.before.take())),
+        };
         talker::before_save(before.as_ref());
         with(|s| {
             s.rotated = Some(id);

@@ -22,6 +22,7 @@
 //! is judged stale by the symbols it names, and a recall that finds notes
 //! not yet looked at for them has them looked at on a thread.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use horadric_core::lore::Lore;
 use horadric_hooks::listener::{RecallCall, Reply, Tagged};
 use horadric_hooks::lore::{now, Place};
 use serde_json::{json, Value};
@@ -246,14 +248,49 @@ struct Given {
 /// off until turned on.
 static ACROSS: AtomicBool = AtomicBool::new(false);
 
-/// The Hireling recalled since the app started. It is above every
-/// project, so its recalls look in them all whatever the switch says, and
-/// every project's notes are copied for it as the switch has them copied.
+/// The Hireling recalled since the notes were last copied for it. It is
+/// above every project, so its recalls look in them all whatever the
+/// switch says, and each asks for one round of copies: taken when a round
+/// is due, and gone with it. A Hireling that has gone quiet costs nothing
+/// more, and the switch stays the only thing that copies unasked.
 static WIDE: AtomicBool = AtomicBool::new(false);
 
-/// Whether every project's notes are kept copied into the store.
-fn copying() -> bool {
-    ACROSS.load(Ordering::Relaxed) || WIDE.load(Ordering::Relaxed)
+/// Whether a round of copying every project's notes begins now: `across`
+/// is the switch, which has them copied every [`SWEEP_EVERY`] for as long
+/// as it is on, `wide` that the Hireling recalled since the last round,
+/// which asks for one round and no more. `since` is how long ago the last
+/// round began, None when none has. Never while a round is under way.
+fn round_begins(across: bool, wide: bool, sweeping: bool, since: Option<Duration>) -> bool {
+    (across || wide) && !sweeping && since.is_none_or(|d| d >= SWEEP_EVERY)
+}
+
+/// A project's notes as last read from outside it, and what their file
+/// said of itself then ([`horadric_hooks::lore::stamp_of_key`]).
+type Read = (Option<(std::time::SystemTime, u64)>, Option<Lore>);
+
+thread_local! {
+    /// What a recall across projects read of each project's notes. Such
+    /// a recall checks every project's copies against its lore, and the
+    /// Hireling's comes with every sentence the human says: only a file
+    /// written since is read again. The memory's thread is the only one
+    /// that recalls.
+    static THEIRS: RefCell<HashMap<String, Read>> = RefCell::new(HashMap::new());
+}
+
+/// The notes of project `key`, read again only when their file changed.
+fn their_lore(key: &str) -> Option<Lore> {
+    let stamp = horadric_hooks::lore::stamp_of_key(key);
+    THEIRS.with(|t| {
+        let mut t = t.borrow_mut();
+        match t.get(key) {
+            Some((at, lore)) if *at == stamp => lore.clone(),
+            _ => {
+                let lore = horadric_hooks::lore::of_key(key).ok();
+                t.insert(key.to_string(), (stamp, lore.clone()));
+                lore
+            }
+        }
+    })
 }
 
 /// Turning it on has every project's notes copied into the store in the
@@ -482,13 +519,25 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
     // projects, one per rest, and when the last round of them began.
     let mut sweep: Vec<String> = Vec::new();
     let mut swept: Option<Instant> = None;
+    // The round under way was asked for by a Hireling recall, so the
+    // switch being off does not end it.
+    let mut for_wide = false;
     loop {
-        if !copying() {
+        let across = ACROSS.load(Ordering::Relaxed);
+        if !across && !for_wide {
             sweep.clear();
-        } else if sweep.is_empty() && swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+        }
+        // Read without being taken: asked for while a round was not due,
+        // it is the next due round's to take.
+        let wide = WIDE.load(Ordering::Relaxed);
+        let since = swept.map(|t| t.elapsed());
+        if round_begins(across, wide, !sweep.is_empty(), since) {
+            WIDE.store(false, Ordering::Relaxed);
             sweep = keeper.projects();
             swept = Some(Instant::now());
+            for_wide = !across;
         }
+        for_wide &= !sweep.is_empty();
         behind |= !sweep.is_empty();
         let msg = if behind {
             match rx.recv_timeout(REST) {
@@ -499,8 +548,11 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
         } else {
             // An idle machine sends no message, and the next round of
             // copies must still come.
+            // Only the switch copies unasked. A round the Hireling asked
+            // for while one was not due is woken for too, or the recall
+            // that asked would be the last message of an idle machine.
             let next_sweep = swept
-                .filter(|_| copying())
+                .filter(|_| across || wide)
                 .map(|t| SWEEP_EVERY.saturating_sub(t.elapsed()));
             let idle = wait(UNLOAD.get().copied(), keeper.has_model(), used.elapsed());
             let until = match (idle, next_sweep) {
@@ -696,7 +748,7 @@ fn answer(
             0.0
         },
     };
-    let theirs = |key: &str| horadric_hooks::lore::of_key(key).ok();
+    let theirs = |key: &str| their_lore(key);
     // The Hireling has no project of its own to stay in: asked from its
     // folder, a recall looks in its own memory and every project's.
     let wide = place.key() == horadric_core::hireling_talk::KEY;
@@ -769,6 +821,25 @@ fn answer(
 mod tests {
     use super::*;
     use horadric_core::HookEvent;
+
+    #[test]
+    fn the_hireling_asks_for_one_round_of_copies_and_the_switch_for_all() {
+        let (soon, late) = (Some(Duration::from_secs(5)), Some(SWEEP_EVERY));
+        // Nobody asked: nothing is copied, however long ago the last was.
+        assert!(!round_begins(false, false, false, None));
+        assert!(!round_begins(false, false, false, late));
+        // The Hireling recalled: one round, at once the first time and no
+        // sooner than the switch's own pace after.
+        assert!(round_begins(false, true, false, None));
+        assert!(!round_begins(false, true, false, soon));
+        assert!(round_begins(false, true, false, late));
+        // The switch: a round whenever one is due.
+        assert!(round_begins(true, false, false, None));
+        assert!(!round_begins(true, false, false, soon));
+        assert!(round_begins(true, false, false, late));
+        // Never a second round over one under way.
+        assert!(!round_begins(true, true, true, late));
+    }
 
     fn tagged(hook: &str, subagent: bool) -> Tagged {
         Tagged {

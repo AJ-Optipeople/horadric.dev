@@ -120,13 +120,26 @@ pub(super) fn has_transcript(session: &str) -> bool {
 }
 
 impl App {
-    /// Ends Hireling session `id` with its transcript handed to the
-    /// memory first. The Stop hook keeps each turn as it ends, but a
-    /// session the app ends under a turn (stuck, never taken) or right
-    /// after one has no hook left to come, and its last words would be
-    /// missing from what the next talker can recall. The memory reads
-    /// the file on its own thread, after the process is gone.
+    /// Ends Hireling session `id`, the talker or the doer, with its
+    /// transcript handed to the memory first ([`App::hireling_keep`]).
+    /// Every end of a talker by the app goes through here, so what a
+    /// talker asked for itself never outlives it
+    /// ([`super::talker_ended`]).
     pub(super) fn hireling_end(&mut self, id: &str) {
+        self.hireling_keep(id);
+        self.end(id);
+        if is_talker(id) && !super::doer::is_doer(id) {
+            super::talker_ended();
+        }
+    }
+
+    /// Hands the transcript of Hireling session `id` to the memory. The
+    /// Stop hook keeps each turn as it ends, but a session the app ends
+    /// under a turn (stuck, never taken) or right after one, or one that
+    /// went away by itself, has no hook left to come, and its last words
+    /// would be missing from what the next talker can recall. The memory
+    /// reads the file on its own thread, after the process is gone.
+    pub(super) fn hireling_keep(&mut self, id: &str) {
         let job = self.shared.registry.lock().ok().and_then(|r| {
             let s = r.get(id)?;
             let path =
@@ -139,7 +152,6 @@ impl App {
         if let Some(job) = job {
             crate::memory::keep(job);
         }
-        self.end(id);
     }
 
     /// The Claude Code conversation Hireling session `id` holds, once it

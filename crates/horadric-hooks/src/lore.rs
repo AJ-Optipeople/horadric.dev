@@ -32,6 +32,15 @@ pub fn of_key(key: &str) -> Result<Lore, String> {
     read_lore(&dir.join("lore").join(lore::file_name(key)))
 }
 
+/// When the notes of project `key` were last written and how long they
+/// are, None while it has none: what a reader that keeps them goes by, so
+/// it reads the file again only once it changed.
+pub fn stamp_of_key(key: &str) -> Option<(SystemTime, u64)> {
+    let file = crate::state_dir()?.join("lore").join(lore::file_name(key));
+    let meta = fs::metadata(file).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 fn read_lore(store: &Path) -> Result<Lore, String> {
     match fs::read_to_string(store) {
         Ok(s) => serde_json::from_str(&s)
@@ -68,8 +77,9 @@ impl Place {
         // The Hireling's folder is no project: its memory goes by its own
         // name, and git is not asked, which was a wait before each of its
         // turns in a folder that is no repository.
-        if horadric_core::hireling_talk::is_folder(&cwd.to_string_lossy(), &state) {
-            let key = horadric_core::hireling_talk::KEY.to_string();
+        if let Some(key) = horadric_core::hireling_talk::memory_key(&cwd.to_string_lossy(), &state)
+        {
+            let key = key.to_string();
             return Ok(Place {
                 top: cwd.to_path_buf(),
                 cwd: cwd.to_path_buf(),

@@ -306,7 +306,7 @@ impl App {
             .collect();
         if let Some((first, rest)) = found.split_first() {
             for other in rest {
-                self.end(other);
+                self.hireling_end(other);
             }
             watch(|w| {
                 w.doer = Some(first.clone());
@@ -367,9 +367,11 @@ impl App {
         }
     }
 
-    /// Ends the doer's session. A loan on it ends as gone at the next look.
+    /// Ends the doer's session, what it said handed to the memory first:
+    /// its last turn may have no hook left to come. A loan on it ends as
+    /// gone at the next look.
     fn hireling_doer_drop(&mut self, id: &str) {
-        self.end(id);
+        self.hireling_end(id);
         watch(|w| {
             if w.doer.as_deref() == Some(id) {
                 w.doer = None;
@@ -603,12 +605,9 @@ impl App {
         orb::float::set_handed(false);
         orb::set_state(OrbState::Thinking);
         orb::set_line(&shown);
-        let told = loans::back_line(end, &h.task, said);
-        if self.send_prompt(&h.talker, &told) {
-            super::prompted();
-        } else {
-            // No talker to say it: the orb's line is all there is.
-            orb::set_state(OrbState::Idle);
-        }
+        // To whichever talker is there, not the one that handed over:
+        // that one may have been ended for a new topic since.
+        super::report(loans::back_line(end, &h.task, said), &h.task, said);
+        self.hireling_report();
     }
 }

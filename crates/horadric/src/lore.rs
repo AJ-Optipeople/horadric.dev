@@ -101,9 +101,12 @@ pub fn tool(name: &str, args: &Value) -> Option<Result<String, String>> {
 }
 
 /// The folder a lore tool is asked about: the one this session runs in.
-/// The Hireling runs in no project, so it may name one by its folder
-/// (`project`), and without one it asks and notes in its own memory. Any
-/// other session's `project` is not heard: its lore is its project's.
+/// The Hireling runs in no project, so it may name one (`project`), and
+/// without one it asks and notes in its own memory. The folder here is
+/// never the model's own word: `horadric mcp` has the app name it first,
+/// of the projects Horadric knows, and for a note decide whether one may
+/// be left (`hireling_reach::lore_args`). Any other session's `project`
+/// is not heard: its lore is its project's.
 fn asked_dir(args: &Value) -> Result<PathBuf, String> {
     let named = (args.get("project").and_then(Value::as_str))
         .map(str::trim)

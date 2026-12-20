@@ -92,12 +92,17 @@ pub const TOOLS: &[&str] = &[
     "trail_recall",
 ];
 
+/// The one lore tool that writes. The talker's alone, and only in a turn
+/// the human began (`hireling.lore` in the app): the doer reads screens
+/// all through its task, and a note is read by sessions that have a shell.
+pub const LORE_NOTE: &str = "lore_note";
+
 /// The lore tools, allowed to the Hireling as to any session (decided
 /// 2026-12-20): it is the human's own helper above every project, so it
 /// recalls and notes across all of them.
 pub const LORE_TOOLS: &[&str] = &[
     "lore_recall",
-    "lore_note",
+    LORE_NOTE,
     "lore_find",
     "lore_calls",
     "lore_outline",
@@ -617,13 +622,20 @@ fn sentence_end(text: &str) -> Option<usize> {
 /// hook listener alike. Spelled as the app's project keys spell a folder,
 /// so a project key of its passes too.
 pub fn is_folder(dir: &str, state: &std::path::Path) -> bool {
-    let spelled = |d: &str| {
-        d.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
+    // Lower case as the keys are, every letter and not only the ASCII
+    // ones: a key kept of a profile named "Åse" says "åse".
+    let spelled = |d: &str| d.replace('\\', "/").trim_end_matches('/').to_lowercase();
     let ours = spelled(&state.join(FOLDER).to_string_lossy());
     !dir.trim().is_empty() && spelled(dir) == ours
+}
+
+/// The key the memory of folder or project key `dir` goes by when it is
+/// the Hireling's ([`is_folder`]): [`KEY`], whatever the state folder's
+/// path. None for any other folder, whose key is its project's. Said
+/// here once, for where its notes are kept and for what was kept under
+/// the folder's path before it had the name (2026-12-20).
+pub fn memory_key(dir: &str, state: &std::path::Path) -> Option<&'static str> {
+    is_folder(dir, state).then_some(KEY)
 }
 
 #[cfg(test)]
@@ -968,5 +980,20 @@ mod tests {
             state
         ));
         assert!(!is_folder("", state));
+    }
+
+    #[test]
+    fn a_key_kept_in_lower_case_is_still_the_hirelings_folder() {
+        // The old keys were lower case all through, so a profile with a
+        // letter outside ASCII must match its own key.
+        let state = std::path::Path::new(r"C:\Users\ÅSE\AppData\Roaming\Horadric");
+        let key = "c:/users/åse/appdata/roaming/horadric/hireling";
+        assert!(is_folder(key, state));
+        assert_eq!(memory_key(key, state), Some(KEY));
+        assert!(is_folder(
+            r"C:\Users\Åse\AppData\Roaming\Horadric\hireling\",
+            state
+        ));
+        assert_eq!(memory_key("c:/users/åse/projects/site", state), None);
     }
 }

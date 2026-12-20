@@ -104,7 +104,11 @@ pub fn talker_args(model: &str, plugins: &[String]) -> Vec<String> {
 }
 
 /// The doer's arguments: the talker's fence on `model`, with the hand over
-/// denied and every one of `plugins` off. Its effort stays the human's
+/// and the writing of notes denied and every one of `plugins` off. It
+/// recalls and reads the lore as the talker does, but it never hears the
+/// human and reads screens all through its task, so what it leaves for
+/// other sessions goes through its report. A denied tool wins over the
+/// allowed list it shares with the talker. Its effort stays the human's
 /// default: it is there for the hard tasks.
 pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
     let args = with_model(hireling_talk::args(), model);
@@ -112,6 +116,11 @@ pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
         args,
         "--disallowedTools",
         &hireling_talk::mcp_tool(HAND_OVER_TOOL),
+    );
+    let args = with_listed(
+        args,
+        "--disallowedTools",
+        &hireling_talk::mcp_tool(hireling_talk::LORE_NOTE),
     );
     quiet_settings(args, plugins)
 }
@@ -196,6 +205,28 @@ mod tests {
         let d = doer_args(DOER_MODEL, &[]);
         assert!(list(&d, "--disallowedTools").contains(&tool));
         assert!(!list(&d, "--allowedTools").contains(&tool));
+    }
+
+    #[test]
+    fn the_doer_reads_the_lore_and_only_the_talker_notes() {
+        let list = |args: &[String], flag: &str| -> Vec<String> {
+            let lead = format!("{flag}=");
+            (args.iter().find(|a| a.starts_with(&lead)))
+                .map(|a| a[lead.len()..].split(',').map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let note = hireling_talk::mcp_tool(hireling_talk::LORE_NOTE);
+        let d = doer_args(DOER_MODEL, &[]);
+        assert!(list(&d, "--disallowedTools").contains(&note));
+        for t in hireling_talk::LORE_TOOLS {
+            let reads = *t != hireling_talk::LORE_NOTE;
+            let tool = hireling_talk::mcp_tool(t);
+            assert_eq!(!list(&d, "--disallowedTools").contains(&tool), reads, "{t}");
+            assert!(!reads || list(&d, "--allowedTools").contains(&tool), "{t}");
+        }
+        let t = talker_args(TALKER_MODEL, &[]);
+        assert!(list(&t, "--allowedTools").contains(&note));
+        assert!(!list(&t, "--disallowedTools").contains(&note));
     }
 
     #[test]

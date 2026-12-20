@@ -146,6 +146,35 @@ pub fn between(
     }
 }
 
+/// How long the doer's report waits for a talker that is coming up
+/// before it is kept in the carried lines.
+pub const REPORT_WAIT: Duration = Duration::from_secs(60);
+
+/// Where the doer's report of a task goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// To the talker, which says it.
+    Tell,
+    /// Kept until the talker takes prompts.
+    Wait,
+    /// Into the carried lines: nobody is there to say it, and the next
+    /// talker is told it with them.
+    Carry,
+}
+
+/// Where the report goes: `talker` is None with no talker, else whether
+/// it takes prompts yet, and `waited` how long the report has been kept.
+/// The talker that handed the task over may be gone by now, ended for a
+/// new topic in the very turn that handed over, with the next one still
+/// starting: the report is the task's, not that session's.
+pub fn report(talker: Option<bool>, waited: Duration) -> Report {
+    match talker {
+        Some(true) => Report::Tell,
+        Some(false) if waited < REPORT_WAIT => Report::Wait,
+        _ => Report::Carry,
+    }
+}
+
 /// What a task handed over does to the one the doer is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrives {
@@ -226,6 +255,18 @@ pub fn task_prompt(prompt: &str, first: bool, cut: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_waits_for_a_talker_coming_up_and_is_never_dropped() {
+        let soon = Duration::from_secs(2);
+        assert_eq!(report(Some(true), soon), Report::Tell);
+        assert_eq!(report(Some(true), REPORT_WAIT), Report::Tell);
+        // The next talker is still starting: kept, not lost.
+        assert_eq!(report(Some(false), soon), Report::Wait);
+        // One that never comes up, or none at all: the next one is told.
+        assert_eq!(report(Some(false), REPORT_WAIT), Report::Carry);
+        assert_eq!(report(None, soon), Report::Carry);
+    }
 
     #[test]
     fn starts_are_capped_and_a_failure_is_retried_only_for_a_task() {

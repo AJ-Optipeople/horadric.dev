@@ -401,6 +401,10 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
     }
 
     fn tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+        // The lore is answered here, in this process: a Hireling's call
+        // passes the app's rules first, which no other path would ask.
+        let vouched = crate::hireling_reach::lore_args(name, args, &mut self.app).transpose()?;
+        let args = vouched.as_ref().unwrap_or(args);
         if let Some(answer) = (self.lore)(name, args) {
             return answer.map(|t| vec![text(t)]);
         }

@@ -7,6 +7,9 @@
 //! to the thread before, once its turn ends. Each is
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
+//!
+//! The lore tools are answered in this process, so the app's rules for
+//! the Hireling would never see them: [`lore_args`] asks the app first.
 
 use serde_json::{json, Map, Value};
 
@@ -218,9 +221,109 @@ fn answer(
     })())
 }
 
+/// The arguments lore tool `name` is answered with for a Hireling
+/// session, None for any other session or tool, whose `args` stand. The
+/// Hireling runs in no project and names one, and what it names came from
+/// a model that reads the screen: the app says which folder that is, of
+/// the projects it knows only, and a note is left only when the app's
+/// rules for what the Hireling changes let this turn leave one (the
+/// talker, a turn the human began, their own words, not stopped). The
+/// answer's `project` is the app's folder or absent, never the model's.
+pub(crate) fn lore_args(
+    name: &str,
+    args: &Value,
+    app: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> Option<Result<Value, String>> {
+    vouched(is_hireling(), name, args, app)
+}
+
+fn vouched(
+    hireling: bool,
+    name: &str,
+    args: &Value,
+    app: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> Option<Result<Value, String>> {
+    use horadric_core::hireling_talk::{LORE_NOTE, LORE_TOOLS};
+    if !hireling || !LORE_TOOLS.contains(&name) {
+        return None;
+    }
+    let mut out = args.as_object().cloned().unwrap_or_default();
+    let named = (out.remove("project"))
+        .and_then(|p| p.as_str().map(|p| p.trim().to_string()))
+        .unwrap_or_default();
+    let note = name == LORE_NOTE;
+    // Reading its own memory names no folder and changes nothing: the
+    // app, and the wait for it, are not needed.
+    if !note && named.is_empty() {
+        return Some(Ok(Value::Object(out)));
+    }
+    let op = match note {
+        true => "hireling.lore_note",
+        false => "hireling.lore_read",
+    };
+    Some((|| {
+        let said = app(json!({ "op": op, "project": named }))?;
+        let folder = said["text"]
+            .as_str()
+            .ok_or("Horadric did not say which project that is, so nothing was done.")?;
+        if !folder.is_empty() {
+            out.insert("project".into(), json!(folder));
+        }
+        Ok(Value::Object(out))
+    })())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lore_tool_of_the_hirelings_goes_by_the_apps_word() {
+        let mut asked = Vec::new();
+        let mut app = |body: Value| {
+            asked.push(body.clone());
+            match body["project"].as_str() {
+                Some("website") => Ok(json!({ "text": "C:/work/website" })),
+                Some("") => Ok(json!({ "text": "" })),
+                _ => Err("no project Horadric knows is called that".to_string()),
+            }
+        };
+        // A name becomes the folder the app knows it by.
+        let a = json!({ "query": "footer", "project": " website " });
+        let v = vouched(true, "lore_recall", &a, &mut app).unwrap().unwrap();
+        assert_eq!(v, json!({ "query": "footer", "project": "C:/work/website" }));
+        // A folder the app does not know is refused, whatever is there.
+        let a = json!({ "text": "x", "project": "C:/Users/Ann/.ssh" });
+        assert!(vouched(true, "lore_note", &a, &mut app).unwrap().is_err());
+        assert!(vouched(true, "lore_find", &a, &mut app).unwrap().is_err());
+        // A note to its own memory still asks: the app's rules decide.
+        let a = json!({ "text": "likes short answers" });
+        let v = vouched(true, "lore_note", &a, &mut app).unwrap().unwrap();
+        assert_eq!(v, a);
+        drop(app);
+        let ops: Vec<&str> = asked.iter().filter_map(|b| b["op"].as_str()).collect();
+        assert_eq!(
+            ops,
+            [
+                "hireling.lore_read",
+                "hireling.lore_note",
+                "hireling.lore_read",
+                "hireling.lore_note"
+            ]
+        );
+        // The app's no is the answer, and no note is left.
+        let mut no = |_: Value| Err("The human stopped the Hireling".to_string());
+        let said = vouched(true, "lore_note", &a, &mut no).unwrap();
+        assert_eq!(said, Err("The human stopped the Hireling".to_string()));
+        // Reading its own memory asks nobody.
+        let mut never = |_: Value| -> Result<Value, String> { panic!("asked") };
+        let a = json!({ "query": "yesterday" });
+        let v = vouched(true, "lore_recall", &a, &mut never).unwrap().unwrap();
+        assert_eq!(v, a);
+        // Any other session, and any other tool, is left as it is.
+        assert!(vouched(false, "lore_note", &a, &mut never).is_none());
+        assert!(vouched(true, "hireling_send", &a, &mut never).is_none());
+    }
 
     #[test]
     fn each_tool_asks_the_app_with_its_words_and_only_the_hireling_has_them() {

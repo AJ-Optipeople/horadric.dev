@@ -12,6 +12,11 @@
 //! either does. `clear`, `fresh` and `back` only mark the talker to be ended
 //! once its turn does ([`super::ask_clear`], [`super::ask_fresh`],
 //! [`super::ask_back`]).
+//!
+//! The lore tools are answered in `horadric mcp`, which asks here first
+//! (`lore_read`, `lore_note`): which folder a project it names is, of the
+//! projects Horadric knows only, and for a note whether this turn may
+//! leave one at all, by the rules of every call that changes something.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -53,9 +58,15 @@ const NOT_VOUCHED: &str = "The words this turn came in while the PC itself was p
 /// session that has a shell, so it takes a sentence the human vouches for,
 /// as a send or a delete on the desktop does.
 fn unvouched(op: &str, said: Said) -> bool {
+    // A note is read by every later session of its project, and recalled
+    // into their prompts unasked.
     let reaches = matches!(
         op,
-        "hireling.start" | "hireling.send" | "hireling.quest_add" | "hireling.quest_remove"
+        "hireling.start"
+            | "hireling.send"
+            | "hireling.quest_add"
+            | "hireling.quest_remove"
+            | "hireling.lore_note"
     );
     reaches && !said.may_waive()
 }
@@ -103,6 +114,9 @@ impl App {
         let answer = match op {
             "hireling.projects" => Ok(self.hireling_projects()),
             "hireling.sessions" => self.hireling_sessions_seen(word(b, "project")),
+            // Reading the lore is the talker's and the doer's alike, in
+            // any turn: only which project is meant is answered.
+            "hireling.lore_read" => self.hireling_lore_folder(word(b, "project")),
             // A stop holds every command until the human speaks again, as
             // it holds the takeover tools.
             _ if super::paused() => Err(STOPPED.to_string()),
@@ -121,6 +135,9 @@ impl App {
             // can, and `send_said` only checks the words were said.
             _ if unvouched(op, super::said()) => Err(NOT_VOUCHED.to_string()),
             "hireling.show" => self.hireling_show(word(b, "project"), word(b, "session")),
+            // Past every rule above: `horadric mcp` writes the note only
+            // on this answer.
+            "hireling.lore_note" => self.hireling_lore_folder(word(b, "project")),
             "hireling.start" => {
                 self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))
             }
@@ -177,6 +194,19 @@ impl App {
         let i = reach::pick_project(query, &known)?;
         let (name, dir) = known[i].clone();
         Ok((name, PathBuf::from(&dir), folder_key(&dir)))
+    }
+
+    /// The folder of the project `query` names, for a lore tool: one of
+    /// the projects Horadric knows and never any other folder, so words
+    /// read off a screen can not point a note or a search at a path of
+    /// their choosing. Empty for no project, which is the Hireling's own
+    /// memory.
+    fn hireling_lore_folder(&self, query: &str) -> Result<String, String> {
+        if query.is_empty() {
+            return Ok(String::new());
+        }
+        let (_, dir, _) = self.hireling_project(query)?;
+        Ok(dir.to_string_lossy().into_owned())
     }
 
     /// The sessions that are tiles on this PC, as the tools name them.
@@ -575,5 +605,9 @@ mod tests {
         ] {
             assert!(!unvouched(op, Said::SpokenOverOutput), "{op}");
         }
+        // A note is read by sessions with a shell: a video's words leave
+        // none, the human's own do.
+        assert!(unvouched("hireling.lore_note", Said::SpokenOverOutput));
+        assert!(!unvouched("hireling.lore_note", Said::Typed));
     }
 }
