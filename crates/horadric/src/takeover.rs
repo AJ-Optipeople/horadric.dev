@@ -98,6 +98,9 @@ mod hit;
 mod open;
 /// A window's text read off its picture, where UI Automation is blind.
 pub(crate) mod ocr;
+/// Showing the human where something is, and numbering what can be
+/// pressed: `takeover_point` and the numbers.
+mod point;
 pub(crate) mod quiet;
 pub(crate) mod reflex;
 pub(crate) mod ride;
@@ -3527,6 +3530,12 @@ impl Takeover {
                     return Err("button is left, right or middle".into());
                 }
                 let double = flag("double");
+                // A number on what only the window's picture showed.
+                if let Some(at) = point::at_of(args) {
+                    let how = (button, double);
+                    let risky = flag("risky");
+                    return self.click_bare(app, &w, &root, at, how, risky, &reason, settle);
+                }
                 let first = format!("click {} in {:?}", wanted(args), w.title);
                 let asked = self.ask_first(app, &w, &root, true, first, &reason)?;
                 let read = self.aim(&w, args, false).map(|aim| (aim, self.said(&w)));
@@ -3773,6 +3782,8 @@ impl Takeover {
                 });
                 report(app, &root, &what, result)
             }
+            "point" => self.point(app, &w, &root, args, &reason),
+            "numbers" => self.numbers(app, &w, &root, &reason),
             "changes" | "wait" => {
                 let what = if verb == "wait" {
                     format!("wait for a change in {:?}", w.title)
