@@ -32,14 +32,14 @@
 //! which asks for the keys before any is watched.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use horadric_core::hireling_stops as stops;
 use horadric_core::talk_key::{Mode, Presses, Release, TalkKey};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -71,6 +71,8 @@ static CAPTURED_UP: AtomicU32 = AtomicU32::new(0);
 /// nothing, and a talk key already set goes on talking, so key 1 can be
 /// tried while key 2 is asked for.
 static FROM_CUBE: AtomicBool = AtomicBool::new(false);
+/// The cube's window that holds the keyboard while it asks.
+static CUBE_FRONT: AtomicIsize = AtomicIsize::new(0);
 /// Whether the human chose the keys; until then none is set.
 static CHOSEN: AtomicBool = AtomicBool::new(false);
 
@@ -224,8 +226,12 @@ pub(crate) fn capture(slot: Option<usize>) {
 }
 
 /// The cube waits for the next key or mouse button for talk key `slot`,
-/// or no longer (None).
-pub(crate) fn capture_from_cube(slot: Option<usize>) {
+/// or no longer (None). A key counts only while `front`, the cube's own
+/// window that holds the keyboard, is in front: not any Horadric window,
+/// since the human types in Horadric's terminals, and an Esc meant for a
+/// session there was taken as the cube's "later".
+pub(crate) fn capture_from_cube(slot: Option<usize>, front: Option<HWND>) {
+    CUBE_FRONT.store(front.map_or(0, |h| h.0 as isize), Ordering::Release);
     CAPTURE.store(slot.map_or(0, |s| s as u8 + 1), Ordering::Release);
     FROM_CUBE.store(slot.is_some(), Ordering::Release);
     poke();
@@ -464,6 +470,10 @@ fn heard(e: Event) {
 /// only there, so Settings closed while it waited never eats a key typed
 /// into another program.
 fn ours_in_front() -> bool {
+    if FROM_CUBE.load(Ordering::Acquire) {
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        return front != 0 && front == CUBE_FRONT.load(Ordering::Acquire);
+    }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid == std::process::id()

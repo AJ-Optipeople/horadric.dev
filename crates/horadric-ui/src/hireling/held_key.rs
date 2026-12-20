@@ -159,7 +159,7 @@ impl App {
     fn talk_down(&mut self, turn: &str, speaking: bool, opened: bool) {
         // Talking is the key tried: the asking is done, key 2 skipped.
         if with(|t| t.pick.take()).is_some() {
-            watch::capture_from_cube(None);
+            watch::capture_from_cube(None, None);
             orb::set_pick(None, false);
         }
         let busy = speaking || self.hireling_busy();
@@ -278,7 +278,7 @@ impl App {
     /// start, while no key is chosen.
     pub(crate) fn talk_pick_away(&mut self) {
         if with(|t| t.pick.take()).is_some() {
-            watch::capture_from_cube(None);
+            watch::capture_from_cube(None, None);
             orb::set_pick(None, false);
         }
     }
@@ -291,32 +291,29 @@ impl App {
         let next = match got {
             Captured::Keep => pick.skipped(),
             // Backspace types: refused like any key that does.
-            Captured::Clear => Some(pick.pressed(TalkKey::Key(0x08))),
-            Captured::Key(k) => Some(pick.pressed(k)),
+            Captured::Clear => pick.pressed(TalkKey::Key(0x08)),
+            Captured::Key(k) => pick.pressed(k),
         };
-        if let Some(p) = next {
-            let now = watch::keys();
-            let keys = p.keys(now);
-            if keys != now || (!watch::chosen() && p.slot() != Some(0)) {
-                watch::set_chosen(true);
-                watch::set_keys(keys);
-                arm();
-                self.save();
-                self.refresh_settings();
-            }
+        let now = watch::keys();
+        let keys = next.keys(now);
+        if next.taken() && (keys != now || !watch::chosen()) {
+            watch::set_chosen(true);
+            watch::set_keys(keys);
+            arm();
+            self.save();
+            self.refresh_settings();
         }
-        self.pick_show(next);
-        if next.is_none() {
-            orb::set_line("Pick keys from my menu");
-        }
+        self.pick_show(Some(next));
     }
 
     /// The cube asks as `pick` says, and the capture waits for its slot.
     fn pick_show(&mut self, pick: Option<Pick>) {
         with(|t| t.pick = pick);
         let slot = pick.and_then(|p| p.slot());
-        watch::capture_from_cube(slot);
+        // Shown first: the edge's tag, whose window takes the keys, is
+        // made by it.
         orb::set_pick(pick.map(|p| (p.line(), p.hint())), slot.is_some());
+        watch::capture_from_cube(slot, orb::key_window());
     }
 
     /// Once a second: the cube the key brought goes away once the answer

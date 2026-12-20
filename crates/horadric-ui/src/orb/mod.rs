@@ -566,6 +566,12 @@ pub fn set_pick(pick: Option<(String, &'static str)>, listen: bool) {
     }
 }
 
+/// The window that holds the keyboard while it asks for the talk keys:
+/// the cube's hand, or the edge's tag.
+pub fn key_window() -> Option<HWND> {
+    with_float(Float::hand).or_else(|| with_edge(Edge::tag_hwnd).flatten())
+}
+
 /// Whether the cube asks for the talk keys now.
 pub fn picking() -> bool {
     with_model(|m| m.pick.is_some())

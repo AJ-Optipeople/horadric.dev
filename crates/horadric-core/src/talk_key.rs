@@ -291,6 +291,9 @@ pub enum Pick {
         first: TalkKey,
         second: Option<TalkKey>,
     },
+    /// Esc before key 1: nothing chosen, and the line says a click picks
+    /// one, right there, until the cube goes (asked again next start).
+    Later,
 }
 
 impl Pick {
@@ -303,8 +306,13 @@ impl Pick {
         match self {
             Pick::First { .. } => Some(0),
             Pick::Second { .. } => Some(1),
-            Pick::Done { .. } => None,
+            Pick::Done { .. } | Pick::Later => None,
         }
+    }
+
+    /// Whether key 1 is taken: the keys are chosen from here on.
+    pub fn taken(&self) -> bool {
+        matches!(self, Pick::Second { .. } | Pick::Done { .. })
     }
 
     /// `key` was pressed. A refused one is said why and listened past.
@@ -336,16 +344,15 @@ impl Pick {
         }
     }
 
-    /// Esc: before key 1, later (None, asked again next start); at key
-    /// 2, skipped.
-    pub fn skipped(self) -> Option<Pick> {
+    /// Esc: before key 1, later; at key 2, skipped.
+    pub fn skipped(self) -> Pick {
         match self {
-            Pick::First { .. } => None,
-            Pick::Second { first, .. } => Some(Pick::Done {
+            Pick::First { .. } => Pick::Later,
+            Pick::Second { first, .. } => Pick::Done {
                 first,
                 second: None,
-            }),
-            done => Some(done),
+            },
+            done => done,
         }
     }
 
@@ -354,7 +361,7 @@ impl Pick {
     /// or it would now be key 1 twice.
     pub fn keys(&self, now: [Option<TalkKey>; 2]) -> [Option<TalkKey>; 2] {
         let (first, second) = match *self {
-            Pick::First { .. } => return now,
+            Pick::First { .. } | Pick::Later => return now,
             Pick::Second { first, .. } | Pick::Done { first, second: None } => (first, None),
             Pick::Done { first, second } => (first, second),
         };
@@ -379,6 +386,7 @@ impl Pick {
             Pick::Done {
                 second: Some(k), ..
             } => fit(format!("{} talks too", k.name()), "Both keys talk now"),
+            Pick::Later => "Click to pick a talk key".to_string(),
         }
     }
 
@@ -390,6 +398,7 @@ impl Pick {
             Pick::Second { refused: None, .. } => "press a second key to add one, esc skips",
             Pick::Second { .. } => "press another, esc skips",
             Pick::Done { .. } => "click me to choose again",
+            Pick::Later => "click me, then press the key",
         }
     }
 }
@@ -591,7 +600,10 @@ mod tests {
         let f13 = TalkKey::Key(0x7C);
         let p = Pick::start();
         assert_eq!(p.slot(), Some(0));
-        assert_eq!(p.skipped(), None);
+        // Esc before key 1 is later, with nothing chosen.
+        assert_eq!(p.skipped(), Pick::Later);
+        assert!(!Pick::Later.taken());
+        assert_eq!(Pick::Later.keys([None, None]), [None, None]);
         // A typing key is refused, said why, and listened past.
         let p = p.pressed(TalkKey::Key(0x41));
         assert_eq!(p, Pick::First { refused: Some("That key types") });
@@ -606,11 +618,11 @@ mod tests {
         assert_eq!(done.keys([None, None]), [Some(m5), Some(f13)]);
         assert_eq!(done.line(), "F13 talks too");
         // Skipped, key 2 keeps what it had, unless that is key 1 now.
-        let skipped = p.skipped().unwrap();
+        let skipped = p.skipped();
         assert_eq!(skipped.slot(), None);
         assert_eq!(skipped.keys([None, Some(f13)]), [Some(m5), Some(f13)]);
         assert_eq!(skipped.keys([None, Some(m5)]), [Some(m5), None]);
-        for p in [Pick::start(), p, done, Pick::First { refused: Some("Shortcuts need that key") }] {
+        for p in [Pick::start(), Pick::Later, p, done, Pick::First { refused: Some("Shortcuts need that key") }] {
             assert!(p.line().chars().count() <= crate::cube::LINE_CHARS, "{}", p.line());
         }
         let long = Pick::start().pressed(TalkKey::Mouse(Button::Middle));

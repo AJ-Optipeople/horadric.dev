@@ -397,6 +397,10 @@ impl Edge {
         }
     }
 
+    pub fn tag_hwnd(&self) -> Option<HWND> {
+        self.tag.borrow().as_ref().map(|t| t.hwnd())
+    }
+
     /// Whether `h` is the tag's window.
     pub fn owns_tag(&self, h: HWND) -> bool {
         self.tag.borrow().as_ref().is_some_and(|t| t.hwnd() == h)

@@ -433,15 +433,19 @@ shows the stages named.
    Lock talks too", and both now talk. Click the cube: it asks again.
    Press Esc: Mouse 4 and Scroll Lock still talk. Restart the dev
    instance: it does not ask again. Then delete the three lines once
-   more, start it, chord, press Esc: "Pick keys from my menu", nothing
-   talks, and the next chord asks again.
+   more, start it, chord, press Esc: "Click to pick a talk key", nothing
+   talks; click the cube: it asks at once. Esc again, then put the cube
+   away and chord: it asks again. With the cube asking, click a Horadric
+   terminal and press Esc and letters there: they reach the terminal,
+   the cube still asks.
    **The same on the edge.** Delete the three lines again, start it,
    switch Settings, Hireling to the edge, chord. Pass: a small black tag
    hangs from the middle of the band, "Press your talk key" over the
    hint, and title bars beside it still take clicks. Repeat the steps
    above on the tag: A and Left Ctrl refused on the tag, Mouse 4 then
    Scroll Lock taken, a click on the tag asks again, Esc skips key 2 or,
-   before key 1, means later (the tag goes). Click another window while
+   before key 1, means later (the tag says "Click to pick a talk key",
+   and a click on it asks again). Click another window while
    it asks, then press Mouse 4: still taken; press a key: not, until the
    tag is clicked. Hold Mouse 4 and talk: the tag goes.
 1. **A desktop program.** Notepad in front. Hold Mouse 4, say "type

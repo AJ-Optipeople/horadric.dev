@@ -601,7 +601,11 @@ tried by a human.
   holds the keyboard, a held key's repeat never). A refused key says why
   in a few words and it listens on. Taken, it says "Hold Mouse 5 to
   talk" and offers key 2, skipped by Esc or by just talking with key 1.
-  Esc before key 1 is later: asked again at the next start. The cube's
+  Esc before key 1 is later: the line says "Click to pick a talk key",
+  a click asks at once, and the next start asks again. A key counts only
+  while the cube's own window (or the edge's tag) holds the keyboard,
+  not any Horadric window: the human types in Horadric's terminals,
+  where an Esc meant for a session was once taken as later. The cube's
   menu, Choose talk keys, and a click on it while it shows the keys,
   ask again. State keeps `hireling_talk_key_chosen`; a file from before
   it counts as chosen when it names a key, which only Settings wrote.
