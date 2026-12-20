@@ -116,6 +116,13 @@ pub const RIM_GLOW: f32 = 0.45;
 /// The window's height: the deepest black and the falloff under it.
 pub const WINDOW: f32 = TALLEST + RIM_FALL + RIM_LINE;
 
+/// How far the rim's hue turns, in degrees, at a full crest: the human's
+/// ripples toward cyan, the Hireling's waves toward a pinker violet, so
+/// the colour rides each voice and the two still read apart. Near shades
+/// of the mood's ink, never another colour.
+pub const HUMAN_TURN: f32 = 20.0;
+pub const OWN_TURN: f32 = -40.0;
+
 /// The Hireling's waves: long and slow, so they roll.
 const OWN_WAVES: [(f32, f32); 2] = [(430.0, 0.42), (270.0, -0.27)];
 /// The human's ripples: short and quick, so they tremble. Nine or more of
@@ -142,6 +149,44 @@ const NEAR: f32 = 0.002;
 /// would keep drawing for seconds after it looks still.
 const NEAR_DIP: f32 = 0.01;
 const NEAR_INK: f32 = 0.5;
+
+/// The Hireling leans in at the middle of the band and thins out toward
+/// its ends.
+fn lean(x: f32, width: f32) -> f32 {
+    if width > 0.0 {
+        0.35 + 0.65 * (std::f32::consts::PI * (x / width).clamp(0.0, 1.0)).sin()
+    } else {
+        1.0
+    }
+}
+
+/// `ink` with its hue turned by `degrees`, its lightness about kept: the
+/// usual rotation about the grey axis, as CSS's hue-rotate.
+fn hue_turn(ink: Rgb, degrees: f32) -> Rgb {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let m = [
+        [
+            0.299 + 0.701 * c + 0.168 * s,
+            0.587 - 0.587 * c + 0.330 * s,
+            0.114 - 0.114 * c - 0.497 * s,
+        ],
+        [
+            0.299 - 0.299 * c - 0.328 * s,
+            0.587 + 0.413 * c + 0.035 * s,
+            0.114 - 0.114 * c + 0.292 * s,
+        ],
+        [
+            0.299 - 0.300 * c + 1.250 * s,
+            0.587 - 0.588 * c - 1.050 * s,
+            0.114 + 0.886 * c - 0.203 * s,
+        ],
+    ];
+    let mut out = [0.0; 3];
+    for (o, row) in out.iter_mut().zip(m) {
+        *o = (row[0] * ink[0] + row[1] * ink[1] + row[2] * ink[2]).clamp(0.0, 255.0);
+    }
+    out
+}
 
 /// What moves the band now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,28 +309,48 @@ impl Edge {
     pub fn depth(&self, x: f32, width: f32) -> f32 {
         let t = self.at as f32;
         let tau = std::f32::consts::TAU;
-        // 0 to 1, two waves running against each other so no crest
-        // repeats.
-        let waves = |set: &[(f32, f32); 2]| {
-            let w = |(long, hz): (f32, f32)| 0.5 + 0.5 * (tau * (x / long - t * hz)).sin();
-            0.6 * w(set[0]) + 0.4 * w(set[1])
-        };
-        // The Hireling leans in at the middle of the band and thins out
-        // toward its ends.
-        let lean = if width > 0.0 {
-            0.35 + 0.65 * (std::f32::consts::PI * (x / width).clamp(0.0, 1.0)).sin()
-        } else {
-            1.0
-        };
+        let lean = lean(x, width);
+        let (human, own) = self.voices(x, width);
         let hump = 0.5 + 0.5 * (tau * (x - t * BUSY_SPEED) / BUSY_APART).sin();
         let breath = self.breath();
         let depth = self.base
-            + lean * (self.swell * SWELL + self.own * OWN * waves(&OWN_WAVES))
-            + self.human * HUMAN * waves(&HUMAN_WAVES)
+            + lean * self.swell * SWELL
+            + own * OWN
+            + human * HUMAN
             // Squared, so the humps stand apart with flat edge between.
             + self.busy * BUSY * hump * hump
             + self.asking * ASK * breath;
         (taper(x, width) * depth).clamp(0.0, TALLEST)
+    }
+
+    /// How high each voice lifts the outline at `x`, 0 to 1 at a full
+    /// crest of a full voice: the human's ripples and the Hireling's
+    /// waves, before the taper.
+    fn voices(&self, x: f32, width: f32) -> (f32, f32) {
+        let t = self.at as f32;
+        let tau = std::f32::consts::TAU;
+        // Two waves running against each other so no crest repeats.
+        let waves = |set: &[(f32, f32); 2]| {
+            let w = |(long, hz): (f32, f32)| 0.5 + 0.5 * (tau * (x / long - t * hz)).sin();
+            0.6 * w(set[0]) + 0.4 * w(set[1])
+        };
+        (
+            self.human * waves(&HUMAN_WAVES),
+            lean(x, width) * self.own * waves(&OWN_WAVES),
+        )
+    }
+
+    /// The rim's colour at `x` along a band `width` wide: the mood's ink
+    /// with its hue turned as far as the voices lift the outline there,
+    /// so the colour moves with the sound. Plain ink where the band is
+    /// flat and at the tapered tips.
+    pub fn shade(&self, x: f32, width: f32) -> Rgb {
+        let (human, own) = self.voices(x, width);
+        let turn = taper(x, width) * (human * HUMAN_TURN + own * OWN_TURN);
+        if turn.abs() < 0.05 {
+            return self.ink;
+        }
+        hue_turn(self.ink, turn)
     }
 
     /// A question's breath now, 0 to 1.
@@ -362,6 +427,39 @@ mod tests {
         let muted = after(Drive::of(Mood::Muted, 0.0, true));
         assert!(!muted.moving());
         assert!(muted.base == MUTED && middle(&muted));
+    }
+
+    #[test]
+    fn the_rims_colour_rides_the_voice_and_rests_plain() {
+        let rest = after(Drive::of(Mood::Listening, 0.0, false));
+        let plain = |e: &Edge| (0..=96).all(|i| e.shade(i as f32 * W / 96.0, W) == e.ink());
+        assert!(plain(&rest));
+
+        // Hearing: the crests turn toward cyan (more green, less red),
+        // and the shades move along as the ripples do.
+        let hearing = after(Drive::of(Mood::Hearing, 1.0, false));
+        let ink = hearing.ink();
+        let crest = (0..W as usize)
+            .map(|x| x as f32)
+            .filter(|x| (W * TAPER..W * (1.0 - TAPER)).contains(x))
+            .max_by(|a, b| hearing.depth(*a, W).total_cmp(&hearing.depth(*b, W)))
+            .unwrap();
+        let c = hearing.shade(crest, W);
+        assert!(c[1] > ink[1] && c[0] <= ink[0], "{c:?} {ink:?}");
+        let mut later = hearing.clone();
+        later.advance(2.0 + 0.1, &Drive::of(Mood::Hearing, 1.0, false));
+        assert_ne!(later.shade(crest, W), c);
+
+        // Speaking: the waves turn toward a pinker violet (more red).
+        let speaking = after(Drive::of(Mood::Speaking, 1.0, false));
+        let c = speaking.shade(W / 2.0, W);
+        assert!(c[0] > speaking.ink()[0], "{c:?}");
+
+        // Never at the tips.
+        for e in [&hearing, &speaking] {
+            assert_eq!(e.shade(0.0, W), e.ink());
+            assert_eq!(e.shade(W, W), e.ink());
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::time::Instant;
 use horadric_core::cube::Mood;
 use horadric_core::cube::Rgb;
 use horadric_core::edge::{
-    span, taper, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, TAPER, WINDOW,
+    span, taper, Drive, Edge as Band, RIM_FALL, RIM_GLOW, RIM_LINE, WINDOW,
 };
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -83,15 +83,12 @@ const STEP: f32 = 3.0;
 /// How many strokes the rim's falloff is stacked from: enough that a
 /// step is a pixel or so at twice the scale.
 const FALL_STEPS: usize = 6;
-/// How many stops trace the rim's fade over each taper: enough that the
-/// straight runs between them follow the curve.
-const FADE_STOPS: usize = 12;
 
-/// The rim this frame: how bright, 0 to 1, and its colour.
-#[derive(Clone, Copy)]
+/// The rim this frame: how bright, 0 to 1, and its colour at each point
+/// of the outline, which moves with the voices.
 struct Rim {
     alpha: f32,
-    ink: Rgb,
+    shades: Vec<Rgb>,
 }
 
 /// What draws and composes.
@@ -157,7 +154,7 @@ impl Gfx {
 
     /// Draws the band under `outline` (DIPs, left to right) with its rim
     /// and hands it to the compositor.
-    unsafe fn paint(&self, scale: f32, width: f32, outline: &[[f32; 2]], rim: Rim) -> Result<()> {
+    unsafe fn paint(&self, scale: f32, width: f32, outline: &[[f32; 2]], rim: &Rim) -> Result<()> {
         let mut at = POINT::default();
         let dxgi: IDXGISurface = self.surface.BeginDraw(None, &mut at)?;
         let drawn = self.draw(&dxgi, at, scale, width, outline, rim);
@@ -173,7 +170,7 @@ impl Gfx {
         scale: f32,
         width: f32,
         outline: &[[f32; 2]],
-        rim: Rim,
+        rim: &Rim,
     ) -> Result<()> {
         let dpi = 96.0 * scale;
         let bitmap = self.dc.CreateBitmapFromDxgiSurface(
@@ -221,7 +218,7 @@ impl Gfx {
         rt: &ID2D1RenderTarget,
         width: f32,
         outline: &[[f32; 2]],
-        rim: Rim,
+        rim: &Rim,
     ) -> Result<()> {
         let lit = rim.alpha > 0.0 && outline.len() > 1;
         let edge = if lit {
@@ -238,31 +235,25 @@ impl Gfx {
         } else {
             None
         };
-        // The rim's light fades along the band as its depth does, so it
-        // thins to nothing at the tips instead of stopping in a cut where
-        // the window ends. Opacity carries how bright it is this frame.
-        let light = if lit {
-            let ink = |a: f32| D2D1_COLOR_F {
-                r: (rim.ink[0] / 255.0).clamp(0.0, 1.0),
-                g: (rim.ink[1] / 255.0).clamp(0.0, 1.0),
-                b: (rim.ink[2] / 255.0).clamp(0.0, 1.0),
-                a,
-            };
-            let mut stops = Vec::with_capacity(2 * FADE_STOPS + 2);
-            for i in 0..=FADE_STOPS {
-                let u = TAPER * i as f32 / FADE_STOPS as f32;
-                stops.push(D2D1_GRADIENT_STOP {
-                    position: u,
-                    color: ink(taper(u, 1.0)),
-                });
-            }
-            for i in (0..=FADE_STOPS).rev() {
-                let u = TAPER * i as f32 / FADE_STOPS as f32;
-                stops.push(D2D1_GRADIENT_STOP {
-                    position: 1.0 - u,
-                    color: ink(taper(u, 1.0)),
-                });
-            }
+        // A stop at every point of the outline: the rim's shade there,
+        // which rides the voices, and its light faded along the band as
+        // its depth is, so it thins to nothing at the tips instead of
+        // stopping in a cut where the window ends. Opacity carries how
+        // bright it is this frame.
+        let light = if lit && width > 0.0 {
+            let stops: Vec<D2D1_GRADIENT_STOP> = outline
+                .iter()
+                .zip(&rim.shades)
+                .map(|(p, ink)| D2D1_GRADIENT_STOP {
+                    position: p[0] / width,
+                    color: D2D1_COLOR_F {
+                        r: (ink[0] / 255.0).clamp(0.0, 1.0),
+                        g: (ink[1] / 255.0).clamp(0.0, 1.0),
+                        b: (ink[2] / 255.0).clamp(0.0, 1.0),
+                        a: taper(p[0], width),
+                    },
+                })
+                .collect();
             let stops =
                 rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
             Some(rt.CreateLinearGradientBrush(
@@ -562,14 +553,16 @@ impl Edge {
             let mut band = self.band.borrow_mut();
             let drive = Drive::of(self.mood.get(), self.level.get(), self.handed.get());
             band.advance(self.now(), &drive);
+            let width = place.dips();
+            let outline = band.outline(width, STEP);
             let rim = Rim {
                 alpha: band.rim(),
-                ink: band.ink(),
+                shades: outline.iter().map(|p| band.shade(p[0], width)).collect(),
             };
-            (band.outline(place.dips(), STEP), rim, band.moving())
+            (outline, rim, band.moving())
         };
         let painted = match self.gfx.borrow().as_ref() {
-            Some(g) => unsafe { g.paint(place.scale, place.dips(), &outline, rim) },
+            Some(g) => unsafe { g.paint(place.scale, place.dips(), &outline, &rim) },
             None => Err(windows::core::Error::empty()),
         };
         if painted.is_err() {
