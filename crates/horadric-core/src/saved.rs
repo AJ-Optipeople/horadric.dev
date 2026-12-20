@@ -25,7 +25,7 @@ use crate::worktree::Worktree;
 /// Bumped when a change would make an older file mean something else.
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedState {
     #[serde(default)]
     pub version: u32,
@@ -206,9 +206,12 @@ pub struct SavedState {
     /// tray. Kept per instance, so a dev one stays off on its own.
     #[serde(default, skip_serializing_if = "Discord::is_off")]
     pub discord: Discord,
-    /// Recall may answer from other projects' memory, off until turned on
-    /// in Settings.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Recall may answer from other projects' memory, on until turned off
+    /// in Settings. It started off and was saved only when on, so a file
+    /// without it is from then and reads as on: that is the one time
+    /// everyone is moved over. Now it is always written, so a later off
+    /// is in the file and stays off.
+    #[serde(default = "yes")]
     pub recall_across: bool,
     /// The run of work the Discord presence counts from, so a reload
     /// carries on the clock on the profile instead of starting at zero.
@@ -344,6 +347,18 @@ pub struct SavedState {
     /// One not here has its default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hotkeys: BTreeMap<String, String>,
+}
+
+/// A fresh state is what an empty file reads as, so a switch that starts
+/// on is said once, in its serde default, and the two can not drift.
+impl Default for SavedState {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("every field of the state has a default")
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The "Show on Discord" setting: whether Rich Presence is on, and whether
@@ -1219,9 +1234,20 @@ mod tests {
     }
 
     #[test]
+    fn recall_across_starts_on_and_an_off_once_saved_stays_off() {
+        assert!(SavedState::default().recall_across);
+        let before = SavedState::from_json(br#"{"version": 1, "quiet": true}"#);
+        assert!(before.recall_across);
+        let off = SavedState {
+            recall_across: false,
+            ..Default::default()
+        };
+        assert!(!SavedState::from_json(off.to_json().as_bytes()).recall_across);
+    }
+
+    #[test]
     fn discord_starts_off_and_a_value_it_does_not_know_turns_it_off() {
         assert_eq!(SavedState::default().discord, Discord::Off);
-        assert!(!SavedState::default().recall_across);
         assert!(!SavedState::default().to_json().contains("discord"));
         let unnamed = SavedState::from_json(br#"{"discord": "unnamed"}"#);
         assert_eq!(unnamed.discord, Discord::Unnamed);
