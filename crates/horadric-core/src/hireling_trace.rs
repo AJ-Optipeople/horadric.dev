@@ -225,6 +225,13 @@ pub const SAID: &str = "said";
 /// `n` the ms of speech heard by then.
 pub const BARGE: &str = "barge.in";
 
+/// The open microphone's echo canceller, which lets the human cut the
+/// voice through speakers: the note says which of Windows' cancellers it
+/// opened on, or why there is none and the microphone is deaf while the
+/// voice speaks there. Marked as the microphone opens and when the
+/// canceller fails, in a turn of its own.
+pub const ECHO: &str = "echo";
+
 /// How the turns sent ahead of their pause ended, over `turns`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ahead {

@@ -14,7 +14,11 @@
 //! ([`crate::hireling_risk::Said::may_waive`]).
 //!
 //! The Hireling's own voice is output like any other: it goes through the
-//! same device, so the same meter sees it.
+//! same device, so the same meter sees it. Through speakers the
+//! microphone hears it only through an echo canceller, and a sentence
+//! heard over it is then judged on what the PC plays besides the voice
+//! ([`apart`]): the human talking over the Hireling is still the human, a
+//! video talking over it is still the video.
 
 pub use crate::hireling_risk::Said;
 
@@ -62,6 +66,18 @@ impl Sample {
     /// while it speaks.
     pub fn echo_free(self) -> bool {
         matches!(self, Sample::Silent | Sample::Private)
+    }
+}
+
+/// What the PC plays besides the Hireling's own voice, from `mix`, the
+/// whole of the output, and `others`, the loudest of every other program's
+/// sound on it. None when the programs could not be told apart: then
+/// nothing vouches that only the voice plays, and it counts as sounding.
+pub fn apart(mix: Sample, others: Option<f32>) -> Sample {
+    match (mix, others) {
+        (Sample::Silent | Sample::Private, _) => mix,
+        (_, Some(peak)) => Sample::Speakers(peak),
+        (_, None) => Sample::Unknown,
     }
 }
 
@@ -183,6 +199,20 @@ mod tests {
     #[test]
     fn said_beside_speakers_nobody_could_measure_is_over_output() {
         assert_eq!(said(&[Sample::Unknown; 100], 20), Said::SpokenOverOutput);
+    }
+
+    #[test]
+    fn said_over_the_voice_is_judged_on_the_rest_of_the_output() {
+        // The voice alone, loud through speakers: the human's own words.
+        let voice_only = apart(Sample::Speakers(0.4), Some(0.0));
+        assert_eq!(said(&[voice_only; 50], 20), Said::SpokenQuiet);
+        // A video under the voice keeps the sentence over output.
+        let video = apart(Sample::Speakers(0.4), Some(0.2));
+        assert_eq!(said(&[video; 50], 20), Said::SpokenOverOutput);
+        // Programs nobody could tell apart vouch for nothing.
+        let unknown = apart(Sample::Speakers(0.4), None);
+        assert_eq!(said(&[unknown; 50], 20), Said::SpokenOverOutput);
+        assert_eq!(apart(Sample::Private, None), Sample::Private);
     }
 
     #[test]
