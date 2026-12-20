@@ -243,7 +243,8 @@ fn account(who: &Who) -> String {
 /// it: there the name filled in used to be an added personal Microsoft
 /// account's, which Windows meets with its own logon screen, and a
 /// sign-in the human then finished there kept that wrong name. Elsewhere
-/// the human's typing is trusted, as before.
+/// the human's typing is trusted, as before, and so is any `AzureAD\`
+/// name when Windows did not tell the principal name to hold it to.
 fn name_fits(name: &str, wanted: &str) -> bool {
     let Some(upn) = wanted
         .split_once('\\')
@@ -253,7 +254,12 @@ fn name_fits(name: &str, wanted: &str) -> bool {
         return true;
     };
     let name = name.trim();
-    name.eq_ignore_ascii_case(wanted) || (upn.contains('@') && name.eq_ignore_ascii_case(upn))
+    if !upn.contains('@') {
+        return name
+            .split_once('\\')
+            .is_some_and(|(domain, user)| is_entra(domain) && !user.is_empty());
+    }
+    name.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(upn)
 }
 
 /// What a sign-in the control has not told of yet comes to.
@@ -1506,9 +1512,9 @@ fn on_timer(hwnd: HWND, timer: usize) {
             let waited = with(|d| d.began.map(|b| b.elapsed().as_millis()))
                 .flatten()
                 .map_or(u32::MAX, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
-            let session = child_session();
+            let signed_in = child_session().map(has_user);
             let linked = the_rdp().is_some_and(|r| r.connected() != 0);
-            match patience(waited, session.map(has_user), linked) {
+            match patience(waited, signed_in, linked) {
                 Patience::Shown => {
                     debug("signed in without the control saying so");
                     show(hwnd);
@@ -1534,9 +1540,12 @@ fn on_timer(hwnd: HWND, timer: usize) {
                     // after all, and runs RunOnce then: the hand it starts
                     // waits for the next connect to name the session.
                     // Taken back now, that desk would stay handless until
-                    // the human ends it. The window still takes it back
-                    // when it goes.
-                    if session.is_none() && with(|d| std::mem::take(&mut d.armed)) == Some(true) {
+                    // the human ends it. A session somebody is signed in
+                    // to already never runs it, and the line would wait
+                    // for the human's own next sign-in. The window still
+                    // takes it back when it goes.
+                    let signing_in = signed_in == Some(false);
+                    if !signing_in && with(|d| std::mem::take(&mut d.armed)) == Some(true) {
                         disarm_hand();
                     }
                     give_up(hwnd);
@@ -1852,8 +1861,11 @@ mod tests {
         assert!(name_fits("ada@acme.com", wanted));
         assert!(!name_fits("ada.home@example.com", wanted));
         assert!(!name_fits(r".\ada", wanted));
-        // Without its principal name the bare short name is no UPN.
+        // Without its principal name the bare short name is no UPN, but
+        // what the human typed after `AzureAD\` cannot be judged.
         assert!(!name_fits("ada", r"AzureAD\ada"));
+        assert!(!name_fits("ada.home@example.com", r"AzureAD\ada"));
+        assert!(name_fits(r"AzureAD\ada@acme.com", r"AzureAD\ada"));
         // Elsewhere what the human typed stands.
         assert!(name_fits("someone@example.com", "ada@example.com"));
         assert!(name_fits(r"ACME\bob", r".\ada"));
