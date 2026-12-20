@@ -1477,6 +1477,24 @@ fn takeover_tools() -> Vec<Value> {
             &["window"],
         ),
         tool(
+            "takeover_point",
+            "Show the user where something is, without touching it: a thin frame is drawn \
+             round the element on their screen with its name beside it, for a few seconds. \
+             Nothing is clicked, the pointer stays where it is and the window is not brought \
+             forward, so it is the answer to \"where is the export button?\" and \"show me \
+             Save\". Give a ref, or a name: when several elements answer to the name up to \
+             five are framed and the answer says how many there are, and when none does it \
+             says so. Where UI Automation names nothing like it (a canvas, a remote desktop) \
+             the words in the window's picture are read and framed instead.",
+            json!({
+                "window": window(),
+                "reason": reason(),
+                "ref": { "type": "string", "description": "A ref from takeover_snapshot or an earlier answer about this window, like e4k2m9q" },
+                "name": { "type": "string", "description": "Or the element to point at: its name or automation id, else part of the name, then of the id" },
+            }),
+            &["window"],
+        ),
+        tool(
             "takeover_type",
             "Type text into a field. One that takes a value has it set, replacing what was \
              there; any other gets the keyboard and the text at its caret, where a line break \
@@ -1810,7 +1828,7 @@ the user's own use of it, so take care on sites where they are logged in.";
 /// What the Hireling is told of takeover in place of [`TAKEOVER`]: the
 /// human's command is the approval (decided 2026-12-15), so nothing waits
 /// on a question by default and no reason is asked for.
-const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and what the user said is done at once. Four effects reach past the screen: pay, delete, send (to a person: send, post, publish, share, reply, Enter in a chat) and run (a command or a script). Declare the one an action has as its effect, every time. One the user's own sentence did not say is put to them by Horadric as a short question before it is done; that question and a no are normal, so wait for the answer and never reach the same end another way. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. To draw, as in Paint, or to drag and drop, use takeover_drag with points read off a takeover_screenshot of the whole window.";
+const HIRELING_TAKEOVER: &str = "The takeover_ tools operate the programs on the user's own desktop and take their mouse and keyboard while they act. The user's command is the approval: no program is asked about, and what the user said is done at once. Four effects reach past the screen: pay, delete, send (to a person: send, post, publish, share, reply, Enter in a chat) and run (a command or a script). Declare the one an action has as its effect, every time. One the user's own sentence did not say is put to them by Horadric as a short question before it is done; that question and a no are normal, so wait for the answer and never reach the same end another way. When the program you need is not open, takeover_open starts it. Read with takeover_snapshot and act by its refs or by name, which are surer than points; ask takeover_changes what changed and wait with takeover_wait rather than taking snapshots again and again. When the user asks where something is or to be shown it, point at it with takeover_point rather than acting on it. To draw, as in Paint, or to drag and drop, use takeover_drag with points read off a takeover_screenshot of the whole window.";
 
 /// The takeover tools as the Hireling is given them, when `hireling`: no
 /// `reason`, which nothing shows the human now that their command is the
@@ -2282,6 +2300,7 @@ B.";
             "takeover_snapshot",
             "takeover_screenshot",
             "takeover_click",
+            "takeover_point",
             "takeover_type",
             "takeover_press",
             "takeover_text",

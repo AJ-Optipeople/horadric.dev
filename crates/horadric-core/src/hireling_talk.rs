@@ -57,6 +57,7 @@ pub const TOOLS: &[&str] = &[
     "takeover_changes",
     "takeover_wait",
     "takeover_click",
+    "takeover_point",
     "takeover_type",
     "takeover_press",
     "takeover_drag",

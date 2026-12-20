@@ -121,7 +121,13 @@ pub fn unread_kept_out(mut list: Vec<Window>) -> Vec<Window> {
 /// names, values, titles and text of the programs.
 fn reads_screen(name: &str) -> bool {
     let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
-    acts(name) || matches!(verb, "snapshot" | "text" | "changes" | "wait")
+    // A pointing answer names what it framed, words off the window's
+    // picture among them.
+    acts(name)
+        || matches!(
+            verb,
+            "snapshot" | "text" | "changes" | "wait" | "point" | "numbers"
+        )
 }
 
 /// Puts the companion's framing before the Hireling's answer of tool
@@ -657,6 +663,7 @@ mod tests {
             "takeover_text",
             "takeover_wait",
             "takeover_do",
+            "takeover_point",
         ] {
             assert!(reads_screen(name), "{name}");
         }
