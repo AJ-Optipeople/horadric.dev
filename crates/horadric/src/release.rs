@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use horadric_core::node_update::TARBALL;
 use horadric_core::release::{self, File, Manifest};
 use horadric_ui::update::{self, PrivateKey};
 
@@ -18,7 +19,8 @@ const MANIFEST: &str = "latest.json";
 
 const USAGE: &str = "\
 usage: horadric release keygen                   Make the signing key and print its public half
-       horadric release sign DIR [--notes TEXT]  Write a signed DIR\\latest.json";
+       horadric release sign DIR [--notes TEXT]  Write a signed DIR\\latest.json
+       horadric release add-linux DIR TARBALL    Sign the Linux node's archive into DIR\\latest.json";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -26,6 +28,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("sign") => {
             let (dir, notes) = sign_args(&args[1..])?;
             sign(&key_path()?, &dir, &notes)
+        }
+        Some("add-linux") if args.len() == 3 => {
+            add_linux(&key_path()?, Path::new(&args[1]), Path::new(&args[2]))
         }
         _ => Err(USAGE.into()),
     }
@@ -115,6 +120,48 @@ fn sign(key_path: &Path, dir: &Path, notes: &str) -> Result<(), String> {
     }
     files.extend(runtime(dir)?);
     write_signed(&key, files, notes, &dir.join(MANIFEST))
+}
+
+/// Adds the Linux node's archive to the signed `DIR\latest.json` and signs
+/// it again, keeping its notes. CI builds the archive from the tag after
+/// this machine signed the Windows files, so it comes in second; a node
+/// only takes a release whose manifest names it.
+fn add_linux(key_path: &Path, dir: &Path, tarball: &Path) -> Result<(), String> {
+    let key = load_key(key_path)?;
+    let out = dir.join(MANIFEST);
+    let text = std::fs::read_to_string(&out).map_err(|e| {
+        format!(
+            "{}: {e} (sign the Windows files first with `horadric release sign`)",
+            out.display()
+        )
+    })?;
+    let manifest = update::verify_manifest(&key.public(), &text)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    // The archive is named by the manifest's version only through the tag
+    // it came from, so a manifest of another build would vouch for an
+    // archive nobody checked against it.
+    if manifest.version != env!("CARGO_PKG_VERSION") {
+        return Err(format!(
+            "{} is {}, this build is {}",
+            out.display(),
+            manifest.version,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    let bytes = std::fs::read(tarball).map_err(|e| format!("{}: {e}", tarball.display()))?;
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err(format!("{} is not a gzip archive", tarball.display()));
+    }
+    let mut files: Vec<File> = manifest
+        .files
+        .into_iter()
+        .filter(|f| f.name != TARBALL)
+        .collect();
+    files.push(File {
+        name: TARBALL.to_string(),
+        sha256: release::hex(&update::sha256(&bytes)?),
+    });
+    write_signed(&key, files, &manifest.notes, &out)
 }
 
 /// Parakeet's runtime, which installs take only from a release that
@@ -216,6 +263,23 @@ mod tests {
             release::hex(&update::sha256(b"two").unwrap())
         );
         assert!(keygen(&key_path).is_err(), "keygen replaced a key");
+
+        let tarball = dir.join(TARBALL);
+        std::fs::write(&tarball, b"not gzip").unwrap();
+        assert!(add_linux(&key_path, &dir, &tarball).is_err());
+        let gz = [0x1f, 0x8b, 8, 0, 1, 2];
+        std::fs::write(&tarball, gz).unwrap();
+        // Twice: the second replaces the first rather than listing it twice.
+        add_linux(&key_path, &dir, &tarball).unwrap();
+        add_linux(&key_path, &dir, &tarball).unwrap();
+        let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        let manifest = update::verify_manifest(&key.public(), &text).unwrap();
+        assert_eq!(manifest.notes, "Notes");
+        assert!(manifest.file("horadric.exe").is_some());
+        assert_eq!(
+            manifest.file(TARBALL).unwrap().sha256,
+            release::hex(&update::sha256(&gz).unwrap())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
