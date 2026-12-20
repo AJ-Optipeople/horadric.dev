@@ -74,24 +74,35 @@ pub struct Standing {
     pub acting: bool,
     /// The orb asks a question: the next words are its answer.
     pub asking: bool,
-    /// The window in front is one the Hireling does nothing in.
+    /// The Hireling's calls are refused now: the window in front is one
+    /// it does nothing in, or the human has it stopped.
     pub refused: bool,
     /// The talker is due to be rotated at the next sentence.
     pub rotates: bool,
 }
 
-/// Whether a sentence may go ahead as things stand: only into a talker
-/// with nothing else to do, so an early turn is never mixed with a
-/// command the human did finish.
+/// Why a sentence does not go ahead as things stand, in a few words for
+/// the trace. None when it may: only into a talker with nothing else to
+/// do, so an early turn is never mixed with a command the human did
+/// finish.
+pub fn why_not(s: &Standing) -> Option<&'static str> {
+    [
+        (!s.wired, "calls not held"),
+        (!s.ready, "talker not ready"),
+        (s.turn_out, "a turn is out"),
+        (s.waiting, "sentences wait"),
+        (s.acting, "the Hireling acts"),
+        (s.asking, "the orb asks"),
+        (s.refused, "calls are refused"),
+        (s.rotates, "the talker rotates"),
+    ]
+    .into_iter()
+    .find_map(|(no, why)| no.then_some(why))
+}
+
+/// Whether a sentence may go ahead as things stand.
 pub fn may_begin(s: &Standing) -> bool {
-    s.wired
-        && s.ready
-        && !s.turn_out
-        && !s.waiting
-        && !s.acting
-        && !s.asking
-        && !s.refused
-        && !s.rotates
+    why_not(s).is_none()
 }
 
 /// Whether a call of the talker's is held while its sentence waits for
@@ -190,7 +201,7 @@ mod tests {
             ..Standing::default()
         };
         assert!(may_begin(&idle));
-        assert!(!may_begin(&Standing::default()));
+        assert_eq!(why_not(&Standing::default()), Some("calls not held"));
         for busy in [
             Standing { wired: false, ..idle },
             Standing { ready: false, ..idle },

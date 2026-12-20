@@ -15,6 +15,11 @@
 //! it comes ([`tap`]), partial messages on, and each sentence goes to the
 //! orb and the voice as soon as it ends.
 //!
+//! A sentence the open microphone hears goes to the talker a breath after
+//! its last word, while the pause that ends it still runs ([`ahead`]):
+//! nothing of that turn is seen, said or done until the pause is over on
+//! the same words, and it is cut if the human goes on.
+//!
 //! The rules the session lives under are its start's ([`talker`]): only
 //! the takeover tools and the trail, Claude Code's own tools gone, no
 //! Bypass, `HORADRIC_HIRELING` in its environment. The app's side of
@@ -32,6 +37,7 @@
 //! Folios' is. What other threads hand in ([`heard_open`], [`ear_failed`],
 //! [`pause`], [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
+mod ahead;
 pub(crate) mod doer;
 mod guard;
 mod home;
@@ -39,6 +45,7 @@ mod reach;
 pub(crate) mod reflex;
 mod talker;
 
+pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
 pub(crate) use talker::{env_for, forget_saved, is_folder};
 
 use std::cell::{Cell, RefCell};
@@ -46,6 +53,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_ahead as ahead_rules;
 use horadric_core::hireling_risk::Ask;
 use horadric_core::hireling_talk::{self as talk, Heard, Memory, Reply};
 use horadric_core::hireling_trace as trace;
@@ -155,6 +163,19 @@ struct State {
     /// The turn the human's second half cut is still ending: its output
     /// is not the human's to see, and nothing is sent until it has.
     superseded: bool,
+    /// The sentence the talker has before its pause is over ([`ahead`]):
+    /// its turn is nobody's command until the pause ends on the same
+    /// words.
+    ahead: Option<ahead::Ahead>,
+    /// The turn still ending is one that went ahead and was cut: no words
+    /// of the human's are in it, so it joins nothing and holds no reflex.
+    cut_out: bool,
+    /// A call of a cut turn may still be on its way: what acts is refused
+    /// until the talker's next prompt goes.
+    cut_calls: bool,
+    /// Words of cut turns the talker's session still holds as said: its
+    /// next prompt says they were cut short and are replaced.
+    cut_short: Vec<String>,
 }
 
 thread_local! {
@@ -228,6 +249,8 @@ struct Inbox {
     resumed: bool,
     /// What they began came to nothing said.
     released: bool,
+    /// Sentences told ahead of their pause, and those taken back.
+    early: Vec<ahead::Early>,
 }
 
 static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
@@ -238,6 +261,7 @@ static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
     pause: false,
     resumed: false,
     released: false,
+    early: Vec::new(),
 });
 
 fn inbox<R>(f: impl FnOnce(&mut Inbox) -> R) -> R {
@@ -316,6 +340,9 @@ pub(super) fn say(app: &mut App, text: String) {
         with(|s| s.chord_turn = None);
         return;
     }
+    // Other words than those that went ahead of their pause, or words
+    // typed meanwhile: that turn was never the human's command.
+    app.hireling_ahead_cut("another sentence");
     // A yes or no while the orb asks is the answer, not a command: the
     // talker it would go to can not pass it on, and the question would
     // wait out its time.
@@ -350,7 +377,9 @@ pub(super) fn say(app: &mut App, text: String) {
     }
     let busy = app.hireling_doer_acting().is_some();
     let idle = with(|s| {
-        let working = s.turn_out || !s.waiting.is_empty() || busy;
+        // A cut turn still ending carries no words of the human's.
+        let out = s.turn_out && !s.cut_out;
+        let working = out || !s.waiting.is_empty() || busy;
         s.sentence = match working && !s.sentence.is_empty() {
             true => format!("{}\n{text}", s.sentence),
             false => text.clone(),
@@ -361,7 +390,7 @@ pub(super) fn say(app: &mut App, text: String) {
         s.asked = false;
         // The rest the human went on with: what was held goes with it.
         s.held = None;
-        !s.turn_out && s.waiting.is_empty()
+        !out && s.waiting.is_empty()
     });
     // A reflex never acts beside a talker or a doer still at work. "Stop"
     // touches no program, and is wanted most while something works.
@@ -478,6 +507,7 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
                 crate::voice::feed_end();
                 with(|s| {
                     s.superseded = false;
+                    s.cut_out = false;
                     s.turn_out = false;
                     s.last_turn = Some(Instant::now());
                 });
@@ -486,63 +516,77 @@ pub(crate) fn tap(id: &str, line: &str, live: bool) {
             }
             continue;
         }
-        if matches!(h, Heard::Sentence(_) | Heard::Tool(_)) {
-            with(|s| s.answered = true);
+        // Of a sentence whose pause is not over: kept, unseen.
+        let Some(h) = ahead::keep(h, &v) else {
+            continue;
+        };
+        let failed = match &h {
+            Heard::End { ok: false, .. } => Some(why_failed(&v)),
+            _ => None,
+        };
+        show(h, failed, paused);
+    }
+}
+
+/// Shows and says `h` of the talker's reply, as it streams or once the
+/// pause confirmed the sentence it answers. `failed` is why the turn did
+/// not finish, for its end. Nothing of it is shown while `paused`.
+fn show(h: Heard, failed: Option<String>, paused: bool) {
+    if matches!(h, Heard::Sentence(_) | Heard::Tool(_)) {
+        with(|s| s.answered = true);
+    }
+    match h {
+        Heard::Sentence(s) => {
+            let question = s.trim_end().ends_with('?');
+            with(|st| st.asked = question);
+            let first = with(|st| !std::mem::replace(&mut st.first_said, true));
+            if first {
+                if let Some(turn) = with(|st| st.turn.clone()) {
+                    trace::mark(&turn, "reply.first_sentence", Some(s.len() as u64), "");
+                }
+            }
+            // Nor heard: the voice hushes a reply only once it began
+            // streaming, and a stop can come before the first word.
+            if !paused {
+                orb::set_state(OrbState::Speaking);
+                orb::set_line(&s);
+                // As a line of its own, so the voice speaks it whole now
+                // even when it ends without a stop (cut at a tool call).
+                crate::voice::feed(&format!("{s}\n"));
+            }
         }
-        match h {
-            Heard::Sentence(s) => {
-                let question = s.trim_end().ends_with('?');
-                with(|st| st.asked = question);
-                let first = with(|st| !std::mem::replace(&mut st.first_said, true));
-                if first {
-                    if let Some(turn) = with(|st| st.turn.clone()) {
-                        trace::mark(&turn, "reply.first_sentence", Some(s.len() as u64), "");
-                    }
+        Heard::Tool(_) if !paused => orb::set_state(OrbState::Acting),
+        Heard::Tool(_) => {}
+        Heard::End { said, ok } => {
+            crate::voice::feed_end();
+            let turn = with(|st| {
+                if let Some(command) = st.current.take() {
+                    let outcome = if ok {
+                        said.as_str()
+                    } else {
+                        "it did not finish"
+                    };
+                    st.memory.remember(&command, outcome);
                 }
-                // Nor heard: the voice hushes a reply only once it began
-                // streaming, and a stop can come before the first word.
-                if !paused {
-                    orb::set_state(OrbState::Speaking);
-                    orb::set_line(&s);
-                    // As a line of its own, so the voice speaks it whole
-                    // now even when it ends without a stop (cut at a tool
-                    // call).
-                    crate::voice::feed(&format!("{s}\n"));
+                st.turn_out = false;
+                st.last_turn = Some(Instant::now());
+                st.turn.take()
+            });
+            if let Some(turn) = turn {
+                trace::mark(&turn, "reply.end", None, if ok { "" } else { "failed" });
+                // Left current, every dictation after it would be timed
+                // as part of this turn.
+                trace::end_current(&turn);
+            }
+            if !paused {
+                orb::set_state(OrbState::Idle);
+                if let Some(why) = failed {
+                    orb::set_error(&why);
                 }
             }
-            Heard::Tool(_) if !paused => orb::set_state(OrbState::Acting),
-            Heard::Tool(_) => {}
-            Heard::End { said, ok } => {
-                crate::voice::feed_end();
-                let turn = with(|st| {
-                    if let Some(command) = st.current.take() {
-                        let outcome = if ok {
-                            said.as_str()
-                        } else {
-                            "it did not finish"
-                        };
-                        st.memory.remember(&command, outcome);
-                    }
-                    st.turn_out = false;
-                    st.last_turn = Some(Instant::now());
-                    st.turn.take()
-                });
-                if let Some(turn) = turn {
-                    trace::mark(&turn, "reply.end", None, if ok { "" } else { "failed" });
-                    // Left current, every dictation after it would be
-                    // timed as part of this turn.
-                    trace::end_current(&turn);
-                }
-                if !paused {
-                    orb::set_state(OrbState::Idle);
-                    if !ok {
-                        orb::set_error(&why_failed(&v));
-                    }
-                }
-                // A sentence said while it worked goes now, and the stops
-                // rest if nothing else acts.
-                crate::app::wake();
-            }
+            // A sentence said while it worked goes now, and the stops
+            // rest if nothing else acts.
+            crate::app::wake();
         }
     }
 }
@@ -568,6 +612,8 @@ fn prompted() {
     with(|s| {
         s.turn_out = true;
         s.human_turn = false;
+        // Calls from here on are this turn's, not a cut one's.
+        s.cut_calls = false;
     });
 }
 
@@ -576,9 +622,11 @@ impl App {
     /// acting or a task handed over. Then their chord, a click on the cube
     /// and Esc twice stop it.
     pub(crate) fn hireling_busy(&self) -> bool {
+        // A sentence gone ahead of its pause, and one cut, are nothing the
+        // human sees: their chord must not stop what they do not know of.
         let busy = with(|s| horadric_core::hireling_stops::Busy {
-            turn_out: s.turn_out,
-            waiting: !s.waiting.is_empty(),
+            turn_out: s.turn_out && s.ahead.is_none() && !s.cut_out,
+            waiting: !s.waiting.is_empty() && s.ahead.is_none(),
             doer: false,
             reflex: false,
             speaking: false,
@@ -653,6 +701,8 @@ impl App {
     /// The orb went away, or its mic switch went off: the microphone
     /// closes, and what it was still writing is not said.
     pub(crate) fn hireling_deaf(&mut self) {
+        // No pause will end the sentence that went ahead.
+        self.hireling_ahead_cut("the microphone closed");
         with(|s| s.held = None);
         crate::dictate::open::stop();
         orb::set_listening(false);
@@ -701,6 +751,10 @@ impl App {
                     s.front = None;
                     s.superseded = false;
                     s.answered = false;
+                    // A fresh session holds no cut words.
+                    s.cut_out = false;
+                    s.cut_calls = false;
+                    s.cut_short.clear();
                 });
             }
             Err(e) => {
@@ -753,6 +807,11 @@ impl App {
         if !carried.is_empty() {
             prompt = format!("{carried}\n\n{prompt}");
         }
+        // First of all: the session holds words the human never finished.
+        let cut = with(|s| std::mem::take(&mut s.cut_short));
+        if !cut.is_empty() {
+            prompt = format!("{}\n\n{prompt}", ahead_rules::cut_note(&cut));
+        }
         let turn = with(|s| s.turn.clone()).unwrap_or_default();
         // A new reply: whatever an earlier stop hushed is lifted.
         if !with(|s| s.turn_out) {
@@ -773,11 +832,19 @@ impl App {
                 s.turn_out = true;
                 s.human_turn = true;
                 s.waiting_since = None;
+                // Calls from here on are this turn's, not a cut one's.
+                s.cut_calls = false;
+                if let Some(a) = s.ahead.as_mut() {
+                    a.sent = Some(Instant::now());
+                }
             });
         } else {
             // Not taken: it waits for the next wake, the reflexes' lines
-            // with it.
-            with(|s| s.waiting.insert(0, words));
+            // and the note of cut words with it.
+            with(|s| {
+                s.waiting.insert(0, words);
+                s.cut_short = cut;
+            });
             for line in told {
                 reflex::tell_again(line);
             }
@@ -851,6 +918,7 @@ impl App {
         if released {
             with(|s| s.held = None);
         }
+        self.hireling_ahead_tend();
         // A yes or no to the orb's question is its answer, never a stop.
         let barge = inbox(|i| (i.heard.iter()).any(|(t, _)| answers_orb(self, t).is_none()));
         if barge {
@@ -872,6 +940,7 @@ impl App {
         if interrupt || pause {
             STOPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             stop_speaking();
+            self.hireling_ahead_cut("stopped");
             if let Some(id) = with(|s| s.talker.clone()) {
                 crate::folio::stop(&id);
             }
@@ -911,6 +980,10 @@ impl App {
             if let Some(t) = &turn {
                 trace::mark(t, "heard", Some(text.len() as u64), "open");
             }
+            // The pause ended on the words the talker already has.
+            if self.hireling_ahead_confirm(&text) {
+                continue;
+            }
             with(|s| s.chord_turn = turn);
             say(self, text);
         }
@@ -932,7 +1005,9 @@ impl App {
     /// words wait again, to go with the rest as one prompt; the voice and
     /// a run the Hireling began are never held, the barge in cuts those.
     fn hireling_hold(&mut self) {
-        if self.hireling_doer_acting().is_some() || reflex::busy() {
+        // A turn gone ahead of its pause is cut or confirmed by the ear's
+        // own word, never held and sent again.
+        if self.hireling_doer_acting().is_some() || reflex::busy() || unconfirmed() {
             return;
         }
         let (waiting, unanswered) = with(|s| {
@@ -983,8 +1058,9 @@ impl App {
             s.waiting.clear();
             s.front = None;
             s.current = None;
-            lost
+            lost && s.ahead.is_none()
         });
+        ahead::forget();
         if lost {
             fail(GONE);
         }
@@ -1032,6 +1108,7 @@ impl App {
     /// Once a second, beside the wakes: a sentence that waited, a talker
     /// that went away, and the stops' rest once a turn's last hook is in.
     pub(crate) fn hireling_tick(&mut self) {
+        self.hireling_ahead_tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
         self.hireling_send();
