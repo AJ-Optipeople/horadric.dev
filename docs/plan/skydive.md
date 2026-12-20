@@ -259,6 +259,17 @@ if a better method makes the experience better:
   gives the human time to think still runs. That pause stands as
   decided on 2026-12-15: nothing is shown, said or done until it ends
   on the same words.
+- **Push to talk is the default, and the Hireling is always ready**
+  (2026-12-20, "I'd like Hireling to be always on and just be able to
+  press a button to speak to it always, no matter what program or game
+  I'm in"). Replaces "the orb always listens while it is up" as the
+  default; the open mic stays as Settings, Hireling, Talk with. Why:
+  a held key says exactly when the sentence starts and ends, so no
+  pause is scored or waited out (the fastest path there is), nothing
+  is heard unasked, a video's words are never taken while the key is
+  up, and it works over a game, where an open mic hears the game.
+  The key is watched by low level hooks, not a registered hotkey,
+  which many games never let through. See Push to talk.
 
 ## What done feels like
 
@@ -437,8 +448,11 @@ rendered live (see The real stone below). Motion is pure in
 window in `orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
 `horadric hireling cube-shot` draws every state offscreen.
 
+- **Up while the talk key is held** (since 2026-12-20, see Push to
+  talk), and away again about four seconds after the answer is done.
 - **Summoned by a chord** (a Horadric chord in `hotkey.rs`, set in
-  Settings, Keys). A tap puts it up, listening. Tapped again while it is
+  Settings, Keys). A tap puts it up, listening with the open mic, at
+  rest with push to talk. Tapped again while it is
   up, it takes the keyboard for typing to it; tapped while typing, it
   goes away, deaf. Held, it is one press. While the Hireling acts the
   chord is a stop first.
@@ -547,7 +561,8 @@ window in `orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
   while Windows saves its battery, and when the human turns on Settings,
   Hireling, "Simple cube" (`hireling_simple_cube`), all in
   `cube::Look::choose`. Cost: see `cube-shot --bench`.
-- **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`).
+- **Open mic while it is up** (decided 2026-12-15, `dictate/open.rs`;
+  an option since 2026-12-20, Settings, Hireling, Talk with).
   Muted by a click on the cube. Each sentence, ended by its pause, goes
   to `say` as a sentence typed would. What keeps cost and privacy in
   hand: nothing goes to Whisper with under 0.3 s of speech in it or
@@ -561,6 +576,73 @@ window in `orb/float.rs` (`Float`), the Hireling's side in `orb/mod.rs`.
   command, as the chord was.
 - Runes, not glows: activity on the cube is runes cut and lit and the
   cube's own motion, never a wash of light.
+
+### Push to talk
+
+Built 2026-12-20 (`talk_key.rs`, `dictate/held.rs`,
+`hireling/held_key.rs`, pure in `horadric_core::talk_key`). Not yet
+tried by a human.
+
+- **The keys.** Two slots, Settings, Hireling, Talk key and Second
+  talk key, each set by clicking it and pressing the key or mouse
+  button wanted (Esc keeps it, Backspace clears it). Defaults: Mouse 5
+  (the forward side button, which a browser misses least and most
+  games leave free) and Right Ctrl (on nearly every keyboard, laptops
+  too, rarely bound in games, typing nothing; Right Alt is AltGr on the
+  Danish and German layouts). A dev instance has Mouse 4 and Scroll
+  Lock, so the two never take each other's key. Keys that type, Esc,
+  the left modifiers and the Windows keys are refused.
+- **Swallowed.** The talk key, down and up, never reaches the program
+  in front: a game must not also act on it. That is why typing keys are
+  refused, and what Right Ctrl costs: Right Ctrl with another key does
+  nothing while it is the talk key.
+- **Watched everywhere.** A low level keyboard hook, and a low level
+  mouse hook only while a mouse button is a talk key, on a thread of
+  their own (`hireling-talk-key`) doing nothing but pump messages, so a
+  busy UI thread never makes Windows drop them; a late beat puts them
+  in again. Input a program sent is never the talk key.
+- **Held.** The microphone opens on the hook's thread as the key goes
+  down (`talk.down`, then `talk.mic` with the ms it took), the voice is
+  cut and the rest of its reply dropped, and the cube comes up
+  listening, its hint naming the key. Not kept open between uses
+  (Windows would show the microphone in use all the time, and a
+  Bluetooth headset with its microphone open drops all of the PC's
+  sound to call quality); once open it stays 20 s after the key comes
+  up, keeping only its last 300 ms, which go in front of the next
+  press. Over a game in exclusive full screen the cube stays away (a
+  window coming up can throw the game out of full screen) and a soft
+  tick says the microphone opened and closed.
+- **Let go.** The sentence ends there, 120 ms after the up so the last
+  syllable is whole: straight to the writer and to `say`, no pause, no
+  thinking ahead (the release is the end). Under 150 ms of speech is
+  nothing. A press held a minute is cut and sent.
+- **A tap** (under 250 ms) sends nothing: while the voice speaks it
+  hushes it, while the Hireling works it stops it (as Esc twice), at
+  rest it does nothing, since a slip of a finger in a game should wake
+  nothing.
+- **Whose words.** A held-key sentence is the human's own, typed for
+  the floor (`hireling_said::keyed`): the key proves intent. If the
+  speakers played other sound under its speech it stays spoken over
+  output, since the key does not prove the microphone heard only the
+  human: a video's "send it" still waives nothing, and its yes answers
+  no question.
+- **Always ready.** On by default (Settings, Hireling, Always ready).
+  The hooks are in from the start and the speech model is loaded at
+  the start if it is on the machine; the talker starts on the first
+  press, not with Horadric, since a `claude` process for every run
+  would cost its memory whether used or not, and a sentence takes
+  about as long to say. Off, the key works only while the cube is up.
+  Mute (a click on the cube, its shortcut) holds: the key then shows
+  the cube muted and hears nothing. With the open mic chosen the key is
+  not watched.
+- **What it can not hear.** A window of a program that runs as
+  administrator in front: Windows keeps a hook of a process that is
+  not elevated out of its input (UIPI). The cube says so once per such
+  program (`talk.elevated`). The elevated helper's hooks
+  (`takeover_helper/hooks.rs`) run only while the Hireling works in such
+  a program, so they can not host the key watch; running Horadric as
+  administrator would. A game whose anti-cheat blocks or flags low level
+  hooks can not be detected from here.
 
 ## Steps
 

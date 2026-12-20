@@ -405,3 +405,56 @@ shows the stages named.
 
 A fail: note the step, what the cube said or asked, and the trace's
 lines for that sentence.
+
+## K. Push to talk
+
+Built 2026-12-20 ([the plan](plan/skydive.md), Push to talk), not yet
+tried on screen. Section A without `HORADRIC_AGENT`, and do not call
+the orb up first: the Hireling is to be ready without it. The dev
+instance's talk keys are Mouse 4 and Scroll Lock (Mouse 5 and Right
+Ctrl on the installed one); Settings, Hireling shows them. After a step,
+`$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 5`
+shows the stages named.
+
+1. **A desktop program.** Notepad in front. Hold Mouse 4, say "type
+   hello in Notepad", let go. Pass: the cube comes up as the key goes
+   down and listens while held, the sentence goes the moment you let go
+   with no pause, Notepad gets hello, the browser never went back, and
+   about four seconds after the answer the cube goes away. The trace
+   has `talk.down`, `talk.mic` (note its ms: under 100 is fine) and
+   `said` as typed.
+2. **The first syllable.** Press and speak at once, "stop". Then press
+   twice more within 20 s. Pass: the word is whole each time.
+3. **Taps.** Ask for a long answer, and while it speaks tap Mouse 4:
+   the voice stops, the work goes on. Ask for something slow ("open
+   Calculator and add 2 and 2") and tap while it works: it stops. Tap
+   at rest: nothing, no cube.
+4. **Over the voice.** Ask for a long answer and hold the key over it:
+   the voice stops at once, on speakers too, and what you say is the
+   next command.
+5. **A borderless game** (or any window in borderless full screen).
+   Hold and speak. Pass: the game does not see the key, the cube shows
+   over it, and the answer comes.
+6. **A game in exclusive full screen.** Hold and speak. Pass: the game
+   stays full screen, no cube shows, a soft tick sounds as the key goes
+   down and as it comes up, and the voice answers. If the key is not
+   heard at all, note the game: its anti-cheat may block hooks.
+7. **An elevated window.** Run Notepad as administrator and bring it to
+   the front. Pass: the cube says once that it can not hear the talk key
+   there, and holding the key in it does nothing. Bring another window
+   forward: the key works again.
+8. **Over a video.** A video with speech on the speakers, hold the key
+   and say "delete the file cats.txt" (made first). Pass: asked, the
+   trace's `said` says spoken over output. On a headset: not asked.
+9. **Settings.** Click Talk key and press the A key: refused, it
+   types, and the row says why. Click it again and press F8: set, F8
+   now talks and Mouse 4 no longer does. Click it again and press Mouse
+   4: back. Click Second talk key and press Backspace: cleared. Put it
+   back with Scroll Lock.
+10. **Mute and off.** Click the cube to mute, put it away, hold the key:
+    the cube comes up muted and nothing is heard. Unmute. Turn Always
+    ready off: the key does nothing until the chord puts the cube up.
+    Turn it back on. Set Talk with to Open mic: the chord's cube hears
+    every sentence as before and the key is not watched. Back to Push
+    to talk.
+11. Section Z.
