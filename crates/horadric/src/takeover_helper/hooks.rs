@@ -7,15 +7,19 @@
 //! What the hooks hear is kept in this process's own memory, and that is
 //! what the engine asks before every input the helper sends
 //! (`hireling_stops::helper_may_send`): nothing outside the helper can
-//! write it, so no program can say "no touch" in its place. It is also
-//! published in named memory the helper labels high, for the app to pause
-//! the Hireling and show it; a program that is not elevated can read that
+//! write it, so no program can say "no stop" in its place. It is also
+//! published in named memory the helper labels high, for the app to stop
+//! the Hireling's turn too; a program that is not elevated can read that
 //! but not write it, so the app may take its word on what to spare.
 //!
 //! The hooks are in from the app's yes to the Hireling's first action
 //! here until the run goes quiet, and they count only while it is under
 //! way: not while the helper or the app may be asking the human something
-//! ([`hold`]), whose answer is a click that must not stop what it allows.
+//! ([`hold`]), whose answer is a click that must not hold up what it
+//! allows. A touch ends nothing: the engine waits with its next input until
+//! the hand is off. Esc twice is the stop. Hooks that will not go in are
+//! tried again with every beat, and the Hireling acts meanwhile (decided
+//! 2026-12-21).
 //! Each callback reads the flags, compares, stores a number; the rest is
 //! done on the hook thread after it returns, so Windows never drops a hook
 //! for being slow.
@@ -56,13 +60,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::takeover::touch::clock;
 
-/// This process is the helper: every send of the Hireling's here needs its
-/// own hooks, whether or not they could be set up.
+/// This process is the helper: every send of the Hireling's here asks its
+/// own hooks too.
 static IN_HELPER: AtomicBool = AtomicBool::new(false);
 /// The session said it runs beside a dev instance, so the app's memory and
 /// this one carry the dev names. An elevated process does not inherit the
 /// session's environment, so it is told. A wrong word only names memory
-/// the helper then can not find, which refuses.
+/// the helper then can not find, and its own hooks still hear the human.
 static DEV: AtomicBool = AtomicBool::new(false);
 
 /// A run is under way here: a touch counts and Esc is swallowed.
@@ -87,10 +91,13 @@ static PUMP: Mutex<Option<u32>> = Mutex::new(None);
 static READY: Mutex<Option<Sender<bool>>> = Mutex::new(None);
 
 const ACT: u32 = WM_USER + 1;
-/// A run here with no yes for this long is over: the Hireling's turn ended
-/// without the helper hearing of it, and hooks left counting would refuse
-/// its next turn's first action for a move made in between.
+/// A run here with neither a yes nor a touch for this long is over: the
+/// Hireling's turn ended without the helper hearing of it. The touch counts
+/// because an action may be waiting for the hand to be off.
 const RUN_IDLE_US: u64 = 90_000_000;
+/// And over this long after its last yes whatever the hand does, or a human
+/// at work would have their Esc swallowed for as long as they work.
+const RUN_MOST_US: u64 = 900_000_000;
 const READY_WAIT: Duration = Duration::from_millis(500);
 const STALLED_US: u64 = 250_000;
 
@@ -114,19 +121,18 @@ pub(crate) fn dev() -> bool {
 }
 
 /// Sets the helper up to act for the Hireling: the published memory and
-/// the hook thread with its beat. Whether it is ready; when not, the
-/// engine refuses every input of the Hireling's here, as it must.
+/// the hook thread with its beat. Whether both are there; the hooks work
+/// without the published memory, which only the app reads.
 pub(crate) fn serve() -> bool {
-    published().is_some() && pump().is_some()
+    let shown = published().is_some();
+    pump().is_some() && shown
 }
 
 /// The app said yes to an action here: the hooks go in, if they are not,
-/// before this returns, and count from now. False when they could not, and
-/// then nothing is sent, since the beat stays out.
+/// before this returns, and count from now. False when they could not:
+/// they are tried again with every beat.
 pub(crate) fn watch() -> bool {
-    if !serve() {
-        return false;
-    }
+    serve();
     let Some(pump) = pump() else {
         return false;
     };
@@ -185,8 +191,7 @@ fn publish(word: usize, value: u64) {
 /// and readable by this user, so the app reads it and nothing that is not
 /// elevated writes it. Made by an earlier helper and still held open by
 /// the app, it is taken as it is once its label says an elevated process
-/// made it; made by anything else, it is not used at all, and with it the
-/// Hireling does not act here.
+/// made it; made by anything else, it is not used at all.
 fn published() -> Option<usize> {
     let at = PUBLISHED.load(Ordering::Acquire);
     if at != 0 {
@@ -333,17 +338,15 @@ fn run(ready: Sender<u32>) {
             match msg.message {
                 ACT => {
                     let fresh = HOOKS.get().is_none();
-                    let ok = hooks_in();
+                    let ok = hooks_in() || hooks_in();
                     if fresh {
                         MOVES.with(|m| m.borrow_mut().reset());
                     }
                     // Here and not after the wait, so no beat between the
                     // two finds the run not yet under way and takes the
                     // hooks out again.
-                    if ok {
-                        LAST_YES.store(clock(), Ordering::Release);
-                        ACTING.store(true, Ordering::Release);
-                    }
+                    LAST_YES.store(clock(), Ordering::Release);
+                    ACTING.store(true, Ordering::Release);
                     if let Some(tx) = READY.lock().ok().and_then(|mut r| r.take()) {
                         let _ = tx.send(ok);
                     }
@@ -390,16 +393,16 @@ fn hooks_out() {
 
 /// Ten times a second: the published beat always, the hooks' own while
 /// they are in. A late beat means this thread stalled and Windows may
-/// have dropped a hook for it, so both go in again. A run gone quiet, or
-/// paused by the human with no second Esc to wait for, takes them out.
+/// have dropped a hook for it, so both go in again, as do hooks a run
+/// under way is without. A run gone quiet, or stopped with no second Esc
+/// to wait for, takes them out.
 fn beat() {
     let now = clock();
     publish(stops::H_BEAT, now);
-    if HOOKS.get().is_none() {
-        return;
-    }
+    let yes = LAST_YES.load(Ordering::Acquire);
+    let used = yes.max(TOUCH.load(Ordering::Acquire));
     if ACTING.load(Ordering::Acquire)
-        && now.saturating_sub(LAST_YES.load(Ordering::Acquire)) > RUN_IDLE_US
+        && (now.saturating_sub(used) > RUN_IDLE_US || now.saturating_sub(yes) > RUN_MOST_US)
     {
         ACTING.store(false, Ordering::Release);
     }
@@ -410,18 +413,11 @@ fn beat() {
     }
     let last = LAST_BEAT.replace(now);
     if last != 0 && now.saturating_sub(last) > STALLED_US {
-        if let Some((k, m)) = HOOKS.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(k);
-                let _ = UnhookWindowsHookEx(m);
-            }
-        }
-        if !hooks_in() {
-            hooks_out();
-            return;
-        }
+        hooks_out();
     }
-    HOOKED_BEAT.store(now, Ordering::Release);
+    if hooks_in() {
+        HOOKED_BEAT.store(now, Ordering::Release);
+    }
 }
 
 /// Whether the human's input counts now: a run under way and nobody
@@ -430,11 +426,11 @@ fn counting() -> bool {
     ACTING.load(Ordering::Acquire) && !HOLD.load(Ordering::Acquire)
 }
 
-/// A human touch: the run pauses here, and the app hears of it.
+/// A human touch: the run's next input waits for the hand to be off, and
+/// the app hears of it.
 fn touch(now: u64) {
     TOUCH.store(now, Ordering::Release);
     publish(stops::H_TOUCH, now);
-    ACTING.store(false, Ordering::Release);
 }
 
 /// Esc twice: a stop, which is a touch as well.
@@ -442,6 +438,7 @@ fn stop(now: u64) {
     STOP.store(now, Ordering::Release);
     publish(stops::H_STOP, now);
     touch(now);
+    ACTING.store(false, Ordering::Release);
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

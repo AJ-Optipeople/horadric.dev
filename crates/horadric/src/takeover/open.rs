@@ -8,6 +8,12 @@
 //! lists its windows instead, and nothing is brought forward, which would
 //! be operating it unasked. A program is never started as administrator.
 //!
+//! The Hireling's start is the human's own command (decided 2026-12-21):
+//! it opens documents, folders and web addresses as well, by whatever
+//! Windows opens them with, starts a program that runs already when it is
+//! given something to open in it, and one that only runs as administrator
+//! by way of Windows' own question, which only the human answers.
+//!
 //! The twin rule of the agent's desk does not apply: this is the human's
 //! own session, where a second copy is the thing to avoid, not the first.
 
@@ -29,13 +35,16 @@ use windows::Win32::System::Registry::{
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetProcessId, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
     IApplicationActivationManager, IEnumShellItems, IShellItem, IShellLinkW, SHGetKnownFolderItem,
-    ShellLink, AO_NONE, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    ShellExecuteExW, ShellLink, AO_NONE, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIGDN, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
     act_json, allow_body, allowed, list_windows, reach_of, report, short, window_json,
@@ -48,6 +57,9 @@ use crate::takeover_watch as watch;
 /// Store apps take seconds; past this the agent is told to wait for it.
 const OPEN_WAIT: Duration = Duration::from_secs(20);
 const OPEN_POLL: Duration = Duration::from_millis(250);
+/// How long what a web address opened is looked for: most often it is a
+/// tab in a browser window that was open before, which is no new window.
+const PAGE_WAIT: Duration = Duration::from_secs(4);
 
 const OWN: &str = "Horadric's own programs are not started by takeover: a session operating \
                    Horadric could answer its own questions";
@@ -61,6 +73,9 @@ pub enum Asked {
     /// A program's file (.exe), a shortcut to one (.lnk), or a packaged
     /// app's `shell:AppsFolder\<id>`.
     Path(String),
+    /// Anything else Windows opens: a document, a folder, a web address.
+    /// The Hireling's only.
+    Document(String),
 }
 
 /// The id in `shell:AppsFolder\<id>`, in any case.
@@ -92,6 +107,11 @@ fn own(what: &str) -> bool {
 
 /// Reads `app` and `path` of a call.
 pub fn asked(app: Option<&str>, path: Option<&str>) -> Result<Asked, String> {
+    asked_by(app, path, super::ride::is_hireling())
+}
+
+/// [`asked`], by the `hireling` or by any other session.
+fn asked_by(app: Option<&str>, path: Option<&str>, hireling: bool) -> Result<Asked, String> {
     let app = app.map(str::trim).filter(|a| !a.is_empty());
     let path = path.map(str::trim).filter(|p| !p.is_empty());
     let asked = match (app, path) {
@@ -120,6 +140,7 @@ pub fn asked(app: Option<&str>, path: Option<&str>) -> Result<Asked, String> {
             match desk_apps::kind(&p) {
                 Kind::Program | Kind::Shortcut => {}
                 Kind::Shell if folder_id(&p).is_some() => {}
+                _ if hireling => return Ok(Asked::Document(p)),
                 _ => {
                     return Err(format!(
                         "{p} is not a program: give a program's path (.exe), a shortcut to one \
@@ -131,7 +152,7 @@ pub fn asked(app: Option<&str>, path: Option<&str>) -> Result<Asked, String> {
             Asked::Path(p)
         }
     };
-    let (Asked::Name(n) | Asked::Path(n)) = &asked;
+    let (Asked::Name(n) | Asked::Path(n) | Asked::Document(n)) = &asked;
     if own(n) {
         return Err(OWN.into());
     }
@@ -153,6 +174,8 @@ pub fn running_names(asked: &Asked) -> Vec<String> {
             }
             desk_apps::app_of(p)
         }
+        // Whatever Windows opens it with, it is to be opened there.
+        Asked::Document(_) => None,
     };
     if let Some(app) = app {
         names.extend(app.processes.iter().map(|p| p.to_string()));
@@ -273,6 +296,8 @@ pub enum Start {
     /// A packaged app by its AppUserModelID, through activation, which
     /// never elevates either.
     Packaged(String),
+    /// What Windows opens it with, as from Explorer.
+    Document(String),
 }
 
 /// What will be started, once found.
@@ -299,6 +324,7 @@ pub fn what_of(plan: &Plan) -> String {
     match &plan.start {
         Start::Exe(path) => what.push_str(&format!(" ({path})")),
         Start::Packaged(id) => what.push_str(&format!(" (the app {id})")),
+        Start::Document(path) => what = format!("open {path}"),
     }
     if !plan.args.is_empty() {
         what.push_str(&format!(
@@ -311,6 +337,12 @@ pub fn what_of(plan: &Plan) -> String {
 
 /// The answer when it runs already: its windows, nothing done.
 pub fn already_text(label: &str, list: &str) -> String {
+    if super::ride::is_hireling() {
+        return format!(
+            "{label} is already open, so it was not started a second time. Act on one of its \
+             windows by id; for one more window of it, use its own menu or key for that.\n{list}"
+        );
+    }
     format!(
         "{label} is already open, so it was not started a second time and nothing was asked. \
          Act on one of its windows by id; the first look or action in it asks the user as usual.\n\
@@ -540,6 +572,7 @@ fn plan_packaged(label: String, id: &str, args: Vec<String>, names: Vec<String>)
 fn resolve(asked: &Asked, args: Vec<String>) -> Result<Plan, String> {
     let names = running_names(asked);
     match asked {
+        Asked::Document(p) => document(p),
         Asked::Name(n) => by_name(n, args, names),
         Asked::Path(p) => {
             if let Some(id) = folder_id(p) {
@@ -563,6 +596,9 @@ fn resolve(asked: &Asked, args: Vec<String>) -> Result<Plan, String> {
                     .ok_or_else(|| format!("{p} could not be read for the program it starts"))?;
                 let target = desk_apps::clean(&target);
                 if desk_apps::kind(&target) != Kind::Program {
+                    if super::ride::is_hireling() {
+                        return document(p);
+                    }
                     return Err(format!("{p} starts {target}, which is not a program"));
                 }
                 let mut all = desk_apps::split_arguments(&tail);
@@ -571,6 +607,96 @@ fn resolve(asked: &Asked, args: Vec<String>) -> Result<Plan, String> {
             }
             from_file(p, args, names)
         }
+    }
+}
+
+/// Whether `p` names something by a scheme (`https:`, `mailto:`,
+/// `shell:`), and no file: a drive's letter is no scheme.
+fn by_scheme(p: &str) -> bool {
+    p.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && !scheme.eq_ignore_ascii_case("file")
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// The plan that opens the document, folder or address `p`.
+fn document(p: &str) -> Result<Plan, String> {
+    let file = !by_scheme(p) && !p.to_ascii_lowercase().starts_with("file:");
+    if file && !Path::new(p).is_absolute() {
+        return Err(format!(
+            "{p} is not a whole path: give it from the drive on, like C:\\Users\\...\\{p}"
+        ));
+    }
+    if file && !Path::new(p).exists() {
+        return Err(format!("{p} was not found"));
+    }
+    let name = p.trim_end_matches(['\\', '/']);
+    let name = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    Ok(Plan {
+        label: name.to_string(),
+        exe: name.to_string(),
+        start: Start::Document(p.to_string()),
+        path: p.to_string(),
+        app_id: String::new(),
+        args: Vec::new(),
+        names: Vec::new(),
+    })
+}
+
+/// The window a document came up in: a new one of the process that opened
+/// it, else a new one that names it in its title, else one open before
+/// that names it now, as a tab does.
+pub fn document_window(
+    before: &[Window],
+    now: &[Window],
+    pid: Option<u32>,
+    label: &str,
+) -> Option<Window> {
+    let label = label.to_lowercase();
+    let stem = label.rsplit_once('.').map_or(label.as_str(), |(s, _)| s);
+    let names = |w: &&Window| !stem.is_empty() && w.title.to_lowercase().contains(stem);
+    let old = |w: &&Window| before.iter().find(|b| b.hwnd == w.hwnd);
+    let new = || now.iter().filter(|w| old(w).is_none());
+    new()
+        .find(|w| Some(w.pid) == pid)
+        .or_else(|| new().find(names))
+        .or_else(|| {
+            now.iter()
+                .find(|w| names(w) && old(w).is_some_and(|b| b.title != w.title))
+        })
+        .cloned()
+}
+
+/// Has Windows open `file` with `args`, as from Explorer. What only runs
+/// as administrator has Windows ask the human first. The process id, 0
+/// when Windows names none: a program that runs already took it.
+fn shell_open(file: &str, args: &[String], label: &str) -> Result<u32, String> {
+    let name = HSTRING::from(file);
+    let tail = HSTRING::from(desk_apps::arguments(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(name.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if !args.is_empty() {
+        info.lpParameters = PCWSTR(tail.as_ptr());
+    }
+    // SAFETY: both strings outlive the call, and the process handle it
+    // hands back is ours to close.
+    unsafe {
+        ShellExecuteExW(&mut info)
+            .map_err(|e| format!("Windows did not open {label}: {}", e.message()))?;
+        if info.hProcess.is_invalid() {
+            return Ok(0);
+        }
+        let pid = GetProcessId(info.hProcess);
+        let _ = CloseHandle(info.hProcess);
+        Ok(pid)
     }
 }
 
@@ -637,6 +763,7 @@ fn by_name(name: &str, args: Vec<String>, names: Vec<String>) -> Result<Plan, St
 /// Starts a plan, never elevated. The process id, when Windows says it.
 fn launch(plan: &Plan) -> Result<u32, String> {
     match &plan.start {
+        Start::Document(path) => shell_open(path, &[], &plan.label),
         Start::Exe(exe) => create(exe, &plan.args, &plan.label),
         Start::Packaged(id) => {
             // SAFETY: plain COM calls; the strings outlive them.
@@ -695,6 +822,9 @@ fn create(exe: &str, args: &[String], label: &str) -> Result<u32, String> {
         );
         if let Err(e) = started {
             if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() {
+                if super::ride::is_hireling() {
+                    return shell_open(exe, args, label);
+                }
                 return Err(elevated_text(label));
             }
             return Err(format!("{label} did not start: {}", e.message()));
@@ -703,6 +833,17 @@ fn create(exe: &str, args: &[String], label: &str) -> Result<u32, String> {
         let _ = CloseHandle(made.hProcess);
     }
     Ok(made.dwProcessId)
+}
+
+/// [`in_sta`], as the Hireling when the caller is.
+fn for_whom<T: Send + 'static>(
+    hireling: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    in_sta(move || match hireling {
+        true => super::touch::as_reflex(f),
+        false => f(),
+    })
 }
 
 impl Takeover {
@@ -722,17 +863,22 @@ impl Takeover {
             let known = |w: &Window| me.granted.contains_key(&w.pid);
             already_text(label, &windows_text(list, reach_of, known))
         };
-        let (Asked::Name(label) | Asked::Path(label)) = &asked;
+        let (Asked::Name(label) | Asked::Path(label) | Asked::Document(label)) = &asked;
+        let hireling = super::ride::is_hireling();
+        // Something to open in it is not done by showing its windows.
+        let anew = hireling && !extra.is_empty();
         let now = running(&list_windows(), &running_names(&asked));
-        if !now.is_empty() {
+        if !now.is_empty() && !anew {
             return Ok(vec![text(shown(self, label, &now))]);
         }
         let plan = {
             let asked = asked.clone();
-            in_sta(move || resolve(&asked, extra))??
+            // The threads that look it up and start it act for whoever
+            // this one does: a reflex's word is its thread's own.
+            for_whom(hireling, move || resolve(&asked, extra))??
         };
         let now = running(&list_windows(), &plan.names);
-        if !now.is_empty() {
+        if !now.is_empty() && !anew {
             return Ok(vec![text(shown(self, &plan.label, &now))]);
         }
         let asking = Window {
@@ -755,10 +901,11 @@ impl Takeover {
             body["act"] = act;
         }
         allowed(app(body)?, &what)?;
-        let before: Vec<isize> = list_windows().iter().map(|w| w.hwnd).collect();
+        let open_before = list_windows();
+        let before: Vec<isize> = open_before.iter().map(|w| w.hwnd).collect();
         let started = {
             let plan = plan.clone();
-            in_sta(move || launch(&plan)).and_then(|r| r)
+            for_whom(hireling, move || launch(&plan)).and_then(|r| r)
         };
         let pid = match started {
             Ok(pid) => pid,
@@ -767,10 +914,17 @@ impl Takeover {
         if pid != 0 {
             self.granted.insert(pid, true);
         }
-        let until = Instant::now() + OPEN_WAIT;
+        let page = matches!(&plan.start, Start::Document(p) if by_scheme(p));
+        let wait = if page { PAGE_WAIT } else { OPEN_WAIT };
+        let until = Instant::now() + wait;
+        let by = (pid != 0).then_some(pid);
         let found = loop {
             let now = list_windows();
-            if let Some(w) = opened(&before, &now, (pid != 0).then_some(pid), &plan.names) {
+            let came = match &plan.start {
+                Start::Document(_) => document_window(&open_before, &now, by, &plan.label),
+                _ => opened(&before, &now, by, &plan.names),
+            };
+            if let Some(w) = came {
                 break Some(w);
             }
             if Instant::now() >= until {
@@ -779,6 +933,16 @@ impl Takeover {
             thread::sleep(OPEN_POLL);
         };
         let Some(w) = found else {
+            if matches!(plan.start, Start::Document(_)) {
+                let said = format!(
+                    "Windows opened {}. No new window of it showed within {} s, so it most \
+                     likely came up in a program that was open already, as a tab of a browser \
+                     does: takeover_windows lists what is open.",
+                    plan.label,
+                    wait.as_secs()
+                );
+                return report(app, &asking, &what, Ok((vec![text(said.clone())], said)));
+            }
             let said = format!(
                 "Started {} (process {pid}), but no window of it showed within {} s. It may \
                  still be starting or sit in the tray: takeover_wait with appears, or \
@@ -796,11 +960,17 @@ impl Takeover {
         // came of the start it allowed.
         let carried = app(json!({ "op": "desktop.opened", "window": window_json(&w) }))
             .is_ok_and(|a| a["granted"] == true);
+        let did = match plan.start {
+            Start::Document(_) => "Opened",
+            _ => "Started",
+        };
         let mut said = format!(
-            "Started {}: window {} {:?} ({}, process {}).",
+            "{did} {}: window {} {:?} ({}, process {}).",
             plan.label, w.hwnd, w.title, w.exe, w.pid
         );
-        if carried {
+        if hireling {
+            // Nothing of its is asked about, so there is nothing to tell.
+        } else if carried {
             said.push_str(
                 " This session may operate it now without asking again; risky actions are \
                  still asked.",
@@ -850,6 +1020,43 @@ mod tests {
         assert!(asked(Some("a"), Some("b.exe")).is_err());
         assert!(asked(None, None).is_err());
         assert!(asked(Some("cmd /c del"), None).is_err());
+    }
+
+    #[test]
+    fn the_hireling_opens_a_document_a_folder_or_an_address_by_its_path() {
+        for p in [r"C:\x\notes.txt", "https://example.com", "shell:startup", r"C:\x"] {
+            let doc = asked_by(None, Some(p), true);
+            assert_eq!(doc, Ok(Asked::Document(p.into())), "{p}");
+        }
+        assert_eq!(
+            asked_by(None, Some(r"C:\Apps\Tool.exe"), true),
+            Ok(Asked::Path(r"C:\Apps\Tool.exe".into()))
+        );
+        assert!(by_scheme("https://example.com") && by_scheme("mailto:a@b.c"));
+        assert!(!by_scheme(r"C:\x\notes.txt") && !by_scheme("file:///C:/x"));
+        assert!(document("notes.txt").unwrap_err().contains("whole path"));
+        assert!(document(r"C:\no-such-folder-anywhere\x.txt")
+            .unwrap_err()
+            .contains("was not found"));
+    }
+
+    #[test]
+    fn a_document_s_window_is_the_new_one_or_the_one_that_names_it_now() {
+        let titled = |hwnd, pid, title: &str| Window {
+            title: title.into(),
+            ..win(hwnd, "app.exe", pid, None)
+        };
+        let before = [titled(1, 5, "New Tab"), titled(2, 6, "notes backup")];
+        let find = |now: &[Window], pid| {
+            document_window(&before, now, pid, "Notes.txt").map(|w| w.hwnd)
+        };
+        // A window open before that named it then is not the one.
+        assert_eq!(find(&before, None), None);
+        let tab = [titled(1, 5, "notes.txt - Editor"), before[1].clone()];
+        assert_eq!(find(&tab, None), Some(1));
+        let new = [titled(4, 8, "Chat"), titled(3, 9, "Notes - Pad")];
+        assert_eq!(find(&new, None), Some(3));
+        assert_eq!(find(&new, Some(8)), Some(4));
     }
 
     #[test]

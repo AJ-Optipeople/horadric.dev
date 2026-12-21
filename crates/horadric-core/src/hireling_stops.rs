@@ -2,6 +2,14 @@
 //! an event is, when movement is a touch, when two Esc taps are one stop,
 //! and when the engine may send. See docs/plan/skydive.md, step 3.
 //!
+//! Two things hold the Hireling's input back, and they are not alike
+//! (decided 2026-12-21). A stop (Esc twice, the talk chord, a spoken or
+//! typed stop) ends the action. A touch of the mouse or the keys only
+//! makes it wait: while the human's hand is there the engine sends
+//! nothing, and [`HAND_RESTS_US`] after the last touch it goes on by
+//! itself, looking at its target anew ([`hand`]). A watch that is gone
+//! holds nothing back.
+//!
 //! Two processes share this. The app's low level hooks (`ghost/touch.rs`)
 //! see the human's input and write times into a small piece of named shared
 //! memory, [`flag_name`]. The engine (`horadric mcp`, `takeover/touch.rs`)
@@ -21,6 +29,9 @@ pub const MOVE_WINDOW_US: u64 = 100_000;
 /// long: the hand that pressed Yes moves away from the orb, and that must
 /// not refuse the action it just approved.
 pub const ORB_YES_GRACE_US: u64 = 1_000_000;
+/// How long after the last touch the human's hand still counts as on the
+/// mouse or the keys, so the Hireling's next input waits.
+pub const HAND_RESTS_US: u64 = 1_000_000;
 /// How often the hook thread writes its beat while the hooks are in.
 pub const BEAT_EVERY_MS: u32 = 100;
 /// A beat older than this means the hooks may be gone: Windows drops a low
@@ -33,16 +44,6 @@ pub const HIRELING_ENV: &str = "HORADRIC_HIRELING";
 /// Whether [`HIRELING_ENV`]'s value marks a Hireling session.
 pub fn is_hireling(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
-}
-
-/// Whether a call must be refused because the app's answer is where the
-/// engine first heard it serves the Hireling: `asked_as` says the engine
-/// asked as the Hireling, `now` that it knows it is one after the answer.
-/// What was judged before (the wider risk, the refusal of elevated
-/// windows) was judged without the Hireling's rules, so that one call
-/// does not go ahead; the app may say so, never unsay it.
-pub fn told_late(asked_as: bool, now: bool) -> bool {
-    now && !asked_as
 }
 
 /// The shared memory's name. `Local\` keeps it to this logon session, so
@@ -128,44 +129,28 @@ pub fn key_injected(flags: u32) -> bool {
 /// Why the engine may not send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The memory is not there: the app made none, or is another kind.
-    NoFlag,
-    /// The beat is old: the hooks may be gone.
-    DeadHook,
     /// No yes was heard for an action in this process.
     NoGoAhead,
+    /// The human's hand is on the mouse or the keys, or was since the
+    /// target was last looked at. Not an end: the action waits for the
+    /// hand to be off ([`hand`]) and looks again.
     Touched,
     Stopped,
-    /// Now is before a yes already written. The stops' clock never goes
-    /// back, so the yes is from another clock (an "at" not of the
-    /// counter): a touch stamped meanwhile could read as older than it.
-    Clock,
 }
 
 impl Refusal {
     /// What the agent reads, cut into the action's own result.
     pub fn says(self) -> &'static str {
         match self {
-            Refusal::NoFlag => {
-                "Horadric is not watching the human's mouse and keys, and the Hireling does not \
-                 act without that watch; nothing was sent"
-            }
-            Refusal::DeadHook => {
-                "Horadric's watch on the human's mouse and keys stopped answering, and the \
-                 Hireling does not act without it; nothing was sent"
-            }
             Refusal::NoGoAhead => "Horadric did not allow this action, so nothing was sent",
             Refusal::Touched => {
-                "the human touched the mouse or the keyboard, which hands control back to them, \
-                 so nothing more was sent; wait until they say go on"
+                "the human was using the mouse or the keyboard at that moment, so this was not \
+                 sent; do it again"
             }
             Refusal::Stopped => {
-                "the human stopped the Hireling (Esc twice or the talk chord), so nothing more \
-                 was sent and the rest of this is dropped; do not go on until they ask"
-            }
-            Refusal::Clock => {
-                "the time of Horadric's yes could not be lined up with the human's touches, so a \
-                 touch could not be told from before; nothing was sent, ask again"
+                "the human stopped the Hireling (Esc twice, the talk chord or a stop said or \
+                 typed), so nothing more was sent and the rest of this is dropped; do not go on \
+                 until they ask"
             }
         }
     }
@@ -173,61 +158,108 @@ impl Refusal {
     /// A word for the trace.
     pub fn word(self) -> &'static str {
         match self {
-            Refusal::NoFlag => "no_flag",
-            Refusal::DeadHook => "dead_hook",
             Refusal::NoGoAhead => "no_go_ahead",
             Refusal::Touched => "touched",
             Refusal::Stopped => "stopped",
-            Refusal::Clock => "clock",
         }
     }
 }
 
-/// Whether the engine may send now, `go_ahead` being when the engine heard
-/// the app's yes to this action (0 when none was heard). A touch or a stop
-/// at or after the yes refuses: the app covers what came before it, since
-/// a paused Hireling is refused there. The yes is the app's own time when
-/// it wrote one before ours, so the answer's way here is covered as well.
-/// A stop is named over a touch, since it says more: drop the rest, not
-/// only wait.
-pub fn may_send(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
-    let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
-        return Err(Refusal::NoFlag);
-    };
-    if f.beat == 0 || now.saturating_sub(f.beat) > BEAT_STALE_US {
-        return Err(Refusal::DeadHook);
+/// Whether the hooks behind `flag` still answer. When they do not, the
+/// human's touch is not known, and the Hireling acts all the same: a watch
+/// that failed must not take its hands (decided 2026-12-21).
+pub fn watched(flag: Option<&Flag>, now: u64) -> bool {
+    flag.is_some_and(|f| {
+        f.magic == MAGIC && f.beat != 0 && now.saturating_sub(f.beat) <= BEAT_STALE_US
+    })
+}
+
+/// Where the human's hand is, for an action that waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hand {
+    /// Off the mouse and the keys: go on.
+    Off,
+    /// On them, and counted as there for this many microseconds more,
+    /// unless they are touched again.
+    On(u64),
+    /// The human stopped the Hireling: do not go on at all.
+    Stopped,
+}
+
+/// How long the hand still counts as on the mouse or the keys, `touch`
+/// being the last one. None when it is off. A touch stamped well after
+/// `now` is on no clock of ours, and must not be waited for.
+fn hand_left(touch: u64, now: u64) -> Option<u64> {
+    if touch == 0 || touch > now.saturating_add(HAND_RESTS_US) {
+        return None;
     }
+    HAND_RESTS_US
+        .checked_sub(now.saturating_sub(touch))
+        .filter(|left| *left > 0)
+}
+
+/// Where the human's hand is at `now`, for an action begun at `since`: a
+/// stop from then on ends it.
+pub fn hand(flag: Option<&Flag>, since: u64, now: u64) -> Hand {
+    let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
+        return Hand::Off;
+    };
+    if f.stop != 0 && f.stop >= since {
+        return Hand::Stopped;
+    }
+    hand_left(f.touch, now).map_or(Hand::Off, Hand::On)
+}
+
+/// Whether the engine may send now. `go_ahead` is when the app's yes to
+/// this action was heard (0 when none was): a stop at or after it refuses,
+/// the app covers what came before, since a stopped Hireling is refused
+/// there. `looked` is when the hand was last found off, before the target
+/// was read: a touch since then may have moved the target, however long
+/// ago it was, so it is read again.
+pub fn may_send(
+    flag: Option<Flag>,
+    go_ahead: u64,
+    looked: u64,
+    now: u64,
+) -> Result<(), Refusal> {
+    may_act(flag, go_ahead)?;
+    let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
+        return Ok(());
+    };
+    let since = f.touch != 0 && f.touch >= looked && f.touch <= now;
+    match since || hand_left(f.touch, now).is_some() {
+        true => Err(Refusal::Touched),
+        false => Ok(()),
+    }
+}
+
+/// Whether the engine may do what sends no input and moves no pointer (a
+/// box ticked or a row picked through UI Automation), or go on with a
+/// stroke whose button is down. The human's touch holds neither: the first
+/// takes nothing from them, and the second would drop what it drags.
+pub fn may_act(flag: Option<Flag>, go_ahead: u64) -> Result<(), Refusal> {
     if go_ahead == 0 {
         return Err(Refusal::NoGoAhead);
     }
-    // Both yeses were written before `now` was read, and the counter
-    // never goes back, so one after it is on another clock, where a
-    // touch stamped meanwhile may read as older than the yes.
-    if now < go_ahead || now < f.yes {
-        return Err(Refusal::Clock);
+    match flag.is_some_and(|f| stopped_since(&f, go_ahead)) {
+        true => Err(Refusal::Stopped),
+        false => Ok(()),
     }
-    stopped_since(&f, go_ahead).map_or(Ok(()), Err)
 }
 
-/// Whether the human touched or stopped since the yes heard at
-/// `go_ahead`, whatever the beat says: for dropping the rest of a script
-/// between actions, where a dead hook is the next send's to refuse.
-pub fn stopped_since(f: &Flag, go_ahead: u64) -> Option<Refusal> {
+/// Whether the human stopped the Hireling since the yes heard at
+/// `go_ahead`. The yes is the app's own time when it wrote one before
+/// ours, so the answer's way here is covered as well.
+pub fn stopped_since(f: &Flag, go_ahead: u64) -> bool {
     if f.magic != MAGIC || go_ahead == 0 {
-        return None;
+        return false;
     }
     let go_ahead = if f.yes != 0 && f.yes <= go_ahead {
         f.yes
     } else {
         go_ahead
     };
-    if f.stop != 0 && f.stop >= go_ahead {
-        return Some(Refusal::Stopped);
-    }
-    if f.touch != 0 && f.touch >= go_ahead {
-        return Some(Refusal::Touched);
-    }
-    None
+    f.stop != 0 && f.stop >= go_ahead
 }
 
 /// The setting that lets the Hireling into programs that run as
@@ -250,17 +282,17 @@ pub fn elevated_on(state: &[u8]) -> bool {
 // the app, which is not elevated, most likely hears nothing while such a
 // program is in front. So while the helper acts for the Hireling it hooks
 // the mouse and keys itself, and keeps what it hears in memory of its own
-// process: that is what lets it send, and nothing outside it can write
-// there. What it heard it also publishes here, for the app to pause the
-// Hireling and show it, and what the helper asks the human in its own
-// window, so the app's hooks take neither the answer nor the hand moving
-// off it for a touch.
+// process, where nothing outside it can write. What it heard it also
+// publishes here, for the app to end the turn at a stop, and what the
+// helper asks the human in its own window, so the app's hooks take neither
+// the answer nor the hand moving off it for a touch.
 //
 // Which way each piece goes is the whole of its safety. The helper runs
 // high, the app medium. The helper reads the app's memory, which any
-// program of the user can write, but only ever to refuse more: a touch or
-// stop there refuses, and a forged "nothing happened" there changes
-// nothing, since its own hooks must say so too ([`helper_may_send`]). The
+// program of the user can write, but only ever to hold back more: a touch
+// there waits, a stop there refuses, and a forged "nothing happened" there
+// changes nothing, since its own hooks are asked too ([`helper_may_send`]).
+// Its hooks being gone holds nothing back, as in the app. The
 // app reads this memory, which the helper labels high, so no program that
 // is not elevated can write it: the app may be told to spare the human's
 // input here, and only an elevated process can tell it so.
@@ -320,11 +352,11 @@ impl HelperFlag {
     }
 }
 
-/// When the helper counts the human's touch from for an action: the app's
+/// When the helper counts the human's stop from for an action: the app's
 /// yes `app_at`, which covers the answer's way to it, but never later than
 /// `received`, when the helper had it. The app's time comes through the
 /// session, which is not elevated and could say a later one to hide a
-/// touch; the helper's own clock it can not move.
+/// stop; the helper's own clock it can not move.
 pub fn helper_go_ahead(app_at: u64, received: u64) -> u64 {
     match app_at {
         0 => received,
@@ -332,91 +364,66 @@ pub fn helper_go_ahead(app_at: u64, received: u64) -> u64 {
     }
 }
 
+/// Its own words as [`may_send`] reads them: they never left the helper,
+/// so they carry no stamp.
+fn stamped(own: &Flag) -> Flag {
+    Flag {
+        magic: MAGIC,
+        yes: 0,
+        ..*own
+    }
+}
+
 /// Whether the elevated helper may send, for the Hireling. `own` is what
 /// its own hooks heard, from memory of its own process; `app` the app's
-/// memory, `app_at` the app's yes and `received` when the helper had it.
-/// Both must allow: the app's memory can add a touch, a stop or a dead
-/// hook, but a program that writes it can never stand in for the helper's
-/// own hooks, which must be in and have heard nothing since the yes.
+/// memory, `app_at` the app's yes, `received` when the helper had it and
+/// `looked` as in [`may_send`]. A stop or a touch on either side counts: a
+/// program that writes the app's memory can add one, never hide one.
 pub fn helper_may_send(
     own: &Flag,
     app: Option<Flag>,
     app_at: u64,
     received: u64,
+    looked: u64,
     now: u64,
 ) -> Result<(), Refusal> {
-    let own = Flag {
-        magic: MAGIC,
-        yes: 0,
-        ..*own
-    };
-    may_send(Some(own), helper_go_ahead(app_at, received), now)?;
-    may_send(app, app_at, now)
+    // A stop is named over a touch, whichever side heard it.
+    helper_may_act(own, app, app_at, received)?;
+    may_send(
+        Some(stamped(own)),
+        helper_go_ahead(app_at, received),
+        looked,
+        now,
+    )?;
+    may_send(app, app_at, looked, now)
 }
 
-/// A verdict of [`may_send`] for an action that sends no input and moves
-/// no pointer (a box ticked or a row picked through UI Automation): the
-/// human's touch does not hold it back. A touch hands the mouse and the
-/// keyboard back to the human, and such an action takes neither, so they
-/// go on working while it is done. Everything else still refuses: a stop
-/// (Esc twice, the talk chord) names itself even when a touch came with
-/// it, and so do a watch that is gone, no yes and a clock that does not
-/// line up.
-pub fn without_input(verdict: Result<(), Refusal>) -> Result<(), Refusal> {
-    match verdict {
-        Err(Refusal::Touched) => Ok(()),
-        other => other,
-    }
-}
-
-/// What an action that sends no input does to the program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unsent {
-    /// A click done by a pattern: a box ticked, a row picked, a list
-    /// expanded, a button invoked.
-    Click,
-    /// A field's value set whole.
-    Value,
-}
-
-/// Whether the human's touch leaves an action that sends no input alone.
-/// Only a click by a pattern: it lands on one control and takes nothing
-/// from the human. A value set replaces what a field holds, and a touch
-/// may well be the human typing in that very field, so it waits for them
-/// as typed keys do.
-pub fn spared_by_touch(what: Unsent) -> bool {
-    what == Unsent::Click
-}
-
-/// [`may_send`] for an action that sends no input and moves no pointer
-/// ([`without_input`]).
-pub fn may_act(flag: Option<Flag>, go_ahead: u64, now: u64) -> Result<(), Refusal> {
-    without_input(may_send(flag, go_ahead, now))
-}
-
-/// [`helper_may_send`] for an action that sends no input and moves no
-/// pointer. Each side is asked on its own, so a stop the app heard is not
-/// hidden behind a touch the helper's own hooks heard first.
+/// [`may_act`] in the elevated helper.
 pub fn helper_may_act(
     own: &Flag,
     app: Option<Flag>,
     app_at: u64,
     received: u64,
-    now: u64,
 ) -> Result<(), Refusal> {
-    let own = Flag {
-        magic: MAGIC,
-        yes: 0,
-        ..*own
-    };
-    may_act(Some(own), helper_go_ahead(app_at, received), now)?;
-    may_act(app, app_at, now)
+    may_act(Some(stamped(own)), helper_go_ahead(app_at, received))?;
+    may_act(app, app_at)
+}
+
+/// [`hand`] in the elevated helper: the hand is off when neither side's
+/// hooks have it on.
+pub fn helper_hand(own: &Flag, app: Option<&Flag>, since: u64, now: u64) -> Hand {
+    match (hand(Some(&stamped(own)), since, now), hand(app, since, now)) {
+        (Hand::Stopped, _) | (_, Hand::Stopped) => Hand::Stopped,
+        (Hand::On(a), Hand::On(b)) => Hand::On(a.max(b)),
+        (Hand::On(left), Hand::Off) | (Hand::Off, Hand::On(left)) => Hand::On(left),
+        (Hand::Off, Hand::Off) => Hand::Off,
+    }
 }
 
 /// What is new in the helper's memory since the app last looked, `seen`
 /// being the touch and stop it looked at then: a touch, a stop, both or
-/// neither. The app pauses the Hireling for a touch and ends the turn for
-/// a stop, as it does for its own hooks.
+/// neither. The app keeps the touch for the engine to wait for and ends
+/// the turn for a stop, as it does for its own hooks.
 pub fn helper_news(seen: (u64, u64), h: &HelperFlag) -> (bool, bool) {
     if h.magic != HELPER_MAGIC {
         return (false, false);
@@ -552,7 +559,7 @@ pub enum Input {
 /// and only within [`ORB_YES_GRACE_US`] of that Yes, counted from the Yes
 /// and never from the movement, so a hand that keeps moving is a touch
 /// again once the second is up. A click or a key is a choice, not a hand
-/// on its way somewhere, so it still hands control back.
+/// on its way somewhere, so it still counts.
 pub fn is_touch(input: Input, at: u64, orb_yes: u64) -> bool {
     let spared = orb_yes != 0 && at >= orb_yes && at - orb_yes < ORB_YES_GRACE_US;
     !(input == Input::Move && spared)
@@ -590,7 +597,7 @@ impl EscTaps {
             return (Tap::Repeat, self.swallowed);
         }
         self.down = true;
-        // A first tap in flight pauses the run, so the second comes when
+        // The run may end between the taps, so the second can come when
         // it no longer acts: it is still swallowed, being half of a stop
         // begun in flight.
         let pending = self.pending(at);
@@ -688,156 +695,146 @@ mod tests {
         assert!(!is_hireling(None));
     }
 
+    const S: u64 = 1_000_000;
+
     #[test]
-    fn a_hireling_word_heard_only_in_the_answer_refuses_that_call() {
-        assert!(told_late(false, true));
-        assert!(!told_late(true, true));
-        assert!(!told_late(false, false));
-        // Asked as the Hireling stays the Hireling's: never laxer.
-        assert!(!told_late(true, false));
+    fn input_waits_while_the_hand_is_on_and_goes_on_a_second_after() {
+        let (yes, touch) = (100 * S, 101 * S);
+        let f = flag(touch, 0, touch);
+        // On: held back, and for how much longer.
+        assert_eq!(hand(f.as_ref(), yes, touch), Hand::On(S));
+        assert_eq!(hand(f.as_ref(), yes, touch + S / 4), Hand::On(S * 3 / 4));
+        // Touched again: the second begins anew.
+        let again = flag(touch + S / 2, 0, touch);
+        assert_eq!(hand(again.as_ref(), yes, touch + S), Hand::On(S / 2));
+        // Off a second after the last one, with nothing said by anybody.
+        assert_eq!(hand(f.as_ref(), yes, touch + S), Hand::Off);
+        assert_eq!(hand(flag(0, 0, touch).as_ref(), yes, touch), Hand::Off);
+        assert_eq!(hand(None, yes, touch), Hand::Off);
+        // A touch on another clock is not waited for without end.
+        assert_eq!(hand(flag(900 * S, 0, 0).as_ref(), yes, touch), Hand::Off);
     }
 
     #[test]
-    fn sends_with_a_fresh_beat_and_nothing_after_the_yes() {
-        let now = 10_000_000;
-        assert_eq!(may_send(flag(0, 0, now - 50_000), now - 1000, now), Ok(()));
-        // A touch before the yes is the app's to have refused.
-        assert_eq!(may_send(flag(now - 5000, 0, now), now - 1000, now), Ok(()));
+    fn a_stop_ends_the_wait_and_one_from_before_the_action_does_not() {
+        let yes = 100 * S;
+        let now = yes + S;
+        assert_eq!(hand(flag(0, yes + 1, now).as_ref(), yes, now), Hand::Stopped);
+        // With a hand on as well, as Esc twice is.
+        assert_eq!(
+            hand(flag(yes + 1, yes + 1, now).as_ref(), yes, now),
+            Hand::Stopped
+        );
+        // Ended by the sentence this action came of.
+        assert_eq!(hand(flag(0, yes - 1, now).as_ref(), yes, now), Hand::Off);
     }
 
     #[test]
-    fn a_touch_or_stop_after_the_yes_refuses() {
-        let now = 10_000_000;
+    fn a_touch_since_the_target_was_read_has_it_read_again() {
+        let (yes, looked) = (100 * S, 101 * S);
+        // The program took seconds, and the touch in them is long over.
+        let now = looked + 5 * S;
+        let send = |touch| may_send(flag(touch, 0, now), yes, looked, now);
+        assert_eq!(send(looked + 1), Err(Refusal::Touched));
+        // One from before the look is behind it.
+        assert_eq!(send(looked - 1), Ok(()));
+        assert_eq!(send(0), Ok(()));
+        // A hand on it now, whenever the target was read.
+        let on = may_send(flag(now - 1, 0, now), yes, now, now);
+        assert_eq!(on, Err(Refusal::Touched));
+    }
+
+    #[test]
+    fn a_stop_refuses_what_was_allowed_before_it() {
+        let now = 100 * S;
         let yes = now - 2000;
-        assert_eq!(
-            may_send(flag(yes + 1, 0, now), yes, now),
-            Err(Refusal::Touched)
-        );
-        assert_eq!(may_send(flag(yes, 0, now), yes, now), Err(Refusal::Touched));
-        assert_eq!(
-            may_send(flag(yes + 1, yes + 1, now), yes, now),
-            Err(Refusal::Stopped)
-        );
-    }
-
-    #[test]
-    fn a_touch_while_the_yes_was_on_its_way_refuses() {
-        let now = 10_000_000;
-        let app_yes = now - 300_000;
-        let heard = now - 1000;
-        let f = |touch| {
-            Some(Flag {
-                yes: app_yes,
-                ..flag(touch, 0, now).unwrap()
-            })
-        };
-        // Touched during a glide, after the app said yes and before the
-        // engine heard it.
-        assert_eq!(may_send(f(app_yes + 5), heard, now), Err(Refusal::Touched));
-        assert_eq!(may_send(f(app_yes - 5), heard, now), Ok(()));
+        for touch in [0, yes + 5] {
+            let f = flag(touch, yes + 1, now);
+            assert_eq!(may_send(f, yes, yes, now), Err(Refusal::Stopped));
+            assert_eq!(may_act(f, yes), Err(Refusal::Stopped));
+        }
+        // Stopped while the app's yes was on its way.
+        let f = Some(Flag {
+            yes: yes - 500,
+            ..flag(0, yes - 100, now).unwrap()
+        });
+        assert_eq!(may_act(f, yes), Err(Refusal::Stopped));
         // A yes the app wrote after ours is another action's.
-        let later = Some(Flag {
+        let f = Some(Flag {
             yes: now,
-            ..flag(heard - 10, 0, now).unwrap()
+            ..flag(0, yes + 1, now).unwrap()
         });
-        assert_eq!(may_send(later, heard, now), Ok(()));
+        assert_eq!(may_act(f, yes), Err(Refusal::Stopped));
+        // And nothing without a yes at all.
+        assert_eq!(may_act(flag(0, 0, now), 0), Err(Refusal::NoGoAhead));
     }
 
     #[test]
-    fn an_action_without_input_goes_on_through_a_touch_but_not_a_stop() {
-        let now = 10_000_000;
-        let yes = now - 2000;
-        // The human moved the mouse or typed: a click would wait, a box
-        // ticked through UI Automation does not.
+    fn an_action_without_input_goes_on_through_a_touch() {
+        let now = 100 * S;
+        assert_eq!(may_act(flag(now, 0, now), now - 2000), Ok(()));
+    }
+
+    #[test]
+    fn a_watch_that_is_gone_holds_nothing_back_but_a_stop_still_counts() {
+        let now = 100 * S;
+        let old = now - BEAT_STALE_US - 1;
+        assert!(!watched(None, now));
+        assert!(!watched(flag(0, 0, old).as_ref(), now));
+        assert!(watched(flag(0, 0, old + 1).as_ref(), now));
+        assert_eq!(may_send(None, now, now, now), Ok(()));
+        assert_eq!(may_send(flag(0, 0, 0), now, now, now), Ok(()));
+        // Said or typed, a stop needs no hooks to be written down.
         assert_eq!(
-            may_send(flag(yes + 1, 0, now), yes, now),
-            Err(Refusal::Touched)
-        );
-        assert_eq!(may_act(flag(yes + 1, 0, now), yes, now), Ok(()));
-        assert_eq!(may_act(flag(0, 0, now), yes, now), Ok(()));
-        // Esc twice or the talk chord stops it all the same, with a touch
-        // beside it or not.
-        assert_eq!(
-            may_act(flag(0, yes + 1, now), yes, now),
+            may_send(flag(0, now, old), now, now, now),
             Err(Refusal::Stopped)
         );
-        assert_eq!(
-            may_act(flag(yes + 5, yes + 1, now), yes, now),
-            Err(Refusal::Stopped)
-        );
-        // And nothing is done without the watch, a yes or a clock.
-        assert_eq!(may_act(None, yes, now), Err(Refusal::NoFlag));
-        assert_eq!(
-            may_act(flag(yes + 1, 0, now - BEAT_STALE_US - 1), yes, now),
-            Err(Refusal::DeadHook)
-        );
-        assert_eq!(
-            may_act(flag(yes + 1, 0, now), 0, now),
-            Err(Refusal::NoGoAhead)
-        );
-        assert_eq!(
-            may_act(flag(yes + 1, 0, now), now + 5, now),
-            Err(Refusal::Clock)
-        );
     }
 
     #[test]
-    fn a_touch_spares_a_pattern_click_and_not_a_value_set() {
-        assert!(spared_by_touch(Unsent::Click));
-        // The human may be typing in the field it would overwrite.
-        assert!(!spared_by_touch(Unsent::Value));
-    }
-
-    #[test]
-    fn the_helper_s_action_without_input_hears_a_stop_from_either_side() {
-        let now = 10_000_000;
+    fn the_helper_hears_a_touch_and_a_stop_from_either_side() {
+        let now = 100 * S;
         let yes = now - 2000;
-        let own = |touch, stop| flag(touch, stop, now).unwrap();
-        // A touch on either side holds a send and not an action without
-        // input.
+        let send = |own: Flag, app| helper_may_send(&own, app, yes, yes, yes, now);
+        assert_eq!(send(own(0, 0, now), flag(0, 0, now)), Ok(()));
         assert_eq!(
-            helper_may_send(&own(yes + 1, 0), flag(0, 0, now), yes, yes, now),
+            send(own(now, 0, now), flag(0, 0, now)),
             Err(Refusal::Touched)
         );
         assert_eq!(
-            helper_may_act(&own(yes + 1, 0), flag(yes + 1, 0, now), yes, yes, now),
-            Ok(())
+            send(own(0, 0, now), flag(now, 0, now)),
+            Err(Refusal::Touched)
         );
-        // A stop the app heard is not hidden by a touch the helper heard.
+        // A stop the app heard is not hidden behind the helper's touch.
         assert_eq!(
-            helper_may_act(&own(yes + 1, 0), flag(0, yes + 2, now), yes, yes, now),
+            send(own(now, 0, now), flag(0, now, now)),
             Err(Refusal::Stopped)
         );
         assert_eq!(
-            helper_may_act(&own(0, yes + 2), flag(0, 0, now), yes, yes, now),
+            helper_may_act(&own(0, now, now), flag(0, 0, now), yes, yes),
             Err(Refusal::Stopped)
         );
-        // The helper's own hooks must still be in.
-        assert_eq!(
-            helper_may_act(&own(0, 0), None, yes, yes, now),
-            Err(Refusal::NoFlag)
-        );
+        // Neither side's watch being gone holds it back.
+        assert_eq!(send(own(0, 0, 0), None), Ok(()));
+        let on = helper_hand(&own(now - S / 2, 0, now), flag(now, 0, now).as_ref(), yes, now);
+        assert_eq!(on, Hand::On(S));
+        let stopped = helper_hand(&own(now, 0, now), flag(0, now, now).as_ref(), yes, now);
+        assert_eq!(stopped, Hand::Stopped);
     }
 
     #[test]
-    fn a_missing_flag_or_dead_hook_refuses() {
-        let now = 10_000_000;
-        assert_eq!(may_send(None, now, now), Err(Refusal::NoFlag));
-        let wrong = Some(Flag {
-            magic: 7,
-            ..Flag::default()
-        });
-        assert_eq!(may_send(wrong, now, now), Err(Refusal::NoFlag));
-        assert_eq!(may_send(flag(0, 0, 0), now, now), Err(Refusal::DeadHook));
+    fn a_later_yes_said_through_the_session_hides_no_stop_from_the_helper() {
+        let now = 100 * S;
+        let got = now - 5000;
+        let stop = got + 100;
+        let forged = stop + 100;
+        assert_eq!(helper_go_ahead(forged, got), got);
         assert_eq!(
-            may_send(flag(0, 0, now - BEAT_STALE_US - 1), now, now),
-            Err(Refusal::DeadHook)
+            helper_may_act(&own(0, stop, now), flag(0, 0, now), forged, got),
+            Err(Refusal::Stopped)
         );
-        assert_eq!(
-            may_send(flag(0, 0, now - BEAT_STALE_US), now - 1, now),
-            Ok(())
-        );
-        assert_eq!(may_send(flag(0, 0, now), 0, now), Err(Refusal::NoGoAhead));
+        assert_eq!(helper_go_ahead(got - 400, got), got - 400);
+        assert_eq!(helper_go_ahead(0, got), got);
     }
 
     #[test]
@@ -852,35 +849,6 @@ mod tests {
         assert_eq!(ticks_us(year, 3_000_000_000), 365 * 24 * 3600 * 1_000_000);
         assert_eq!(ticks_us(5, 0), 0);
         assert_eq!(ticks_us(-5, 10), 0);
-    }
-
-    #[test]
-    fn a_yes_ahead_of_now_refuses() {
-        let now = 10_000_000;
-        let yes = now + 2_000_000;
-        // A touch after the yes, stamped before it on another clock.
-        assert_eq!(
-            may_send(flag(now - 1000, 0, now), yes, now),
-            Err(Refusal::Clock)
-        );
-        let app_yes = Some(Flag {
-            yes: now + 500,
-            ..flag(0, 0, now).unwrap()
-        });
-        assert_eq!(may_send(app_yes, now - 10, now), Err(Refusal::Clock));
-        assert_eq!(may_send(flag(0, 0, now), now, now), Ok(()));
-    }
-
-    #[test]
-    fn a_stop_between_actions_is_seen_with_the_hooks_resting() {
-        let yes = 10_000_000;
-        // The touch paused the run, the hooks came out, the beat is old.
-        let f = flag(yes + 10, 0, yes - 50_000).unwrap();
-        assert_eq!(stopped_since(&f, yes), Some(Refusal::Touched));
-        let f = flag(yes + 10, yes + 10, yes - 50_000).unwrap();
-        assert_eq!(stopped_since(&f, yes), Some(Refusal::Stopped));
-        assert_eq!(stopped_since(&flag(yes - 1, 0, yes).unwrap(), yes), None);
-        assert_eq!(stopped_since(&flag(yes + 1, 0, yes).unwrap(), 0), None);
     }
 
     #[test]
@@ -972,7 +940,7 @@ mod tests {
         let mut e = EscTaps::default();
         assert_eq!(e.down(0, true), (Tap::First, true));
         assert!(e.up());
-        // The first tap paused the run, so the second comes after it.
+        // The run ended between the taps.
         assert_eq!(e.down(300_000, false), (Tap::Second, true));
         assert!(e.up());
         // A third is a fresh first, and with no run the program's.
@@ -1026,80 +994,6 @@ mod tests {
             beat,
             yes: 0,
         }
-    }
-
-    #[test]
-    fn the_helper_sends_when_its_own_hooks_and_the_apps_allow() {
-        let now = 10_000_000;
-        let at = now - 3000;
-        let got = now - 2000;
-        assert_eq!(
-            helper_may_send(&own(0, 0, now), flag(0, 0, now), at, got, now),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn a_clean_app_flag_never_stands_in_for_the_helpers_own_hooks() {
-        let now = 10_000_000;
-        let at = now - 3000;
-        let got = now - 2000;
-        let clean = flag(0, 0, now);
-        // A touch only the helper heard, the app's memory saying nothing.
-        assert_eq!(
-            helper_may_send(&own(got + 1, 0, now), clean, at, got, now),
-            Err(Refusal::Touched)
-        );
-        assert_eq!(
-            helper_may_send(&own(got + 1, got + 1, now), clean, at, got, now),
-            Err(Refusal::Stopped)
-        );
-        // The helper's hooks are not in: no app beat makes up for that.
-        assert_eq!(
-            helper_may_send(&own(0, 0, 0), clean, at, got, now),
-            Err(Refusal::DeadHook)
-        );
-        assert_eq!(
-            helper_may_send(&own(0, 0, now - BEAT_STALE_US - 1), clean, at, got, now),
-            Err(Refusal::DeadHook)
-        );
-    }
-
-    #[test]
-    fn the_apps_flag_still_adds_its_touches_and_stops() {
-        let now = 10_000_000;
-        let at = now - 3000;
-        let got = now - 2000;
-        assert_eq!(
-            helper_may_send(&own(0, 0, now), flag(at + 1, 0, now), at, got, now),
-            Err(Refusal::Touched)
-        );
-        assert_eq!(
-            helper_may_send(&own(0, 0, now), flag(0, at + 1, now), at, got, now),
-            Err(Refusal::Stopped)
-        );
-        assert_eq!(
-            helper_may_send(&own(0, 0, now), None, at, got, now),
-            Err(Refusal::NoFlag)
-        );
-    }
-
-    #[test]
-    fn a_later_yes_said_through_the_session_hides_no_touch_from_the_helper() {
-        let now = 10_000_000;
-        let got = now - 5000;
-        // The helper heard a touch after it had the yes; the session said
-        // the app's yes came later still, after the touch.
-        let touch = got + 100;
-        let forged = touch + 100;
-        assert_eq!(helper_go_ahead(forged, got), got);
-        assert_eq!(
-            helper_may_send(&own(touch, 0, now), flag(0, 0, now), forged, got, now),
-            Err(Refusal::Touched)
-        );
-        // An earlier yes only counts more touches.
-        assert_eq!(helper_go_ahead(got - 400, got), got - 400);
-        assert_eq!(helper_go_ahead(0, got), got);
     }
 
     fn helper(beat: u64, asking: u64, yes: u64) -> HelperFlag {

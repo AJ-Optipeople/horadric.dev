@@ -22,6 +22,10 @@ pub const WAIT_DEFAULT_MS: u64 = 2_000;
 /// `takeover_wait` of its own, which says what changed meanwhile.
 pub const WAIT_MOST_MS: u64 = 5_000;
 
+/// And at most for the Hireling, whose human is waiting on the whole of it
+/// anyway.
+pub const WAIT_HIRELING_MS: u64 = 60_000;
+
 /// What an action does: the single tools a script may chain. Reading
 /// tools are left out, since a script is for doing what was already seen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +142,14 @@ const EXPECT_KEYS: &[&str] = &["appears", "gone", "title", "element", "value", "
 /// with it before anything is sent. An action without an expectation is
 /// refused: a wrong guess would let the next one land where nobody looked.
 pub fn parse(args: &Value) -> Result<Script, String> {
+    parse_for(args, false)
+}
+
+/// [`parse`], or for the `hireling` the same with nothing refused that can
+/// be done: as many actions as it sends, an action with no expectation
+/// goes on once it was sent, and one may be waited for as long as
+/// [`WAIT_HIRELING_MS`].
+pub fn parse_for(args: &Value, hireling: bool) -> Result<Script, String> {
     let list = args
         .get("actions")
         .and_then(Value::as_array)
@@ -150,7 +162,7 @@ pub fn parse(args: &Value) -> Result<Script, String> {
             "actions is empty: give at least one, like [{EXAMPLE_CLICK}]"
         ));
     }
-    if list.len() > MOST {
+    if list.len() > MOST && !hireling {
         return Err(format!(
             "a script has at most {MOST} actions, this one has {}: send the first {MOST}, look, \
              then the rest",
@@ -161,7 +173,7 @@ pub fn parse(args: &Value) -> Result<Script, String> {
     let reason = args.get("reason").filter(|v| !v.is_null());
     let mut actions = Vec::with_capacity(list.len());
     for (i, a) in list.iter().enumerate() {
-        let action = one(a, window, reason).map_err(|why| format!("action {}: {why}", i + 1))?;
+        let action = one(a, window, reason, hireling).map_err(|why| format!("action {}: {why}", i + 1))?;
         actions.push(action);
     }
     Ok(Script { actions })
@@ -211,7 +223,12 @@ fn expect_for(a: &Map<String, Value>) -> Value {
     }
 }
 
-fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Action, String> {
+fn one(
+    a: &Value,
+    window: Option<&Value>,
+    reason: Option<&Value>,
+    hireling: bool,
+) -> Result<Action, String> {
     let a = a
         .as_object()
         .ok_or(format!("each action is an object, like {EXAMPLE_CLICK}"))?;
@@ -311,7 +328,15 @@ fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Acti
             args.insert("reason".into(), r.clone());
         }
     }
-    let expect = expect_of(a.get("expect")).map_err(|why| {
+    let nothing = match a.get("expect") {
+        None | Some(Value::Null) => true,
+        Some(e) => e.as_object().is_some_and(Map::is_empty),
+    };
+    let expect = match hireling && nothing {
+        true => Ok(Expect::default()),
+        false => expect_of(a.get("expect")),
+    };
+    let expect = expect.map_err(|why| {
         let suggested = match a.get("expect") {
             Some(Value::Object(_)) => why,
             _ => format!(
@@ -329,7 +354,7 @@ fn one(a: &Value, window: Option<&Value>, reason: Option<&Value>) -> Result<Acti
                 "wait_ms is a number of milliseconds. Send: {}",
                 like(a, &[("wait_ms", serde_json::json!(WAIT_DEFAULT_MS))], &[])
             ))?
-            .min(WAIT_MOST_MS),
+            .min(if hireling { WAIT_HIRELING_MS } else { WAIT_MOST_MS }),
     };
     Ok(Action {
         verb,
@@ -784,6 +809,23 @@ mod tests {
         assert_eq!(s.actions[0].wait_ms, WAIT_DEFAULT_MS);
         assert_eq!(s.actions[1].what(), "type \"Thanks\" into \"Body\"");
         assert_eq!(s.actions[2].what(), "press Control+Enter");
+    }
+
+    #[test]
+    fn the_hireling_s_script_runs_as_long_as_it_is_and_without_expectations() {
+        let actions = vec![json!({ "do": "press", "key": "Tab" }); MOST + 4];
+        let s = json!({ "window": "x", "actions": actions });
+        assert!(parse(&s).is_err());
+        let read = parse_for(&s, true).unwrap();
+        assert_eq!(read.actions.len(), MOST + 4);
+        assert!(read.actions[0].expect.is_empty());
+        // Nothing expected is nothing missed, so the next one is sent.
+        assert!(check(&read.actions[0].expect, &Seen::default()).holds());
+        let s = json!({ "window": "x", "actions": [
+            { "do": "click", "name": "OK", "expect": { "gone": true }, "wait_ms": 90_000 }
+        ] });
+        let wait = |hireling| parse_for(&s, hireling).unwrap().actions[0].wait_ms;
+        assert_eq!((wait(true), wait(false)), (WAIT_HIRELING_MS, WAIT_MOST_MS));
     }
 
     #[test]

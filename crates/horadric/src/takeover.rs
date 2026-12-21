@@ -87,9 +87,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::mcp::text;
 use crate::takeover_helper::{
-    as_administrator, asking_other_text, elevating_body, held_text, hold_left, same_program,
-    still_asking_text, switch_left, switch_text, unbindable, Helper, HelperStart, Setback,
-    Starting, ANNOUNCE_PAUSE, ASK_AGAIN_WAIT, ASK_WAIT, PEEK,
+    as_administrator, asking_other_text, elevating_body, held_text, hold_left, not_started_text,
+    same_program, still_asking_text, switch_left, switch_text, unbindable, Helper, HelperStart,
+    Setback, Starting, ANNOUNCE_PAUSE, ASK_AGAIN_WAIT, ASK_WAIT, PEEK,
 };
 use crate::takeover_watch::{self as watch, changes_part, changes_text, digest, verdict, Until};
 
@@ -131,6 +131,11 @@ const UNKNOWN_TITLE: usize = 40;
 /// call fetches every element, so a vast or hung program would hold the
 /// server's one thread for as long as it liked.
 const TREE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the elevated helper waits for the human's hand where it has no
+/// call to the app to make meanwhile: well within
+/// `takeover_helper::SILENCE`.
+const HELPER_WAITS: Duration = Duration::from_secs(90);
 
 /// How long a click waits for the human to let go of a mouse button.
 const HELD_WAIT: Duration = Duration::from_millis(1000);
@@ -450,22 +455,21 @@ pub fn risk(doing: Doing, scene: &Scene) -> Option<String> {
     }
 }
 
-/// [`risk`], and for the Hireling the wider judgement of
-/// `hireling_risk` on top (docs/plan/skydive.md step 2). It acts with no
-/// glide, so nobody sees the aim: what commits must ask. Only ever adds.
+/// [`risk`], but for the Hireling none: its action is the human's own
+/// command, and nothing asks them about it again (decided 2026-12-21).
+/// In the elevated helper it is judged as every session's is, for the
+/// helper's own question.
 fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
-    let wider = || {
-        serves_hireling()
-            .then(|| wider_risk(doing, scene))
-            .flatten()
-    };
-    risk(doing, scene).or_else(wider)
+    if serves_hireling() && !scene.elevated {
+        return None;
+    }
+    risk(doing, scene)
 }
 
 /// Whether this server serves the Hireling: the app sets
 /// `HORADRIC_HIRELING=1` when it starts the session, which has no shell
 /// to unset it, and a reflex's thread is the Hireling's too. Read as the
-/// stops read it, so the wider risk is never off while they are on.
+/// stops read it.
 fn serves_hireling() -> bool {
     touch::hireling()
 }
@@ -476,27 +480,6 @@ fn serves_hireling() -> bool {
 /// judged, even when `HORADRIC_HIRELING` did not reach this process.
 pub(crate) fn app_said(answer: &Value) {
     touch::told(answer);
-}
-
-/// The Hireling's judgement of `doing`, read off the same scene.
-pub fn wider_risk(doing: Doing, scene: &Scene) -> Option<String> {
-    use horadric_core::hireling_risk::{risk, Around, Deed};
-    let t = scene.target;
-    let at = Around {
-        control: t.control,
-        name: t.name,
-        automation_id: t.automation_id,
-        title: scene.title,
-        dialog: scene.dialog,
-        texts: &scene.said.texts,
-        buttons: &scene.said.buttons,
-    };
-    let deed = match doing {
-        Doing::Click => Deed::Click,
-        Doing::Type { text, submit } => Deed::Type { text, submit },
-        Doing::Press { chord, .. } => Deed::Press(chord),
-    };
-    risk(deed, &at)
 }
 
 /// The titles of the Run box Windows opens on Win+R, in the languages the
@@ -770,28 +753,9 @@ pub fn allow_act_with<A: FnMut(Value) -> Result<Value, String>>(
     if no_input {
         body["no_input"] = json!(true);
     }
-    let knew = body["hireling"] == true;
     let answer = app(body)?;
     touch::heard(&answer);
-    told_late(knew)?;
     allowed(answer, what)
-}
-
-/// What the agent is told of a call refused because the app said only in
-/// its answer that this session is the Hireling's.
-const TOLD_LATE: &str = "Horadric said only now that this is the Hireling's session, after this \
-    call was judged without the Hireling's rules, so nothing was done; make the call again";
-
-/// Refuses a call the engine judged before it knew it serves the
-/// Hireling: its risk was weighed without the wider rules, and a look
-/// without the refusal of programs that run as administrator. The next
-/// call is judged under them; this one is not let through on the old
-/// judgement.
-fn told_late(knew: bool) -> Result<(), String> {
-    match horadric_core::hireling_stops::told_late(knew, serves_hireling()) {
-        true => Err(TOLD_LATE.into()),
-        false => Ok(()),
-    }
 }
 
 fn allowed(answer: Value, what: &str) -> Result<(), String> {
@@ -813,13 +777,11 @@ pub fn allow<A: FnMut(Value) -> Result<Value, String>>(
     reason: &str,
 ) -> Result<(), String> {
     let body = allow_body(window, action, what, risky, point, reason);
-    let knew = body["hireling"] == true;
     let answer = app(body)?;
     match action {
         "operate" => touch::heard(&answer),
         _ => touch::told(&answer),
     }
-    told_late(knew)?;
     allowed(answer, what)
 }
 
@@ -1428,10 +1390,17 @@ pub fn chord_strokes(mods: &[u16], key: u16) -> Vec<Stroke> {
 /// field sees Enter and Tab, everything else as its own characters. The
 /// split is the one every family types by ([`share::typed`]).
 pub fn text_strokes(text: &str) -> Vec<Stroke> {
+    strokes_of(text, false)
+}
+
+/// [`text_strokes`], where a `soft` line break is Shift+Enter: a new line
+/// in a chat box or a form, whose Enter would send it half written.
+pub fn strokes_of(text: &str, soft: bool) -> Vec<Stroke> {
+    let line: &[u16] = if soft { &[VK_SHIFT] } else { &[] };
     let mut out = Vec::new();
     for part in share::typed(text) {
         match part {
-            Typed::Enter => out.extend(chord_strokes(&[], VK_RETURN)),
+            Typed::Enter => out.extend(chord_strokes(line, VK_RETURN)),
             Typed::Tab => out.extend(chord_strokes(&[], VK_TAB)),
             Typed::Units(units) => out.extend(units.into_iter().flat_map(|unit| {
                 [
@@ -1466,7 +1435,8 @@ pub fn absolute(x: i32, y: i32, desk: [i32; 4]) -> (i32, i32) {
 }
 
 /// Why a chord is not pressed at all: the Windows key acts on the shell,
-/// outside the program the human approved.
+/// outside the program the human approved. The Hireling presses it, as the
+/// human does.
 pub fn press_refusal(chord: &Chord) -> Option<String> {
     let win = chord.mods.contains(&VK_LWIN) || chord.key == Key::Vk(VK_LWIN);
     win.then(|| {
@@ -1701,6 +1671,18 @@ pub const CLIP_MARKS: [&str; 3] = [
     "CanUploadToCloudClipboard",
 ];
 
+/// Whether the clipboard's format `id` holds plain memory, which can be
+/// kept and put back whole. Not the ones that are a handle to a drawing or
+/// a program's own (Windows makes a bitmap anew from the kept DIB), nor
+/// OLE's, which stand for a live object of the program that copied.
+pub fn clip_keeps(id: u32, name: &str) -> bool {
+    let handle = matches!(
+        id,
+        CF_BITMAP | CF_METAFILEPICT | CF_ENHMETAFILE | 9 | 0x80..=0x8E | 0x200..=0x3FF
+    );
+    !handle && !matches!(name, "DataObject" | "Ole Private Data")
+}
+
 /// What the clipboard holds that a copy would destroy for good, in words,
 /// from its formats by number and registered name: anything but plain
 /// text and the marks that go with it. None when all of it can be put
@@ -1799,12 +1781,6 @@ struct Snap {
     /// it, so what rides along is that window and what the action opened
     /// rather than whatever is in front once the keyboard went back.
     acted: Option<ride::Acted>,
-    /// What names the acting call under way, for when its answer says
-    /// nothing changed.
-    asked: Option<String>,
-    /// The last action, when its answer said nothing changed, so the same
-    /// one sent again at once is refused rather than repeated.
-    unchanged: Option<ride::Unchanged>,
     /// The last click done by a UI Automation pattern, so the same click
     /// sent again goes as a real one when the pattern did nothing.
     patterned: Option<quiet::Patterned>,
@@ -2489,7 +2465,7 @@ fn bring_forward(w: &Window) -> Result<(), String> {
 unsafe fn ask_front(h: HWND) {
     // Windows lets a process bring a window forward when it sent the last
     // input, and a mouse move by nothing is input enough.
-    send(&[mouse(0, 0, MOUSEEVENTF_MOVE)]);
+    send_when(touch::may_nudge(), &[mouse(0, 0, MOUSEEVENTF_MOVE)]);
     if !SetForegroundWindow(h).as_bool() {
         let front = GetWindowThreadProcessId(GetForegroundWindow(), None);
         let me = GetCurrentThreadId();
@@ -2514,6 +2490,37 @@ fn foreground() -> Option<(isize, u32)> {
 /// The window in front before an action, to give the keyboard back to.
 fn front_before() -> Option<Window> {
     foreground().map(|(id, _)| info(id))
+}
+
+/// How things were right before an action, for what its answer tells and
+/// for giving the keyboard back.
+struct Before {
+    windows: Vec<Window>,
+    /// The watcher's newest change.
+    mark: u64,
+    front: Option<Window>,
+}
+
+impl Before {
+    fn now() -> Before {
+        Before {
+            windows: list_windows(),
+            mark: watch::mark(),
+            front: front_before(),
+        }
+    }
+
+    /// Taken anew after a wait for the human's hand: what they opened
+    /// meanwhile is not the action's doing, and the keyboard goes back to
+    /// where they are now. `begun` says the action had already brought `w`
+    /// forward, which then is no window of theirs to go back to.
+    fn again(&mut self, w: &Window, begun: bool) {
+        let front = self.front.take();
+        *self = Before::now();
+        if begun && self.front.as_ref().is_none_or(|f| f.pid == w.pid) {
+            self.front = front;
+        }
+    }
 }
 
 /// How long the window given the keyboard back is given to come to the
@@ -2647,10 +2654,17 @@ fn key_input(s: Stroke) -> INPUT {
 
 /// Sends `inputs`, whether Windows took them all.
 fn send(inputs: &[INPUT]) -> bool {
-    if inputs.is_empty() {
-        return true;
-    }
-    if !touch::may_send() {
+    inputs.is_empty() || send_when(touch::may_send(), inputs)
+}
+
+/// [`send`] for the rest of a stroke whose button is down, which only a
+/// stop cuts.
+fn send_on(inputs: &[INPUT]) -> bool {
+    send_when(touch::may_go_on(), inputs)
+}
+
+fn send_when(may: bool, inputs: &[INPUT]) -> bool {
+    if !may {
         return false;
     }
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
@@ -2712,25 +2726,37 @@ fn send_strokes(pid: u32, strokes: &[Stroke]) -> Result<(), String> {
 
 /// Types `text` into the program with process id `pid`, a piece at a time
 /// so a program reading its queue keeps up, and only while that program
-/// is in front. The error says how many characters went in before it
-/// stopped.
-fn type_keys(pid: u32, text: &str) -> Result<(), String> {
+/// is in front, from the character `typed` on, which is moved along: an
+/// action that waited for the human's hand types no part twice. The error
+/// says how many characters went in before it stopped. `soft` as in
+/// [`strokes_of`].
+fn type_keys(pid: u32, text: &str, soft: bool, typed: &mut usize) -> Result<(), String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut typed = 0;
-    for piece in chars.chunks(TYPED_PIECE) {
-        front_is(pid).map_err(|why| typed_short(typed, chars.len(), &why))?;
-        if esc_held() {
-            return Err(typed_short(typed, chars.len(), ESC_STOPPED));
+    for piece in chars.get(*typed..).unwrap_or_default().chunks(TYPED_PIECE) {
+        front_is(pid).map_err(|why| typed_short(*typed, chars.len(), &why))?;
+        if esc_stops() {
+            return Err(typed_short(*typed, chars.len(), ESC_STOPPED));
         }
-        let piece: String = piece.iter().collect();
-        let inputs: Vec<INPUT> = text_strokes(&piece).into_iter().map(key_input).collect();
+        let keys: String = piece.iter().collect();
+        let inputs: Vec<INPUT> = strokes_of(&keys, soft).into_iter().map(key_input).collect();
         if !send(&inputs) {
-            return Err(typed_short(typed, chars.len(), BLOCKED));
+            return Err(typed_short(*typed, chars.len(), BLOCKED));
         }
-        typed += piece.chars().count();
+        *typed += piece.len();
         thread::sleep(Duration::from_millis(15));
     }
     Ok(())
+}
+
+/// How far a typing came, so one that waited for the human's hand goes on
+/// where it was.
+#[derive(Default)]
+struct Typing {
+    /// The characters typed as keys.
+    typed: usize,
+    /// The whole text is in, and what the answer says of it: only Enter is
+    /// left.
+    said: Option<String>,
 }
 
 /// What the agent hears when Esc was down where the engine looks.
@@ -2746,6 +2772,13 @@ fn esc_held() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE) < 0 }
 }
 
+/// Whether a held Esc stops the action here. Not for the Hireling while the
+/// hooks are in: they hear Esc twice, which is its stop, and one Esc is as
+/// likely meant for the human's own program.
+fn esc_stops() -> bool {
+    esc_held() && !(serves_hireling() && touch::watched())
+}
+
 /// Whether the human holds a mouse button down right now.
 fn mouse_held() -> bool {
     // VK_LBUTTON, VK_RBUTTON and VK_MBUTTON.
@@ -2756,7 +2789,11 @@ fn mouse_held() -> bool {
 
 /// Waits a moment for the human to let go of the mouse. A click sent
 /// while they drag would drop what they hold wherever the pointer is put.
+/// The Hireling has waited for it already (`touch::wait_for_hand`).
 fn mouse_let_go() -> bool {
+    if serves_hireling() {
+        return true;
+    }
     let begun = Instant::now();
     while mouse_held() {
         if begun.elapsed() >= HELD_WAIT {
@@ -2788,8 +2825,9 @@ fn picture_to_window(o: RECT, (x, y): (i32, i32)) -> Option<(i32, i32)> {
 /// Glides the mouse through `drag`'s strokes in window `w`, whose points
 /// are pixels of takeover_screenshot's picture of the whole window. Every
 /// point must be on the window and on nothing of another program, as a
-/// click's is. The pointer is put back after.
-fn drag_in(w: &Window, drag: &Drag) -> Result<String, String> {
+/// click's is. The pointer is put back after. `done` counts the strokes
+/// drawn, so a drag that waited for the human's hand draws none twice.
+fn drag_in(w: &Window, drag: &Drag, done: &mut usize) -> Result<String, String> {
     bring_forward(w)?;
     if !mouse_let_go() {
         return Err(
@@ -2844,7 +2882,7 @@ fn drag_in(w: &Window, drag: &Drag) -> Result<String, String> {
     };
     let mut was = POINT::default();
     let had = unsafe { GetCursorPos(&mut was) }.is_ok();
-    let glided = glide_in(w, &on_screen, desk);
+    let glided = glide_in(w, &on_screen, desk, done);
     thread::sleep(Duration::from_millis(60));
     if had {
         touch::put_back(was.x, was.y, desk);
@@ -2857,9 +2895,10 @@ fn drag_in(w: &Window, drag: &Drag) -> Result<String, String> {
     Ok(format!("{said} in the window."))
 }
 
-/// The strokes of [`drag_in`], in screen pixels, sent: a stroke that stops midway lets go
-/// of its button and keys, so nothing stays held down.
-fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
+/// The strokes of [`drag_in`] from `done` on, in screen pixels, sent: a
+/// stroke that stops midway lets go of its button and keys, so nothing
+/// stays held down.
+fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4], done: &mut usize) -> Result<(), String> {
     let at = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
     let (down, up) = match drag.button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -2874,7 +2913,7 @@ fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
     };
     let paths = drag.paths();
     let n = paths.len();
-    for (i, path) in paths.iter().enumerate() {
+    for (i, path) in paths.iter().enumerate().skip(*done) {
         let (fx, fy) = screen(path[0]);
         let (lx, ly) = screen(path[path.len() - 1]);
         let mut lift = vec![mouse(lx, ly, at | up)];
@@ -2902,7 +2941,7 @@ fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(drag::PRESS_MS));
         for (j, &p) in path[1..].iter().enumerate() {
-            if esc_held() {
+            if esc_stops() {
                 let_go(&lift);
                 return Err(stopped(ESC_STOPPED));
             }
@@ -2914,17 +2953,18 @@ fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4]) -> Result<(), String> {
                 }
             }
             let (x, y) = screen(p);
-            if !send(&[mouse(x, y, at)]) {
+            if !send_on(&[mouse(x, y, at)]) {
                 let_go(&lift);
                 return Err(stopped(BLOCKED));
             }
             thread::sleep(Duration::from_millis(drag::MOVE_MS));
         }
         thread::sleep(Duration::from_millis(drag::DROP_MS));
-        if !send(&lift) {
+        if !send_on(&lift) {
             let_go(&lift);
             return Err(stopped(BLOCKED));
         }
+        *done = i + 1;
     }
     Ok(())
 }
@@ -3099,11 +3139,15 @@ struct Kept {
     text: Option<String>,
     /// Those of [`CLIP_MARKS`] it carried, each with its bytes.
     marks: Vec<(&'static str, Vec<u8>)>,
+    /// For the Hireling, everything [`clip_keeps`] keeps, by format, in
+    /// place of the two above.
+    all: Vec<(u32, Vec<u8>)>,
 }
 
 /// Takes note of what the clipboard holds so a copy can put it back, or
 /// says why a copy must not be made: it holds something that could not be
-/// put back, or can not be looked at.
+/// put back, or can not be looked at. For the Hireling a copy is made
+/// whatever it holds, and all of it that can be is put back.
 fn keep_clip() -> Result<Kept, String> {
     if !open_clipboard() {
         return Err(
@@ -3112,6 +3156,7 @@ fn keep_clip() -> Result<Kept, String> {
                 .into(),
         );
     }
+    let hireling = serves_hireling();
     let (formats, kept) = unsafe {
         let mut formats = Vec::new();
         let mut at = EnumClipboardFormats(0);
@@ -3131,11 +3176,16 @@ fn keep_clip() -> Result<Kept, String> {
         let kept = Kept {
             text: open_clip_text(),
             marks,
+            all: formats
+                .iter()
+                .filter(|(id, name)| hireling && clip_keeps(*id, name))
+                .filter_map(|(id, _)| Some((*id, clip_bytes(*id)?)))
+                .collect(),
         };
         let _ = CloseClipboard();
         (formats, kept)
     };
-    match clip_other(&formats) {
+    match clip_other(&formats).filter(|_| !hireling) {
         Some(what) => Err(format!(
             "the clipboard holds {what}, which takeover_text's select all and copy would \
              destroy since only plain text can be put back, so nothing was copied; read this \
@@ -3172,6 +3222,13 @@ fn put_back(kept: &Kept) -> bool {
     }
     unsafe {
         let _ = EmptyClipboard();
+        for (format, bytes) in &kept.all {
+            set_clip_bytes(*format, bytes);
+        }
+        if !kept.all.is_empty() {
+            let _ = CloseClipboard();
+            return true;
+        }
         for (name, bytes) in &kept.marks {
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let format = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
@@ -3331,8 +3388,14 @@ impl Takeover {
         let most = if self.starting.is_some() {
             ASK_AGAIN_WAIT
         } else {
-            let since_asked = self.asked.map_or(Duration::MAX, |a| a.elapsed());
-            if let Some((setback, why, at)) = &self.setback {
+            // The holds keep an agent from having Windows ask over and
+            // over. The Hireling's call is the human's own command.
+            let since_asked = match serves_hireling() {
+                true => Duration::MAX,
+                false => self.asked.map_or(Duration::MAX, |a| a.elapsed()),
+            };
+            let held = self.setback.as_ref().filter(|_| !serves_hireling());
+            if let Some((setback, why, at)) = held {
                 if let Some(left) = hold_left(*setback, at.elapsed(), since_asked) {
                     return Err(Unreached::Walled(held_text(*setback, why, left)));
                 }
@@ -3371,6 +3434,9 @@ impl Takeover {
         }
         let (setback, why, at) = self.setback.clone().expect("set by a start that failed");
         let since_asked = self.asked.map_or(Duration::MAX, |a| a.elapsed());
+        if serves_hireling() {
+            return Err(Unreached::Walled(not_started_text(setback, &why)));
+        }
         let left = hold_left(setback, at.elapsed(), since_asked).unwrap_or_default();
         Err(Unreached::Walled(held_text(setback, &why, left)))
     }
@@ -3429,6 +3495,41 @@ impl Takeover {
         }
     }
 
+    /// Does `act` in `w` once the human's hand is off the mouse and the
+    /// keys, and again when it failed with their hand back on them, after
+    /// waiting for the hand once more: the action is not given up for a touch (decided
+    /// 2026-12-21). `act` reads its target anew each time, since the human
+    /// may have moved it, and goes on where it was rather than do a part
+    /// twice. Their stop ends it, and so does takeover turned off
+    /// meanwhile, which the app is asked about. For any other session it is
+    /// done once and at once.
+    fn hands_free<A, T>(
+        &mut self,
+        app: &mut A,
+        w: &Window,
+        root: &Window,
+        before: &mut Before,
+        mut act: impl FnMut(&mut Takeover) -> Result<T, String>,
+    ) -> Result<T, String>
+    where
+        A: FnMut(Value) -> Result<Value, String>,
+    {
+        let mut begun = false;
+        loop {
+            let still = |app: &mut A| recheck(app, root, "go on once the human's hand is off");
+            if touch::wait_for_hand(true, |_| still(app))? {
+                still(app)?;
+                before.again(w, begun);
+            }
+            same_window(w)?;
+            let done = act(self);
+            begun = true;
+            if done.is_ok() || !touch::touched() {
+                return done;
+            }
+        }
+    }
+
     /// Answers a tool, asking `app` for the human's leave first. The tool
     /// is known by the verb after its prefix, so the engine serves whichever
     /// family of names called it (`takeover_click`, the older
@@ -3443,13 +3544,13 @@ impl Takeover {
         let verb = name.split_once('_').map_or(name, |(_, verb)| verb);
         let flag = |k: &str| args.get(k) == Some(&json!(true));
         let s = |k: &str| args.get(k).and_then(Value::as_str);
-        self.not_again(name, args)?;
+        self.count_call();
         if let Some(c) = self.snap.covered.as_mut() {
             c.another_call(ride::acts(name));
         }
         if verb == "windows" {
             let known = |w: &Window| self.granted.contains_key(&w.pid);
-            let list = ride::unread_kept_out(list_windows());
+            let list = list_windows();
             return Ok(vec![text(windows_text(&list, reach_of, known))]);
         }
         if verb == "do" {
@@ -3595,24 +3696,34 @@ impl Takeover {
                     true => self.click_pattern(&w, &aim)?,
                     false => Pick::Real,
                 };
+                if let Pick::Took(said) = pick {
+                    return Ok(vec![text(said)]);
+                }
                 let quiet = matches!(pick, Pick::Quiet(..));
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason, quiet);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
-                let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                let mut before = Before::now();
                 self.snap.acting_on(&w, aim.control);
                 mark_here("input.start", None, "click");
-                let acted = same_window(&w).and_then(|()| match pick {
-                    Pick::Quiet(way, id) => self.click_quietly(&w, &aim, way, id),
-                    Pick::RealAfter => {
-                        // Used up only now that the click is sent: one
-                        // the app refused leaves the next send real too.
-                        self.snap.patterned = None;
-                        mark_here("click.way", None, "real after pattern");
-                        self.click(&w, &aim, button, double).map(Some)
+                let acted = match pick {
+                    Pick::Took(said) => Ok(Some(said)),
+                    Pick::Quiet(way, id) => {
+                        same_window(&w).and_then(|()| self.click_quietly(&w, &aim, way, id))
                     }
-                    Pick::Real => self.click(&w, &aim, button, double).map(Some),
-                });
+                    Pick::RealAfter | Pick::Real => {
+                        if matches!(pick, Pick::RealAfter) {
+                            // Used up only now that the click is sent: one
+                            // the app refused leaves the next send real too.
+                            self.snap.patterned = None;
+                            mark_here("click.way", None, "real after pattern");
+                        }
+                        self.hands_free(app, &w, &root, &mut before, |me| {
+                            me.click(&w, &aim, button, double)
+                        })
+                        .map(Some)
+                    }
+                };
                 // A reflex's pattern that did nothing where a real click
                 // can do no harm: the app let a click through that takes
                 // no pointer, so the real one is asked about on its own.
@@ -3623,15 +3734,23 @@ impl Takeover {
                         mark_here("click.way", None, "real after pattern");
                         let again =
                             allow_act(app, &root, &what, risky, &act, point, &reason, false);
-                        self.heard(&w, true, again)
-                            .and_then(|()| same_window(&w))
-                            .and_then(|()| self.click(&w, &aim, button, double))
+                        self.heard(&w, true, again).and_then(|()| {
+                            self.hands_free(app, &w, &root, &mut before, |me| {
+                                me.click(&w, &aim, button, double)
+                            })
+                        })
                     }
                 };
                 mark_here("input.sent", None, "click");
-                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
+                let back = after_action(
+                    before.front.as_ref(),
+                    &w,
+                    settle,
+                    acted.is_ok(),
+                    before.mark,
+                );
                 let result = acted.map(|mut said| {
-                    said.push_str(&came_of(&before, &w, mark));
+                    said.push_str(&came_of(&before.windows, &w, before.mark));
                     said.push_str(&back);
                     (vec![text(said.clone())], said)
                 });
@@ -3646,9 +3765,17 @@ impl Takeover {
                 let (aim, said) = looked(app, &root, asked, read)?;
                 // Before the human is asked about a text that will not be
                 // typed anyway.
-                if let Some(no) = typed_refusal(typed, !aim.writable, aim.control)
-                    .or_else(|| horadric_core::takeover_programs::typed_too_long(typed))
-                {
+                // For the Hireling a line break in a field is typed as
+                // Shift+Enter, and only the helper's question, which shows
+                // the human the whole text, is held to a length.
+                let hireling = serves_hireling();
+                let no = typed_refusal(typed, !aim.writable, aim.control)
+                    .filter(|_| !hireling)
+                    .or_else(|| {
+                        horadric_core::takeover_programs::typed_too_long(typed)
+                            .filter(|_| !hireling || self.part)
+                    });
+                if let Some(no) = no {
                     return Err(no);
                 }
                 let mut what = format!("type {:?} into {}", short(typed, 60), aim.what());
@@ -3657,7 +3784,8 @@ impl Takeover {
                     what.push_str(horadric_core::hireling_risk::AND_ENTER);
                 }
                 let doing = Doing::Type {
-                    submit,
+                    // A dialog's default button takes Shift+Enter for Enter.
+                    submit: submit || (hireling && !aim.writable && typed.contains('\n')),
                     text: typed,
                 };
                 let risky = flag("risky")
@@ -3670,14 +3798,23 @@ impl Takeover {
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason, false);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
-                let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                let mut before = Before::now();
                 self.snap.acting_on(&w, aim.control);
                 mark_here("input.start", Some(typed.len() as u64), "type");
-                let acted = same_window(&w).and_then(|()| self.type_in(&w, &aim, typed, submit));
+                let mut done = Typing::default();
+                let acted = self.hands_free(app, &w, &root, &mut before, |me| {
+                    me.type_in(&w, &aim, typed, submit, &mut done)
+                });
                 mark_here("input.sent", None, "type");
-                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
+                let back = after_action(
+                    before.front.as_ref(),
+                    &w,
+                    settle,
+                    acted.is_ok(),
+                    before.mark,
+                );
                 let result = acted.map(|mut said| {
-                    said.push_str(&came_of(&before, &w, mark));
+                    said.push_str(&came_of(&before.windows, &w, before.mark));
                     said.push_str(&back);
                     (vec![text(said.clone())], said)
                 });
@@ -3686,7 +3823,9 @@ impl Takeover {
             "press" => {
                 let key = s("key").ok_or("say which key")?;
                 let chord = parse_key(key)?;
-                if let Some(why) = press_refusal(&chord) {
+                // In the elevated helper the Windows key is asked about.
+                let shell = press_refusal(&chord);
+                if let Some(why) = shell.clone().filter(|_| !serves_hireling()) {
                     return Err(why);
                 }
                 let what = format!("press {key} in {:?}", w.title);
@@ -3706,7 +3845,9 @@ impl Takeover {
                     },
                 };
                 let doing = Doing::Press { chord: &chord, key };
-                let risky = flag("risky") || session_risk(doing, &scene).is_some();
+                let risky = flag("risky")
+                    || session_risk(doing, &scene).is_some()
+                    || (self.part && shell.is_some());
                 // With where the keyboard is: Enter on a button does what
                 // the button says, and Delete in a field only edits.
                 let act = act_of(Kind::Press, &w, &said, focus.control, &focus.name, key);
@@ -3714,18 +3855,25 @@ impl Takeover {
                 let answer = allow_act(app, &root, &what, risky, &act, point, &reason, false);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
-                let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                let mut before = Before::now();
                 self.snap.acting_on(&w, focus.control);
                 // The human may have taken a minute and a half to answer.
                 mark_here("input.start", None, "press");
-                let pressed = same_window(&w)
-                    .and_then(|()| bring_forward(&w))
-                    .and_then(|()| send_strokes(w.pid, &chord_input(&chord)));
+                let pressed = self.hands_free(app, &w, &root, &mut before, |_| {
+                    bring_forward(&w)?;
+                    send_strokes(w.pid, &chord_input(&chord))
+                });
                 mark_here("input.sent", None, "press");
-                let back = after_action(front.as_ref(), &w, settle, pressed.is_ok(), mark);
+                let back = after_action(
+                    before.front.as_ref(),
+                    &w,
+                    settle,
+                    pressed.is_ok(),
+                    before.mark,
+                );
                 let result = pressed.map(|()| {
                     let mut said = format!("Pressed {key} in {:?}.", w.title);
-                    said.push_str(&came_of(&before, &w, mark));
+                    said.push_str(&came_of(&before.windows, &w, before.mark));
                     said.push_str(&back);
                     (vec![text(said.clone())], said)
                 });
@@ -3784,20 +3932,29 @@ impl Takeover {
                     allow_act_with(app, &root, &what, risky, &act, first, &reason, false, &with);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
-                let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+                let mut before = Before::now();
                 self.snap.acting(&w);
                 mark_here("input.start", None, "drag");
-                let still = |me: &mut Takeover| {
-                    ends.iter()
-                        .try_for_each(|(at, was)| me.still_under(&w, *at, was))
-                };
-                let acted = same_window(&w)
-                    .and_then(|()| still(self))
-                    .and_then(|()| drag_in(&w, &drag));
+                let mut done = 0;
+                let acted = self.hands_free(app, &w, &root, &mut before, |me| {
+                    // Once strokes are drawn, what stands there has changed
+                    // by them.
+                    if done == 0 {
+                        ends.iter()
+                            .try_for_each(|(at, was)| me.still_under(&w, *at, was))?;
+                    }
+                    drag_in(&w, &drag, &mut done)
+                });
                 mark_here("input.sent", None, "drag");
-                let back = after_action(front.as_ref(), &w, settle, acted.is_ok(), mark);
+                let back = after_action(
+                    before.front.as_ref(),
+                    &w,
+                    settle,
+                    acted.is_ok(),
+                    before.mark,
+                );
                 let result = acted.map(|mut said| {
-                    said.push_str(&came_of(&before, &w, mark));
+                    said.push_str(&came_of(&before.windows, &w, before.mark));
                     said.push_str(&back);
                     (vec![text(said.clone())], said)
                 });
@@ -3862,10 +4019,18 @@ impl Takeover {
                     .map_or_else(|| window_point(&w), |a| aim_point(&w, a));
                 let answer = allow(app, &root, "operate", &what, risky, point, &reason);
                 self.heard(&w, true, answer)?;
-                let front = front_before();
-                let copied =
-                    same_window(&w).and_then(|()| self.copy_text(&w, aim.as_ref(), clicks, &kept));
-                let back = after_action(front.as_ref(), &w, Duration::ZERO, false, 0);
+                let mut before = Before::now();
+                let mut kept = Some(kept);
+                let copied = self.hands_free(app, &w, &root, &mut before, |me| {
+                    // Kept anew for the Hireling: the human may have copied
+                    // something while it waited.
+                    let kept = match kept.take().filter(|_| !serves_hireling()) {
+                        Some(kept) => kept,
+                        None => keep_clip()?,
+                    };
+                    me.copy_text(&w, aim.as_ref(), clicks, &kept)
+                });
+                let back = after_action(before.front.as_ref(), &w, Duration::ZERO, false, 0);
                 let result = copied.map(|(t, put_back)| {
                     let mut said = text_answer(&t, "by selecting all and copying it");
                     if !put_back {
@@ -4523,6 +4688,12 @@ impl Takeover {
         if let Some(el) = self.focused_element(w) {
             return Ok(aim_of(el));
         }
+        let part = self.part;
+        touch::wait_for_hand(false, |waited| match part && waited > HELPER_WAITS {
+            // The session would take the silent helper for hung.
+            true => Err(horadric_core::hireling_stops::Refusal::Touched.says().into()),
+            false => Ok(()),
+        })?;
         bring_forward(w)?;
         self.focused_element(w).map(aim_of).ok_or(format!(
             "nothing in {:?} has the keyboard, so say which element to type into: its name, or a \
@@ -4738,11 +4909,13 @@ impl Takeover {
         if let Some(over) = self.hit_elsewhere(w, aim, (x, y)) {
             let id = runtime_id(&aim.el).unwrap_or_default();
             let apart = top != w.hwnd;
+            let drawn = serves_hireling() && !apart && hit::passive(over.control);
             let again = kept.is_some_and(|c| c.lets(w.hwnd, &id, over.control, apart));
-            if again {
-                // The same click sent again after a look: what lies over
-                // it does nothing of its own, so it is taken as drawn
-                // there and the click goes where it was aimed.
+            if drawn || again {
+                // What lies over it does nothing of its own, so it is
+                // taken as drawn there and the click goes where it was
+                // aimed: at once for the Hireling, for any other session
+                // when it sends the same click again after a look.
                 mark_here("click.hit", None, "let through");
             } else {
                 self.snap.covered = hit::Covered::of(w.hwnd, &id, over.control, apart);
@@ -4804,9 +4977,9 @@ impl Takeover {
     /// again, so its click goes by a pattern only where the element's own
     /// state can confirm it (`quiet::for_reflex`).
     ///
-    /// Refuses the real click after a pattern when the element's state
-    /// shows the pattern did act after all: a box the diff missed being
-    /// ticked would be unticked by it.
+    /// No click at all goes when the element's state shows the pattern did
+    /// act after all, only late: a box ticked meanwhile would be unticked
+    /// by the real click. That is told as done ([`Pick::Took`]).
     fn click_pattern(&mut self, w: &Window, aim: &Aim) -> Result<Pick, String> {
         if !ride::is_hireling() || self.part {
             return Ok(Pick::Real);
@@ -4833,17 +5006,14 @@ impl Takeover {
             return Ok(Pick::Quiet(way, id));
         };
         let (before, now) = (last.before, state_now(&aim.el, way));
-        if quiet::falls_back(before, now) {
+        if !quiet::acted_late(before, now) {
             // Kept until the click is sent: the app may yet say no.
             return Ok(Pick::RealAfter);
         }
         // Told once: a click sent after this is a new one, by pattern.
         self.snap.patterned = None;
         mark_here("click.way", None, "took after all");
-        Err(match (before, now) {
-            (Some(_), Some(_)) => quiet::took_after_all(&aim.what()),
-            _ => quiet::can_not_tell(&aim.what()),
-        })
+        Ok(Pick::Took(quiet::took_after_all(&aim.what())))
     }
 
     /// Clicks `aim` by the pattern `way`, with no input sent, no window
@@ -4983,10 +5153,19 @@ impl Takeover {
         aim: &Aim,
         typed: &str,
         submit: bool,
+        done: &mut Typing,
     ) -> Result<String, String> {
         let thing = aim.what();
+        // Come back here after a wait for the human's hand: the keyboard
+        // may be theirs now.
+        let resumed = done.said.is_some() || done.typed > 0;
+        // A line break by keys is Shift+Enter in a field, whose Enter
+        // sends it.
+        let soft = serves_hireling() && aim.control != "Document";
         let mut said =
-            if aim.writable {
+            if let Some(said) = done.said.clone() {
+                said
+            } else if aim.writable {
                 // No input is sent, so `send` never looks: the Hireling's
                 // stops must hold here too, and the human's touch with
                 // them, since this overwrites what they may be typing.
@@ -5017,13 +5196,21 @@ impl Takeover {
                     }
                 }
             } else {
-                self.focus(w, aim)?;
-                type_keys(w.pid, typed)?;
+                let keys = match soft {
+                    true => typed.replace("\r\n", "\n"),
+                    false => typed.to_string(),
+                };
+                match done.typed {
+                    0 => self.focus(w, aim)?,
+                    n => self.focus_again(w, aim, &keys.chars().take(n).collect::<String>())?,
+                }
+                type_keys(w.pid, &keys, soft, &mut done.typed)?;
                 format!(
                     "Typed {} characters into {thing} at its caret",
                     typed.chars().count()
                 )
             };
+        done.said = Some(said.clone());
         // Read back before Enter, which may close the field's dialog, so
         // the agent knows whether the text is where it meant.
         let mut held = landed(typed, value_now(&aim.el));
@@ -5041,13 +5228,13 @@ impl Takeover {
             ));
         }
         if submit {
-            if esc_held() {
+            if esc_stops() {
                 return Err(format!(
                     "{said}, but Enter was not pressed: {ESC_STOPPED}. Ask in the chat before \
                      going on."
                 ));
             }
-            if aim.writable {
+            if aim.writable || resumed {
                 self.focus(w, aim)
                     .map_err(|e| format!("{said}, but Enter was not pressed: {e}"))?;
             }
@@ -5079,6 +5266,29 @@ impl Takeover {
                 "{} would not take the keyboard ({e}), so nothing was typed",
                 aim.what()
             )),
+        }
+    }
+
+    /// Puts the keyboard back in `aim` after the human's hand was on it, to
+    /// type on after `so_far`. Left alone where it still is, since many
+    /// fields select all they hold when given the keyboard, and the next
+    /// key would then replace what was typed; where it was gone, the caret
+    /// is put back at the end of a field that ends in what was typed.
+    fn focus_again(&mut self, w: &Window, aim: &Aim, so_far: &str) -> Result<(), String> {
+        const VK_END: u16 = 0x23;
+        bring_forward(w)?;
+        let there = self.focused_element(w).and_then(|el| runtime_id(&el));
+        if there.is_some() && there == runtime_id(&aim.el) {
+            return Ok(());
+        }
+        self.focus(w, aim)?;
+        let ends = value_now(&aim.el).is_some_and(|v| {
+            let plain = |t: &str| t.replace("\r\n", "\n");
+            plain(&v).trim_end().ends_with(plain(so_far).trim_end())
+        });
+        match ends {
+            true => send_strokes(w.pid, &chord_strokes(&[VK_CONTROL], VK_END)),
+            false => Ok(()),
         }
     }
 
@@ -5271,6 +5481,9 @@ enum Pick {
     RealAfter,
     /// By this pattern, on the element with this runtime id.
     Quiet(quiet::Way, Vec<i32>),
+    /// Not again: the pattern of the click before acted after all, and
+    /// this tells it.
+    Took(String),
 }
 
 /// How long a program is given to show a pattern's doing in the
@@ -7024,6 +7237,29 @@ mod tests {
                 (VK_CONTROL, true)
             ]
         );
+    }
+
+    #[test]
+    fn a_soft_line_break_is_shift_and_enter() {
+        let line = chord_strokes(&[VK_SHIFT], VK_RETURN);
+        assert_eq!(strokes_of("\n", true), line);
+        assert_eq!(strokes_of("\n", false), chord_strokes(&[], VK_RETURN));
+        assert_eq!(strokes_of("\t", true), chord_strokes(&[], VK_TAB));
+    }
+
+    #[test]
+    fn what_is_plain_memory_on_the_clipboard_is_kept() {
+        for (id, name) in [
+            (CF_UNICODETEXT, ""),
+            (CF_HDROP, ""),
+            (CF_DIB, ""),
+            (0xC123, "HTML Format"),
+        ] {
+            assert!(clip_keeps(id, name), "{id}");
+        }
+        for (id, name) in [(CF_BITMAP, ""), (0x82, ""), (0xC001, "DataObject")] {
+            assert!(!clip_keeps(id, name), "{id}");
+        }
     }
 
     #[test]

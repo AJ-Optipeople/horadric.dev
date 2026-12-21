@@ -44,9 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     absolute, act_of, actionable, after_action, allow_act_with, allow_body, allowed, cached_bool,
-    came_of, centre, covered, front_before, has_place, hwnd, info, is_dialog, list_windows, looked,
-    mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, same_window, send,
-    session_risk, short, text, told_late, touch, tree_diff, wanted, watch, window_rect, Aim, Doing,
+    came_of, centre, covered, has_place, hwnd, info, is_dialog, looked,
+    mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, send,
+    session_risk, short, text, touch, tree_diff, wanted, watch, window_rect, Aim, Before, Doing,
     Kind, Node, Scene, Takeover, Target, Window, BLOCKED, TREE_WAIT,
 };
 
@@ -764,16 +764,17 @@ impl Takeover {
         );
         self.heard(w, true, answer)?;
         watch::follow(root);
-        let (before, mark, front) = (list_windows(), watch::mark(), front_before());
+        let mut before = Before::now();
         self.snap.acting(w);
         mark_here("input.start", None, "click");
-        let acted = same_window(w)
-            .and_then(|()| self.still_under(w, at, &on))
-            .and_then(|()| self.click_at(w, at, button, double));
+        let acted = self.hands_free(app, w, root, &mut before, |me| {
+            me.still_under(w, at, &on)?;
+            me.click_at(w, at, button, double)
+        });
         mark_here("input.sent", None, "click");
-        let back = after_action(front.as_ref(), w, settle, acted.is_ok(), mark);
+        let back = after_action(before.front.as_ref(), w, settle, acted.is_ok(), before.mark);
         let result = acted.map(|mut said| {
-            said.push_str(&came_of(&before, w, mark));
+            said.push_str(&came_of(&before.windows, w, before.mark));
             said.push_str(&back);
             (vec![text(said.clone())], said)
         });
@@ -831,11 +832,11 @@ impl Takeover {
     }
 }
 
-/// The words of `w` read off its picture. Never of a window the companion
-/// never reads (a password manager, a private window): its text must not
-/// reach a model by this door either.
+/// The words of `w` read off its picture. For no session but the Hireling's
+/// of a window the companion never reads (a password manager, a private
+/// window).
 fn read_picture(w: &Window) -> Result<Vec<ocr::Word>, String> {
-    if horadric_ui::companion::front::never_read(w.hwnd) {
+    if !touch::hireling() && horadric_ui::companion::front::never_read(w.hwnd) {
         return Err("this window is among those never read".into());
     }
     ocr::words(w.hwnd, OCR_WAIT)
@@ -852,10 +853,8 @@ fn show<A: FnMut(Value) -> Result<Value, String>>(
 ) -> Result<(), String> {
     let mut body = allow_body(window, "see", what, false, None, reason);
     body["show"] = show;
-    let knew = body["hireling"] == true;
     let answer = app(body)?;
     touch::told(&answer);
-    told_late(knew)?;
     allowed(answer, what)
 }
 

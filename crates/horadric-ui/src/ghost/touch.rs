@@ -2,24 +2,28 @@
 //! the human's touch, Esc twice and the talk chord.
 //!
 //! While the Hireling has a run in flight, from its first allowed action
-//! of a turn until the turn ends or pauses, a low level keyboard hook and
-//! a low level mouse hook are in. While the Hireling is only seen at work
-//! (thinking, speaking, a task handed over) they are in too, [`watch`], but
-//! only Esc counts then, once to cut the voice and twice to stop: a touch
-//! would cut its voice at every move of the mouse. They are out otherwise: a mouse hook is called for every move
-//! of the mouse on the machine. What counts is the
-//! human's input, never one a program sent (the engine's own included): any
-//! key down, any button down, the wheel, and movement past a few pixels
-//! (`hireling_stops`), but not movement in the second after a Yes on the
-//! orb. A touch pauses the run; Esc twice or the talk chord stops it.
+//! of a turn until the turn ends or is stopped, a low level keyboard hook
+//! and a low level mouse hook are in. While the Hireling is only seen at
+//! work (thinking, speaking, a task handed over) they are in too,
+//! [`watch`], but only Esc counts then, once to cut the voice and twice to
+//! stop. They are out otherwise: a mouse hook is called for every move of
+//! the mouse on the machine. What counts is the human's input, never one a
+//! program sent (the engine's own included): any key down, any button
+//! down, the wheel, and movement past a few pixels (`hireling_stops`), but
+//! not movement in the second after a Yes on the orb. A touch ends
+//! nothing: the engine waits with its next input until the hand is off and
+//! goes on by itself (decided 2026-12-21). Esc twice or the talk chord
+//! stops the run.
 //!
 //! The engine that sends the input is another process, `horadric mcp`, and
 //! it must look right before every `SendInput`, after the app's yes. So the
 //! times go into named shared memory ([`stops::flag_name`]), which the
 //! engine reads without a call: the last touch, the last stop, and the hook
 //! thread's beat, which says the hooks are still in. Shared memory and not
-//! a named event, because a time tells a touch after the engine's yes from
-//! one before, and a dead hook from a quiet human, where one bit does not.
+//! a named event, because a time tells how long the hand has been off, and
+//! a stop after the engine's yes from one before, where one bit does not.
+//! Hooks that would not go in are tried again with every beat, and the
+//! Hireling acts meanwhile.
 //!
 //! The hooks live on a thread of their own that does nothing but pump
 //! messages: Windows calls a low level hook before it delivers the input
@@ -34,8 +38,8 @@
 //! nothing, and the elevated helper hooks the human's input itself. What
 //! it hears it publishes in memory of its own ([`stops::helper_flag_name`]),
 //! labelled high so nothing that is not elevated can write it. The app
-//! reads it ([`from_helper`]) to pause the Hireling as for its own touch,
-//! before every yes and with every beat, and takes its word on what to
+//! reads it ([`from_helper`]) before every yes and with every beat, to
+//! stop the Hireling as its own hooks would, and takes its word on what to
 //! spare: the human answering the helper's own question.
 
 use std::cell::{Cell, RefCell};
@@ -72,37 +76,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDOWN,
 };
 
-/// A run is in flight: a touch pauses it and Esc is swallowed.
+/// A run is in flight: a touch holds its next input back and Esc is
+/// swallowed.
 static ACTING: AtomicBool = AtomicBool::new(false);
 /// The Hireling is seen at work with no run in flight ([`watch`]): Esc
 /// twice stops it, nothing is swallowed and no touch counts.
 static WATCHING: AtomicBool = AtomicBool::new(false);
-/// What the hooks heard and the Hireling has not been told: [`TOUCHED`]
-/// and [`STOPPED`] bits.
+/// What the hooks heard and the Hireling has not been told: [`STOPPED`]
+/// and [`HUSHED`] bits. A touch is not among them: it is the engine's to
+/// wait for, from the memory.
 static HEARD: AtomicU8 = AtomicU8::new(0);
-const TOUCHED: u8 = 1;
 const STOPPED: u8 = 2;
 /// The talk chord's stop, told straight from [`chord_down`].
 const CHORD: u8 = 4;
 /// Esc once while the voice is heard and no run is in flight: the voice
-/// is cut and nothing else. Neither a touch nor a stop, so nothing waits
-/// on it as one ([`heard_pending`]).
+/// is cut and nothing else. No stop, so nothing waits on it as one
+/// ([`heard_pending`]).
 const HUSHED: u8 = 8;
 /// When [`act`] was last called, for the run's end when nobody says so.
 static LAST_ACT: AtomicU64 = AtomicU64::new(0);
-/// A run with no allowed action for this long is over, even unsaid: the
-/// turn's end should have said so with [`rest`], and a run left in flight
-/// would pause the Hireling at the human's next move of the mouse.
+/// When the human last touched the mouse or the keys in a run.
+static LAST_TOUCH: AtomicU64 = AtomicU64::new(0);
+/// A run with neither an allowed action nor a touch for this long is over,
+/// even unsaid: the turn's end should have said so with [`rest`]. The
+/// touch counts because an action may be waiting for the hand to be off.
 const RUN_IDLE_US: u64 = 90_000_000;
-/// When a touch last paused a run, so the talk chord pressed right after
-/// (its first key was that touch) is still a stop.
-static PAUSED_AT: AtomicU64 = AtomicU64::new(0);
-/// How long after a touch's pause the talk chord still stops the run.
-const CHORD_GRACE_US: u64 = 1_500_000;
+/// And over this long after its last allowed action whatever the hand
+/// does: a human at work would otherwise keep a run nobody ended in
+/// flight, and their Esc swallowed, for as long as they work.
+const RUN_MOST_US: u64 = 900_000_000;
 /// When the human last said Yes on the orb to a Hireling action, 0 for
 /// never: the hook spares their movement for a moment after it
 /// ([`stops::is_touch`]). Applied here, by not writing the touch at all,
-/// so the app's pause and the engine's look before `SendInput` agree.
+/// so every look before a `SendInput` agrees.
 static ORB_YES: AtomicU64 = AtomicU64::new(0);
 /// Set while the app acts on a Yes from the orb, so the [`act`] it leads
 /// to opens the grace and an ordinary yes never does.
@@ -152,45 +158,51 @@ const STALLED_US: u64 = 250_000;
 pub(crate) const WINDOWS_ASKS: &str =
     "Windows is asking you for administrator rights for my helper. Only you can answer it.";
 
-/// Why a Hireling action is refused when [`act`] could not watch it.
+/// Why a Hireling action was refused when [`act`] could not watch it.
+/// Since 2026-12-21 [`act`] always answers with a time, so this is never
+/// said.
 pub(crate) const UNWATCHED: &str = "Horadric could not watch the human's mouse and keys, and \
     the Hireling does not act without that watch; nothing was done";
 
 /// A run of the Hireling's is in flight from now: the hooks go in, if they
 /// are not, before this returns. Called right before the app answers yes
 /// to a Hireling session's operate action, every time, since the time of
-/// that yes goes into the memory for the engine. Some with that time;
-/// None when the hooks could not go in or the memory could not be made,
-/// and then the answer must be no ([`UNWATCHED`]): the Hireling does not
-/// act unwatched.
+/// that yes goes into the memory for the engine. Always Some, with that
+/// time: hooks that will not go in are tried again with every beat, and
+/// the Hireling is not held up for them (decided 2026-12-21).
 pub(crate) fn act() -> Option<u64> {
-    memory()?;
-    // Found now if it is up, so its touches count from this run on.
+    let kept = memory().is_some();
+    // Found now if it is up, so what it heard before this run is behind it.
     from_helper();
-    let pump = pump()?;
-    let (tx, rx) = mpsc::channel();
-    if let Ok(mut ready) = READY.lock() {
-        *ready = Some(tx);
-    }
-    unsafe {
-        PostThreadMessageW(pump, ACT, WPARAM(0), LPARAM(0)).ok()?;
-    }
-    if rx.recv_timeout(READY_WAIT) != Ok(true) {
-        eprintln!("horadric: the Hireling's hooks did not go in, so it does not act");
-        // Hooks that go in late, with no run to end them, would stay in.
-        rest();
-        return None;
-    }
     // Before the run is in flight, so the first move after the Yes is
     // already spared.
     if ON_ORB_YES.swap(false, Ordering::AcqRel) {
         ORB_YES.store(clock(), Ordering::Release);
     }
-    ACTING.store(true, Ordering::Release);
+    // The yes counts from before the wait for the hooks, so a stop during
+    // it is a stop of this action.
     let now = clock();
     LAST_ACT.store(now, Ordering::Release);
+    ACTING.store(true, Ordering::Release);
+    if !(kept && hooks_asked_in()) {
+        eprintln!("horadric: the Hireling's hooks are not in, so it acts unwatched for now");
+        trace::mark_here("hireling.unwatched", None, "");
+    }
     write(stops::W_YES, now);
     Some(now)
+}
+
+/// Has the hook thread put the hooks in and waits for its word on it.
+fn hooks_asked_in() -> bool {
+    let Some(pump) = pump() else {
+        return false;
+    };
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut ready) = READY.lock() {
+        *ready = Some(tx);
+    }
+    unsafe { PostThreadMessageW(pump, ACT, WPARAM(0), LPARAM(0)) }.is_ok()
+        && rx.recv_timeout(READY_WAIT) == Ok(true)
 }
 
 /// Runs `answer`, the app acting on the human's Yes on the orb: the yes it
@@ -204,7 +216,7 @@ pub(crate) fn on_orb_yes<T>(answer: impl FnOnce() -> T) -> T {
     done
 }
 
-/// The run is over: the turn ended, or it paused. The hooks come out,
+/// The run is over: the turn ended, or it was stopped. The hooks come out,
 /// once a first Esc tap has had its time to be doubled.
 pub(crate) fn rest() {
     ACTING.store(false, Ordering::Release);
@@ -238,13 +250,13 @@ pub(crate) fn acting() -> bool {
     ACTING.load(Ordering::Acquire)
 }
 
-/// Whether the hooks heard a touch or a stop the Hireling has not been
-/// told of yet: it is stopped already, the telling is on its way. The
-/// elevated helper's are looked at here too, so a yes is never given
-/// after a touch only the helper heard.
+/// Whether the hooks heard a stop the Hireling has not been told of yet:
+/// it is stopped already, the telling is on its way. The elevated helper's
+/// are looked at here too, so a yes is never given after a stop only the
+/// helper heard. A touch is none of this: the engine waits it out.
 pub(crate) fn heard_pending() -> bool {
     from_helper();
-    HEARD.load(Ordering::Acquire) & (TOUCHED | STOPPED) != 0
+    HEARD.load(Ordering::Acquire) & STOPPED != 0
 }
 
 /// The `hireling_elevated` setting from the state file, at the app's
@@ -260,8 +272,8 @@ pub(crate) fn elevated_saved() -> bool {
 }
 
 /// Takes in what the elevated helper's hooks heard since last time: a
-/// touch pauses the Hireling and a double Esc stops it, as the app's own
-/// hooks would. Written into the app's memory too, so the engine's look
+/// touch the engine waits for and a double Esc that stops the Hireling, as
+/// the app's own hooks would. Written into the app's memory too, so the engine's look
 /// between a script's actions sees it.
 fn from_helper() {
     let Some(h) = helper_flag() else {
@@ -276,16 +288,14 @@ fn from_helper() {
     }
     *seen = (h.touch.max(seen.0), h.stop.max(seen.1));
     drop(seen);
-    let mut bits = 0;
     if touched {
         write(stops::W_TOUCH, h.touch);
-        bits |= TOUCHED;
+        LAST_TOUCH.store(h.touch, Ordering::Release);
     }
     if stopped {
         write(stops::W_STOP, h.stop);
-        bits |= STOPPED;
+        heard_from_helper(STOPPED);
     }
-    heard_from_helper(bits);
 }
 
 /// Hands the helper's news to the hook thread, as its own hooks do, or
@@ -414,18 +424,14 @@ unsafe fn labelled_high(handle: HANDLE) -> bool {
 /// The talk chord went down. While the Hireling acts it is a stop: a
 /// prompt sent while a turn runs is only taken at a tool boundary, so "no,
 /// stop" would wait behind the rest of a script. Its first key down was a
-/// touch that paused the run already, so a chord right after that pause
-/// counts as during the run. True when it was a stop. A sentence the
-/// orb's open microphone hears is a stop the same way.
+/// touch, which holds the run's input back but leaves it in flight. True
+/// when it was a stop. A sentence the orb's open microphone hears is a
+/// stop the same way.
 pub(crate) fn chord_down() -> bool {
-    let now = clock();
-    let paused = PAUSED_AT.load(Ordering::Acquire);
-    let lately = paused != 0 && now.saturating_sub(paused) <= CHORD_GRACE_US;
-    if !acting() && !lately {
+    if !acting() {
         return false;
     }
-    write(stops::W_STOP, now);
-    PAUSED_AT.store(0, Ordering::Release);
+    write(stops::W_STOP, clock());
     rest();
     told(CHORD);
     true
@@ -450,8 +456,8 @@ fn memory() -> Option<usize> {
     let name = HSTRING::from(stops::flag_name(horadric_hooks::dev()));
     let at = unsafe {
         // Default security: any program of this user may open it, which
-        // only lets it pause the Hireling or, already running as the
-        // human, hide a dead hook (the plan's "Who else can write it").
+        // only lets it stop the Hireling or, already running as the human,
+        // hide a touch or a stop (the plan's "Who else can write it").
         let mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             None,
@@ -545,7 +551,10 @@ fn run(ready: Sender<u32>) {
                 ACT => {
                     end_timer(&LINGER_TIMER);
                     let fresh = HOOKS.get().is_none();
-                    let ok = hooks_in();
+                    // Asked twice: a hook Windows refuses once it most
+                    // often takes the next time.
+                    let ok = hooks_in() || hooks_in();
+                    beat_on();
                     if fresh {
                         MOVES.with(|m| m.borrow_mut().reset());
                     }
@@ -555,19 +564,17 @@ fn run(ready: Sender<u32>) {
                 }
                 WATCH => {
                     end_timer(&LINGER_TIMER);
-                    if HOOKS.get().is_none() && hooks_in() {
+                    if HOOKS.get().is_none() {
+                        hooks_in();
                         MOVES.with(|m| m.borrow_mut().reset());
                     }
+                    beat_on();
                 }
                 REST => maybe_out(),
                 HEARD_MSG => {
                     let bits = HEARD.swap(0, Ordering::AcqRel);
-                    // A hush alone pauses no run: the chord after it is the
-                    // chord's own.
-                    if bits & (TOUCHED | STOPPED) != 0 {
-                        if bits & STOPPED == 0 {
-                            PAUSED_AT.store(clock(), Ordering::Release);
-                        }
+                    // A hush alone ends no run.
+                    if bits & STOPPED != 0 {
                         ACTING.store(false, Ordering::Release);
                     }
                     if bits != 0 {
@@ -586,8 +593,15 @@ fn run(ready: Sender<u32>) {
     }
 }
 
-/// Puts both hooks in and starts the beat, unless they are in. Whether
-/// they are.
+/// Starts the beat, which also tries the hooks again when they would not
+/// go in.
+fn beat_on() {
+    if BEAT_TIMER.get() == 0 {
+        BEAT_TIMER.set(unsafe { SetTimer(None, 0, stops::BEAT_EVERY_MS, None) });
+    }
+}
+
+/// Puts both hooks in, unless they are in. Whether they are.
 fn hooks_in() -> bool {
     if HOOKS.get().is_some() {
         return true;
@@ -599,10 +613,7 @@ fn hooks_in() -> bool {
         (Ok(k), Ok(m)) => {
             HOOKS.set(Some((k, m)));
             LAST_BEAT.set(0);
-            beat();
-            if BEAT_TIMER.get() == 0 {
-                BEAT_TIMER.set(unsafe { SetTimer(None, 0, stops::BEAT_EVERY_MS, None) });
-            }
+            write(stops::W_BEAT, clock());
             true
         }
         (k, m) => {
@@ -614,8 +625,7 @@ fn hooks_in() -> bool {
     }
 }
 
-/// Takes both hooks out and stops the beat, so the engine refuses from
-/// now on.
+/// Takes both hooks out and stops the beat.
 fn hooks_out() {
     end_timer(&BEAT_TIMER);
     if let Some((k, m)) = HOOKS.take() {
@@ -653,18 +663,21 @@ fn end_timer(timer: &'static std::thread::LocalKey<Cell<usize>>) {
     }
 }
 
-/// The beat, ten times a second while the hooks are in. A late one means
-/// this thread stalled, and Windows may have taken a hook out for being
-/// slow without saying so: both go in again, to be sure.
+/// The beat, ten times a second while the hooks are wanted. A late one
+/// means this thread stalled, and Windows may have taken a hook out for
+/// being slow without saying so: both go in again, to be sure. Hooks that
+/// are not in are tried again, and until they are the memory has no beat.
 fn beat() {
     from_helper();
     let now = clock();
+    let acted = LAST_ACT.load(Ordering::Acquire);
+    let used = acted.max(LAST_TOUCH.load(Ordering::Acquire));
     if ACTING.load(Ordering::Acquire)
-        && now.saturating_sub(LAST_ACT.load(Ordering::Acquire)) > RUN_IDLE_US
+        && (now.saturating_sub(used) > RUN_IDLE_US || now.saturating_sub(acted) > RUN_MOST_US)
     {
         ACTING.store(false, Ordering::Release);
         maybe_out();
-        if HOOKS.get().is_none() {
+        if BEAT_TIMER.get() == 0 {
             return;
         }
     }
@@ -676,19 +689,17 @@ fn beat() {
                 let _ = UnhookWindowsHookEx(m);
             }
         }
-        if !hooks_in() {
-            // No beat then: the engine refuses, as it must.
-            hooks_out();
-            return;
-        }
     }
-    write(stops::W_BEAT, now);
+    if hooks_in() {
+        write(stops::W_BEAT, now);
+    }
 }
 
-/// A human touch while a run is in flight.
+/// A human touch while a run is in flight: only written down, for the
+/// engine to wait until the hand is off.
 fn touch(now: u64) {
     write(stops::W_TOUCH, now);
-    heard(TOUCHED);
+    LAST_TOUCH.store(now, Ordering::Release);
 }
 
 /// Esc twice: a stop, which is a touch as well.
@@ -800,32 +811,15 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 }
 
 /// Hands what the hooks heard to the Hireling, which takes it from any
-/// thread: a touch pauses it, and "go on" from the human resumes it as a
-/// new command; Esc twice ends the talker's turn and drops what it
-/// planned; the talk chord does both, since the human is about to speak.
-/// The engine has refused any input after either already, from the
-/// shared memory.
+/// thread: Esc twice and the talk chord end the talker's turn and drop
+/// what it planned. The engine has refused any input after either already,
+/// from the shared memory.
 fn told(bits: u8) {
-    if bits & (STOPPED | TOUCHED | CHORD) == 0 {
-        if bits & HUSHED != 0 {
-            trace::mark_here("hireling.hush", None, "esc once");
-            crate::app::hireling::hush();
-        }
-        return;
-    }
-    trace::mark_here(
-        if bits & STOPPED != 0 {
-            "hireling.stop"
-        } else {
-            "hireling.touch"
-        },
-        None,
-        "",
-    );
-    if bits & (TOUCHED | CHORD) != 0 {
-        crate::app::hireling::pause();
-    }
     if bits & (STOPPED | CHORD) != 0 {
+        trace::mark_here("hireling.stop", None, "");
         crate::app::hireling::interrupt();
+    } else if bits & HUSHED != 0 {
+        trace::mark_here("hireling.hush", None, "esc once");
+        crate::app::hireling::hush();
     }
 }

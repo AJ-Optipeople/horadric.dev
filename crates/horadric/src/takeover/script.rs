@@ -26,8 +26,8 @@ use crate::takeover_watch as watch;
 /// milliseconds in a large one.
 const POLL: Duration = Duration::from_millis(100);
 
-/// Why the human stopped the Hireling since the app's last yes: a touch,
-/// a double Esc or the talk chord. It drops the rest of the script between
+/// Why the human stopped the Hireling since the app's last yes: a double
+/// Esc, the talk chord or a stop said or typed. It drops the rest of the script between
 /// actions, before the next one is even asked about. None for any other
 /// session.
 fn stopped() -> Option<String> {
@@ -49,7 +49,7 @@ impl Takeover {
         if self.part {
             return Err("a script is run by the session's engine, not the helper".into());
         }
-        let script = plan::parse(args)?;
+        let script = plan::parse_for(args, ride::is_hireling())?;
         self.still_let_in(app);
         let whats: Vec<String> = script.actions.iter().map(Action::what).collect();
         let n = script.actions.len();
@@ -60,9 +60,9 @@ impl Takeover {
         // action, so a dialog the second action opened is told as new.
         let first = ride::shown_hwnds();
         for (i, action) in script.actions.iter().enumerate() {
-            // Only after this script's own first yes: a touch from the turn
-            // before, which "go on" answered, is older than that yes but not
-            // than the last one this process heard.
+            // Only after this script's own first yes: a stop from the turn
+            // before, which the human's next words answered, is older than
+            // that yes but not than the last one this process heard.
             if let Some(why) = stopped().filter(|_| i > 0) {
                 stop = Some(why);
                 break;
@@ -252,14 +252,11 @@ impl Takeover {
     }
 
     /// The windows a script may look at after acting on `acted`: those of
-    /// its program and of the programs the app let this session into,
-    /// without the ones the companion never reads for the Hireling.
+    /// its program and of the programs the app let this session into.
     fn windows_seen(&self, acted: &Window) -> Vec<Window> {
-        let hireling = super::ride::is_hireling();
         list_windows()
             .into_iter()
             .filter(|w| w.pid == acted.pid || self.granted.contains_key(&w.pid))
-            .filter(|w| !hireling || !horadric_ui::companion::front::never_read(w.hwnd))
             .collect()
     }
 

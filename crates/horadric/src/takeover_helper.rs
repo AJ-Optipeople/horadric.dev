@@ -268,6 +268,21 @@ pub fn held_text(setback: Setback, why: &str, left: Duration) -> String {
     }
 }
 
+/// What the Hireling is told when the helper did not start. Nothing holds
+/// its next try back: when the human says it again, Windows asks again.
+pub fn not_started_text(setback: Setback, why: &str) -> String {
+    match setback {
+        Setback::Declined => "the answer to Windows' question about Horadric's helper was no, and \
+             without the helper Windows lets nothing of mine into it. Say so, and try again when \
+             the human says so"
+            .to_string(),
+        Setback::Failed | Setback::Lost => format!(
+            "Horadric's helper for programs that run as administrator did not start ({why}); \
+             trying again starts it anew"
+        ),
+    }
+}
+
 /// How long after Windows last asked the human for a helper before a
 /// call for another elevated program may have it asked again. Each
 /// elevated program takes a helper of its own, one at a time, and an agent
@@ -401,9 +416,11 @@ impl Starting {
 /// is the Hireling's, so the helper holds it to the Hireling's stops from
 /// its first action, and whether this is a dev instance, whose stops
 /// memory has its own name: an elevated process does not inherit the
-/// session's environment. Neither word can loosen anything: the first
-/// only adds the stops, and a wrong second names memory that is not there,
-/// which refuses.
+/// session's environment. Neither word spares a question of the helper's:
+/// the first adds the stops and lets the call press and type what the
+/// Hireling may, each asked about here as any session's, and a wrong
+/// second names memory that is not there, where the helper's own hooks
+/// still hear the human.
 pub fn request_line(name: &str, args: &Value, settle: Duration) -> String {
     json!({
         "name": name,
@@ -423,7 +440,6 @@ fn take_word(req: &Value) {
     }
     if req.get("hireling") == Some(&json!(true)) {
         crate::takeover::app_said(&json!({ "hireling": true }));
-        // When this fails the stops say why at the first send.
         hooks::serve();
     }
 }
@@ -855,8 +871,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mut writer = up;
     let mut reader = BufReader::new(down);
-    // From here every input of the Hireling's needs this process's own
-    // hooks, even should they never go in.
+    // From here every input of the Hireling's asks this process's own
+    // hooks too.
     hooks::in_helper();
     let mut takeover = Takeover::for_helper();
     let mut gate = Gate::new(program, parent);

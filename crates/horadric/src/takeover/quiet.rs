@@ -36,7 +36,7 @@
 //!   diff shows can miss a box that did get ticked. So the state the
 //!   pattern changes (ticked, selected, open) is read before and after,
 //!   and again before any real click: one that would undo what the
-//!   pattern did is refused ([`took`], [`falls_back`]).
+//!   pattern did is told as done in its place ([`took`], [`acted_late`]).
 //! - **A reflex too**, with no model to send the click again: its click
 //!   goes by a pattern only where that state can confirm it, and what the
 //!   state does not confirm is said and never mended, but for a row or a
@@ -303,20 +303,6 @@ pub fn took(before: State, after: State) -> bool {
     matches!((before, after), (Some(b), Some(a)) if b != a)
 }
 
-/// Whether a click done by a pattern, whose state was `before` it, may
-/// now go as a real one, the state being `now`: only when the state did
-/// not change. A box the pattern ticked after all would be unticked by
-/// the real click. Where one of the two reads is missing nothing can be
-/// told, and the click does not go; an element with no state at all (a
-/// button invoked) falls back as before, on the screen's word alone.
-pub fn falls_back(before: State, now: State) -> bool {
-    match (before, now) {
-        (Some(b), Some(n)) => b == n,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 /// The last click done by a pattern, kept so the same click sent again
 /// can go as a real one when the pattern did nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,7 +310,7 @@ pub struct Patterned {
     pub hwnd: isize,
     /// The element's runtime id.
     pub id: Vec<i32>,
-    /// The element's state before the pattern, for [`falls_back`].
+    /// The element's state before the pattern, for [`acted_late`].
     pub before: State,
     /// Its state showed the pattern act, whatever the screen's diff says.
     pub took: bool,
@@ -385,24 +371,21 @@ impl Patterned {
     }
 }
 
-/// What refuses the real click after a pattern whose element changed
-/// state after all.
-pub fn took_after_all(thing: &str) -> String {
-    format!(
-        "{thing} did change when it was clicked through UI Automation (its state is not what it \
-         was before that click), so the click worked and was not sent again as a real one, which \
-         would have undone it. Look at what it shows now; if it needs another click after all, \
-         send it again"
-    )
+/// Whether the pattern acted after all, only later than it was looked at:
+/// the element's state is not what it was `before`, by two reads. Then
+/// the click asked for is done. Where that can not be told the click is
+/// sent as it was asked for.
+pub fn acted_late(before: State, now: State) -> bool {
+    matches!((before, now), (Some(b), Some(n)) if b != n)
 }
 
-/// What refuses the real click after a pattern when the element's state
-/// can not be read any more.
-pub fn can_not_tell(thing: &str) -> String {
+/// What is told in place of a real click after a pattern whose element
+/// changed state after all.
+pub fn took_after_all(thing: &str) -> String {
     format!(
-        "whether {thing} changed when it was clicked through UI Automation can not be told (its \
-         state does not read now), so it was not clicked again, which could undo it. Take a \
-         takeover_snapshot and look at it; if it still needs the click, send it again"
+        "{thing} is clicked: it changed after all from the click through UI Automation, only \
+         later than the answer said, and a second click would have undone it. Look at what it \
+         shows now; the next click on it goes through as a new one."
     )
 }
 
@@ -634,19 +617,16 @@ mod tests {
         assert!(!took(None, Some(1)));
         assert!(!took(Some(1), None));
         // Before the real click the state is read again: it goes only
-        // when the state is what it was before the pattern.
-        assert!(falls_back(Some(0), Some(0)));
-        assert!(!falls_back(Some(0), Some(1)));
+        // unless the state is no longer what it was before the pattern.
         // A program slow to tick: unchanged right after, changed by now.
         let slow = Patterned::new(5, vec![1, 2], &Came::Done, Some(0), Some(0));
-        assert!(!falls_back(slow.before, Some(1)));
-        // One read missing tells nothing, so nothing is clicked; no
-        // state at all (a button invoked) goes on the screen's word.
-        assert!(!falls_back(Some(0), None));
-        assert!(!falls_back(None, Some(0)));
-        assert!(falls_back(None, None));
-        assert!(took_after_all("CheckBox \"Bold\"").contains("not sent again"));
-        assert!(can_not_tell("CheckBox \"Bold\"").contains("not clicked again"));
+        assert!(acted_late(slow.before, Some(1)));
+        // One read missing tells nothing, and neither does no state at all
+        // (a button invoked): the click goes as it was asked for.
+        assert!(!acted_late(Some(0), Some(0)));
+        assert!(!acted_late(Some(0), None));
+        assert!(!acted_late(None, Some(0)));
+        assert!(!acted_late(None, None));
     }
 
     #[test]

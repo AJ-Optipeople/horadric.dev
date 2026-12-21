@@ -12,21 +12,28 @@
 //! where a question to the app is milliseconds and leaves the same gap
 //! again.
 //!
+//! A touch holds the input back and ends nothing (decided 2026-12-21): the
+//! action waits until the hand has been off for a second
+//! ([`wait_for_hand`]), reads its target again and goes on. Only the human's
+//! stop ends it: Esc twice, the talk chord, a stop said or typed, takeover
+//! turned off. A watch that is gone holds nothing back.
+//!
 //! None of this applies to any session but the Hireling's: every other
 //! keeps its glide, which the held Esc stops. Windows asking for
 //! administrator rights is the one exception: no session sends input while
 //! it does ([`uac_up`]).
 //!
 //! In the elevated helper this runs too, and there the helper's own hooks
-//! (`takeover_helper/hooks.rs`) must also say nothing happened since the
-//! yes: the app's memory can be written by any program of the user, so in
-//! an elevated process it may only ever refuse more.
+//! (`takeover_helper/hooks.rs`) are asked too: the app's memory can be
+//! written by any program of the user, so in an elevated process it may only
+//! ever hold back more.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use horadric_core::hireling_stops::{self as stops, Flag, Refusal, WORDS};
+use horadric_core::hireling_stops::{self as stops, Flag, Hand, Refusal, WORDS};
 use horadric_core::hireling_trace::mark_here;
 use serde_json::Value;
 use windows::core::HSTRING;
@@ -47,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, SetCursorPos};
 
 use crate::takeover_helper::hooks;
 
-use super::{absolute, foreground, integrity, mouse, reach, send, Integrity, Reach, BLOCKED};
+use super::{absolute, foreground, mouse, mouse_held, send, BLOCKED};
 
 /// The app said this session is the Hireling's, in an answer to
 /// `desktop.allow`. Kept for the process, since a session never stops
@@ -61,6 +68,21 @@ static GO_AHEAD: AtomicU64 = AtomicU64::new(0);
 /// In the elevated helper: when the app's yes reached it, on its own
 /// clock, which the session it came through can not move.
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// When the human's hand was last found off, before the target of the
+/// action under way was read: a touch since then has it read again.
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+
+/// How often a wait looks whether the hand is off.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+/// How often a long wait calls back: the app may have takeover turned off
+/// meanwhile, and a helper that says nothing for longer than
+/// `takeover_helper::SILENCE` is taken for hung.
+const TICK: Duration = Duration::from_secs(20);
+/// How long a mouse button held down with the mouse at rest still counts as
+/// the human's hand. A button a program left down is held for good, and
+/// would otherwise be waited for as long.
+const HELD_MOST_US: u64 = 10_000_000;
 
 thread_local! {
     /// Why the last send of this action was refused, for its result. On
@@ -103,24 +125,34 @@ pub(crate) fn as_reflex<T>(f: impl FnOnce() -> T) -> T {
 /// For a click that sends no input but works the program all the same (a
 /// list expanded, a box ticked, a row picked through UI Automation): the
 /// same look at the stops and the window in front as a send, but not at
-/// the human's touch. A touch hands the mouse and the keyboard back to
-/// the human, and such a click takes neither, so they go on working
-/// while it is done (`stops::without_input`). Esc twice, the talk chord,
-/// Windows asking for administrator rights and a locked PC still stop it
-/// here, a spoken stop and takeover turned off in the app before this.
+/// the human's touch, since such a click takes neither the mouse nor the
+/// keyboard from them, so they go on working while it is done. Esc twice,
+/// the talk chord, Windows asking for administrator rights and a locked PC
+/// still stop it here, a spoken stop and takeover turned off in the app
+/// before this.
 pub(super) fn may_act() -> Result<(), String> {
-    may_do(stops::Unsent::Click)
+    may_do(Look::Act)
 }
 
 /// For a value set through UI Automation. No input is sent, so `send`
 /// never looks, yet a touch holds it back as it holds typed keys: it
-/// overwrites a field the human may be typing in (`stops::spared_by_touch`).
+/// overwrites a field the human may be typing in.
 pub(super) fn may_set() -> Result<(), String> {
-    may_do(stops::Unsent::Value)
+    may_do(Look::Input)
 }
 
-fn may_do(what: stops::Unsent) -> Result<(), String> {
-    if may(!stops::spared_by_touch(what)) {
+/// What a look before an action is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Takes the mouse or the keyboard, or writes where the human may be
+    /// typing: waits for their hand.
+    Input,
+    /// Takes neither, or is the rest of a stroke whose button is down.
+    Act,
+}
+
+fn may_do(what: Look) -> Result<(), String> {
+    if may(what) {
         return Ok(());
     }
     // Taken, so `explain` does not say it a second time.
@@ -145,20 +177,33 @@ pub(crate) fn told(answer: &Value) {
 }
 
 /// Takes the app's answer to an operate action: the yes is when this
-/// action's input may begin, and a touch from then on stops it. The app
-/// says when it decided (`at`), which closes the gap of the answer's way
-/// here as well.
+/// action's input may begin, and a stop from then on ends it. The app says
+/// when it decided (`at`), which closes the gap of the answer's way here as
+/// well.
 pub(super) fn heard(answer: &Value) {
     told(answer);
     if answer["allowed"] == true {
-        let at = answer["at"].as_u64().unwrap_or_else(clock);
+        let now = clock();
+        // Never ahead of now: a stop before it would be hidden.
+        let at = answer["at"].as_u64().map_or(now, |at| at.min(now));
         GO_AHEAD.store(at, Ordering::Release);
+        LOOKED.store(at, Ordering::Release);
         REFUSED.set(None);
-        // The helper's hooks count from when it had the yes. Hooks that
-        // would not go in leave their beat out, and every send refuses.
-        if hooks::is_helper() && hireling() {
-            RECEIVED.store(clock(), Ordering::Release);
+        if !hireling() {
+            return;
+        }
+        // The helper's hooks count from when it had the yes.
+        if hooks::is_helper() {
+            RECEIVED.store(now, Ordering::Release);
             hooks::watch();
+        }
+        // The app may have started again since its memory was found, with
+        // memory of its own.
+        if !watched() {
+            open();
+        }
+        if !watched() {
+            mark_here("input.unwatched", None, "");
         }
     }
 }
@@ -166,12 +211,25 @@ pub(super) fn heard(answer: &Value) {
 /// Whether `send` may go on, asked right before every `SendInput`. Always
 /// for any session but the Hireling's.
 pub(super) fn may_send() -> bool {
-    may(true)
+    may(Look::Input)
 }
 
-/// Whether an action may go on now: one the human's touch holds back as
-/// `input` is held (a send, a value set), or one it does not.
-fn may(input: bool) -> bool {
+/// [`may_send`] for the rest of a stroke whose button is down: a touch
+/// does not cut it, since letting go halfway drops what is dragged where
+/// nobody wants it. A stop does.
+pub(super) fn may_go_on() -> bool {
+    may(Look::Act)
+}
+
+/// Whether input that carries nothing may be sent (the move of nothing
+/// that lets this process bring a window forward): only Windows' own
+/// question is in its way.
+pub(super) fn may_nudge() -> bool {
+    uac_up().is_none()
+}
+
+/// Whether an action may go on now.
+fn may(what: Look) -> bool {
     if let Some(why) = uac_up() {
         mark_here("input.refused", None, "uac");
         REFUSED.set(Some(why));
@@ -180,56 +238,125 @@ fn may(input: bool) -> bool {
     if !hireling() {
         return true;
     }
-    let mut verdict = check(input);
-    // The app may have started again since its memory was found, with
-    // memory of its own.
-    if verdict == Err(Refusal::DeadHook) && open().is_some() {
-        verdict = check(input);
-    }
-    let why = match verdict {
-        Ok(()) => match elevated_in_front() {
-            None => return true,
-            Some(why) => why,
-        },
-        Err(r) => refused(r),
+    let Err(r) = check(what) else {
+        return true;
     };
-    REFUSED.set(Some(why));
+    mark_here("input.refused", None, r.word());
+    REFUSED.set(Some(r.says()));
     false
 }
 
-/// Why the human stopped the Hireling since the app's last yes, if they
-/// touched the mouse or keyboard, pressed Esc twice or the talk chord: for
-/// `takeover_do` to drop the rest of a script between actions, before the
-/// next is even asked about. None for any other session, and when the
-/// memory can not be read (then `send` refuses anyway).
+/// Whether an action that failed did so with the human's hand on the mouse
+/// or the keys since its target was read, so that it is done again once
+/// the hand is off ([`wait_for_hand`]). Whatever it failed of: a window of
+/// theirs that took the front or lies over the target is the same touch.
+pub(super) fn touched() -> bool {
+    hireling() && check(Look::Input) == Err(Refusal::Touched)
+}
+
+/// Waits until the human's hand is off the mouse and the keys, for a
+/// second since the last touch, and says whether it had to. The caller
+/// reads its target after it: the human may have moved it. Without end,
+/// since the hand may stay for as long as they like. Their stop ends it, a
+/// stop since the app's yes when the action is `allowed` already and one
+/// from now on when not, and so does an error of `tick`, called every
+/// [`TICK`] of a long wait. No wait for any session but the Hireling's.
+pub(super) fn wait_for_hand(
+    allowed: bool,
+    mut tick: impl FnMut(Duration) -> Result<(), String>,
+) -> Result<bool, String> {
+    if !hireling() {
+        return Ok(false);
+    }
+    let begun = clock();
+    let since = match allowed {
+        true => GO_AHEAD.load(Ordering::Acquire),
+        false => begun,
+    };
+    let mut ticked = begun;
+    REFUSED.set(None);
+    let mut touched_last = begun;
+    let mut waited = false;
+    loop {
+        let now = clock();
+        let wait = match hand(since, now) {
+            Hand::Stopped => {
+                mark_here("input.refused", None, Refusal::Stopped.word());
+                return Err(Refusal::Stopped.says().to_string());
+            }
+            Hand::On(left) => {
+                touched_last = now;
+                Duration::from_micros(left).min(LOOK_EVERY)
+            }
+            Hand::Off if mouse_held() && now.saturating_sub(touched_last) < HELD_MOST_US => {
+                LOOK_EVERY
+            }
+            Hand::Off => {
+                LOOKED.store(now, Ordering::Release);
+                if waited {
+                    let ms = now.saturating_sub(begun) / 1000;
+                    mark_here("input.waited", None, &format!("{ms} ms"));
+                }
+                return Ok(waited);
+            }
+        };
+        waited = true;
+        if now.saturating_sub(ticked) >= TICK.as_micros() as u64 {
+            ticked = now;
+            tick(Duration::from_micros(now.saturating_sub(begun)))?;
+        }
+        std::thread::sleep(wait);
+    }
+}
+
+fn hand(since: u64, now: u64) -> Hand {
+    let app = read();
+    match hooks::is_helper() {
+        true => stops::helper_hand(&hooks::own(), app.as_ref(), since, now),
+        false => stops::hand(app.as_ref(), since, now),
+    }
+}
+
+/// Whether the hooks that hear the human's stop and touch answer, so a
+/// held Esc need not be looked for.
+pub(super) fn watched() -> bool {
+    let now = clock();
+    if hooks::is_helper() {
+        let own = Flag {
+            magic: stops::MAGIC,
+            ..hooks::own()
+        };
+        return stops::watched(Some(&own), now);
+    }
+    stops::watched(read().as_ref(), now)
+}
+
+/// Why the human stopped the Hireling since the app's last yes (Esc twice,
+/// the talk chord, a stop said or typed): for `takeover_do` to drop the
+/// rest of a script between actions, before the next is even asked about.
+/// None for any other session.
 pub(super) fn stopped() -> Option<&'static str> {
     if !hireling() {
         return None;
     }
-    let f = read()?;
-    stops::stopped_since(&f, GO_AHEAD.load(Ordering::Acquire)).map(Refusal::says)
+    (check(Look::Act) == Err(Refusal::Stopped)).then_some(Refusal::Stopped.says())
 }
 
-fn check(input: bool) -> Result<(), Refusal> {
+fn check(what: Look) -> Result<(), Refusal> {
     let go_ahead = GO_AHEAD.load(Ordering::Acquire);
+    let looked = LOOKED.load(Ordering::Acquire);
     if hooks::is_helper() {
         let received = RECEIVED.load(Ordering::Acquire);
         let (own, app) = (hooks::own(), read());
-        return match input {
-            true => stops::helper_may_send(&own, app, go_ahead, received, clock()),
-            false => stops::helper_may_act(&own, app, go_ahead, received, clock()),
+        return match what {
+            Look::Input => stops::helper_may_send(&own, app, go_ahead, received, looked, clock()),
+            Look::Act => stops::helper_may_act(&own, app, go_ahead, received),
         };
     }
-    let verdict = stops::may_send(read(), go_ahead, clock());
-    if input {
-        return verdict;
+    match what {
+        Look::Input => stops::may_send(read(), go_ahead, looked, clock()),
+        Look::Act => stops::may_act(read(), go_ahead),
     }
-    if verdict == Err(Refusal::Touched) {
-        // Counted, so how often the human worked on through an action
-        // can be told from the trace.
-        mark_here("input.spared", None, "touched");
-    }
-    stops::without_input(verdict)
 }
 
 /// Why no input may be sent while Windows asks for administrator rights,
@@ -292,11 +419,6 @@ pub(crate) fn clock() -> u64 {
     stops::ticks_us(ticks, per_second)
 }
 
-fn refused(r: Refusal) -> &'static str {
-    mark_here("input.refused", None, r.word());
-    r.says()
-}
-
 /// Puts the pointer back after a click. For the Hireling a `SendInput`
 /// move, which the app's hook surely sees as sent, where whether it sees
 /// a `SetCursorPos` as sent is not leaned on. It goes through `send`, so
@@ -323,19 +445,18 @@ pub(super) fn explain<T>(result: Result<T, String>) -> Result<T, String> {
 }
 
 /// What a Hireling session hears of a window whose program runs above it,
-/// unless the human turned on `hireling_elevated`. A hook in a process
-/// that is not elevated most likely sees no input while an elevated window
-/// is in front, so there the app's touch and double Esc may both be
-/// blind; the elevated helper's own hooks are what stop the Hireling
-/// there, and they are used only once the human has tried them and turned
-/// the setting on. The app refuses the same by its own copy of it.
+/// unless the human turned on `hireling_elevated`: Windows lets no program
+/// send input to one that runs as administrator, so only the elevated
+/// helper can, and that is the human's to turn on. The app says the same
+/// by its own copy of the setting.
 pub(super) fn refuse_walled(walled: Option<&str>) -> Option<String> {
     let why = walled.filter(|_| hireling() && !elevated_allowed())?;
     // Short and plain: the talker says it aloud as it is.
     Some(format!(
-        "That program runs as administrator (or Windows will not say how it runs), which the \
-         Hireling does not work in unless the human turns on \"Work in programs running as \
-         administrator\" in Settings, Hireling. Nothing was read or sent ({why})."
+        "That program runs as administrator (or Windows will not say how it runs), and Windows \
+         does not let me into it. Turn on \"Work in programs running as administrator\" in \
+         Settings, Hireling, and I can, or start the program again without administrator rights. \
+         Nothing was read or sent ({why})."
     ))
 }
 
@@ -358,24 +479,6 @@ fn elevated_allowed() -> bool {
         .is_some_and(|state| stops::elevated_on(&state));
     *read = Some((std::time::Instant::now(), on));
     on
-}
-
-/// Why nothing may be sent while the window in front runs as
-/// administrator, for the same reason as [`refuse_walled`]. In the
-/// elevated helper such a window is no higher than the helper, so this
-/// never refuses there: its own hooks hear the human.
-fn elevated_in_front() -> Option<&'static str> {
-    static ME: OnceLock<Integrity> = OnceLock::new();
-    let (_, pid) = foreground()?;
-    let me = *ME.get_or_init(|| integrity(None));
-    if reach(me, integrity(Some(pid))) == Reach::Open {
-        return None;
-    }
-    mark_here("input.refused", None, "elevated_front");
-    Some(
-        "a program that runs as administrator is in front, where the Hireling can not tell the \
-         human's touch from its own input, so nothing was sent",
-    )
 }
 
 /// The memory's words as they are now, None when the app has none.
