@@ -882,6 +882,9 @@ thread_local! {
 
 /// Asks `c` from the message loop, after the pick that led here returned.
 fn ask_later(c: Composer) {
+    if crate::acting::armed() {
+        return crate::acting::later(move || compose(c));
+    }
     ASKING.with(|a| a.borrow_mut().push(c));
     // A thread timer: its callback runs from the loop itself, outside
     // every window procedure and so outside the app's borrow.
@@ -893,9 +896,7 @@ fn ask_later(c: Composer) {
 unsafe extern "system" fn asking(_: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(None, id);
     let due = ASKING.with(|a| std::mem::take(&mut *a.borrow_mut()));
-    for c in due {
-        compose(c);
-    }
+    crate::acting::aside(|| due.into_iter().for_each(compose));
 }
 
 fn compose(c: Composer) {

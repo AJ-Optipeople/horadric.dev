@@ -1249,6 +1249,10 @@ fn cast_key(key: &str, label: &str) -> String {
 /// stone is never cast by a click, see [`cloud_stones::click`]. Outside
 /// the app's borrow, since a menu runs a loop of its own.
 pub(in crate::app) fn stone_clicked(key: &str, label: &str) {
+    // A click may cast at once, and listing must do nothing.
+    if crate::acting::listing() {
+        return stone_menu(key, Some(label));
+    }
     const STOP: usize = 1;
     let casting = app::with_app(|a| a.casting(key, label)).unwrap_or_default();
     let (cloud, unarmed) = app::with_app(|a| {

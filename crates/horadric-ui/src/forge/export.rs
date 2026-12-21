@@ -122,6 +122,9 @@ fn stem(file: &Path) -> String {
 /// Asks where to save, starting beside `file` with `name`. None when
 /// cancelled. Runs a modal loop.
 fn save_as(file: &Path, name: &str, what: &str, pattern: &str) -> Option<PathBuf> {
+    if let Some(picked) = crate::acting::save_file(&file.with_file_name(name)) {
+        return picked;
+    }
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;

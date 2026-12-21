@@ -139,6 +139,9 @@ pub fn release() {
 /// Shows a menu at the cursor and returns the id picked. Runs a modal loop,
 /// so the caller must not hold anything the message handlers need.
 pub fn popup(items: &[Item]) -> Option<usize> {
+    if let Some(picked) = crate::acting::menu(items) {
+        return picked;
+    }
     let shared = SHARED.with(|s| s.borrow().clone())?;
     let mut at = POINT::default();
     unsafe {

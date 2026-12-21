@@ -55,13 +55,13 @@ use crate::window::Shared;
 pub(crate) const CLASS: PCWSTR = w!("HoradricAsk");
 
 /// Longer than any name worth reading on a tile.
-const MAX_LEN: usize = 200;
+pub(crate) const MAX_LEN: usize = 200;
 /// A secret is a token or a key pasted whole, and one cut short would
 /// fail later with nothing to say why.
 pub(crate) const MAX_SECRET: usize = 16 * 1024;
 /// Notes go to the agent with the task, so they may run to a few
 /// paragraphs.
-const MAX_NOTES: usize = 4000;
+pub(crate) const MAX_NOTES: usize = 4000;
 /// Between the cluster and the input, in DIPs.
 const GAP: f32 = 8.0;
 const BLINK: usize = 1;
@@ -186,6 +186,9 @@ pub fn ask_or_leave(
     notes: &str,
     draft: Option<&Draft>,
 ) -> Reply {
+    if let Some(reply) = crate::acting::ask(a, notes) {
+        return reply;
+    }
     let Ok(popup) = Popup::open(shared, beside, a, notes, draft)
         .map_err(|e| eprintln!("horadric: cannot ask {}: {e}", a.title))
     else {

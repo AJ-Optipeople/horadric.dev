@@ -233,10 +233,11 @@ fn stage_screen(key: &str, all: &[Screen]) -> Option<usize> {
 /// on a screen asked for when `choose` and there are several, else on the
 /// pane's.
 pub fn start(key: &str, tab: u64, choose: bool) {
-    if NOW.with(|n| n.borrow().is_some()) {
+    let listing = crate::acting::listing();
+    if !listing && NOW.with(|n| n.borrow().is_some()) {
         end(true);
     }
-    if web::shown_tab(key) != Some(tab) {
+    if !listing && web::shown_tab(key) != Some(tab) {
         web::select_quiet(key, tab);
     }
     let all = monitors();
@@ -264,6 +265,8 @@ pub fn start(key: &str, tab: u64, choose: bool) {
             Some(n) if n >= 1 && n <= all.len() => n - 1,
             _ => return,
         }
+    } else if listing {
+        return;
     } else {
         here
     };

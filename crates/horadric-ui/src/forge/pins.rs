@@ -621,7 +621,9 @@ fn session_for(key: &str, writer: Option<String>) -> Found {
         let mut items = vec![Item::Disabled("Send the pin to".into())];
         items
             .extend((agents.iter().enumerate()).map(|(i, a)| Item::action(FIRST + i, a.1.clone())));
-        let picked = menu::popup(&items).and_then(|p| agents.get(p.checked_sub(FIRST)?));
+        // From a timer: a pin waiting is no part of what the Hireling does.
+        let picked = crate::acting::aside(|| menu::popup(&items))
+            .and_then(|p| agents.get(p.checked_sub(FIRST)?));
         match picked {
             Some(a) => a,
             None => return Found::Declined,

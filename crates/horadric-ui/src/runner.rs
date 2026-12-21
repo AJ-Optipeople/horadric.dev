@@ -270,6 +270,8 @@ impl App {
 
 /// Queues a menu for the app's window, which shows it outside the app's
 /// borrow: a menu runs a modal loop that dispatches the app's messages.
+/// Posted even for the Hireling, since what a quest asks by itself comes
+/// this way too: its own click calls [`show_menu`].
 pub(super) fn ask_for(app: &mut App, menu: Menu) {
     app.tasks.menu = Some(menu);
     post(app.notify.0 as isize, WM_HORADRIC_TASK_MENU, 0);
@@ -622,6 +624,8 @@ fn ask_quest(key: &str, draft: &str, question: &ask::Ask, notes: &str) -> Option
     })?;
     let reply = ask::ask_or_leave(shared, beside, question, notes, kept.as_ref());
     with_app(|app| match &reply {
+        // What the human left half typed is not the Hireling's to drop.
+        _ if crate::acting::armed() => {}
         ask::Reply::Left(d) if worth_keeping(d, question.initial, notes) => {
             app.tasks.drafts.insert(draft.to_string(), d.clone());
         }

@@ -24,6 +24,9 @@ pub fn pick_folder_for(
     title: &str,
     button: &str,
 ) -> Option<PathBuf> {
+    if let Some(picked) = crate::acting::folder(title) {
+        return picked;
+    }
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;

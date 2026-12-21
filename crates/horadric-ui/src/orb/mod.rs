@@ -1123,7 +1123,7 @@ const PICK: usize = 10;
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
 /// drop the cube: [`hide`] buries it instead.
-fn open_menu() {
+pub(crate) fn open_menu() {
     let (mic, voice, fog, mute_key, push) =
         with_model(|m| (m.mic, m.voice, m.fog, m.mute_key.clone(), m.push));
     let mute = if mic {

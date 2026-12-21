@@ -187,6 +187,9 @@ fn screen_of(aside: Option<&Aside>) -> (POINT, f32) {
 
 /// Asks, and returns the button pressed. None when dismissed.
 pub fn show(gpu: &Gpu, metrics: &Metrics, d: &Dialog) -> Option<usize> {
+    if let Some(pressed) = crate::acting::dialog(d) {
+        return pressed;
+    }
     let popup = Popup::open(gpu, metrics, d, None, layout::dialog_text_w(), false)
         .map_err(|e| eprintln!("horadric: cannot ask \"{}\": {e}", d.title))
         .ok()?;
@@ -271,8 +274,13 @@ pub fn release_aside() -> bool {
     unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
-/// Runs the popup's loop until it is answered, and takes it down.
+/// Runs the popup's loop until it is answered, and takes it down. What
+/// its messages lead to is no part of what the Hireling does.
 fn run(popup: &Popup, d: &Dialog) -> Option<usize> {
+    crate::acting::aside(|| run_loop(popup, d))
+}
+
+fn run_loop(popup: &Popup, d: &Dialog) -> Option<usize> {
     let mut msg = MSG::default();
     while popup.outcome.get().is_none() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };

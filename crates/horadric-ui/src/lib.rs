@@ -90,6 +90,8 @@ pub mod viewport;
 #[cfg(windows)]
 mod accounts;
 #[cfg(windows)]
+mod acting;
+#[cfg(windows)]
 mod agents;
 #[cfg(windows)]
 pub mod app;
