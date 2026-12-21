@@ -423,9 +423,9 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 // canceller, or the PC would command itself.
                 let hears = picks.pick(mix, speaking, chunk.len(), cancelled.map(<[f32]>::len));
                 let through = matches!(hears, Hears::Cancelled | Hears::Wait);
-                // Under the voice a sentence is judged on what plays besides
-                // it. Without the voice the whole mix is the other sound, and
-                // the canceller's leftover of a video may still hold words.
+                // Where a sentence came from is judged when it is heard
+                // ([`said::heard`]): through the canceller the PC's sound is
+                // out of it. The rest of the mix is still traced.
                 let sample = match through && speaking {
                     true => said::apart(mix, output.as_mut().and_then(Output::others)),
                     false => mix,
@@ -1137,7 +1137,7 @@ impl OpenEar {
                 // Only under speech: what the PC plays in the pause after
                 // says nothing of whose words these are.
                 let heard = (chunk.len() * 1000 / ms(1000)) as u64;
-                self.over.add(self.output, heard);
+                self.over.add(said::heard(self.output, self.through), heard);
             }
             if self.hold_until.take().is_some() {
                 // What the hold waited for: the app's hold is its.
@@ -2406,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_over_the_voice_and_a_video_is_over_output() {
+    fn speech_through_the_canceller_over_a_video_is_the_humans() {
         let mut ear = OpenEar::new();
         let says = said("Send it.");
         let mut w = Writer::new(4, &says);
@@ -2414,7 +2414,7 @@ mod tests {
         let mut parts = leftover(0.015, 2.0);
         parts.extend([(0.1, 1.0), (0.005, 2.5)]);
         w.hear(&mut ear, &parts);
-        assert_eq!(w.from, [Said::SpokenOverOutput]);
+        assert_eq!(w.from, [Said::SpokenQuiet]);
     }
 
     #[test]

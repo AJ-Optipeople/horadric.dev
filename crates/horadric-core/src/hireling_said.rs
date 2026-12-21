@@ -13,6 +13,14 @@
 //! music. It only commands nothing on the floor
 //! ([`crate::hireling_risk::Said::may_waive`]).
 //!
+//! A sentence heard through the echo canceller is not over output
+//! ([`heard`], decided 2026-12-21: the human's voice must be heard and
+//! acted on while a stream plays on the side). The canceller takes the PC's sound out before anything
+//! is written down, and the open ear takes speech through it only where
+//! it stands clear of what the canceller leaves, so what is left is the
+//! room, which is the human. Over output is then kept for a microphone
+//! that heard the speakers as they are: no canceller, or one that stalled.
+//!
 //! The Hireling's own voice is output like any other: it goes through the
 //! same device, so the same meter sees it. Through speakers the
 //! microphone hears it only through an echo canceller, and a sentence
@@ -78,6 +86,18 @@ pub fn apart(mix: Sample, others: Option<f32>) -> Sample {
         (Sample::Silent | Sample::Private, _) => mix,
         (_, Some(peak)) => Sample::Speakers(peak),
         (_, None) => Sample::Unknown,
+    }
+}
+
+/// What the PC played at one moment of a phrase, as the microphone heard
+/// it: `through` the echo canceller its sound was taken out, and it
+/// counts as quiet. Refusing every command while anything plays left the
+/// human unheard under a stream on the side; a video's words that slip
+/// past the canceller would have to stand clear of its leftover too.
+pub fn heard(sample: Sample, through: bool) -> Sample {
+    match through {
+        true => Sample::Silent,
+        false => sample,
     }
 }
 
@@ -239,6 +259,19 @@ mod tests {
         let mut video = Over::default();
         video.add(Sample::Speakers(0.3), 2000);
         assert_eq!(keyed(&video), Said::SpokenOverOutput);
+    }
+
+    #[test]
+    fn said_through_the_canceller_is_the_humans_over_any_output() {
+        // A stream on the side, the human speaking over it.
+        let twitch = heard(Sample::Speakers(0.3), true);
+        assert_eq!(said(&[twitch; 100], 20), Said::SpokenQuiet);
+        // Speakers nobody could measure, but the canceller took them out.
+        let unknown = heard(Sample::Unknown, true);
+        assert_eq!(said(&[unknown; 100], 20), Said::SpokenQuiet);
+        // Without the canceller the microphone heard the speakers as they are.
+        let plain = heard(Sample::Speakers(0.3), false);
+        assert_eq!(said(&[plain; 100], 20), Said::SpokenOverOutput);
     }
 
     #[test]
