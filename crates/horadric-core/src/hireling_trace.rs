@@ -216,6 +216,11 @@ pub const AHEAD_CONFIRMED: &str = "ahead.confirmed";
 /// the note why and how many were cut this run.
 pub const AHEAD_WASTED: &str = "ahead.wasted";
 
+/// The prompt's hook was answered: `n` the ms it was held for what the
+/// memory recalls, the note what came of it. `claude` starts on the model
+/// only then, so this is most of what lies before `claude.init`.
+pub const RECALL: &str = "prompt.recall";
+
 /// Where a heard sentence came from ([`crate::hireling_said`]): the note
 /// is the verdict, the output device's kind and whether the Hireling's
 /// voice sounded, `n` the percent of its speech the PC sounded under.
@@ -276,11 +281,26 @@ pub fn kept(text: &str, now: u64) -> Option<String> {
 }
 
 /// What a stream-json line from headless claude means for the trace.
-/// Holds whether the message being streamed has shown its first token.
+/// Holds whether the message being streamed has shown its first token,
+/// and its first word of text, which thinking comes before.
 #[derive(Debug, Default)]
 pub struct Stream {
     streaming: bool,
     first_seen: bool,
+    text_seen: bool,
+}
+
+/// What a message that starts says of its delay: the model it is from,
+/// and how much of its prompt came from the cache and how much was read
+/// anew, in tokens. A cold cache is a slow first token.
+fn started(message: &Value) -> String {
+    let u = &message["usage"];
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let anew = n("input_tokens") + n("cache_creation_input_tokens");
+    let Some(model) = message["model"].as_str() else {
+        return String::new();
+    };
+    format!("{model}, {} cached, {anew} new", n("cache_read_input_tokens"))
 }
 
 impl Stream {
@@ -288,23 +308,33 @@ impl Stream {
     pub fn see(&mut self, v: &Value) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
-            "system" if v["subtype"] == "init" => out.push(("claude.init", String::new())),
+            "system" if v["subtype"] == "init" => {
+                let model = v["model"].as_str().unwrap_or_default();
+                out.push(("claude.init", model.to_string()));
+            }
             "stream_event" => {
                 let e = &v["event"];
                 match e["type"].as_str().unwrap_or_default() {
                     "message_start" => {
                         self.streaming = true;
                         self.first_seen = false;
-                        out.push(("model.start", String::new()));
+                        self.text_seen = false;
+                        out.push(("model.start", started(&e["message"])));
                     }
                     "content_block_start" if e["content_block"]["type"] == "tool_use" => {
                         let name = e["content_block"]["name"].as_str().unwrap_or_default();
                         out.push(("model.tool_use", name.to_string()));
                     }
-                    "content_block_delta" if self.streaming && !self.first_seen => {
-                        self.first_seen = true;
+                    "content_block_delta" if self.streaming => {
                         let kind = e["delta"]["type"].as_str().unwrap_or_default();
-                        out.push(("model.first_token", kind.to_string()));
+                        if !self.first_seen {
+                            self.first_seen = true;
+                            out.push(("model.first_token", kind.to_string()));
+                        }
+                        if kind == "text_delta" && !self.text_seen {
+                            self.text_seen = true;
+                            out.push(("model.first_text", String::new()));
+                        }
                     }
                     "message_stop" => {
                         self.streaming = false;
@@ -570,18 +600,32 @@ mod tests {
         let mut s = Stream::default();
         let see = |s: &mut Stream, v: Value| s.see(&v);
         assert_eq!(
-            see(&mut s, json!({"type": "system", "subtype": "init"})),
-            [("claude.init", String::new())]
+            see(
+                &mut s,
+                json!({"type": "system", "subtype": "init", "model": "m-1"})
+            ),
+            [("claude.init", "m-1".to_string())]
         );
-        see(
-            &mut s,
-            json!({"type": "stream_event", "event": {"type": "message_start"}}),
-        );
-        let delta = json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta"}}});
+        let start = json!({"type": "stream_event", "event": {"type": "message_start",
+            "message": {"model": "m-1", "usage": {"input_tokens": 4,
+                "cache_read_input_tokens": 900, "cache_creation_input_tokens": 50}}}});
         assert_eq!(
-            see(&mut s, delta.clone()),
-            [("model.first_token", "text_delta".to_string())]
+            see(&mut s, start.clone()),
+            [("model.start", "m-1, 900 cached, 54 new".to_string())]
         );
+        let delta = |kind: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": kind}}});
+        assert_eq!(
+            see(&mut s, delta("thinking_delta")),
+            [("model.first_token", "thinking_delta".to_string())]
+        );
+        assert_eq!(
+            see(&mut s, delta("text_delta")),
+            [("model.first_text", String::new())]
+        );
+        // The next message has its own first token and first text.
+        see(&mut s, start);
+        let delta = delta("text_delta");
+        assert_eq!(see(&mut s, delta.clone()).len(), 2);
         assert!(see(&mut s, delta).is_empty());
         let tool = json!({"type": "assistant", "message": {"content": [
             {"type": "text", "text": "ok"},

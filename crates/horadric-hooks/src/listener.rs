@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use horadric_core::hireling_trace as trace;
 use horadric_core::overlap::{self, Claims, Overlap};
 use horadric_core::spend::uptake;
 use horadric_core::{HookEvent, Limits, Status};
@@ -541,8 +542,11 @@ const RECALL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 
 pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(3);
 
 /// The same for a sentence said to the Hireling, which the human waits
-/// on aloud: half of it, and a memory slower than that is not heard.
-const HIRELING_PROMPT_WAIT: Duration = Duration::from_millis(1500);
+/// on aloud. `claude` calls the model only once its hook is answered, so
+/// all of this is silence: at 1.5 s it was 1.25 s of every reply (seen
+/// 2026-12-22). A memory slower than this is not heard; the Hireling can
+/// still ask it with lore_recall.
+const HIRELING_PROMPT_WAIT: Duration = Duration::from_millis(400);
 
 /// The most of a prompt a recall reads: a pasted log is not a question,
 /// and its first lines say what it is about.
@@ -1071,7 +1075,12 @@ fn handle(
             } else {
                 PROMPT_WAIT
             };
-            offer(&stream, ask, commands, wait)
+            let begun = Instant::now();
+            let how = offer(&stream, ask, commands, wait)?;
+            if hireling {
+                recall_marked(begun.elapsed(), how);
+            }
+            Ok(())
         }
         (Some(_), None) => respond(&stream, "200 OK"),
         (None, _) => Ok(()),
@@ -1188,21 +1197,23 @@ fn prompt_recall(
 }
 
 /// Answers a prompt's hook with what the memory recalls on it, or with
-/// nothing when it recalls nothing close or takes too long.
+/// nothing when it recalls nothing close or takes too long. Says which,
+/// for the trace.
 fn offer(
     stream: &TcpStream,
     ask: Value,
     commands: &Sender<Command>,
     wait: Duration,
-) -> io::Result<()> {
+) -> io::Result<&'static str> {
     let said = |k: &str| ask[k].as_str().unwrap_or("").to_string();
     let (session, conversation) = (said("session"), said("agent_session"));
     let (reply, rx) = Reply::new();
     let gone = Arc::clone(&reply.gone);
     let call = RecallCall { body: ask, reply };
     if commands.send(Command::Recall(call)).is_err() {
-        return respond(stream, "200 OK");
+        return respond(stream, "200 OK").map(|()| "no memory");
     }
+    let mut none = "nothing close";
     let text = match rx.recv_timeout(wait) {
         Ok(answer) => serde_json::from_str::<Value>(&answer)
             .ok()
@@ -1210,11 +1221,12 @@ fn offer(
             .unwrap_or_default(),
         Err(_) => {
             gone.store(true, Ordering::Relaxed);
+            none = "too late";
             String::new()
         }
     };
     if text.is_empty() {
-        return respond(stream, "200 OK");
+        return respond(stream, "200 OK").map(|()| none);
     }
     respond_with(
         stream,
@@ -1222,7 +1234,17 @@ fn offer(
         &overlap::reply_to("UserPromptSubmit", &text),
     )?;
     crate::given::keep(uptake::PROMPT, &session, &conversation, &text);
-    Ok(())
+    Ok("recalled")
+}
+
+/// Marks in the talker's turn how long its prompt was held for a recall,
+/// and what came of it: the time between `prompt.sent` and `claude.init`.
+fn recall_marked(held: Duration, how: &str) {
+    if let Some(dir) = crate::state_dir() {
+        let turn = trace::rolling(&dir.join(horadric_core::hireling_talk::TURN_FILE));
+        let ms = held.as_millis() as u64;
+        trace::mark(&turn, trace::RECALL, Some(ms), how);
+    }
 }
 
 /// The longest a search is held for what the lore knows. The tool waits on
