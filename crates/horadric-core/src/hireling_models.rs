@@ -133,8 +133,8 @@ pub fn talker_args(model: &str, plugins: &[String]) -> Vec<String> {
 /// allowed list it shares with the talker. Its effort stays the human's
 /// default: it is there for the hard tasks.
 pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
-    let system = format!("{}", crate::hireling_grants::DOER_SYSTEM);
-    let args = with_model(hireling_talk::args_for(&system), model);
+    let system = crate::hireling_grants::DOER_SYSTEM;
+    let args = with_model(hireling_talk::args_for(system), model);
     let args = with_listed(
         args,
         "--disallowedTools",
@@ -274,7 +274,7 @@ mod tests {
     fn the_doer_has_the_talkers_fence_and_no_bypass() {
         let d = doer_args(DOER_MODEL, &[]);
         for flag in [
-            "--tools=WebSearch,WebFetch",
+            "--tools=WebSearch,WebFetch,Read,Glob,Grep",
             "--strict-mcp-config",
             "--permission-mode=dontAsk",
         ] {
@@ -284,7 +284,22 @@ mod tests {
             .iter()
             .any(|a| a.contains("bypass") || a.contains("skip-permissions")));
         let allowed = d.iter().find(|a| a.starts_with("--allowedTools=")).unwrap();
-        assert!(!allowed.contains("Bash") && !allowed.contains("browser_"));
+        assert!(!allowed.contains("Bash") && !allowed.contains("browser_fill_login"));
+        assert!(allowed.contains("Read(~/Documents/**)"));
+    }
+
+    #[test]
+    fn the_doer_has_its_own_prompt_not_the_voices() {
+        let system = |args: &[String]| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("--system-prompt="))
+                .unwrap()
+                .to_string()
+        };
+        let d = system(&doer_args(DOER_MODEL, &[]));
+        assert_eq!(d, crate::hireling_grants::DOER_SYSTEM);
+        assert!(!d.contains("one short plain sentence"));
+        assert!(system(&talker_args(TALKER_MODEL, &[])).contains("one short plain sentence"));
     }
 
     #[test]
