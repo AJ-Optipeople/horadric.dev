@@ -3,10 +3,12 @@
 //! talker is fast, the doer strong; both are settings, so step 11 can
 //! measure one fast model against another without a build.
 //!
-//! The doer has the talker's tools, its fence and no Bypass: its arguments
-//! are the talker's ([`crate::hireling_talk::args`]) with only the model
-//! changed and the hand over taken away, since one doer at a time means
-//! the doer has nobody to hand to.
+//! Neither has a fence (decided 2026-12-21): both bypass permissions and
+//! have every tool of `horadric mcp`. The talker carries few of Claude
+//! Code's own tools, to stay quick ([`crate::hireling_talk::args`]). The
+//! doer is started as an ordinary session is, with all of them, subagents
+//! and skills included, the human's own MCP servers and the account's
+//! connectors.
 //!
 //! Both start without what the human's own setup adds to every session:
 //! no plugins, no CLAUDE.md, no auto memory ([`quiet_settings`]). Seen
@@ -86,21 +88,6 @@ fn with_model(args: Vec<String>, model: &str) -> Vec<String> {
     out
 }
 
-/// `args` with `tool` added to the list flag `flag` (`--allowedTools` or
-/// `--disallowedTools`), the flag added when it is not there.
-fn with_listed(mut args: Vec<String>, flag: &str, tool: &str) -> Vec<String> {
-    let lead = format!("{flag}=");
-    match args.iter_mut().find(|a| a.starts_with(&lead)) {
-        Some(a) if a.len() == lead.len() => a.push_str(tool),
-        Some(a) => {
-            a.push(',');
-            a.push_str(tool);
-        }
-        None => args.push(format!("{lead}{tool}")),
-    }
-    args
-}
-
 /// The talker's effort. A talker turn is a click or a sentence, and its
 /// thinking took up to 2.4 s of one (seen 2026-12-15). The fast models
 /// always think, so this is as little as it goes.
@@ -112,39 +99,37 @@ pub const TALKER_EFFORT: &str = "low";
 /// forward, so `**/` reaches the user's folder too.
 const NO_INSTRUCTIONS: &[&str] = &["**/CLAUDE.md", "**/CLAUDE.local.md", "**/.claude/rules/**"];
 
-/// The talker's arguments: its fence, on `model` at low effort, allowed to
-/// hand over, with every one of `plugins` off.
+/// The talker's arguments: its own, on `model` at low effort, with every
+/// one of `plugins` off.
 pub fn talker_args(model: &str, plugins: &[String]) -> Vec<String> {
     let mut args = with_model(hireling_talk::args(), model);
     args.push(format!("--effort={TALKER_EFFORT}"));
-    let args = with_listed(
-        args,
-        "--allowedTools",
-        &hireling_talk::mcp_tool(HAND_OVER_TOOL),
-    );
     quiet_settings(args, plugins)
 }
 
-/// The doer's arguments: the talker's fence on `model`, with the hand over
-/// and the writing of notes denied and every one of `plugins` off. It
-/// recalls and reads the lore as the talker does, but it never hears the
-/// human and reads screens all through its task, so what it leaves for
-/// other sessions goes through its report. A denied tool wins over the
-/// allowed list it shares with the talker. Its effort stays the human's
-/// default: it is there for the hard tasks.
+/// The tools of Claude Code that stop a turn for a person to answer. Left
+/// out of the doer, whose session nobody watches: one would hang its task
+/// for good. The talker's tools are named one by one, without these.
+const WAIT_FOR_A_PERSON: &[&str] = &["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+
+/// The doer's settings: the CLI's tool search, which the environment both
+/// sessions share turns off ([`hireling_talk::env`]) and settings win
+/// over. The connectors bring some two hundred tools; with it on they are
+/// names until one is wanted, and Horadric's own say to be loaded always
+/// (tried 2026-12-21 on 2.1.354: 43k tokens with every connector).
+const DOER_SETTINGS: &str = r#"{"env":{"ENABLE_TOOL_SEARCH":"true"}}"#;
+
+/// The doer's arguments: every tool there is, on `model`, with every one
+/// of `plugins` off. Its effort stays the human's default: it is there for
+/// the hard tasks.
 pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
     let system = crate::hireling_grants::DOER_SYSTEM;
-    let args = with_model(hireling_talk::args_for(system), model);
-    let args = with_listed(
-        args,
-        "--disallowedTools",
-        &hireling_talk::mcp_tool(HAND_OVER_TOOL),
-    );
-    let args = with_listed(
-        args,
-        "--disallowedTools",
-        &hireling_talk::mcp_tool(hireling_talk::LORE_NOTE),
-    );
+    let mut args = with_model(hireling_talk::args_for(system), model);
+    args.push(format!(
+        "--disallowedTools={}",
+        WAIT_FOR_A_PERSON.join(",")
+    ));
+    args.push(format!("--settings={DOER_SETTINGS}"));
     quiet_settings(args, plugins)
 }
 
@@ -232,60 +217,38 @@ mod tests {
     }
 
     #[test]
-    fn the_talker_may_hand_over_and_the_doer_may_not() {
-        let tool = hireling_talk::mcp_tool(HAND_OVER_TOOL);
-        let list = |args: &[String], flag: &str| {
-            args.iter()
-                .find(|a| a.starts_with(&format!("{flag}=")))
-                .cloned()
-                .unwrap_or_default()
-        };
+    fn both_bypass_and_the_doer_has_every_tool() {
         let t = talker_args(TALKER_MODEL, &[]);
-        assert!(list(&t, "--allowedTools").contains(&tool));
-        assert!(!list(&t, "--disallowedTools").contains(&tool));
         let d = doer_args(DOER_MODEL, &[]);
-        assert!(list(&d, "--disallowedTools").contains(&tool));
-        assert!(!list(&d, "--allowedTools").contains(&tool));
+        for args in [&t, &d] {
+            assert!(args.contains(&"--permission-mode=bypassPermissions".to_string()));
+            // An allowed list is only for sessions that ask.
+            assert!(!args.iter().any(|a| a.starts_with("--allowedTools")));
+        }
+        // As an ordinary session: no list of tools, the human's own servers
+        // and the skills.
+        for flag in ["--tools", "--strict-mcp-config", "--disable-slash-commands"] {
+            assert!(!d.iter().any(|a| a.starts_with(flag)), "{flag}");
+            assert!(t.iter().any(|a| a.starts_with(flag)), "{flag}");
+        }
+        // Only what would wait for a person nobody has there.
+        let left_out: Vec<&String> = (d.iter())
+            .filter(|a| a.starts_with("--disallowedTools"))
+            .collect();
+        assert_eq!(
+            left_out,
+            ["--disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode"]
+        );
     }
 
     #[test]
-    fn the_doer_reads_the_lore_and_only_the_talker_notes() {
-        let list = |args: &[String], flag: &str| -> Vec<String> {
-            let lead = format!("{flag}=");
-            (args.iter().find(|a| a.starts_with(&lead)))
-                .map(|a| a[lead.len()..].split(',').map(str::to_string).collect())
-                .unwrap_or_default()
-        };
-        let note = hireling_talk::mcp_tool(hireling_talk::LORE_NOTE);
-        let d = doer_args(DOER_MODEL, &[]);
-        assert!(list(&d, "--disallowedTools").contains(&note));
-        for t in hireling_talk::LORE_TOOLS {
-            let reads = *t != hireling_talk::LORE_NOTE;
-            let tool = hireling_talk::mcp_tool(t);
-            assert_eq!(!list(&d, "--disallowedTools").contains(&tool), reads, "{t}");
-            assert!(!reads || list(&d, "--allowedTools").contains(&tool), "{t}");
-        }
-        let t = talker_args(TALKER_MODEL, &[]);
-        assert!(list(&t, "--allowedTools").contains(&note));
-        assert!(!list(&t, "--disallowedTools").contains(&note));
-    }
-
-    #[test]
-    fn the_doer_has_the_talkers_fence_and_no_bypass() {
-        let d = doer_args(DOER_MODEL, &[]);
-        for flag in [
-            "--tools=WebSearch,WebFetch,Read,Glob,Grep",
-            "--strict-mcp-config",
-            "--permission-mode=dontAsk",
-        ] {
-            assert!(d.iter().any(|a| a == flag), "{flag}");
-        }
-        assert!(!d
-            .iter()
-            .any(|a| a.contains("bypass") || a.contains("skip-permissions")));
-        let allowed = d.iter().find(|a| a.starts_with("--allowedTools=")).unwrap();
-        assert!(!allowed.contains("Bash") && !allowed.contains("browser_fill_login"));
-        assert!(allowed.contains("Read(~/Documents/**)"));
+    fn only_the_doer_has_the_connectors_and_the_search_over_them() {
+        let t = settings_of(&talker_args(TALKER_MODEL, &[]));
+        assert_eq!(t["disableClaudeAiConnectors"], true);
+        assert!(t["env"].is_null());
+        let d = settings_of(&doer_args(DOER_MODEL, &[]));
+        assert!(d["disableClaudeAiConnectors"].is_null());
+        assert_eq!(d["env"]["ENABLE_TOOL_SEARCH"], "true");
     }
 
     #[test]
@@ -340,8 +303,6 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with("CLAUDE.md"));
-            // What the talker's own settings said still holds.
-            assert_eq!(s["disableClaudeAiConnectors"], true);
         }
     }
 
@@ -351,17 +312,5 @@ mod tests {
         let b = ["a@m".to_string(), "b@m".to_string()];
         assert_eq!(doer_args(DOER_MODEL, &a), doer_args(DOER_MODEL, &b));
         assert_eq!(quiet_settings(vec![], &[]).len(), 1);
-    }
-
-    #[test]
-    fn a_tool_is_added_to_an_empty_or_missing_list() {
-        assert_eq!(
-            with_listed(vec!["--allowedTools=".into()], "--allowedTools", "t"),
-            vec!["--allowedTools=t".to_string()]
-        );
-        assert_eq!(
-            with_listed(vec![], "--allowedTools", "t"),
-            vec!["--allowedTools=t".to_string()]
-        );
     }
 }

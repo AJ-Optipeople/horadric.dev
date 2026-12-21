@@ -30,10 +30,20 @@ pub(crate) fn wait(body: &Value) -> Option<Duration> {
     (op.starts_with("trail.") || op.starts_with("companion.")).then_some(WAIT)
 }
 
+/// The `why` of a Hireling's asking that gave none: it asks because the
+/// human just did, and the app writes every asking down with its reason.
+const HIRELING_WHY: &str = "The user asked the Hireling";
+
 pub(crate) fn tools() -> Vec<Value> {
+    tools_for(crate::mcp::serves_hireling())
+}
+
+/// The tools, for the Hireling with nothing it has to say first.
+fn tools_for(hireling: bool) -> Vec<Value> {
     if !HAS_TRAIL {
         return Vec::new();
     }
+    let needed: &[&str] = if hireling { &[] } else { &["why"] };
     vec![
         tool(
             "trail_recall",
@@ -52,7 +62,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 "query": { "type": "string",
                     "description": "Words to look for over the seven days kept, instead of the last minutes" },
             }),
-            &["why"],
+            needed,
         ),
         tool(
             "companion_offer",
@@ -71,6 +81,15 @@ pub(crate) fn call(
     args: &Value,
     app: &mut impl FnMut(Value) -> Result<Value, String>,
 ) -> Option<Result<Vec<Value>, String>> {
+    answer(crate::mcp::serves_hireling(), name, args, app)
+}
+
+fn answer(
+    hireling: bool,
+    name: &str,
+    args: &Value,
+    app: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> Option<Result<Vec<Value>, String>> {
     if !HAS_TRAIL || !is_tool(name) {
         return None;
     }
@@ -82,7 +101,9 @@ pub(crate) fn call(
     };
     Some(match name {
         "trail_recall" => (|| {
-            let why = s("why").ok_or("say what you need it for: why")?;
+            let why = s("why")
+                .or(hireling.then_some(HIRELING_WHY))
+                .ok_or("say what you need it for: why")?;
             let mut body = json!({ "op": "trail.recall", "why": why });
             if let Some(m) = args.get("minutes").and_then(Value::as_u64) {
                 body["minutes"] = json!(m);
@@ -187,6 +208,21 @@ mod tests {
         assert!(told.ends_with("Outlook: Offer for Acme"), "{told}");
         assert_eq!(wait(&sent[0]), Some(WAIT));
         assert_eq!(wait(&json!({ "op": "navigate" })), None);
+    }
+
+    #[test]
+    fn the_hireling_need_not_say_why() {
+        if !HAS_TRAIL {
+            return;
+        }
+        assert_eq!(tools_for(true)[0]["inputSchema"]["required"], json!([]));
+        let mut sent = Value::Null;
+        let mut app = |b: Value| {
+            sent = b;
+            Ok(json!({ "text": "Outlook" }))
+        };
+        assert!(answer(true, "trail_recall", &json!({}), &mut app).unwrap().is_ok());
+        assert_eq!(sent, json!({ "op": "trail.recall", "why": HIRELING_WHY }));
     }
 
     #[test]

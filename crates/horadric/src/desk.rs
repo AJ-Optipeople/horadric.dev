@@ -50,7 +50,8 @@ static WAKING: Mutex<()> = Mutex::new(());
 
 /// After an opening that failed, was refused or never got ready, the
 /// desk is not opened again for this long: every call would otherwise
-/// put the same prompt before the human again.
+/// put the same prompt before the human again. Not for the Hireling,
+/// whose every call is the human's own.
 const OPEN_AGAIN_AFTER: Duration = Duration::from_secs(120);
 
 /// The last opening that came to nothing in this process: when, and why.
@@ -103,7 +104,13 @@ struct Desk {
     app: Option<App>,
     /// The last setback, see [`OPEN_AGAIN_AFTER`].
     held: &'static Held,
+    /// The calls are the Hireling's: a setback holds nothing back.
+    hireling: bool,
 }
+
+/// What a session is told when the desk closed on it. The Hireling is told
+/// to go on instead, see [`Desk::setback`].
+const ASK_FIRST: &str = "Ask the human before trying again.";
 
 /// What the app's answer about the desk means to a waiting call.
 #[derive(Debug, PartialEq)]
@@ -129,11 +136,10 @@ fn step(answer: Result<Value, String>) -> Step {
         Some("open") | Some("opening") => Step::Wait(status),
         Some("failed") if status.is_empty() => Step::Stop("The agent's desk did not open.".into()),
         Some("failed") => Step::Stop(format!("The agent's desk did not open: {status}")),
-        Some("closed") => Step::Stop(
+        Some("closed") => Step::Stop(format!(
             "The agent's desk closed before it was ready, or its window could not be made. \
-             Ask the human before trying again."
-                .into(),
-        ),
+             {ASK_FIRST}"
+        )),
         _ => Step::Stop(
             "This Horadric can not open the agent's desk by itself (it may be older than \
              this session's tools). The human can open it from Horadric's tray menu (Agent's \
@@ -167,7 +173,21 @@ impl Desk {
             session_file: horadric_hooks::state_dir().map(|d| d.join(desk::SESSION_FILE)),
             app: app_here(),
             held: &HELD,
+            hireling: crate::mcp::serves_hireling(),
         }
+    }
+
+    /// What a call says of the setback `why`, kept in `held` so the next
+    /// call does not ask for the desk again at once.
+    fn setback(&self, why: String, held: &mut Option<(Instant, String)>) -> String {
+        if self.hireling {
+            return why.replace(
+                ASK_FIRST,
+                "Try again, or do it another way, as with the takeover tools.",
+            );
+        }
+        *held = Some((Instant::now(), why.clone()));
+        why
     }
 
     /// Whether the desk's window is open: it names the session while it
@@ -212,8 +232,7 @@ impl Desk {
             }
         }
         if let Err(why) = self.wake(app) {
-            *held = Some((Instant::now(), why.clone()));
-            return Err(why);
+            return Err(self.setback(why, &mut held));
         }
         drop(held);
         self.reach_once()
@@ -886,6 +905,7 @@ mod tests {
             session_file: Some(session),
             app: None,
             held: fresh(),
+            hireling: false,
         }
     }
 
@@ -965,6 +985,7 @@ mod tests {
             session_file: no_file.session_file.clone(),
             app: None,
             held: fresh(),
+            hireling: false,
         };
         for at in [&gone, &no_file, &no_token, &nowhere] {
             for (name, args) in calls() {
@@ -1010,6 +1031,7 @@ mod tests {
             session_file: None,
             app: None,
             held: fresh(),
+            hireling: false,
         };
         let e = |name: &str, args: Value| answer(&nowhere, name, &args).unwrap_err();
         assert!(e("desk_click", json!({ "x": 1 })).contains("say y"));
@@ -1361,6 +1383,21 @@ mod tests {
         at.held.lock().unwrap().as_mut().unwrap().0 = long_ago;
         answer(&at, "desk_apps", &json!({})).unwrap_err();
         assert_eq!(ops.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_setback_holds_nothing_from_the_hireling() {
+        let (port, _) = hand(TOKEN, (200, "{}"));
+        let mut at = desk("hireling", port, Some(TOKEN));
+        at.hireling = true;
+        std::fs::remove_file(at.session_file.as_ref().unwrap()).unwrap();
+        let (opener, ops) = app(|_| json!({ "desk": "closed" }));
+        at.app = Some(opener);
+        for asked in 1..=2 {
+            let e = answer(&at, "desk_apps", &json!({})).unwrap_err();
+            assert!(e.contains("Try again") && !e.contains(ASK_FIRST), "{e}");
+            assert_eq!(ops.lock().unwrap().len(), asked);
+        }
     }
 
     #[test]
