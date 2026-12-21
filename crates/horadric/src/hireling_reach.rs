@@ -89,17 +89,23 @@ fn tools_for(hireling: bool) -> Vec<Value> {
              the session's name and id.",
             json!({
                 "project": s("The project's name or folder"),
-                "prompt": s("The task, in the human's words and with what matters"),
+                "prompt": s("The task with what matters, in the human's voice and the first person, \
+                 as they would type it: it arrives as their own prompt"),
                 "name": s("A short name for the session's tile"),
             }),
             &["project", "prompt"],
         ),
         tool(
             "hireling_send",
-            "Sends a message to a session, as if the human typed it there and pressed Enter.",
+            "Sends a message to a session, as if the human typed it there and pressed Enter: it \
+             arrives as their own prompt. Turn the human's loose spoken thoughts into a clear, \
+             well written message, keep their meaning and every request, invent no decision or \
+             answer they did not give, and send it without asking them to repeat or confirm \
+             the wording.",
             json!({
                 "session": s("The session's name or id, from hireling_sessions"),
-                "text": s("What to tell it"),
+                "text": s("What to tell it, in the human's voice and the first person, as they would \
+                 type it; never that it comes from you"),
                 "project": s("The project, when the name alone could mean two sessions"),
             }),
             &["session", "text"],

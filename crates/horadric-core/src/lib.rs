@@ -54,7 +54,6 @@ pub mod heavy;
 pub mod hireling;
 pub mod hireling_ahead;
 pub mod hireling_bench;
-pub mod hireling_confirm;
 pub mod hireling_doer;
 pub mod hireling_grants;
 pub mod hireling_home;

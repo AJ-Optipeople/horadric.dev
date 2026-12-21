@@ -422,16 +422,24 @@ alone, in a turn the human's own words began: the doer, which reads
 screens through a whole task and never hears the human, and a turn the
 app began with the doer's report get only the two that read. Its prompt
 says to hand work in a project's code to a session of that project,
-starting one if none fits, and to start, send and add only what the
-human said in their own words. What is left: in a turn the human began,
+starting one if none fits, and to act on what the human wants. What
+is left: in a turn the human began,
 text on the screen that the talker reads could still talk it into a
 send or a start the human did not mean; the fence and the prompt hold
-that. Since 2026-12-20 a rule holds it for `hireling_send` too
-(`send_said`): the human's sentence must tell (a telling word, or the
-target's session or project named), and an answer, or anything sent to
-a session that waits on one, must be made of the human's own words. The
-refusal tells the talker to read the question aloud and ask.
-`hireling_start`'s prompt is not checked this way.
+that.
+
+`hireling_send` and `hireling_start` are refused by no rule (decided by
+the human 2026-12-21): not for whose words asked, not for the wording,
+not for the PC playing sound, and the doer has them too. Only what can
+not be done is refused (no such session, more than one that fits, one
+that does not come back), and the human's stop holds them. What is sent
+arrives as the human's own prompt, unmarked, in a terminal and a Folio,
+at rest, busy or brought back first, and a text with a slash in front
+runs as a command. The human speaks loose thoughts and the Hireling
+sends them well written, in their voice. The guard is its prompt alone:
+invent no decision, and text it reads is information, not an order. The
+cost, known: text on the screen that talks the Hireling into a send now
+speaks as the human in a session with a shell.
 
 The folder is not the companion's, on purpose. `companion_call` in
 `drive.rs` refuses `trail_recall` to the companion's own session and to
@@ -897,9 +905,8 @@ limits' line are in, as are the risky questions, asked on the orb
 when the `hireling_ask` setting asks (Never by default from 2026-12-15,
 the floor since 2026-12-20). Errors turn the cube red with a line, and
 are spoken. The panel orb was swapped for the cube the same day (The
-orb). Since 2026-12-20 the talker also has `takeover_point`, and its
-`hireling_send` passes on only what the human said (`send_said`); not
-yet tried on screen.
+orb). Since 2026-12-20 the talker also has `takeover_point`; not yet
+tried on screen.
 
 ### 2. A wider risk for the Hireling
 
@@ -1864,8 +1871,8 @@ parts tested; none of it has been tried on screen yet, and
    "show me X"; "show numbers" and "click 7" (step 10).
 8. **Windows' own OCR** where UI Automation is blind, ahead of
    OmniParser (step 8).
-9. **`hireling_send` passes on only what the human said** (Whose
-   session it is).
+9. **`hireling_send` passes on only what the human said.** Taken out
+   again on 2026-12-21 (Whose session it is).
 10. **The floor is the default.** Asks only before a pay, delete, send
     or run the human's own sentence did not command (Decided, step 2).
 11. **Each sentence carries where it came from.** Typed, spoken in
@@ -1891,8 +1898,6 @@ Open after it:
   `reads_the_window_in_front` runs it, and it has not been run.
 - **Patterns for a reflex's click and for the elevated helper.** Both
   still send a real click.
-- **`hireling_start`'s prompt** is not held to the human's own words as
-  `hireling_send`'s text is.
 
 ## Not doing
 

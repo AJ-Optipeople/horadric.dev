@@ -220,12 +220,6 @@ struct State {
     /// What vouches for a task the doer takes from its queue: the words
     /// of the turn that handed it over, not the turn now ([`lend_as`]).
     lending: Option<Vouched>,
-    /// What the talker said to the human in its last turn, when the
-    /// human's words began that turn and it ended well: a message it
-    /// proposed there may go on the human's bare yes in the next turn
-    /// ([`offered`]). Replaced at every turn's end, so a yes approves only
-    /// what was offered just before it.
-    offered: String,
     /// The talker called `hireling_clear`: it ends once its turn does,
     /// and the next one starts with no memory carried ([`ask_clear`]).
     clear: bool,
@@ -320,12 +314,6 @@ pub(crate) fn sentence() -> String {
         true => String::new(),
         false => s.sentence.clone(),
     })
-}
-
-/// What the talker said to the human in the turn before this one, for a
-/// message it proposed there that the human now says yes to.
-pub(crate) fn offered() -> String {
-    with(|s| s.offered.clone())
 }
 
 /// The words of the human's that vouch for what the Hireling does: what
@@ -926,14 +914,8 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     st.memory.remember(&command, outcome);
                     talker::carry_save(&st.memory);
                 }
-                // A report of the doer's or a cut turn carries no words of
-                // the human's, so what it said was offered to nobody.
-                st.offered = match ok && st.human_turn && !st.cut_out {
-                    true => said.clone(),
-                    false => String::new(),
-                };
-                // Likewise a question: a yes agrees only to what was asked
-                // in a turn of the human's that they saw end.
+                // A yes agrees only to what was asked in a turn of the
+                // human's that they saw end.
                 if !(ok && st.human_turn && !st.cut_out) {
                     st.question.clear();
                 }

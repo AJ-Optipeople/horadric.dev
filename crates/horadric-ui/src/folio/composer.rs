@@ -605,7 +605,8 @@ fn started(chat: &mut Chat, line: &str) -> bool {
 /// Who a line [`prompt`] carries out is from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum From {
-    /// The human, typed elsewhere, as `/all` in another chat.
+    /// The human, given elsewhere: `/all` in another chat, or a message
+    /// they had the Hireling send.
     Human,
     /// Horadric on its own: a quest's nudge, Warriv's answer, a runeword.
     /// Claude Code is told so (`Folio::relay_prompt`), since it otherwise

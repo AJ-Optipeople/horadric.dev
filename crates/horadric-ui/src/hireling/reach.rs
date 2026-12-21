@@ -23,7 +23,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use horadric_core::hireling_confirm as confirm;
 use horadric_core::hireling_reach::{self as reach, Candidate, Staged};
 use horadric_core::hireling_risk::Said;
 use horadric_hooks::listener::{BrowserCall, Reply};
@@ -58,24 +57,20 @@ const TALKER_ONLY: &str = "Only the Hireling's talker clears, starts fresh or go
 const NOT_ASKED: &str = "The human said nothing that asked for this, so nothing was done. Tell \
     them in a sentence and let them say whether they want it.";
 
-/// Why a session is not started or told anything, and no quest added or
-/// removed, on words heard while the PC itself sounded.
+/// Why no quest is added or removed and no note left on words heard while
+/// the PC itself sounded.
 const NOT_VOUCHED: &str = "The words this turn came in while the PC itself was playing sound, so     they may be a video's or a call's and not the human's; nothing was done. Ask the human to     type it, or to say it again with nothing else sounding.";
 
-/// Whether `op` is refused on a sentence come from `said`: what starts a
-/// session, tells one something or changes a quest log puts words into a
-/// session that has a shell, so it takes a sentence the human vouches for,
-/// as a send or a delete on the desktop does.
+/// Whether `op` is refused on a sentence come from `said`: what changes a
+/// quest log or the lore puts words into a session that has a shell, so it
+/// takes a sentence the human vouches for, as a delete on the desktop
+/// does. A start and a send are refused by no rule (2026-12-21).
 fn unvouched(op: &str, said: Said) -> bool {
     // A note is read by every later session of its project, and recalled
     // into their prompts unasked.
     let reaches = matches!(
         op,
-        "hireling.start"
-            | "hireling.send"
-            | "hireling.quest_add"
-            | "hireling.quest_remove"
-            | "hireling.lore_note"
+        "hireling.quest_add" | "hireling.quest_remove" | "hireling.lore_note"
     );
     reaches && !said.may_waive()
 }
@@ -109,22 +104,12 @@ const BACK_WITHIN: Duration = Duration::from_secs(60);
 /// it: until Claude Code is up, what is typed is lost.
 const TERMINAL_SETTLES: Duration = Duration::from_secs(8);
 
-/// The human's words a send goes by.
-struct Heard<'a> {
-    sentence: &'a str,
-    said: Said,
-    /// What the talker proposed in its last reply, for a bare yes.
-    offered: &'a str,
-}
-
 /// A send waiting on a session that was not running and is coming back.
 struct Waiting {
     id: String,
     /// The session and its project, as the answer names them.
     shown: (String, String),
     text: String,
-    /// The human's own words to go as their prompt, for a Folio.
-    own: Option<String>,
     since: Instant,
     reply: Reply,
 }
@@ -190,12 +175,20 @@ impl App {
             "hireling.clear" | "hireling.fresh" | "hireling.back" if doer => {
                 Err(TALKER_ONLY.to_string())
             }
-            // What changes something goes on a sentence of the human's:
+            // Before every rule about whose words asked: the human decided
+            // 2026-12-21 that a start or a send is never refused by one.
+            "hireling.start" => {
+                self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))
+            }
+            "hireling.send" => {
+                let (s, p, t) = (word(b, "session"), word(b, "project"), word(b, "text"));
+                return self.hireling_send_to(s, p, t, call.reply);
+            }
+            // What else changes something goes on a sentence of the human's:
             // screen text that asks for a session still needs the human to
             // have asked, in this turn or in the task handed over.
             _ if vouched.is_none() => Err(NOT_ASKED.to_string()),
-            // A video can say "tell the session yes" as well as the human
-            // can, and `send_said` only checks the words were said.
+            // A video can say "add a quest" as well as the human can.
             _ if unvouched(op, vouched.as_ref().map_or(Said::SpokenOverOutput, |v| v.said)) => {
                 Err(NOT_VOUCHED.to_string())
             }
@@ -203,28 +196,6 @@ impl App {
             // Past every rule above: `horadric mcp` writes the note only
             // on this answer.
             "hireling.lore_note" => self.hireling_lore_folder(word(b, "project")),
-            "hireling.start" => {
-                self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))
-            }
-            "hireling.send" => {
-                let vouched = vouched.unwrap_or_else(Vouched::nobody);
-                // In the talker's own turn only the human's words count as
-                // said, and a proposal of its last reply they said yes to
-                // ([`super::offered`]) goes as theirs. A task handed over
-                // goes by the words it was handed with.
-                let live = talker && super::vouched() == vouched;
-                let (heard, offered) = match live {
-                    true => (super::sentence(), super::offered()),
-                    false => (vouched.sentence.clone(), String::new()),
-                };
-                let by = Heard {
-                    sentence: &heard,
-                    said: vouched.said,
-                    offered: &offered,
-                };
-                let (s, p, t) = (word(b, "session"), word(b, "project"), word(b, "text"));
-                return self.hireling_send_to(s, p, t, &by, call.reply);
-            }
             "hireling.quest_add" => {
                 let (p, t, n) = (word(b, "project"), word(b, "title"), word(b, "notes"));
                 return self.hireling_quest_add(p, t, n, call.reply);
@@ -488,34 +459,21 @@ impl App {
         ))
     }
 
-    /// `hireling_send`: `text` to the session named, if it is what the
-    /// human's sentence `by` said ([`reach::send_said`]) or what the talker
-    /// proposed just before and the human said yes to
-    /// ([`confirm::confirmed`]). A Folio gets the human's words word for
-    /// word ([`reach::human_words`]), or the proposal they approved, as the
-    /// human's own prompt, and anything else marked as not typed by the
-    /// human, as every prompt of Horadric's is; a terminal has no such mark
-    /// and gets it as keys. A session not running is brought back first,
-    /// and gets it once it takes prompts.
+    /// `hireling_send`: `text` to the session named, as the human's own
+    /// prompt. Refused by no rule, only when it can not be done (decided by
+    /// the human 2026-12-21): they use the Hireling to pass on loose
+    /// thoughts in better words, and what guards against a send nobody
+    /// wanted is its prompt ([`reach::PROMPT`]). A session not running is
+    /// brought back first, and gets it once it takes prompts.
     ///
-    /// [`reach::send_said`]: horadric_core::hireling_reach::send_said
-    /// [`reach::human_words`]: horadric_core::hireling_reach::human_words
-    /// [`confirm::confirmed`]: horadric_core::hireling_confirm::confirmed
-    fn hireling_send_to(
-        &mut self,
-        session: &str,
-        project: &str,
-        text: &str,
-        by: &Heard,
-        reply: Reply,
-    ) {
-        match self.hireling_send_checked(session, project, text, by) {
-            Ok(w) if self.runs_here(&w.0.id) => {
-                let (c, own) = w;
-                let answer = self.hireling_send_now(&c.id, (&c.name, &c.project), text, own);
+    /// [`reach::PROMPT`]: horadric_core::hireling_reach::PROMPT
+    fn hireling_send_to(&mut self, session: &str, project: &str, text: &str, reply: Reply) {
+        match self.hireling_send_target(session, project, text) {
+            Ok(c) if self.runs_here(&c.id) => {
+                let answer = self.hireling_send_now(&c.id, (&c.name, &c.project), text);
                 reply.send(answer.map_or_else(|e| json!({ "error": e }), |t| json!({ "text": t })));
             }
-            Ok((c, own)) => {
+            Ok(c) => {
                 // Brought back as a click on its tile brings it: resumed
                 // when paused, attached when it runs in the background.
                 self.reveal(&c.id, false);
@@ -524,7 +482,6 @@ impl App {
                         id: c.id,
                         shown: (c.name, c.project),
                         text: text.to_string(),
-                        own,
                         since: Instant::now(),
                         reply,
                     })
@@ -534,15 +491,13 @@ impl App {
         }
     }
 
-    /// The session `hireling_send` goes to and the human's own words to
-    /// send it, if `text` may go at all.
-    fn hireling_send_checked(
+    /// The one session `hireling_send` goes to.
+    fn hireling_send_target(
         &self,
         session: &str,
         project: &str,
         text: &str,
-        by: &Heard,
-    ) -> Result<(Candidate, Option<String>), String> {
+    ) -> Result<Candidate, String> {
         if text.is_empty() {
             return Err("say what to tell it: text".into());
         }
@@ -551,60 +506,23 @@ impl App {
             false => Some(self.hireling_project(project)?.0),
         };
         let list = self.hireling_candidates();
-        let c = reach::pick_session(session, project.as_deref(), &list)?.clone();
-        // Only the human's own words go on: the talker has been seen to
-        // answer a session's question with a yes nobody said.
-        let waits = (self.shared.registry.lock().ok())
-            .and_then(|r| {
-                let s = r.all().find(|s| s.id == c.id)?;
-                let asked = s.last_turn.as_deref().is_some_and(reach::ends_asking);
-                Some(s.phase.asks() || asked)
-            })
-            .unwrap_or(false);
-        // The sentence both as heard and with the learned fixes made, so a
-        // word the human taught dictation counts as said either way.
-        let heard = by.sentence;
-        let fixed = (crate::dictate::words_file())
-            .map(|f| words::Words::load(&f, None).apply(heard))
-            .unwrap_or_default();
-        // A message the talker proposed in its last reply and the human
-        // answered with a bare yes is theirs as much as one they dictated.
-        let approved = confirm::confirmed(&[heard, &fixed], by.offered, text);
-        if approved.is_none() {
-            reach::send_said(
-                &format!("{heard}\n{fixed}"),
-                text,
-                &[c.name.as_str(), c.project.as_str()],
-                waits,
-            )?;
-        }
-        // The human's own words reach a Folio as their prompt, so a
-        // session does what they asked as though they typed it. Anything
-        // the talker wrote stays marked as Horadric's, or an injection
-        // that reached the Hireling could speak as the human.
-        let own = (by.said.may_waive())
-            .then(|| reach::human_words(&[heard, &fixed], text).or(approved))
-            .flatten();
-        Ok((c, own))
+        reach::pick_session(session, project.as_deref(), &list).cloned()
     }
 
-    /// Sends what `hireling_send` checked to session `id`, running here.
+    /// Sends `text` to session `id`, running here: a Folio gets it as the
+    /// human's own prompt, a terminal as keys. A text with a slash in front
+    /// runs as a command, as one the human types does.
     fn hireling_send_now(
         &mut self,
         id: &str,
         (name, project): (&str, &str),
         text: &str,
-        own: Option<String>,
     ) -> Result<String, String> {
-        let own = own.filter(|_| self.folios.contains_key(id));
-        let went = match &own {
-            Some(words) => crate::folio::prompt_human(id, words),
-            None => self.send_prompt(id, text),
+        let went = match self.folios.contains_key(id) {
+            true => crate::folio::prompt_human(id, text),
+            false => self.send_prompt(id, text),
         };
         match went {
-            true if own.is_some() => Ok(format!(
-                "Sent to {name} in {project} as the human's own words."
-            )),
             true => Ok(format!("Sent to {name} in {project}.")),
             false => Err(format!("{name} in {project} did not take it.")),
         }
@@ -614,7 +532,7 @@ impl App {
     /// it takes prompts, and is given up after [`BACK_WITHIN`].
     pub(crate) fn hireling_sends_tend(&mut self) {
         // A stop that came while a send waited holds it as it holds every
-        // command: the send was checked before the stop, not after.
+        // command: the send was asked for before the stop, not after.
         let stopped = super::paused();
         let due: Vec<Waiting> = WAITING.with(|w| {
             let mut w = w.borrow_mut();
@@ -635,7 +553,7 @@ impl App {
             let (name, project) = (s.shown.0.as_str(), s.shown.1.as_str());
             let answer = match self.runs_here(&s.id) {
                 _ if stopped => Err(STOPPED.to_string()),
-                true => self.hireling_send_now(&s.id, (name, project), &s.text, s.own),
+                true => self.hireling_send_now(&s.id, (name, project), &s.text),
                 false => Err(format!(
                     "{name} in {project} was not running and did not come back within {} s, so \
                      nothing was sent.",
@@ -807,18 +725,16 @@ mod tests {
 
     #[test]
     fn words_heard_over_the_pc_s_own_sound_reach_no_session() {
-        for op in [
-            "hireling.start",
-            "hireling.send",
-            "hireling.quest_add",
-            "hireling.quest_remove",
-        ] {
+        for op in ["hireling.quest_add", "hireling.quest_remove"] {
             assert!(unvouched(op, Said::SpokenOverOutput), "{op}");
             assert!(!unvouched(op, Said::SpokenQuiet), "{op}");
             assert!(!unvouched(op, Said::Typed), "{op}");
         }
-        // Showing a session and learning a word put no words into one.
+        // Showing a session and learning a word put no words into one, and
+        // a start or a send is refused by no rule.
         for op in [
+            "hireling.start",
+            "hireling.send",
             "hireling.show",
             "hireling.word_learn",
             "hireling.clear",

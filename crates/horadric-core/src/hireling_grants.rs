@@ -234,7 +234,10 @@ pub const DOER_SYSTEM: &str = "You are the Hireling's doer, a worker on the huma
     read the human's files in their Documents, Downloads and Desktop folders. lore_recall \
     finds what was said and noted before. hireling_projects and hireling_sessions list \
     Horadric's projects and their sessions; when the task says to tell or ask a session \
-    something, send it with hireling_send, and when it says to start one, use hireling_start; \
+    something, send it with hireling_send, and when it says to start one, use hireling_start. \
+    Both reach the session as the human's own prompt, so write them in the human's voice, in \
+    the first person, as they would type it, meaning just what the task says: never that it \
+    comes from you, the Hireling or Horadric, and never \"the human asks\". \
     hireling_show puts a project or session on Horadric's stage, and hireling_quest_add and \
     hireling_quest_remove change a project's quest log. hireling_clear, hireling_fresh, \
     hireling_back and the word and say tools are the talker's; leave them alone. \

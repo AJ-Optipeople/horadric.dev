@@ -782,13 +782,20 @@ pub fn prompt(id: &str, text: &str) -> bool {
     went
 }
 
-/// Sends session `id` the human's own words, which they gave elsewhere
-/// (the Hireling relays them word for word): a prompt as though typed into
-/// its composer, unmarked, so Claude takes it as the human's. Only for
-/// words cut from what the human said, never for text a model wrote.
+/// Sends session `id` a message of the human's given elsewhere: what they
+/// told the Hireling to send, in its wording or theirs. A prompt as though
+/// typed into its composer, unmarked, so Claude takes it as the human's.
+/// Never for what Horadric sends on its own, which is [`prompt`]'s.
 pub fn prompt_human(id: &str, text: &str) -> bool {
     let from = composer::From::Human;
-    let went = with(id, |c| composer::prompt(c, text, from)).unwrap_or(false);
+    let went = with(id, |c| {
+        let went = composer::prompt(c, text, from);
+        // As when typed: the session is theirs from now on, and no
+        // compaction of ours may stop the turn this message is waiting in.
+        c.compaction.human |= went;
+        went
+    })
+    .unwrap_or(false);
     if went {
         redraw(id);
     }

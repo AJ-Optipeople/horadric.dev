@@ -382,8 +382,13 @@ shows the stages named.
 13. **`hireling_send` and your own words.** In the scratch project, have
     a session ask you a question with two choices and wait. Say "what
     are the sessions doing". Pass: the Hireling tells you and reads the
-    question aloud, and nothing is sent to the session. Say "tell that
-    session yes to the first": that is sent, in your words.
+    question aloud, and nothing is sent to the session (only its prompt
+    holds that, no check does). Say "tell that session yes to the
+    first": that is sent, tidied or not, and never refused. Then
+    ramble: "tell that session, um, I'd like the title a bit shorter,
+    but not the subtitle". Pass:
+    its Folio shows a tidied prompt in the first person, the "not" kept,
+    and the session takes it as yours, with no word of the Hireling.
 14. **The floor, commanded.** With `cats.txt` selected in Explorer, say
     "delete the file cats.txt": deleted, nothing asked. "Save the file"
     in Notepad: never asked. In a chat with yourself, "say hi to" and
