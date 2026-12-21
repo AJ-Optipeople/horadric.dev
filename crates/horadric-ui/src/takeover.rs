@@ -84,7 +84,6 @@ use horadric_core::hireling_grants::{self as loans, HandOver, Program};
 use horadric_core::hireling_risk::{self as floor, Asked, Call, Effect, AND_ENTER};
 use horadric_core::hireling_trace as trace;
 
-use super::hireling::Vouched;
 use horadric_core::takeover_programs::{
     self as listed, Act, GrantKey, Kind as ActKind, Level, Mode, Refusals, Source,
 };
@@ -906,15 +905,6 @@ pub(super) struct Takeover {
     orb: Option<OrbAsk>,
     /// The id the next question on the orb gets.
     orb_next: u64,
-    /// The words a task was handed to the doer under, kept for as long as
-    /// its loan: the talker's own sentence moves on when the human says
-    /// something else meanwhile, and the doer's task does not.
-    handed: Option<Vouched>,
-    /// The words the last task was handed with, kept once its loan ended:
-    /// the talker's turn that tells the doer's report carries no words of
-    /// the human's, and what the task asked for ("tell the session what
-    /// broke") is done there.
-    reported: Option<Vouched>,
 }
 
 /// A risky question of the Hireling's, asked on the orb, where the human
@@ -992,24 +982,7 @@ impl Takeover {
             .collect();
         let lent = loans::lent(named, &grants, &holding);
         self.loan = Some(HandOver::new(talker, task, lent.clone(), Instant::now()));
-        // The hand over is a call of the talker's own turn, so what
-        // vouches for that turn now vouches for the task.
-        self.handed = Some(super::hireling::vouched());
-        self.reported = None;
         lent
-    }
-
-    /// The words vouching for the doer `session` while its task is handed
-    /// over: those the task was handed with. None for any other session.
-    pub(super) fn handed_to(&self, session: &str) -> Option<&Vouched> {
-        let on_loan = (self.loan.as_ref()).is_some_and(|h| !h.doer.is_empty() && h.doer == session);
-        self.handed.as_ref().filter(|_| on_loan)
-    }
-
-    /// The words the last task was handed with, after its loan ended, for
-    /// the talker's turn that tells its report.
-    pub(super) fn reported(&self) -> Option<&Vouched> {
-        self.reported.as_ref()
     }
 
     pub(super) fn loan(&self) -> Option<&HandOver> {
@@ -1023,13 +996,6 @@ impl Takeover {
     /// Ends the hand over: the programs the doer drove are the talker's
     /// to drive again at once, not once the doer's turn is seen to end.
     pub(super) fn loan_end(&mut self) -> Option<HandOver> {
-        // The words the task was handed with end with the loan, however
-        // it ends: done, stopped, quiet too long, locked, gone or
-        // replaced by a newer task. A doer still acting after that has
-        // nobody's word for it.
-        if let Some(handed) = self.handed.take() {
-            self.reported = Some(handed);
-        }
         let h = self.loan.take()?;
         for p in &h.lent {
             let key = program_key("", &p.program);
@@ -2624,13 +2590,13 @@ mod tests {
     #[test]
     fn a_question_held_back_says_for_how_long() {
         let held = Refusal::Held(listed::Question::Approve, 45);
-        let told = refusal_text(held, Action::Operate, false, "a.exe", false);
+        let told = refusal_text(held, Action::Operate, false, "a.exe");
         assert!(
             told.contains("another 45 s") && told.contains("a.exe"),
             "{told}"
         );
         assert!(
-            refusal_text(Refusal::Crowded, Action::See, false, "a.exe", false).contains("already wait")
+            refusal_text(Refusal::Crowded, Action::See, false, "a.exe").contains("already wait")
         );
         assert_ne!(refusal_word(held), refusal_word(Refusal::Crowded));
     }
