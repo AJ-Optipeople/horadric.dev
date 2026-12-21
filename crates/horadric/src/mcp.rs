@@ -1824,8 +1824,9 @@ const FOR_HIRELING: &[(&str, &str, &str)] = &[
          names its window, which you may then operate without that question again (risky \
          actions are still asked). It is never started as administrator: one that only runs so \
          is refused, so ask the user to start it.",
-        "Otherwise the answer names its window. It is never started as administrator: tell the \
-         user when one only runs so.",
+        "Otherwise the answer names its window. path also opens a document, a folder or a web \
+         address, as Explorer does. It is never started as administrator: tell the user when \
+         one only runs so.",
     ),
     (
         "takeover_do",
@@ -1833,11 +1834,32 @@ const FOR_HIRELING: &[(&str, &str, &str)] = &[
          risky one waits for the user's yes.",
         "each works exactly as the single tool does.",
     ),
+    ("takeover_do", "Up to 8 actions, run in order; ", "Any number of actions, run in order; "),
+    ("takeover_do", "(2000, at most 5000)", "(2000, at most 60000)"),
+    (
+        "takeover_do",
+        "Every action needs an expect:",
+        "Give an action an expect whenever you can tell what follows it:",
+    ),
+    ("takeover_press", " Chords with the Windows key are refused.", ""),
+    (
+        "takeover_type",
+        " where a line break or tab is refused except in a document (use submit or \
+         takeover_press) and typing stops",
+        " and typing stops",
+    ),
+    (
+        "takeover_text",
+        " That is refused while the clipboard holds more than plain text (a picture, files), \
+         which it would destroy.",
+        "",
+    ),
 ];
 
 /// The takeover tools as the Hireling is given them, when `hireling`: no
 /// `reason` and no `risky`, since nothing is asked about and the human's
-/// command is the approval. Unchanged otherwise.
+/// command is the approval, and a script as long as it needs to be
+/// (`takeover_script::parse_for`). Unchanged otherwise.
 #[cfg(windows)]
 fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
     if !hireling {
@@ -1855,11 +1877,15 @@ fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
         let schema = &mut t["inputSchema"];
         if let Some(p) = schema["properties"].as_object_mut() {
             plain(p);
-            if let Some(p) = p
-                .get_mut("actions")
-                .and_then(|a| a["items"]["properties"].as_object_mut())
-            {
-                plain(p);
+            if let Some(actions) = p.get_mut("actions").and_then(Value::as_object_mut) {
+                actions.remove("maxItems");
+                let item = &mut actions["items"];
+                item["required"] = json!(["do"]);
+                item["properties"]["wait_ms"]["description"] =
+                    json!("How long to wait for expect, 2000 when not given, 60000 at most");
+                if let Some(p) = item["properties"].as_object_mut() {
+                    plain(p);
+                }
             }
         }
         if let Some(r) = schema["required"].as_array_mut() {
@@ -1907,6 +1933,9 @@ mod tests {
             .unwrap();
         let action = &script["inputSchema"]["properties"]["actions"]["items"]["properties"];
         assert!(action["risky"].is_null() && action["reason"].is_null());
+        let actions = &script["inputSchema"]["properties"]["actions"];
+        assert!(actions["maxItems"].is_null());
+        assert_eq!(actions["items"]["required"], json!(["do"]));
         // Each text to swap is still there word for word.
         for (name, asked, _) in FOR_HIRELING {
             let said = |tools: &[Value]| {
