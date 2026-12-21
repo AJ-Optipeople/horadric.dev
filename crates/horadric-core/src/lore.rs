@@ -393,6 +393,10 @@ pub fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The letters of the longest common word [`worth`] leaves out: a longer
+/// word needs no look at the list.
+pub const LONGEST_COMMON: usize = 6;
+
 /// Whether a lowercase word is one [`words`] keeps.
 pub fn worth(w: &str) -> bool {
     const COMMON: &[&str] = &[

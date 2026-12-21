@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -114,6 +115,39 @@ impl ChunkId {
     }
 }
 
+/// The hasher of the store's own tables by [`ChunkId`]. A recall looks up
+/// every chunk in them several times, and std's, made to stand up to keys
+/// someone picked, was most of that. Ids are counted up, so a multiply
+/// spreads them well.
+#[derive(Default)]
+struct IdHasher(u64);
+
+type Quick = BuildHasherDefault<IdHasher>;
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b.into());
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u32(n.into());
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.write_u32(n.into());
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// What a chunk is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -184,7 +218,7 @@ struct VectorFile {
 /// One model's vectors, across every month.
 struct Model {
     dims: usize,
-    rows: HashMap<ChunkId, Row>,
+    rows: HashMap<ChunkId, Row, Quick>,
     files: BTreeMap<Month, VectorFile>,
 }
 
@@ -212,7 +246,7 @@ pub struct Store {
     unreadable: BTreeSet<(Month, String)>,
     /// Chunks forgotten, by [`Store::hide`]: still in their segment,
     /// which is never rewritten, but no longer an answer or embedded.
-    hidden: HashSet<ChunkId>,
+    hidden: HashSet<ChunkId, Quick>,
     /// How much of the forgotten file has been read.
     hidden_read: u64,
 }
@@ -231,7 +265,7 @@ impl Store {
             segments: BTreeMap::new(),
             models: BTreeMap::new(),
             unreadable: BTreeSet::new(),
-            hidden: HashSet::new(),
+            hidden: HashSet::default(),
             hidden_read: 0,
         };
         store.refresh()?;
@@ -248,7 +282,7 @@ impl Store {
             segments: BTreeMap::new(),
             models: BTreeMap::new(),
             unreadable: BTreeSet::new(),
-            hidden: HashSet::new(),
+            hidden: HashSet::default(),
             hidden_read: 0,
         };
         let entries = match fs::read_dir(dir) {
@@ -463,7 +497,7 @@ impl Store {
                     } else if let Some(tag) = tag {
                         let model = self.models.entry(tag).or_insert_with(|| Model {
                             dims: 0,
-                            rows: HashMap::new(),
+                            rows: HashMap::default(),
                             files: BTreeMap::new(),
                         });
                         model.files.insert(
@@ -479,7 +513,7 @@ impl Store {
                 Header::Read { tag, dims, len } => {
                     let model = self.models.entry(tag.clone()).or_insert_with(|| Model {
                         dims,
-                        rows: HashMap::new(),
+                        rows: HashMap::default(),
                         files: BTreeMap::new(),
                     });
                     if model.dims == 0 {
@@ -682,7 +716,7 @@ impl Store {
         }
         let model = self.models.entry(tag.to_string()).or_insert_with(|| Model {
             dims,
-            rows: HashMap::new(),
+            rows: HashMap::default(),
             files: BTreeMap::new(),
         });
         if model.dims == 0 {
@@ -743,15 +777,21 @@ impl Store {
     /// leaving out months whose vector file a newer Horadric wrote: they
     /// cannot be added to, and would hold up every month after them.
     pub fn missing(&self, tag: &str) -> Vec<ChunkId> {
+        self.missing_of(tag, self.chunks().map(|(id, _)| id))
+    }
+
+    /// Those of `ids` that [`Store::missing`] lists, for a caller that
+    /// asks about a few chunks it knows are kept: looking at them all took
+    /// a tenth of a second on a store of 260,000.
+    pub fn missing_of(&self, tag: &str, ids: impl IntoIterator<Item = ChunkId>) -> Vec<ChunkId> {
         let model = self.models.get(tag);
         let blocked = |month: &Month| {
             self.unreadable.contains(&(*month, tag.to_string()))
                 || model.is_some_and(|m| m.files.get(month).is_some_and(|f| f.foreign))
         };
-        self.chunks()
-            .map(|(id, _)| id)
-            .filter(|id| !blocked(&id.month))
+        ids.into_iter()
             .filter(|id| !model.is_some_and(|m| m.rows.contains_key(id)))
+            .filter(|id| !blocked(&id.month))
             .collect()
     }
 

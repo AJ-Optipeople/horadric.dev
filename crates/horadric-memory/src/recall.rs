@@ -12,8 +12,9 @@
 //!
 //! Nothing here reads a file or runs the model, so all of it is tested.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::thread;
 
 use horadric_core::lore::{self, Note, Past, Piece};
 
@@ -159,13 +160,8 @@ impl<'a> Candidate<'a> {
     }
 
     /// What words are matched on: its text and the paths of its files.
-    fn words(&self) -> String {
-        let mut s = self.text().to_string();
-        for (path, _) in self.files() {
-            s.push(' ');
-            s.push_str(path);
-        }
-        s
+    fn texts(&self) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.text()).chain(self.files().into_iter().map(|(path, _)| path))
     }
 }
 
@@ -217,6 +213,59 @@ pub struct Ask {
     pub least: f64,
 }
 
+/// The most threads one recall counts words on, and how many candidates
+/// are worth more than one: starting them takes longer than counting a
+/// small project's.
+const MOST_THREADS: usize = 8;
+const SPREAD_FROM: usize = 4_000;
+
+/// The words of `t` as [`lore::words`] splits them, common ones and all.
+fn split(t: &str) -> impl Iterator<Item = &str> {
+    t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+}
+
+/// How often each of the lowercase words `asked` is in `texts`, those
+/// that are, and how many words worth matching on they hold. Nearly every
+/// word is plain ASCII and none of the asked, so those are told apart
+/// without making a lowercase copy of each, which was most of a recall.
+fn counted<'a>(
+    texts: impl Iterator<Item = &'a str>,
+    asked: &[String],
+) -> (HashMap<String, f64>, f64) {
+    let mut tf = HashMap::new();
+    let mut len = 0.0;
+    let mut lower = String::new();
+    for w in texts.flat_map(split) {
+        let found = if w.is_ascii() {
+            // Below three letters no word is worth it, and no common one
+            // is longer than the longest.
+            if w.len() < 3 {
+                continue;
+            }
+            if w.len() <= lore::LONGEST_COMMON {
+                lower.clear();
+                lower.push_str(w);
+                lower.make_ascii_lowercase();
+                if !lore::worth(&lower) {
+                    continue;
+                }
+            }
+            asked.iter().find(|a| a.eq_ignore_ascii_case(w))
+        } else {
+            let w = w.to_lowercase();
+            if !lore::worth(&w) {
+                continue;
+            }
+            asked.iter().find(|a| **a == w)
+        };
+        len += 1.0;
+        if let Some(a) = found {
+            *tf.entry(a.clone()).or_insert(0.0) += 1.0;
+        }
+    }
+    (tf, len)
+}
+
 /// Okapi BM25 over a fixed set of texts, with the usual k1 1.2 and b 0.75.
 /// The words are the lore's ([`lore::words`]), counted each time they
 /// occur.
@@ -229,41 +278,49 @@ pub struct Bm25 {
 
 impl Bm25 {
     pub fn new<'a>(texts: impl IntoIterator<Item = &'a str>) -> Bm25 {
-        Bm25::counting(texts, |_| true)
+        let count = |t: &str| {
+            let mut tf = HashMap::new();
+            let mut len = 0.0;
+            for w in split(t).map(str::to_lowercase).filter(|w| lore::worth(w)) {
+                len += 1.0;
+                *tf.entry(w).or_insert(0.0) += 1.0;
+            }
+            (tf, len)
+        };
+        Bm25::of(texts.into_iter().map(count).collect())
     }
 
-    /// The same, counting only the words of `query`: all [`Bm25::rank`]
-    /// of it reads. Recall builds one per question over every candidate,
-    /// so the term counts of words nobody asked for are waste.
-    pub fn asked<'a>(texts: impl IntoIterator<Item = &'a str>, query: &str) -> Bm25 {
-        let asked: HashSet<String> = lore::words(query).into_iter().collect();
-        Bm25::counting(texts, |w| asked.contains(w))
+    /// The same over `cands`, counting only the words of `query`: all
+    /// [`Bm25::rank`] of it reads. Recall builds one per question over
+    /// every candidate, 260,000 of them on a year old store, and the
+    /// Hireling's comes with every sentence the human waits on: so it is
+    /// counted on several threads.
+    fn asked(cands: &[Candidate], query: &str) -> Bm25 {
+        let asked = lore::words(query);
+        let count = |part: &[Candidate]| -> Vec<_> {
+            part.iter().map(|c| counted(c.texts(), &asked)).collect()
+        };
+        let threads = thread::available_parallelism().map_or(1, |n| n.get() / 2);
+        let threads = threads.clamp(1, MOST_THREADS);
+        if threads == 1 || cands.len() < SPREAD_FROM {
+            return Bm25::of(count(cands));
+        }
+        let count = &count;
+        // More parts than threads would not help: the texts are many and
+        // short, so equal counts are close to equal work.
+        let parts = thread::scope(|s| {
+            let running: Vec<_> = (cands.chunks(cands.len().div_ceil(threads)))
+                .map(|part| s.spawn(move || count(part)))
+                .collect();
+            (running.into_iter())
+                .flat_map(|t| t.join().expect("counting words does not panic"))
+                .collect()
+        });
+        Bm25::of(parts)
     }
 
-    fn counting<'a>(
-        texts: impl IntoIterator<Item = &'a str>,
-        counted: impl Fn(&str) -> bool,
-    ) -> Bm25 {
-        let mut lens = Vec::new();
-        let docs: Vec<HashMap<String, f64>> = texts
-            .into_iter()
-            .map(|t| {
-                let mut tf = HashMap::new();
-                let mut len = 0.0;
-                for w in t
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .map(str::to_lowercase)
-                    .filter(|w| lore::worth(w))
-                {
-                    len += 1.0;
-                    if counted(&w) {
-                        *tf.entry(w).or_insert(0.0) += 1.0;
-                    }
-                }
-                lens.push(len);
-                tf
-            })
-            .collect();
+    fn of(counted: Vec<(HashMap<String, f64>, f64)>) -> Bm25 {
+        let (docs, lens): (Vec<_>, Vec<_>) = counted.into_iter().unzip();
         let avg = lens.iter().sum::<f64>() / lens.len().max(1) as f64;
         let mut df: HashMap<String, f64> = HashMap::new();
         for d in &docs {
@@ -383,8 +440,7 @@ pub fn rank(
     }
     let mut lists: Vec<Vec<usize>> = Vec::new();
     if has_words {
-        let texts: Vec<String> = cands.iter().map(Candidate::words).collect();
-        lists.push(Bm25::asked(texts.iter().map(String::as_str), &ask.query).rank(&ask.query));
+        lists.push(Bm25::asked(cands, &ask.query).rank(&ask.query));
         lists.push(meaning.to_vec());
     }
     if !ask.files.is_empty() {
@@ -696,15 +752,26 @@ mod tests {
             "the reload rolls back a failed build",
             "reload reload reload",
             "a long text about tiles and clusters and windows and the stage and reload",
-            "Tiles, tiles and the RELOAD",
+            "Tiles, tiles and the RELOAD, Should be ABOUT it",
             "nothing here",
+            "\u{c6}bler p\u{e5} \u{f8}en, a caf\u{e9} by the stage_door \u{4f60}\u{597d}\u{5417}",
         ];
-        for q in ["rolls reload", "tiles", "stage windows", "absent", ""] {
-            assert_eq!(
-                Bm25::asked(texts, q).rank(q),
-                Bm25::new(texts).rank(q),
-                "{q}"
-            );
+        // Enough of them to be counted on several threads.
+        let texts: Vec<&str> = (texts.into_iter().cycle()).take(SPREAD_FROM + 7).collect();
+        let notes: Vec<Note> = texts.iter().map(|t| note(1, t, &[], NOW)).collect();
+        let cands: Vec<Candidate> = notes.iter().map(Candidate::note).collect();
+        let whole = Bm25::new(texts);
+        for q in [
+            "rolls reload",
+            "tiles",
+            "stage windows",
+            "\u{e6}bler caf\u{c9}",
+            "stage_door",
+            "\u{4f60}\u{597d}\u{5417}",
+            "absent",
+            "",
+        ] {
+            assert_eq!(Bm25::asked(&cands, q).rank(q), whole.rank(q), "{q}");
         }
     }
 

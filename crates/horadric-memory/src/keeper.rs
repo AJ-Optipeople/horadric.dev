@@ -334,7 +334,8 @@ impl<E: Embed> Keeper<E> {
         let mut query = None;
         if let Some(m) = model {
             let tag = m.tag().to_string();
-            let missing: HashSet<ChunkId> = store.missing(&tag).into_iter().collect();
+            let noted = copies.values().copied();
+            let missing: HashSet<ChunkId> = store.missing_of(&tag, noted).into_iter().collect();
             let start = Instant::now();
             for note in notes.iter().rev() {
                 let id = copies[&note.id];
