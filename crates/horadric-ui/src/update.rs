@@ -9,6 +9,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use horadric_core::release::{self, hex, Manifest, Signed, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use horadric_core::usage;
@@ -243,21 +245,74 @@ pub fn update_claude() -> Result<(), String> {
     if usage::claude_updates_off(|name| std::env::var(name).ok(), &settings) {
         return Ok(());
     }
+    if UPDATING.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            UPDATING.store(false, Ordering::Release);
+        }
+    }
+    let _done = Done;
     let program = crate::console::claude_program().ok_or("claude is not installed")?;
     let mut command = std::process::Command::new(program);
     command
         .arg("update")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
     for name in crate::console::inherited_env(crate::console::under_claude()) {
         command.env_remove(name);
     }
-    let out = command.output().map_err(|e| e.to_string())?;
-    match out.status.success() {
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let mut stderr = child.stderr.take();
+    let said = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = std::io::Read::read_to_string(e, &mut s);
+        }
+        s
+    });
+    let began = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if began.elapsed() < CLAUDE_UPDATE_LIMIT => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            None => {
+                // By the tree: the installer it starts would otherwise
+                // run on, holding the pipe and the next update's lock.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "stopped after {} seconds",
+                    CLAUDE_UPDATE_LIMIT.as_secs()
+                ));
+            }
+        }
+    };
+    match status.success() {
         true => Ok(()),
-        false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        false => Err(said.join().unwrap_or_default().trim().to_string()),
     }
 }
+
+/// How long `claude update` may take. A download of the CLI takes well
+/// under a minute; one stuck on the network must not hold the next check.
+const CLAUDE_UPDATE_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a `claude update` is running, so a check asked for by hand
+/// while the daily one still runs starts no second one.
+static UPDATING: AtomicBool = AtomicBool::new(false);
 
 /// A release binary is a few megabytes. This leaves room to grow and
 /// still stops a server that never ends its answer.
