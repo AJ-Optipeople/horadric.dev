@@ -208,6 +208,12 @@ struct State {
     answered: bool,
     /// The talker's last sentence asked the human something.
     asked: bool,
+    /// What the talker said to the human in its last turn, when the
+    /// human's words began that turn and it ended well: a message it
+    /// proposed there may go on the human's bare yes in the next turn
+    /// ([`offered`]). Replaced at every turn's end, so a yes approves only
+    /// what was offered just before it.
+    offered: String,
     /// The talker called `hireling_clear`: it ends once its turn does,
     /// and the next one starts with no memory carried ([`ask_clear`]).
     clear: bool,
@@ -297,6 +303,12 @@ pub(crate) fn set_ask(ask: Ask) {
 /// What the human said for the command at hand, for [`Ask::Unasked`].
 pub(crate) fn sentence() -> String {
     vouched().sentence
+}
+
+/// What the talker said to the human in the turn before this one, for a
+/// message it proposed there that the human now says yes to.
+pub(crate) fn offered() -> String {
+    with(|s| s.offered.clone())
 }
 
 /// Where [`sentence`] came from. With no sentence of the human's at hand
@@ -834,6 +846,12 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     st.memory.remember(&command, outcome);
                     talker::carry_save(&st.memory);
                 }
+                // A report of the doer's or a cut turn carries no words of
+                // the human's, so what it said was offered to nobody.
+                st.offered = match ok && st.human_turn && !st.cut_out {
+                    true => said.clone(),
+                    false => String::new(),
+                };
                 st.turn_out = false;
                 // It answered: the thread before was carried on.
                 st.went_back = false;

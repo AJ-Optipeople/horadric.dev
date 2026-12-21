@@ -21,6 +21,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
+use horadric_core::hireling_confirm as confirm;
 use horadric_core::hireling_reach::{self as reach, Candidate, Staged};
 use horadric_core::hireling_risk::Said;
 use horadric_hooks::listener::{BrowserCall, Reply};
@@ -354,13 +355,16 @@ impl App {
     }
 
     /// `hireling_send`: `text` to the session named, if it is what the
-    /// human said ([`reach::send_said`]). A Folio gets the human's words
-    /// word for word ([`reach::human_words`]) as the human's own prompt,
+    /// human said ([`reach::send_said`]) or what the talker proposed just
+    /// before and the human said yes to ([`confirm::confirmed`]). A Folio
+    /// gets the human's words word for word ([`reach::human_words`]), or
+    /// the proposal they approved, as the human's own prompt,
     /// and anything else marked as not typed by the human, as every prompt
     /// of Horadric's is; a terminal has no such mark and gets it as keys.
     ///
     /// [`reach::send_said`]: horadric_core::hireling_reach::send_said
     /// [`reach::human_words`]: horadric_core::hireling_reach::human_words
+    /// [`confirm::confirmed`]: horadric_core::hireling_confirm::confirmed
     fn hireling_send_to(
         &mut self,
         session: &str,
@@ -398,18 +402,24 @@ impl App {
         let fixed = (crate::dictate::words_file())
             .map(|f| words::Words::load(&f, None).apply(&heard))
             .unwrap_or_default();
-        reach::send_said(
-            &format!("{heard}\n{fixed}"),
-            text,
-            &[c.name.as_str(), c.project.as_str()],
-            waits,
-        )?;
+        // A message the talker proposed in its last reply and the human
+        // answered with a bare yes is theirs as much as one they dictated.
+        let offered = super::offered();
+        let approved = confirm::confirmed(&[&heard, &fixed], &offered, text);
+        if approved.is_none() {
+            reach::send_said(
+                &format!("{heard}\n{fixed}"),
+                text,
+                &[c.name.as_str(), c.project.as_str()],
+                waits,
+            )?;
+        }
         // The human's own words reach a Folio as their prompt, so a
         // session does what they asked as though they typed it. Anything
         // the talker wrote stays marked as Horadric's, or an injection
         // that reached the Hireling could speak as the human.
         let own = (super::said().may_waive() && self.folios.contains_key(&c.id))
-            .then(|| reach::human_words(&[&heard, &fixed], text))
+            .then(|| reach::human_words(&[&heard, &fixed], text).or(approved))
             .flatten();
         let went = match &own {
             Some(words) => crate::folio::prompt_human(&c.id, words),
