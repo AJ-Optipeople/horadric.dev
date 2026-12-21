@@ -711,6 +711,16 @@ const YES_ECHO: &[(Effect, &[&str])] = &[
     (Effect::Run, &["run", "kør"]),
 ];
 
+/// Words after a yes that add nothing to it: filler, courtesy, and the
+/// small words that only point back at the question ("yes, send it to
+/// them now"). Any other word is content: a name, an object, a place.
+const YES_FILLER: &[&str] = &[
+    "please", "now", "thanks", "thank", "you", "just", "then", "so", "and", "also", "too", "right",
+    "away", "it", "that", "this", "them", "these", "those", "all", "of", "the", "a", "an", "to",
+    "for", "me", "us", "i", "tak", "mange", "bare", "lige", "nu", "så", "og", "også", "den", "det",
+    "dem", "de", "disse", "alle", "til", "mig", "os",
+];
+
 /// The answer `text` gives to a question on the orb: yes, no, or None for
 /// a sentence that is neither. Spoken or typed, a yes must answer the
 /// question itself: the model it would otherwise go to can not pass it
@@ -718,19 +728,29 @@ const YES_ECHO: &[(Effect, &[&str])] = &[
 ///
 /// A no is taken from its first word, whatever follows: refusing is the
 /// safe side. Otherwise a sentence with a yes word in it is a yes, and so
-/// is the asked question's own verb said back ("send it", "slet den"),
-/// with whatever follows ("yes, send it to Ann"). It is held back by a
-/// condition or a doubt anywhere in it, by a question, and by the verb of
-/// another effect than the one asked about.
+/// is the asked question's own verb said back ("send it", "slet den").
+/// It is held back by a condition or a doubt anywhere in it, by a
+/// question, by the verb of another effect than the one asked about, and
+/// by any word of content the question does not hold: "yes send it to Bo"
+/// to "Send this to Ann?" commands another send, and goes to the talker
+/// as a sentence of its own.
 pub fn yes_no(text: &str) -> Option<bool> {
-    yes_no_to(text, None)
+    yes_no_about(text, None, "")
 }
 
 /// [`yes_no`] for a question about `asked`, the effect its title names
 /// ("Send this?"). Only then does its verb alone say yes, and a verb of
 /// another effect makes the sentence no yes: "ok delete that" to "Send
-/// this?" is None, since the human meant something, only not this.
+/// this?" is None, since the human meant something, only not this. With
+/// no question text, every word of content holds the yes back.
 pub fn yes_no_to(text: &str, asked: Option<Effect>) -> Option<bool> {
+    yes_no_about(text, asked, "")
+}
+
+/// [`yes_no_to`] knowing what the question says, so a word that only
+/// repeats it ("yes, send it to Ann" to "Send this to Ann?") still lets
+/// the yes stand.
+pub fn yes_no_about(text: &str, asked: Option<Effect>, question: &str) -> Option<bool> {
     let ws = words(text, false);
     let lead = |list: &[&str], at: usize| {
         (list.iter().map(|p| words(p, false)))
@@ -744,6 +764,7 @@ pub fn yes_no_to(text: &str, asked: Option<Effect>) -> Option<bool> {
     if lead(NO_SAID, 0).is_some() {
         return Some(false);
     }
+    let in_question = words(question, false);
     let (mut yes, mut echo, mut other) = (false, false, false);
     let mut first_other: Option<usize> = None;
     let mut at = 0;
@@ -756,12 +777,16 @@ pub fn yes_no_to(text: &str, asked: Option<Effect>) -> Option<bool> {
             return None;
         }
         first_other.get_or_insert(at);
-        for (e, said) in YES_ECHO {
-            if lead(said, at).is_some() {
-                match asked {
-                    Some(a) if a == *e => echo = true,
-                    Some(_) => other = true,
-                    None => {}
+        let verb = YES_ECHO.iter().find(|(_, said)| lead(said, at).is_some());
+        match (verb, asked) {
+            (Some((e, _)), Some(a)) if *e == a => echo = true,
+            (Some(_), Some(_)) => other = true,
+            (Some(_), None) => {}
+            (None, _) => {
+                let w = &ws[at];
+                let filler = lead(YES_FILLER, at).is_some() || lead(QUESTION_WORDS, at).is_some();
+                if !filler && !in_question.contains(w) {
+                    return None;
                 }
             }
         }
@@ -1378,10 +1403,9 @@ mod tests {
             "kør",
             "kør på",
             // Words after the yes do not undo it.
-            "yes send it to Ann and then open Teams",
-            "yes send it to Bo",
-            "sure thing boss",
-            "ok and now the next one",
+            "yes, send it now please",
+            "ja, slet dem bare",
+            "yes delete all of them",
         ] {
             assert_eq!(yes_no(yes), Some(true), "{yes:?}");
         }
@@ -1412,6 +1436,11 @@ mod tests {
             "ja men ikke endnu",
             "ja, måske",
             "yes, not that one",
+            // Content the question does not hold is a command of its own.
+            "yes send it to Ann and then open Teams",
+            "yes send it to Bo",
+            "sure thing boss",
+            "ok and now the next one",
             // With no question named, its verb alone says nothing.
             "send it",
             "please",
@@ -1435,11 +1464,27 @@ mod tests {
             "ja del den",
             "send it",
             "send den",
-            "Send it to Ann",
             "reply",
+            "send it now",
         ] {
             assert_eq!(yes_no_to(yes, Some(Effect::Send)), Some(true), "{yes:?}");
         }
+        // Words that repeat the question still say yes; words it does not
+        // hold ask for something else.
+        let ann = "Send this to Ann?";
+        for yes in ["yes send it to Ann", "Send it to Ann", "yes", "send it please"] {
+            let got = yes_no_about(yes, Some(Effect::Send), ann);
+            assert_eq!(got, Some(true), "{yes:?}");
+        }
+        for other in [
+            "yes send it to Bo",
+            "send it to Bo instead of Ann",
+            "yes and then open Teams",
+            "ja send den til Bo",
+        ] {
+            assert_eq!(yes_no_about(other, Some(Effect::Send), ann), None, "{other:?}");
+        }
+        assert_eq!(yes_no_to("yes send it to Ann", Some(Effect::Send)), None);
         for yes in ["delete it", "slet den", "remove them", "yes delete all of them"] {
             assert_eq!(yes_no_to(yes, Some(Effect::Delete)), Some(true), "{yes:?}");
         }
