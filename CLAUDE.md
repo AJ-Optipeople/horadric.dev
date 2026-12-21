@@ -90,9 +90,24 @@ minute to fix later; a 30 minute check run costs 30 minutes every time.
 4. Commit and say what changed.
 
 Not part of the loop: `cargo fmt`, `cargo clippy`, `cargo test --workspace`,
-`horadric heavy`, building for Linux (no `--target` builds, no
-`cargo zigbuild`, no waiting on CI). Workspace fmt, clippy and tests run
-once, in CI, at ship public. Run more only when the human asks.
+building for Linux (no `--target` builds, no `cargo zigbuild`, no waiting
+on CI). Workspace fmt, clippy and tests run once, in CI, at ship public. Run more only when the human asks.
+
+### Builds and tests take turns
+
+Sessions share one `target` folder, and overlapping cargo commands block
+each other long enough to time out. So every `cargo build` and
+`cargo test`, even a single test, even from a subagent, goes through the
+queue: `horadric heavy -- cargo test -p <crate> <name>`.
+
+- `cargo check` runs bare. So does ship local's release build. Never wrap
+  `cargo run`, the dev instance, a watcher, or a command that itself calls
+  `heavy`: the first ones hold the queue, the last waits for itself forever.
+- The wait counts against the shell's timeout. Run it in the background or
+  with the longest timeout (600000 ms). If it is moved to the background it
+  still runs: wait for it, do not start a second.
+- Act on the exit code, so no pipe after it. Never loop until a number of
+  `test result` lines has come: a build that fails to compile prints none.
 
 ## Verifying UI code
 
