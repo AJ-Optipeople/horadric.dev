@@ -664,7 +664,7 @@ impl Session {
                 }
                 // A background shell or agent it started still runs and will
                 // wake it: the turn ended, the work did not.
-                if self.loot.waiting_on_own_work() {
+                if self.waiting_on_own_work() {
                     Some(Phase::Working)
                 } else {
                     Some(Phase::Done)
@@ -1088,12 +1088,40 @@ impl Session {
         (bars, (now_at - newest) as f32)
     }
 
+    /// Whether its turn's end is only a wait on work it sent to the
+    /// background, heard of by hook or by a Folio's stream.
+    fn waiting_on_own_work(&self) -> bool {
+        self.loot.waiting_on_own_work()
+            || self.stream_agents.as_ref().is_some_and(|a| !a.is_empty())
+    }
+
+    /// Takes what a Folio's stream says runs in the background: how many
+    /// tasks, and the agents among them, each None until the CLI has said.
+    /// Hooks only hear them start, and a headless wake for a finished one
+    /// posts no prompt to say so.
+    pub fn hear_stream(
+        &mut self,
+        background: Option<usize>,
+        agents: Option<Vec<(String, String)>>,
+    ) {
+        if background == Some(0) {
+            self.loot.forget_work();
+        }
+        // A dev server left running must not keep a finished agent at work.
+        if let Some(running) = &agents {
+            self.loot.agents_running(running);
+        }
+        self.stream_agents = agents;
+    }
+
     fn apply_notification(&mut self, event: &HookEvent, now: SystemTime) -> Option<Phase> {
         let kind = event.notification_type.as_deref().unwrap_or("");
         let next = match kind {
             "permission_prompt" => Phase::Waiting(WaitReason::Permission),
             // Idle after a finished turn is just "done, unread". Idle while
             // Claude was supposedly working means it asked and is waiting.
+            // Idle while its own work runs is that wait, not a question.
+            "idle_prompt" if self.waiting_on_own_work() => return None,
             "idle_prompt" | "agent_needs_input" => match self.phase {
                 Phase::Working => Phase::Waiting(WaitReason::Input),
                 _ => return None,
@@ -1802,6 +1830,83 @@ mod tests {
         assert_eq!(s.subagents(later), 1);
     }
 
+    fn launched(agent: &str, call: &str) -> HookEvent {
+        HookEvent {
+            tool_name: Some("Agent".into()),
+            tool_input: Some(serde_json::json!({ "prompt": "x" })),
+            tool_response: Some(
+                serde_json::json!({ "status": "async_launched", "agentId": agent }),
+            ),
+            tool_use_id: Some(call.into()),
+            ..ev("PostToolUse")
+        }
+    }
+
+    fn notified(kind: &str) -> HookEvent {
+        HookEvent {
+            notification_type: Some(kind.into()),
+            ..ev("Notification")
+        }
+    }
+
+    #[test]
+    fn a_terminal_works_until_its_background_agent_reports() {
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.apply(&ev("UserPromptSubmit"), now());
+        s.apply(&launched("a1", "toolu_a"), now());
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
+        // Idle is that wait; a real question still shows.
+        s.apply(&notified("idle_prompt"), now());
+        assert_eq!(s.phase, Phase::Working);
+        s.apply(&notified("permission_prompt"), now());
+        assert_eq!(s.phase, Phase::Waiting(WaitReason::Permission));
+        s.apply(&ev("PostToolUse"), now());
+        s.apply(&notified("agent_needs_input"), now());
+        assert_eq!(s.phase, Phase::Waiting(WaitReason::Input));
+
+        let report = "<task-notification><tool-use-id>toolu_a</tool-use-id>\
+                      <status>completed</status></task-notification>";
+        s.apply(
+            &HookEvent {
+                user_prompt: Some(report.into()),
+                ..ev("UserPromptSubmit")
+            },
+            now(),
+        );
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_folio_works_until_its_stream_lists_no_agent() {
+        let explore = |id: &str| (id.to_string(), "Explore".to_string());
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.apply(&ev("UserPromptSubmit"), now());
+        s.apply(&launched("a1", "toolu_a"), now());
+        s.apply(&launched("a2", "toolu_b"), now());
+        // A dev server beside them, which the count alone cannot tell apart.
+        s.hear_stream(Some(3), Some(vec![explore("a1"), explore("a2")]));
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
+        s.hear_stream(Some(2), Some(vec![explore("a2")]));
+        assert_eq!(s.loot.outstanding, ["toolu_b"]);
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
+        s.hear_stream(Some(1), Some(vec![]));
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_stream_that_has_not_spoken_ends_nothing() {
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.apply(&launched("a1", "toolu_a"), now());
+        s.hear_stream(None, None);
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
+    }
+
     #[test]
     fn a_headless_stream_speaks_for_its_agents_where_the_mod_does_not() {
         let mut s = Session::new("t", "t", "C:/repo");
@@ -1818,7 +1923,8 @@ mod tests {
         s.stream_agents = Some(vec![("a1".into(), "Explore".into())]);
         s.apply(&ev("Stop"), t0);
         assert_eq!(s.subagent_types(t0), vec!["Explore"]);
-        assert_eq!(s.agents_alone(t0), 1);
+        assert_eq!(s.phase, Phase::Working, "its agent still works");
+        assert_eq!(s.subagents(t0), 1);
         // The mod's roster, once it speaks, wins.
         s.apply(
             &HookEvent {
@@ -1827,7 +1933,7 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(s.agents_alone(t0), 0);
+        assert_eq!(s.subagents(t0), 0);
         // And the process going forgets both.
         s.apply(&ev("SessionEnd"), t0);
         assert!(s.stream_agents.is_none());

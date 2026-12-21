@@ -9462,13 +9462,7 @@ impl App {
         if let Some(c) = conversation {
             session.follow(&c, SystemTime::now());
         }
-        // The CLI lists its background tasks, where hooks only hear them
-        // start: once none run, the turn's end is not a wait on them. A
-        // headless wake for a finished task posts no prompt to say so.
-        if state.background == Some(0) {
-            session.loot.outstanding.clear();
-        }
-        session.stream_agents = state.agents.clone();
+        session.hear_stream(state.background, state.agents.clone());
         // A terminal's title comes from the transcript as hooks fire; a
         // Folio's from its stream as soon as the CLI made one up.
         if let (Some(t), None) = (&state.title, &session.title) {

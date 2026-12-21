@@ -55,9 +55,25 @@ pub struct Loot {
     /// Saved under a new name: the old one held a count.
     #[serde(default, rename = "background")]
     pub outstanding: Vec<String>,
+    /// The agents among them. What ends an agent, its `SubagentStop` or a
+    /// Folio's stream, names it by its own id, never by the call's.
+    #[serde(default)]
+    pub sent: Vec<Sent>,
     /// A ScheduleWakeup call is waiting, until the next prompt.
     #[serde(default)]
     pub waiting: bool,
+}
+
+/// An agent sent to the background.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub agent: String,
+    /// The tool use id of the call that sent it, as `outstanding` has it.
+    pub call: String,
+    /// It sent work of its own to the background. It then stops to wait on
+    /// that and wakes again, so its `SubagentStop` is not its end.
+    #[serde(default)]
+    pub nests: bool,
 }
 
 /// The tool use ids, empty where none is quoted, of the
@@ -89,14 +105,19 @@ pub fn ended_tasks(prompt: &str) -> Vec<String> {
 
 /// Whether a tool call that returned left work running behind it: sent to
 /// the background, a Monitor, or a command moved there when it ran past
-/// its timeout.
+/// its timeout. An Agent call may go there with nothing in its input to
+/// say so, and then only the response tells.
 fn backgrounded(tool: &str, input: Option<&Value>, response: Option<&Value>) -> bool {
     tool == "Monitor"
         || input
             .and_then(|i| i.get("run_in_background"))
             .and_then(Value::as_bool)
             == Some(true)
-        || response.is_some_and(|r| r.get("backgroundTaskId").is_some_and(|v| !v.is_null()))
+        || response.is_some_and(|r| {
+            r.get("backgroundTaskId").is_some_and(|v| !v.is_null())
+                || r.get("isAsync").and_then(Value::as_bool) == Some(true)
+                || r.get("status").and_then(Value::as_str) == Some("async_launched")
+        })
 }
 
 /// The tools that write files. A shell command may too, which the
@@ -116,9 +137,17 @@ impl Loot {
                     let at = self.outstanding.iter().position(|o| *o == id);
                     let at = at.or_else(|| self.outstanding.iter().position(String::is_empty));
                     if let Some(at) = at {
-                        self.outstanding.remove(at);
+                        let call = self.outstanding.remove(at);
+                        self.sent.retain(|s| s.call != call);
                     }
                 }
+                return;
+            }
+            // An agent that ends mid turn may be told of inside that turn,
+            // with no prompt to end it here.
+            "SubagentStop" => {
+                let id = event.agent_id.as_deref().unwrap_or_default();
+                self.end_agents(|s| s.agent == id && !s.nests);
                 return;
             }
             // A new process knows of none of the old one's work. A
@@ -127,7 +156,7 @@ impl Loot {
                 if !event.is_subagent() && event.source.as_deref() != Some("compact") =>
             {
                 self.waiting = false;
-                self.outstanding.clear();
+                self.forget_work();
                 return;
             }
             _ => {}
@@ -163,10 +192,28 @@ impl Loot {
             event.tool_input.as_ref(),
             event.tool_response.as_ref(),
         ) {
-            if ok && !event.is_subagent() {
-                self.outstanding
-                    .push(event.tool_use_id.clone().unwrap_or_default());
+            if !ok {
+                return;
             }
+            if let Some(by) = event.agent_id.as_deref().filter(|id| !id.is_empty()) {
+                for s in self.sent.iter_mut().filter(|s| s.agent == by) {
+                    s.nests = true;
+                }
+                return;
+            }
+            let call = event.tool_use_id.clone().unwrap_or_default();
+            let agent = (event.tool_response.as_ref())
+                .and_then(|r| r.get("agentId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            if let Some(agent) = agent.filter(|_| !call.is_empty()) {
+                self.sent.push(Sent {
+                    agent: agent.to_string(),
+                    call: call.clone(),
+                    nests: false,
+                });
+            }
+            self.outstanding.push(call);
             return;
         }
         let Some(input) = event.tool_input.as_ref() else {
@@ -181,6 +228,29 @@ impl Loot {
         if ok && commits(command) {
             self.committed = true;
         }
+    }
+
+    /// Lets go of the agents that are not among `running`, the ids of all
+    /// that run. Other background work is not the list's to end.
+    pub fn agents_running(&mut self, running: &[(String, String)]) {
+        self.end_agents(|s| !running.iter().any(|(id, _)| *id == s.agent));
+    }
+
+    /// Nothing sent to the background runs any more.
+    pub fn forget_work(&mut self) {
+        self.outstanding.clear();
+        self.sent.clear();
+    }
+
+    fn end_agents(&mut self, ended: impl Fn(&Sent) -> bool) {
+        let outstanding = &mut self.outstanding;
+        self.sent.retain(|s| {
+            let over = ended(s);
+            if over {
+                outstanding.retain(|call| *call != s.call);
+            }
+            !over
+        });
     }
 
     /// Whether the session has work of its own still running, from this
@@ -493,6 +563,67 @@ mod tests {
         assert!(l.waiting_on_own_work());
         // Its tests have not run yet either.
         assert_eq!(l.tests, None);
+    }
+
+    /// An Agent call that says nothing of the background, as it returns.
+    fn launched(agent: &str, call: &str) -> HookEvent {
+        HookEvent {
+            tool_response: Some(json!({ "status": "async_launched", "agentId": agent })),
+            ..with_id(tool("PostToolUse", "Agent", json!({ "prompt": "x" })), call)
+        }
+    }
+
+    fn by(agent: &str, event: HookEvent) -> HookEvent {
+        HookEvent {
+            agent_id: Some(agent.into()),
+            ..event
+        }
+    }
+
+    #[test]
+    fn an_agent_sent_to_the_background_unasked_is_a_wait_until_it_ends() {
+        let mut l = Loot::default();
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&tool("Stop", "", json!({})));
+        assert!(l.waiting_on_own_work());
+        l.hear(&prompt(&ended("toolu_a", "Agent \"x\" finished")));
+        assert!(!l.waiting_on_own_work());
+        assert!(l.sent.is_empty());
+
+        // The other marker, and one that ran in the foreground.
+        l.hear(&HookEvent {
+            tool_response: Some(json!({ "isAsync": true })),
+            ..launched("a2", "toolu_b")
+        });
+        assert!(l.waiting_on_own_work());
+        let mut l = Loot::default();
+        l.hear(&HookEvent {
+            tool_response: Some(json!({ "status": "completed", "agentId": "a3" })),
+            ..launched("a3", "toolu_c")
+        });
+        assert!(!l.waiting_on_own_work());
+    }
+
+    #[test]
+    fn an_agents_own_stop_ends_it_and_nothing_else() {
+        let mut l = Loot::default();
+        l.hear(&with_id(background_bash(), "toolu_dev"));
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&by("someone", HookEvent::synthetic("SubagentStop")));
+        assert_eq!(l.outstanding, ["toolu_dev", "toolu_a"]);
+        l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
+        assert_eq!(l.outstanding, ["toolu_dev"]);
+    }
+
+    #[test]
+    fn an_agent_with_work_of_its_own_outlives_its_stop() {
+        let mut l = Loot::default();
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&by("a1", launched("a2", "toolu_nested")));
+        l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
+        assert_eq!(l.outstanding, ["toolu_a"]);
+        l.hear(&prompt(&ended("toolu_a", "Agent \"x\" finished")));
+        assert!(!l.waiting_on_own_work());
     }
 
     #[test]

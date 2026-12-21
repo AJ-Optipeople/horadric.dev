@@ -295,6 +295,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reattached_tile_works_until_its_last_agent_ends() {
+        let now = std::time::SystemTime::now();
+        let mut s = horadric_core::Session::new("t", "t", "C:/repo");
+        s.apply(&HookEvent::synthetic(HookEvent::REGISTER), now);
+        let mut hear = |state: State, resync: bool| {
+            s.hear_stream(state.background, state.agents.clone());
+            if let Some(e) = state.event(&s.phase, None, resync) {
+                s.apply(&e, now);
+            }
+            s.phase.clone()
+        };
+        // A dev server runs on beside the agent, and after it.
+        let with = |agents: Vec<(String, String)>| State {
+            background: Some(agents.len() + 1),
+            agents: Some(agents),
+            ..at_rest()
+        };
+        let agent = vec![("a1".to_string(), "Explore".to_string())];
+        assert_eq!(hear(with(agent.clone()), true), Phase::Working);
+        assert_eq!(hear(with(agent), false), Phase::Working);
+        assert_eq!(hear(with(vec![]), false), Phase::Done);
+    }
+
+    #[test]
     fn an_ask_names_its_tool_and_a_new_one_is_said_again() {
         let input = serde_json::json!({"command": "ls"});
         let asking = State {

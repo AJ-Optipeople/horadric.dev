@@ -79,6 +79,8 @@ pub struct Hireling {
     told: bool,
     /// Whether its own `SubagentStop` came, which no roster overrules.
     stopped: bool,
+    /// Whether the last roster had it.
+    listed: bool,
     pub tools: u32,
     pub tokens: u64,
     /// Its own transcript, once known.
@@ -105,6 +107,7 @@ impl Hireling {
             tool: None,
             told: false,
             stopped: false,
+            listed: false,
             tools: 0,
             tokens: 0,
             transcript: None,
@@ -208,7 +211,19 @@ impl Band {
         let name = e.hook_event_name.as_str();
         match name {
             HookEvent::AGENTS => {
-                for a in e.agents.iter().flatten() {
+                let Some(agents) = &e.agents else {
+                    return;
+                };
+                // A roster is always the whole list, so one it had and has
+                // no more is over, stop or no stop. One it never had may
+                // only not be on it yet.
+                for h in self.hirelings.iter_mut().filter(|h| h.listed) {
+                    h.listed = agents.iter().any(|a| a.agent_id == h.id);
+                    if !h.listed && h.lot.at_work() {
+                        h.end(Lot::Done, now);
+                    }
+                }
+                for a in agents {
                     self.roster(a, now);
                 }
                 return;
@@ -352,6 +367,7 @@ impl Band {
 
     fn roster(&mut self, a: &ModAgent, now: SystemTime) {
         let h = self.get(&a.agent_id, now);
+        h.listed = true;
         if !a.agent_type.is_empty() {
             h.kind = a.agent_type.clone();
         }
@@ -773,6 +789,43 @@ mod tests {
         assert!(b.shown(t(60), false).is_empty());
         b.hear(&ev("UserPromptSubmit"), t(70));
         assert!(b.hirelings.is_empty());
+    }
+
+    #[test]
+    fn one_gone_from_the_roster_is_over_but_one_never_on_it_is_not() {
+        let listing = |ids: &[&str]| HookEvent {
+            agents: Some(
+                (ids.iter())
+                    .map(|id| ModAgent {
+                        agent_id: id.to_string(),
+                        status: "running".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..ev(HookEvent::AGENTS)
+        };
+        let mut b = Band::default();
+        // After a reload the first word may be a tool's, then a roster that
+        // is empty or has only some.
+        let mut pre = sub("PreToolUse", "a1");
+        pre.tool_name = Some("Bash".into());
+        b.hear(&pre, t(0));
+        b.hear(&listing(&[]), t(1));
+        b.hear(&listing(&["a2"]), t(2));
+        assert_eq!(b.hirelings[0].lot, Lot::Working);
+        b.hear(&listing(&["a1", "a2"]), t(3));
+        // No list at all says nothing of anyone.
+        b.hear(&ev(HookEvent::AGENTS), t(4));
+        b.hear(&listing(&["a1"]), t(5));
+        assert_eq!(b.hirelings[0].lot, Lot::Working);
+        assert_eq!(
+            (b.hirelings[1].lot, b.hirelings[1].ended),
+            (Lot::Done, Some(t(5)))
+        );
+        // Listed again, it works again.
+        b.hear(&listing(&["a1", "a2"]), t(6));
+        assert_eq!(b.hirelings[1].lot, Lot::Working);
     }
 
     #[test]
