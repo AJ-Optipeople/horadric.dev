@@ -102,6 +102,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use self::edge::Edge;
 use self::float::Float;
 use self::place::Box4;
+use crate::app::hireling::goals;
 use crate::menu::{self, Item};
 use crate::window::Shared;
 
@@ -1119,6 +1120,8 @@ const HIDE: usize = 7;
 const STOP: usize = 8;
 const EDGE_FACE: usize = 9;
 const PICK: usize = 10;
+/// The first running goal's line, and one more for each after it.
+const GOALS: usize = 100;
 
 /// The right click's menu: everything the cube does not show. Its modal
 /// loop runs inside the cube's message, so nothing the loop handles may
@@ -1140,6 +1143,13 @@ pub(crate) fn open_menu() {
     let mut items = vec![];
     if working() {
         items.push(Item::action(STOP, "Stop"));
+        items.push(Item::Separator);
+    }
+    let goals = goals::menu_lines();
+    if !goals.is_empty() {
+        for (i, (_, line)) in goals.iter().enumerate() {
+            items.push(Item::action(GOALS + i, line));
+        }
         items.push(Item::Separator);
     }
     items.extend([
@@ -1187,6 +1197,11 @@ pub(crate) fn open_menu() {
         Some(SETTINGS) => crate::app::open_hireling_settings(),
         Some(PICK) => send(Event::PickKeys),
         Some(HIDE) => hide(),
+        Some(i) if i >= GOALS => {
+            if let Some((goal, _)) = goals.get(i - GOALS) {
+                goals::ask_stop(goal);
+            }
+        }
         _ => {}
     }
 }

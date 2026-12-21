@@ -123,7 +123,16 @@ const DOER_SETTINGS: &str = r#"{"env":{"ENABLE_TOOL_SEARCH":"true"}}"#;
 /// of `plugins` off. Its effort stays the human's default: it is there for
 /// the hard tasks.
 pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
-    let system = crate::hireling_grants::DOER_SYSTEM;
+    strong_args(crate::hireling_grants::DOER_SYSTEM, model, plugins)
+}
+
+/// The arguments of a goal's brain ([`crate::hireling_goals`]): the
+/// doer's, with a prompt of its own.
+pub fn brain_args(model: &str, plugins: &[String]) -> Vec<String> {
+    strong_args(crate::hireling_goals::SYSTEM, model, plugins)
+}
+
+fn strong_args(system: &str, model: &str, plugins: &[String]) -> Vec<String> {
     let mut args = with_model(hireling_talk::args_for(system), model);
     args.push(format!(
         "--disallowedTools={}",
@@ -263,6 +272,19 @@ mod tests {
         assert_eq!(d, crate::hireling_grants::DOER_SYSTEM);
         assert!(!d.contains("one short plain sentence"));
         assert!(system(&talker_args(TALKER_MODEL, &[])).contains("one short plain sentence"));
+    }
+
+    #[test]
+    fn a_brain_is_the_doer_with_a_prompt_of_its_own() {
+        let but_the_prompt = |args: Vec<String>| -> Vec<String> {
+            (args.into_iter())
+                .filter(|a| !a.starts_with("--system-prompt="))
+                .collect()
+        };
+        let brain = brain_args(DOER_MODEL, &[]);
+        let system = format!("--system-prompt={}", crate::hireling_goals::SYSTEM);
+        assert!(brain.contains(&system));
+        assert_eq!(but_the_prompt(brain), but_the_prompt(doer_args(DOER_MODEL, &[])));
     }
 
     #[test]

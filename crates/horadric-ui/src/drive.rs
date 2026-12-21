@@ -97,6 +97,10 @@ impl App {
                      them only when resumed inside Horadric.",
                 ));
             }
+            let op = call.body["op"].as_str().unwrap_or_default();
+            if let Some(answer) = super::hireling::goals::takeover_answer(&call.session, op) {
+                return call.reply.send(answer);
+            }
             return self.takeover_call(call);
         }
         // The trail and the companion are no project's either. The key
@@ -128,6 +132,9 @@ impl App {
                 ));
             }
             let op = op.to_string();
+            let Some(call) = self.hireling_goal_call(&op, call) else {
+                return;
+            };
             return match op.as_str() {
                 "hireling.hand_over" => self.hireling_call(&op, call),
                 _ => self.hireling_reach(&op, call),

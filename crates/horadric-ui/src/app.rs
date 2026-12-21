@@ -848,6 +848,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.hireling_talker_model.clone(),
         saved.hireling_doer_model.clone(),
     );
+    hireling::goals::load(&saved);
     crate::orb::set_fog(saved.hireling_fog.unwrap_or(true));
     crate::orb::set_simple(saved.hireling_simple_cube);
     crate::orb::set_face(saved.hireling_face);
@@ -9873,6 +9874,7 @@ impl App {
     /// ages, save what changed.
     fn tick(&mut self) {
         self.hireling_doer_tend();
+        self.hireling_goals_tend();
         self.takeover_orb_tend();
         self.hireling_tick();
         if self
@@ -10131,6 +10133,7 @@ impl App {
             ..Default::default()
         };
         hireling::held_key::save(&mut state);
+        hireling::goals::save(&mut state);
         state
     }
 

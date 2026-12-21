@@ -186,7 +186,10 @@ impl App {
     /// The project `query` names: its name, folder and key. A folder that
     /// is there is one too, though Horadric has not worked in it yet, as
     /// the human may start a session in any.
-    fn hireling_project(&self, query: &str) -> Result<(String, PathBuf, String), String> {
+    pub(super) fn hireling_project(
+        &self,
+        query: &str,
+    ) -> Result<(String, PathBuf, String), String> {
         let known = self.hireling_known();
         let i = match reach::pick_project(query, self.hireling_staged().as_ref(), &known) {
             Ok(i) => i,
@@ -230,7 +233,11 @@ impl App {
     }
 
     /// The session `query` names, of `project` when one is given.
-    fn hireling_pick(&self, query: &str, project: Option<&str>) -> Result<Candidate, String> {
+    pub(super) fn hireling_pick(
+        &self,
+        query: &str,
+        project: Option<&str>,
+    ) -> Result<Candidate, String> {
         let list = self.hireling_candidates();
         reach::pick_session(query, project, self.hireling_staged().as_ref(), &list).cloned()
     }

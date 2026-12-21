@@ -297,6 +297,14 @@ pub struct SavedState {
     /// ([`crate::hireling_models::DOER_MODEL`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_doer_model: Option<String>,
+    /// The goals the Hireling works on and those that ended lately, so a
+    /// reload goes on with them ([`crate::hireling_goals`]).
+    #[serde(default, skip_serializing_if = "no_goals")]
+    pub hireling_goals: crate::hireling_goals::Goals,
+    /// The goals that ended and the human was not told of yet, the oldest
+    /// first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hireling_goals_untold: Vec<crate::hireling_goals::Goal>,
     /// Whether the Hireling's cube floats in fog (orb/float.rs). None is
     /// on, the default, so a state file that never said is on too; only
     /// turning it off in Settings writes it.
@@ -340,6 +348,11 @@ pub struct SavedState {
     /// One not here has its default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hotkeys: BTreeMap<String, String>,
+}
+
+/// Whether no goal was ever given, so the state file says nothing of them.
+fn no_goals(goals: &crate::hireling_goals::Goals) -> bool {
+    *goals == Default::default()
 }
 
 /// A fresh state is what an empty file reads as, so a switch that starts
