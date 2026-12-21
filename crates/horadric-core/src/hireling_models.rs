@@ -233,7 +233,7 @@ mod tests {
     fn the_doer_has_the_talkers_fence_and_no_bypass() {
         let d = doer_args(DOER_MODEL, &[]);
         for flag in [
-            "--tools=",
+            "--tools=WebSearch,WebFetch",
             "--strict-mcp-config",
             "--permission-mode=dontAsk",
         ] {

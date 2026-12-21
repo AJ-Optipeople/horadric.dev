@@ -123,13 +123,9 @@ pub enum Command {
         fresh: Fresh,
         go: bool,
     },
-    /// A web search. `web` when the words said the web ("google X",
-    /// "search the web for X"); a plain "search for X" is a web search
-    /// only with a browser in front, since in Outlook it means the mail.
-    Search {
-        query: String,
-        web: bool,
-    },
+    /// A search in the browser in front: "search for X". Not one with no
+    /// browser in front, since in Outlook it means the mail.
+    Search { query: String },
     /// A program by what the Start menu calls it, normalised.
     Launch(String),
     /// A key or chord in takeover's notation: "ctrl+s", "enter".
@@ -675,7 +671,13 @@ fn chord(ws: &[&str], bare: bool) -> Option<String> {
     Some(out)
 }
 
+/// Said for the web, not for the window in front: never a reflex. The
+/// talker finds it out itself with its web tools and says the answer
+/// (decided 2026-12-21), where this reflex put a page of results on the
+/// human's screen for them to read.
 pub(super) const SEARCH_WEB: &[&[&str]] = &[
+    &["look", "up"],
+    &["slå", "op"],
     &["search", "the", "web", "for"],
     &["search", "the", "internet", "for"],
     &["search", "online", "for"],
@@ -695,11 +697,9 @@ pub(super) const SEARCH_WEB: &[&[&str]] = &[
 pub(super) const SEARCH: &[&[&str]] = &[
     &["search", "for"],
     &["do", "a", "search", "for"],
-    &["look", "up"],
     &["search"],
     &["søg", "efter"],
     &["søg", "på"],
-    &["slå", "op"],
     &["søg"],
 ];
 
@@ -911,13 +911,11 @@ pub fn parse(text: &str) -> Option<Command> {
     if let Some(c) = chord(&plain, true) {
         return Some(Command::Press(c));
     }
-    if let Some((p, web)) = SEARCH_WEB
-        .iter()
-        .map(|p| (p, true))
-        .chain(SEARCH.iter().map(|p| (p, false)))
-        .find(|(p, _)| starts(ws, p) && ws.len() > p.len())
-    {
-        return search(text, &ws[p.len()..], web);
+    if SEARCH_WEB.iter().any(|p| starts(ws, p) && ws.len() > p.len()) {
+        return None;
+    }
+    if let Some(p) = SEARCH.iter().find(|p| starts(ws, p) && ws.len() > p.len()) {
+        return search(text, &ws[p.len()..]);
     }
     if let Some(p) = START.iter().find(|p| starts(ws, p) && ws.len() > p.len()) {
         let rest = &ws[p.len()..];
@@ -1016,7 +1014,7 @@ fn raw_from<'t>(text: &'t str, a: &Word, b: &Word) -> &'t str {
     &text[a.at..end]
 }
 
-fn search(text: &str, ws: &[Word], web: bool) -> Option<Command> {
+fn search(text: &str, ws: &[Word]) -> Option<Command> {
     if more_acts(ws) || ws.len() > LONGEST_QUERY {
         return None;
     }
@@ -1031,7 +1029,6 @@ fn search(text: &str, ws: &[Word], web: bool) -> Option<Command> {
         .trim();
     (!query.is_empty()).then(|| Command::Search {
         query: query.to_string(),
-        web,
     })
 }
 

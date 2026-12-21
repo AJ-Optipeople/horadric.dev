@@ -18,9 +18,7 @@ fn short(r: Option<Command>) -> String {
             }
             s
         }
-        Some(Command::Search { query, web }) => {
-            format!("search:{query}{}", if web { ":web" } else { "" })
-        }
+        Some(Command::Search { query }) => format!("search:{query}"),
         Some(Command::Launch(n)) => format!("start:{n}"),
         Some(Command::Press(k)) => format!("press:{k}"),
         Some(Command::Window(d)) => format!("win:{d:?}"),
@@ -171,40 +169,27 @@ const SAID: &[(&str, &str)] = &[
     ("gå lige til youtube", "site:https://www.youtube.com:go"),
     ("øh åbn facebook", "site:https://www.facebook.com"),
     ("åbn youtube venligst", "site:https://www.youtube.com"),
-    // Searches.
-    (
-        "google best pizza in aarhus",
-        "search:best pizza in aarhus:web",
-    ),
-    (
-        "Google the weather tomorrow.",
-        "search:the weather tomorrow:web",
-    ),
-    (
-        "search google for rust tutorials",
-        "search:rust tutorials:web",
-    ),
-    (
-        "search the web for cheap flights",
-        "search:cheap flights:web",
-    ),
+    // Searches in the browser in front.
     (
         "search for cheap flights to london",
         "search:cheap flights to london",
     ),
     ("search for salt and pepper", "search:salt and pepper"),
-    ("look up the capital of peru", "search:the capital of peru"),
-    ("can you google tom and jerry", "search:tom and jerry:web"),
     ("søg efter billige fly", "search:billige fly"),
-    (
-        "søg på google efter vejret i morgen",
-        "search:vejret i morgen:web",
-    ),
-    (
-        "google efter opskrift på boller",
-        "search:opskrift på boller:web",
-    ),
     ("søg efter brød og smør", "search:brød og smør"),
+    // Said for the web: the talker finds it out and says it, no page.
+    ("google best pizza in aarhus", "-"),
+    ("Google the weather tomorrow.", "-"),
+    ("search google for rust tutorials", "-"),
+    ("search the web for cheap flights", "-"),
+    ("search the internet for cheap flights", "-"),
+    ("search online for rust tutorials", "-"),
+    ("look up the capital of peru", "-"),
+    ("can you google tom and jerry", "-"),
+    ("søg på google efter vejret i morgen", "-"),
+    ("søg på nettet efter vejret i morgen", "-"),
+    ("google efter opskrift på boller", "-"),
+    ("slå op hvad hovedstaden i Peru hedder", "-"),
     // Programs.
     ("start notepad", "start:notepad"),
     ("Start Notepad.", "start:notepad"),

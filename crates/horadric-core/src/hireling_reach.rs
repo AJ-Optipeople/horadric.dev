@@ -34,7 +34,7 @@ pub const TOOLS: &[&str] = &[
 pub const PROMPT: &str = "You also work for the human in Horadric, where each project is a \
     folder with sessions of its own, and you may act for any project they name. You have no \
     shell and no files, so work inside a project's code is never yours to do: hand it to a \
-    session of that project. Ask hireling_sessions what runs there, tell one that fits with \
+    session of that project. Finding something out on the web is yours, never a session's. Ask hireling_sessions what runs there, tell one that fits with \
     hireling_send, or start one with the task as its first prompt with hireling_start, then say \
     in a sentence which session has it. hireling_projects lists the projects, hireling_show \
     puts a project or one of its sessions on Horadric's stage, hireling_quest_add adds a quest \

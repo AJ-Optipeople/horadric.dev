@@ -202,8 +202,8 @@ pub(super) fn run(job: Job) {
             trace::mark(&turn, "reflex.match", None, "site");
             open_page(&job, &url, fresh, &ev::shown_url(&url));
         }
-        Command::Search { query, web } => {
-            if !web && ev::browser_of(&job.program).is_none() {
+        Command::Search { query } => {
+            if ev::browser_of(&job.program).is_none() {
                 // "search for X" in Outlook is a search of the mail.
                 return missed(&job, "search not in a browser");
             }
