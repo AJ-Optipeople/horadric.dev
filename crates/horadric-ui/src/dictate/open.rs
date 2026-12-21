@@ -65,7 +65,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use horadric_core::hireling_ahead as ahead;
 use horadric_core::hireling_hush::{faded, hush, Hush, Pace};
@@ -161,6 +161,11 @@ const LINGER: usize = ms(1000);
 /// The DSP stops when nothing plays, and when the sound moved to another
 /// output than the one it was opened on.
 const STALLED: usize = ms(60);
+
+/// The microphone is opened anew after this long, for a canceller that
+/// failed to come back, but only between sentences: opening it takes a
+/// moment that would be missing from the middle of one.
+const REFRESH: Duration = Duration::from_secs(180);
 
 /// After the microphone fails, how long before it is tried again.
 const RETRY: Duration = Duration::from_secs(3);
@@ -396,8 +401,8 @@ pub(super) fn written(gen: u64, seq: u64, text: Result<String, String>, took: Du
 }
 
 /// The listening thread: the microphone until `stop`, opened again after
-/// a failure and after dictation's longest recording, each sentence said
-/// as it ends.
+/// a failure and now and then between sentences ([`REFRESH`]), each
+/// sentence said as it ends.
 fn listen(gen: u64, stop: &AtomicBool) {
     // For the output's meter, which lives across the recordings below,
     // each of which sets COM up and lets it go again.
@@ -411,9 +416,11 @@ fn listen(gen: u64, stop: &AtomicBool) {
     let mut failed = false;
     super::tick(true);
     while !stop.load(Ordering::Acquire) {
+        let opened = Instant::now();
         let heard = super::record_both(
             stop,
             true,
+            None,
             &mut |chunk: &[f32], cancelled: Option<&[f32]>| {
                 let written = WRITTEN
                     .lock()
@@ -474,7 +481,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 for out in outs {
                     act(gen, out, &mut turns, kind, through);
                 }
-                false
+                opened.elapsed() >= REFRESH && !ear.voiced()
             },
         );
         match heard {
@@ -1344,10 +1351,13 @@ impl OpenEar {
             return;
         }
         let since = self.end - self.asked_at;
-        // Each writing is of the whole phrase, which has no longest: past
-        // dictation's longest the model rests longer between them, so it
-        // is mostly free when the pause comes and the last one is due.
-        let rest = self.took * (2 + (self.end - self.ear.start) / LONGEST_PHRASE);
+        // A phrase has no longest, but the writer keeps the pieces of it
+        // it has written ([`horadric_memory::pieces`]), so a writing costs
+        // what came since and never much more. Past dictation's longest
+        // the model rests a little longer between them, and no more than
+        // that: the last one, due at the pause, waits for this too.
+        let long = usize::from(self.end - self.ear.start >= LONGEST_PHRASE);
+        let rest = self.took * (2 + long);
         let (ask, early) = if quiet >= EARLY_QUIET {
             // The first early writing of a phrase goes at once. One after
             // a breath waits as drafts do, so long speech with many breaths

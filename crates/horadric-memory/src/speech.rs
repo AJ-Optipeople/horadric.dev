@@ -540,9 +540,10 @@ fn loop_start(tokens: &[u32]) -> usize {
 }
 
 /// Whether nothing was said in `pcm`, too quiet to be speech: a muted
-/// microphone, or the wrong one.
+/// microphone, or the wrong one. Judged by its loudest second: one word
+/// in half a minute of thinking is still said.
 pub fn is_silent(pcm: &[f32]) -> bool {
-    loudness(pcm) < SILENCE
+    pcm.chunks(SAMPLE_RATE).all(|c| loudness(c) < SILENCE)
 }
 
 /// The RMS of `pcm`, 0 for none.
@@ -651,6 +652,8 @@ mod tests {
         assert!(loudness(&[]) < SILENCE);
         let tone: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.1).sin() * 0.1).collect();
         assert!(loudness(&tone) > SILENCE);
+        let word = [vec![0.0; 25 * SAMPLE_RATE], vec![0.02; 6_400]].concat();
+        assert!(!is_silent(&word) && is_silent(&word[..SAMPLE_RATE * 25]));
     }
 
     #[test]

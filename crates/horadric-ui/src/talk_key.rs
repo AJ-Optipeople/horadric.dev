@@ -39,8 +39,8 @@ use std::time::Instant;
 
 use horadric_core::hireling_stops as stops;
 use horadric_core::talk_key::{
-    Act, Build, Built, Button, Combo, Input, Matcher, Mode, Presses, Release, Start, TalkKey, ALT,
-    CTRL, SHIFT,
+    missed_up, Act, Build, Built, Button, Combo, Input, Matcher, Mode, Presses, Release, Start,
+    TalkKey, ALT, CTRL, SHIFT,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -93,12 +93,7 @@ const SET: u32 = WM_USER + 1;
 /// callback returns at once.
 const HEARD_MSG: u32 = WM_USER + 2;
 
-/// A press held this long is let go by itself: an up the hooks never saw
-/// (a secure desktop came between, or the key was let go over a window
-/// of a program that runs as administrator) would hold the microphone
-/// open for good.
-const LONGEST_HOLD_MS: u64 = 60_000;
-/// How often the thread looks at itself: a held press past its longest,
+/// How often the thread looks at itself: a held press whose up it missed,
 /// and a beat this late that Windows may have dropped the hooks for.
 const BEAT_MS: u32 = 1000;
 const STALLED_MS: u128 = 1500;
@@ -413,16 +408,19 @@ fn hooks_out() {
     hook(&MOUSE_HOOK, false, WH_MOUSE_LL);
 }
 
-/// Once a second: a press held past its longest is let go and sent, and
+/// Once a second: a press whose up was missed is let go and sent, and
 /// a late beat means this thread stalled, which Windows may have taken a
 /// hook out for without a word, so both go in again.
 fn beat() {
     let now = now_ms();
     let stuck = PRESSES.with(|p| p.borrow().holding());
-    let too_long = HELD_SINCE
-        .get()
-        .is_some_and(|t| now.saturating_sub(t) > LONGEST_HOLD_MS);
-    if stuck && too_long {
+    let missed = HELD_SINCE.get().is_some_and(|t| {
+        let down = combos()[HELD_SLOT.get()].and_then(|c| c.still_down(mods_now(), key_down));
+        // Muted, nothing listens: then the hold is as long as the quiet.
+        let quiet = crate::dictate::held::quiet_ms().min(now.saturating_sub(t));
+        missed_up(down, quiet)
+    });
+    if stuck && missed {
         handle(Event::Up(HELD_SLOT.get()));
         MATCHER.set(Matcher::default());
     }
@@ -592,7 +590,11 @@ fn ours_in_front() -> bool {
 /// hook sees the down before the key's state says it, so only a repeat
 /// finds it down already.
 fn fresh(vk: u32) -> bool {
-    unsafe { GetAsyncKeyState(vk as i32) >= 0 }
+    !key_down(vk as u16)
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
 /// The modifiers held just before the event the hook is called for: a

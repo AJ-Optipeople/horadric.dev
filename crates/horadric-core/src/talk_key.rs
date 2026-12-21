@@ -395,6 +395,21 @@ impl Combo {
             None => false,
         }
     }
+
+    /// Whether it is still held, from Windows' own state of the keys:
+    /// `mods` the modifiers down and `key` whether a key is. None when
+    /// that state can not say: a key the hook swallowed never reaches it
+    /// and reads as up all the while it is held.
+    pub fn still_down(self, mods: u8, key: impl Fn(u16) -> bool) -> Option<bool> {
+        if mods & self.mods != self.mods {
+            return Some(false);
+        }
+        match self.key {
+            _ if self.swallows() => None,
+            Some(TalkKey::Key(vk)) => Some(key(vk)),
+            _ => Some(true),
+        }
+    }
 }
 
 /// What a hook saw: a key by its virtual key code, or a mouse button.
@@ -834,6 +849,30 @@ fn brief_refusal(key: TalkKey) -> Option<&'static str> {
     })
 }
 
+/// A press whose key Windows says is up, though no up was heard, is let go
+/// after this long without speech. Not at once: a program that types may
+/// lift a modifier for a moment, and in front of a window that runs as
+/// administrator Windows may not tell of the key.
+pub const UP_QUIET_MS: u64 = 30_000;
+
+/// The same where Windows can not say: only silence is left to go by, and
+/// this much of it is no pause to think.
+pub const UNKNOWN_QUIET_MS: u64 = 300_000;
+
+/// Whether the up of a held press was missed (a secure desktop came
+/// between, or the key was let go over a window of a program that runs as
+/// administrator) and the press is to be let go, or it would hold the
+/// microphone open for good. `down` is what [`Combo::still_down`] says,
+/// `quiet_ms` how long no speech was heard. How long it was held never
+/// counts: the human speaks for as long as they like.
+pub fn missed_up(down: Option<bool>, quiet_ms: u64) -> bool {
+    match down {
+        Some(true) => false,
+        Some(false) => quiet_ms >= UP_QUIET_MS,
+        None => quiet_ms >= UNKNOWN_QUIET_MS,
+    }
+}
+
 /// How long a combo that swallows nothing (modifiers only, or a lone
 /// right modifier) is held quietly before anything shows: the microphone
 /// opens at once, its pre-roll keeps the first syllable, but the voice is
@@ -974,6 +1013,27 @@ pub fn tap_does(speaking: bool, working: bool) -> TapDoes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missed_up_lets_a_held_press_go() {
+        let combo = |s: &str| Combo::parse(s).unwrap();
+        let (both, hour) = (CTRL | SHIFT, 3_600_000);
+        let up = |c: Combo, mods, key: bool, quiet| missed_up(c.still_down(mods, |_| key), quiet);
+        // Held, it stays held, an hour of silence too.
+        assert!(!up(combo("Ctrl + Shift"), both, false, hour));
+        assert!(!up(combo("Right Ctrl"), CTRL, true, hour));
+        // Its up was missed: let go, but never under somebody's words.
+        assert!(up(combo("Ctrl + Shift"), CTRL, false, UP_QUIET_MS));
+        assert!(!up(combo("Ctrl + Shift"), 0, false, UP_QUIET_MS - 1));
+        assert!(up(combo("Right Ctrl"), 0, false, UP_QUIET_MS));
+        // A swallowed key reads as up while it is held: a long think does
+        // not end it, only silence no one is thinking through.
+        for c in ["Mouse 5", "F13"].map(combo) {
+            assert_eq!(c.still_down(0, |_| false), None);
+            assert!(!up(c, 0, false, 2 * 60_000));
+            assert!(up(c, 0, false, UNKNOWN_QUIET_MS));
+        }
+    }
 
     #[test]
     fn every_name_reads_back_as_its_key() {

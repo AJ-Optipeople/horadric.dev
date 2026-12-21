@@ -104,8 +104,9 @@ const NOT_TAKEN: &str = "The Hireling's session did not get ready, so nothing wa
     again and a new one starts.";
 
 /// The longest the talker's answer is held for the human's second half
-/// ([`resumed`]): past it the first half goes alone, should the ear never
-/// say how the second ended.
+/// ([`resumed`]) once nobody speaks: past it the first half goes alone,
+/// should the ear never say how the second ended. The second half itself
+/// may be as long as they like.
 const HELD_LONGEST: Duration = Duration::from_secs(30);
 
 /// How long a stopped turn may take to end before it is taken for one
@@ -1213,7 +1214,11 @@ impl App {
         };
         // Not beside a reflex still acting: its end wakes the app. Nor
         // while the human is still saying the rest.
+        let speaking = crate::dictate::open::hearing() || crate::dictate::open::phone::hearing();
         let held = with(|s| {
+            if speaking && s.held.is_some() {
+                s.held = Some(Instant::now());
+            }
             s.held = s.held.filter(|at| at.elapsed() < HELD_LONGEST);
             s.held.is_some() || s.superseded
         });

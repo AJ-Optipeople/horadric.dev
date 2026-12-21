@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use horadric_core::hireling_trace::{self as trace, mark_here};
 use horadric_memory::ears::{self, Ears, Engine, Which};
+use horadric_memory::pieces::Kept;
 use horadric_memory::speech::{self, words::Words, Model};
 
 use crate::hotkey::{Action, Chord};
@@ -79,7 +80,9 @@ pub const WM_DICTATE: u32 = WM_USER + 11;
 /// A shorter press was a tap, and the next tap ends it.
 const HOLD: Duration = Duration::from_millis(400);
 
-/// A recording stops by itself after this, in case the human walked away.
+/// A dictation stops by itself after this, in case the human walked away.
+/// The Hireling's ears never do: they are cut off by nothing but a pause
+/// or their key.
 const LONGEST: Duration = Duration::from_secs(180);
 
 /// What WASAPI is asked for: Whisper's own rate, mono, as floats. Shared
@@ -552,6 +555,10 @@ enum Job {
         turn: String,
         said: horadric_core::hireling_said::Said,
     },
+    /// A piece of what the talk key holds, whole while the human speaks
+    /// on ([`horadric_memory::pieces`]): written ahead, so the wait after
+    /// the key comes up is no longer for having spoken long.
+    Ahead { pcm: Vec<f32> },
     /// What the open microphone heard of a sentence so far, written for
     /// the orb's draft or, once speech stopped, as the sentence's words
     /// ahead of its pause; handed back as its `seq`. Traced in `turn`
@@ -1395,6 +1402,10 @@ fn writer() -> &'static Sender<Job> {
         thread::spawn(move || {
             let mut listener: Option<(Which, Ears)> = None;
             let mut takes: HashMap<u64, Take> = HashMap::new();
+            // The pieces of the Hireling's sentence going on, and the
+            // voice they were written with.
+            let mut kept = Kept::default();
+            let mut kept_with = voice();
             for job in rx {
                 let pane = match &job {
                     Job::Prepare(p)
@@ -1405,7 +1416,10 @@ fn writer() -> &'static Sender<Job> {
                         takes.remove(id);
                         continue;
                     }
-                    Job::Sentence { .. } | Job::Hearing { .. } | Job::Held { .. } => NO_PANE,
+                    Job::Sentence { .. }
+                    | Job::Hearing { .. }
+                    | Job::Ahead { .. }
+                    | Job::Held { .. } => NO_PANE,
                 };
                 if let Job::Begin {
                     id, hints, project, ..
@@ -1434,10 +1448,15 @@ fn writer() -> &'static Sender<Job> {
                         | Job::Begin { .. }
                         | Job::Sentence { .. }
                         | Job::Hearing { .. }
+                        | Job::Ahead { .. }
                         | Job::Held { .. }
                 );
                 if starts && listener.as_ref().is_some_and(|(m, _)| *m != with) {
                     listener = None;
+                    kept.clear();
+                }
+                if starts && std::mem::replace(&mut kept_with, wanted) != wanted {
+                    kept.clear();
                 }
                 if listener.is_none() {
                     match load(pane, with) {
@@ -1464,6 +1483,8 @@ fn writer() -> &'static Sender<Job> {
                                     held::heard(epoch, Err(e), turn, said);
                                     continue;
                                 }
+                                // Said when the key comes up, once.
+                                Job::Ahead { .. } => continue,
                                 _ => {}
                             }
                             DRAFTING.store(false, Ordering::Release);
@@ -1564,8 +1585,9 @@ fn writer() -> &'static Sender<Job> {
                             }
                         };
                         mark("whisper.phrase.start");
-                        let text = write_open(l, &pcm);
+                        let text = write_open(l, &pcm, &mut kept);
                         mark("whisper.phrase");
+                        kept.clear();
                         open::heard(gen, text, turn);
                     }
                     Job::Hearing {
@@ -1586,9 +1608,13 @@ fn writer() -> &'static Sender<Job> {
                         };
                         mark("whisper.phrase.start");
                         let began = Instant::now();
-                        let text = write_open(l, &pcm);
+                        let text = write_open(l, &pcm, &mut kept);
                         mark("whisper.phrase");
                         open::written(gen, seq, text, began.elapsed());
+                    }
+                    Job::Ahead { pcm } => {
+                        // One that failed is written with the rest.
+                        let _ = kept.add(&pcm, |p| hear_open(l, p));
                     }
                     Job::Held {
                         epoch,
@@ -1605,8 +1631,9 @@ fn writer() -> &'static Sender<Job> {
                             );
                         };
                         mark("whisper.phrase.start");
-                        let text = write_open(l, &pcm);
+                        let text = write_open(l, &pcm, &mut kept);
                         mark("whisper.phrase");
+                        kept.clear();
                         held::heard(epoch, text, turn, said);
                     }
                     Job::Drop(_) => {}
@@ -1617,13 +1644,18 @@ fn writer() -> &'static Sender<Job> {
     })
 }
 
-/// What the open microphone heard in `pcm`, with the human's fixes made.
-fn write_open(l: &mut Ears, pcm: &[f32]) -> Result<String, String> {
+/// What one of the Hireling's ears heard in `pcm`, however long, with the
+/// human's fixes made: on the whole, since a fix may span two pieces.
+fn write_open(l: &mut Ears, pcm: &[f32], kept: &mut Kept) -> Result<String, String> {
     let words = words_file()
         .map(|f| Words::load(&f, None))
         .unwrap_or_default();
+    kept.write(pcm, |p| hear_open(l, p)).map(|t| words.apply(&t))
+}
+
+/// One piece of it, as the model hears it.
+fn hear_open(l: &mut Ears, pcm: &[f32]) -> Result<String, String> {
     l.transcribe_from(pcm, &hints(None, ""), "")
-        .map(|t| words.apply(&t))
 }
 
 /// The model, fetched first if it is not here, the bar moved on at each
@@ -1658,20 +1690,22 @@ fn load(pane: isize, model: Which) -> Result<Ears, String> {
 /// stretch of samples handed to `heard` at [`RATE`], mono. The
 /// microphone's name when it ends.
 fn record(stop: &AtomicBool, heard: &mut dyn FnMut(&[f32]) -> bool) -> Result<String, String> {
-    record_both(stop, false, &mut |plain, _| heard(plain))
+    record_both(stop, false, Some(LONGEST), &mut |plain, _| heard(plain))
 }
 
 /// [`record`], and with `cancel` the same microphone through an echo
 /// canceller beside it ([`echo`]), handed over as the second stretch: None
-/// when there is no canceller, so the PC's own sound is not taken out.
+/// when there is no canceller, so the PC's own sound is not taken out. It
+/// ends by itself after `longest`, or never.
 fn record_both(
     stop: &AtomicBool,
     cancel: bool,
+    longest: Option<Duration>,
     heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
 ) -> Result<String, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mic = capture(stop, cancel, heard)
+        let mic = capture(stop, cancel, longest, heard)
             .map_err(|e| format!("The microphone could not be read: {e}"));
         CoUninitialize();
         mic
@@ -1783,17 +1817,19 @@ fn reopened(why: &str, mic: &str) {
 }
 
 /// The microphone, opened again whenever its stream dies, until `stop`,
-/// `heard` says it is done or [`LONGEST`] passed. A Bluetooth headset
+/// `heard` says it is done or `longest` passed, if given. A Bluetooth headset
 /// that switches profiles, or a default that moves, leaves a stream that
 /// errs, sends nothing or sends zeros; held on to, it stayed deaf until
 /// the headset was restarted.
 unsafe fn capture(
     stop: &AtomicBool,
     cancel: bool,
+    longest: Option<Duration>,
     heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
 ) -> windows::core::Result<String> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let began = Instant::now();
+    let over = || longest.is_some_and(|l| began.elapsed() >= l);
     let mut chunk = Vec::with_capacity(RATE as usize / 10);
     let mut done = false;
     let mut empty_reopens = 0u32;
@@ -1818,7 +1854,7 @@ unsafe fn capture(
                 }
                 reopened(&format!("opening failed: {e}"), &name);
                 thread::sleep(Duration::from_millis(200));
-                if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+                if stop.load(Ordering::Acquire) || over() {
                     return Ok(name);
                 }
                 continue;
@@ -1837,7 +1873,7 @@ unsafe fn capture(
             None
         };
         let mut cancelled = Vec::with_capacity(RATE as usize / 10);
-        while !done && !stop.load(Ordering::Acquire) && began.elapsed() < LONGEST {
+        while !done && !stop.load(Ordering::Acquire) && !over() {
             thread::sleep(Duration::from_millis(20));
             chunk.clear();
             let read = drain(&capture, &mut chunk);
@@ -1889,7 +1925,7 @@ unsafe fn capture(
             ));
         }
         thread::sleep(Duration::from_millis(200));
-        if stop.load(Ordering::Acquire) || began.elapsed() >= LONGEST {
+        if stop.load(Ordering::Acquire) || over() {
             return Ok(name);
         }
     }

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use horadric_core::hireling_said::{self as said, keyed, Over, Sample};
 use horadric_core::hireling_trace as trace;
-use horadric_memory::speech;
+use horadric_memory::{pieces, speech};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use super::open::{Fed, Hears, Through};
@@ -65,9 +65,8 @@ const AFTER_UP: usize = ms(120);
 /// says the human meant it: "no" and "yes" are short.
 const MIN_SPEECH: usize = ms(150);
 
-/// A press held longer is cut here and sent: a minute of talk is plenty
-/// for one command, and the writer takes it in one go.
-const LONGEST: usize = ms(60_000);
+/// This many times the room's loudness may be speech ([`Speech::maybe`]).
+const MAYBE_OVER: f32 = 1.5;
 
 /// What the talk key's thread hands the ear's.
 #[derive(Default)]
@@ -94,6 +93,9 @@ static HELD: AtomicBool = AtomicBool::new(false);
 /// A sentence is with the writer.
 static WRITING: AtomicBool = AtomicBool::new(false);
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+/// When the key went down, or anything that may be speech was last heard
+/// since.
+static HEARD_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether the speech model is on this machine. It is never fetched
 /// unasked: hundreds of megabytes.
@@ -118,6 +120,7 @@ pub fn press(turn: &str) -> bool {
     }
     let n = PRESS.fetch_add(1, Ordering::AcqRel) + 1;
     HELD.store(true, Ordering::Release);
+    heard_now();
     let Ok(mut running) = RUNNING.lock() else {
         return false;
     };
@@ -173,6 +176,19 @@ pub fn hearing() -> bool {
     HEARING.load(Ordering::Acquire)
 }
 
+fn heard_now() {
+    if let Ok(mut at) = HEARD_AT.lock() {
+        *at = Some(Instant::now());
+    }
+}
+
+/// How long the held key has heard no speech, for a key whose up was
+/// missed.
+pub fn quiet_ms() -> u64 {
+    let at = HEARD_AT.lock().ok().and_then(|at| *at);
+    at.map_or(u64::MAX, |at| at.elapsed().as_millis() as u64)
+}
+
 /// How loud what is held is this moment, 0 to 1.
 pub fn level() -> f32 {
     f32::from_bits(LEVEL.load(Ordering::Relaxed))
@@ -189,12 +205,31 @@ struct Take {
     n: u64,
     turn: String,
     pcm: Vec<f32>,
+    /// Of it, how much went to the writer ahead, in whole pieces.
+    ahead: usize,
     /// Speech heard in it, in samples.
     speech: usize,
     /// What the PC played under that speech.
     over: Over,
     /// The key came up: send or not, once the sound reaches this length.
     ends: Option<(usize, bool)>,
+}
+
+impl Take {
+    /// The next whole piece the writer can have while the human speaks
+    /// on. There is no longest press: what was said is written as it
+    /// grows, so letting go after minutes waits no longer than after one.
+    fn piece(&mut self) -> Option<Vec<f32>> {
+        let rest = &self.pcm[self.ahead..];
+        let piece = rest[..pieces::cut(rest)?].to_vec();
+        self.ahead += piece.len();
+        Some(piece)
+    }
+
+    /// Whether all of it is heard: only the key coming up says so.
+    fn done(&self) -> bool {
+        self.ends.is_some_and(|(at, _)| self.pcm.len() >= at)
+    }
 }
 
 /// The room's loudness and whether a chunk is speech over it, as
@@ -215,6 +250,13 @@ impl Speech {
         self.floor = Some(floor);
         rms > VOICE.max(floor * OVER_FLOOR)
     }
+
+    /// Whether the chunk just judged may be speech at all, over music the
+    /// PC plays too, which lifts the floor: enough to know the human is
+    /// not done.
+    fn maybe(&self, chunk: &[f32]) -> bool {
+        speech::loudness(chunk) > VOICE.max(self.floor.unwrap_or(0.0) * MAYBE_OVER)
+    }
 }
 
 /// The ear's thread: the microphone, opened again should it fail mid
@@ -234,7 +276,7 @@ fn listen(stop: &AtomicBool) {
         // The plain stream ran while the canceller opened, and the
         // canceller holds nothing of that time.
         let mut opening = true;
-        let got = super::record_both(stop, true, &mut |plain: &[f32], cancelled| {
+        let got = super::record_both(stop, true, None, &mut |plain: &[f32], cancelled| {
             let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
             let speaking = crate::voice::speaking();
             let picked = picks.pick(mix, speaking, plain.len(), cancelled.map(<[f32]>::len));
@@ -265,6 +307,7 @@ fn listen(stop: &AtomicBool) {
                     n,
                     turn,
                     pcm: ring.drain(..).collect(),
+                    ahead: 0,
                     speech: 0,
                     over: Over::default(),
                     ends: None,
@@ -285,6 +328,9 @@ fn listen(stop: &AtomicBool) {
             }
             t.pcm.extend_from_slice(chunk);
             let voiced = room.voiced(chunk);
+            if room.maybe(chunk) {
+                heard_now();
+            }
             if voiced {
                 t.speech += chunk.len();
                 let others = output.as_mut().and_then(Output::others);
@@ -295,11 +341,10 @@ fn listen(stop: &AtomicBool) {
             }
             HEARING.store(voiced, Ordering::Release);
             LEVEL.store(super::open::loudness(chunk).to_bits(), Ordering::Relaxed);
-            let done = match t.ends {
-                Some((at, _)) => t.pcm.len() >= at,
-                None => t.pcm.len() >= LONGEST,
-            };
-            if done {
+            if let Some(pcm) = t.piece() {
+                let _ = super::writer().send(Job::Ahead { pcm });
+            }
+            if t.done() {
                 if let Some(t) = take.take() {
                     finish(t);
                 }
@@ -340,8 +385,7 @@ fn listen(stop: &AtomicBool) {
 /// A press is over: what it held goes to the writer, unless it was a tap
 /// or held no speech.
 fn finish(t: Take) {
-    // Cut at its longest while still held, it is sent all the same.
-    let send = t.ends.is_none_or(|(_, send)| send);
+    let send = t.ends.is_some_and(|(_, send)| send);
     if !send {
         return;
     }
@@ -377,5 +421,35 @@ pub(super) fn heard(epoch: u64, text: Result<String, String>, turn: String, from
         }
         Ok(_) => trace::mark(&turn, "dropped", None, "no words"),
         Err(e) => crate::app::hireling::ear_failed(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_of_ten_minutes_is_heard_whole() {
+        let mut t = Take {
+            n: 1,
+            turn: String::new(),
+            pcm: Vec::new(),
+            ahead: 0,
+            speech: 0,
+            over: Over::default(),
+            ends: None,
+        };
+        let mut went = Vec::new();
+        let all: Vec<f32> = (0..ms(600_000)).map(|i| i as f32).collect();
+        for chunk in all.chunks(ms(20)) {
+            t.pcm.extend_from_slice(chunk);
+            assert!(!t.done());
+            went.extend(t.piece().unwrap_or_default());
+        }
+        // Nothing dropped, nothing twice, little left for the end.
+        assert!(t.pcm == all && went == all[..t.ahead]);
+        assert!(all.len() - t.ahead <= pieces::LONGEST);
+        t.ends = Some((t.pcm.len(), true));
+        assert!(t.done());
     }
 }

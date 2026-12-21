@@ -16,7 +16,7 @@
 //! so the writer, which hands back only a listening's number, needs to
 //! know nothing of phones.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
 use std::thread;
@@ -50,6 +50,14 @@ static GEN: AtomicU64 = AtomicU64::new(PHONE);
 static FEED: Mutex<Option<SyncSender<Vec<i16>>>> = Mutex::new(None);
 /// What the writer gave back, for the ear's thread to take up.
 static WRITTEN: Mutex<Vec<Written>> = Mutex::new(Vec::new());
+
+/// A sentence is being said into the phone.
+static HEARING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a sentence is being said into the phone this moment.
+pub fn hearing() -> bool {
+    HEARING.load(Ordering::Acquire)
+}
 
 /// Whether listening `gen` is the phone's.
 pub(super) fn owns(gen: u64) -> bool {
@@ -156,8 +164,10 @@ fn listen(gen: u64, rx: Receiver<Vec<i16>>) {
             ear.set_output(Sample::Private, crate::voice::speaking(), false);
             outs.extend(ear.hear(piece, every));
         }
+        HEARING.store(ear.voiced(), Ordering::Release);
         for out in outs {
             act(gen, out, &mut turns, None, false);
         }
     }
+    HEARING.store(false, Ordering::Release);
 }
