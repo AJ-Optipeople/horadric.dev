@@ -613,6 +613,9 @@ impl App {
     /// Once a tick: each send waiting on a session brought back goes once
     /// it takes prompts, and is given up after [`BACK_WITHIN`].
     pub(crate) fn hireling_sends_tend(&mut self) {
+        // A stop that came while a send waited holds it as it holds every
+        // command: the send was checked before the stop, not after.
+        let stopped = super::paused();
         let due: Vec<Waiting> = WAITING.with(|w| {
             let mut w = w.borrow_mut();
             let (due, wait): (Vec<Waiting>, Vec<Waiting>) = w.drain(..).partition(|s| {
@@ -620,7 +623,7 @@ impl App {
                     true => crate::folio::ready(&s.id),
                     false => self.runs_here(&s.id) && s.since.elapsed() >= TERMINAL_SETTLES,
                 };
-                up || !s.reply.wanted() || s.since.elapsed() >= BACK_WITHIN
+                stopped || up || !s.reply.wanted() || s.since.elapsed() >= BACK_WITHIN
             });
             *w = wait;
             due
@@ -631,6 +634,7 @@ impl App {
             }
             let (name, project) = (s.shown.0.as_str(), s.shown.1.as_str());
             let answer = match self.runs_here(&s.id) {
+                _ if stopped => Err(STOPPED.to_string()),
                 true => self.hireling_send_now(&s.id, (name, project), &s.text, s.own),
                 false => Err(format!(
                     "{name} in {project} was not running and did not come back within {} s, so \
