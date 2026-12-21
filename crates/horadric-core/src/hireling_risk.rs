@@ -37,7 +37,7 @@ use crate::takeover_programs::Kind;
 mod floor;
 
 pub use floor::{
-    allowance, effect_of, verdict, wording, Call, Effect, Heard, Said, Verdict, Waivers, Wording,
+    covers, effect_of, verdict, wording, Call, Effect, Heard, Said, Verdict, Waivers, Wording,
     BY_FLOOR, BY_NEVER, BY_SENTENCE,
 };
 
@@ -594,32 +594,55 @@ impl Ask {
     }
 }
 
-/// Short answers that say yes, and that say no, in both languages.
+/// Words and phrases that say yes, in both languages.
 const YES_SAID: &[&str] = &[
     "yes",
     "yeah",
     "yep",
     "yup",
+    "yes please",
+    "yes please do",
+    "please do",
     "sure",
     "ok",
     "okay",
+    "alright",
+    "all right",
     "do it",
     "do that",
     "go ahead",
     "go on",
+    "go for it",
+    "absolutely",
+    "of course",
+    "definitely",
+    "correct",
+    "exactly",
     "that is fine",
     "that s fine",
     "fine",
+    "sounds good",
     "ja",
     "jep",
     "jo",
+    "ja tak",
+    "jamen",
+    "javel",
     "gerne",
     "gør det",
     "gør det bare",
+    "kør",
+    "kør på",
+    "selvfølgelig",
+    "klart",
+    "bestemt",
+    "helt sikkert",
+    "korrekt",
     "det er fint",
     "det må du gerne",
     "fint",
 ];
+/// What refuses, said first.
 const NO_SAID: &[&str] = &[
     "no",
     "nope",
@@ -638,11 +661,44 @@ const NO_SAID: &[&str] = &[
     "ikke nu",
     "glem det",
 ];
-/// Words of courtesy that may stand in a yes and say nothing more.
-const YES_COURTESY: &[&str] = &["please", "thanks", "thank you", "tak", "mange tak"];
-/// What may follow a yes and only says the question back: "yes, send it".
-/// By the effect each says back, since a yes that names another effect
-/// than the one asked about answers some other question.
+/// What holds a yes back wherever it stands: a refusal, a condition or a
+/// doubt ("yes but change the subject first", "ja men ikke endnu").
+/// Such an answer is no yes and no no; the question stays up.
+const YES_HELD: &[&str] = &[
+    "no",
+    "not",
+    "don't",
+    "do not",
+    "never",
+    "wait",
+    "hold on",
+    "hang on",
+    "stop",
+    "cancel",
+    "but",
+    "instead",
+    "maybe",
+    "perhaps",
+    "think",
+    "nej",
+    "ikke",
+    "aldrig",
+    "vent",
+    "annuller",
+    "men",
+    "i stedet",
+    "måske",
+    "tror",
+];
+/// What makes a sentence a question, said right after the yes: "okay what
+/// does it say" asks, and answers nothing.
+const QUESTION_WORDS: &[&str] = &[
+    "what", "why", "how", "which", "who", "where", "when", "hvad", "hvorfor", "hvordan", "hvilken",
+    "hvem", "hvor", "hvornår",
+];
+/// The verbs that say a question back, by its effect: "send it" answers
+/// "Send this?". A verb of another effect than the one asked about
+/// answers some other question.
 const YES_ECHO: &[(Effect, &[&str])] = &[
     (
         Effect::Send,
@@ -654,29 +710,26 @@ const YES_ECHO: &[(Effect, &[&str])] = &[
     (Effect::Pay, &["pay", "buy", "betal", "køb"]),
     (Effect::Run, &["run", "kør"]),
 ];
-const YES_ECHO_OF: &[&str] = &["it", "that", "this", "them", "den", "det", "dem"];
-/// What may join a yes to the question said back: "yes go ahead and send
-/// it".
-const YES_ECHO_JOINS: &[&str] = &["and", "og"];
 
 /// The answer `text` gives to a question on the orb: yes, no, or None for
-/// a sentence that is more than an answer. Spoken or typed, a yes must
-/// answer the question itself: the model it would otherwise go to can
-/// not pass it on.
+/// a sentence that is neither. Spoken or typed, a yes must answer the
+/// question itself: the model it would otherwise go to can not pass it
+/// on.
 ///
 /// A no is taken from its first word, whatever follows: refusing is the
-/// safe side. A yes must be the whole utterance, since a sentence that
-/// only starts like one ("okay so then") is somebody thinking aloud or a
-/// command of its own: yes words, courtesy, and at most the question
-/// said back ("yes, send it").
+/// safe side. Otherwise a sentence with a yes word in it is a yes, and so
+/// is the asked question's own verb said back ("send it", "slet den"),
+/// with whatever follows ("yes, send it to Ann"). It is held back by a
+/// condition or a doubt anywhere in it, by a question, and by the verb of
+/// another effect than the one asked about.
 pub fn yes_no(text: &str) -> Option<bool> {
     yes_no_to(text, None)
 }
 
 /// [`yes_no`] for a question about `asked`, the effect its title names
-/// ("Send this?"). The question said back must then be that question:
-/// "ok delete that" to "Send this?" is no yes. It is no no either, so
-/// None: the human meant something, only not this.
+/// ("Send this?"). Only then does its verb alone say yes, and a verb of
+/// another effect makes the sentence no yes: "ok delete that" to "Send
+/// this?" is None, since the human meant something, only not this.
 pub fn yes_no_to(text: &str, asked: Option<Effect>) -> Option<bool> {
     let ws = words(text, false);
     let lead = |list: &[&str], at: usize| {
@@ -691,31 +744,31 @@ pub fn yes_no_to(text: &str, asked: Option<Effect>) -> Option<bool> {
     if lead(NO_SAID, 0).is_some() {
         return Some(false);
     }
-    let (mut at, mut yes) = (0, false);
+    let (mut yes, mut echo, mut other) = (false, false, false);
+    let mut first_other: Option<usize> = None;
+    let mut at = 0;
     while at < ws.len() {
         if let Some(n) = lead(YES_SAID, at) {
-            (at, yes) = (at + n, true);
-        } else if let Some(n) = lead(YES_COURTESY, at) {
-            at += n;
-        } else {
-            break;
+            (yes, at) = (true, at + n);
+            continue;
         }
-    }
-    // The question said back, once, and nothing after it but courtesy.
-    if yes && at < ws.len() {
-        let joined = at + lead(YES_ECHO_JOINS, at).unwrap_or(0);
-        let echo = (YES_ECHO.iter())
-            .filter(|(e, _)| asked.is_none_or(|a| a == *e))
-            .find_map(|(_, said)| lead(said, joined));
-        if let Some(n) = echo {
-            at = joined + n;
-            at += usize::from(lead(YES_ECHO_OF, at).is_some());
-            while let Some(n) = lead(YES_COURTESY, at).filter(|_| at < ws.len()) {
-                at += n;
+        if lead(YES_HELD, at).is_some() {
+            return None;
+        }
+        first_other.get_or_insert(at);
+        for (e, said) in YES_ECHO {
+            if lead(said, at).is_some() {
+                match asked {
+                    Some(a) if a == *e => echo = true,
+                    Some(_) => other = true,
+                    None => {}
+                }
             }
         }
+        at += 1;
     }
-    (yes && at == ws.len()).then_some(true)
+    let asks = text.contains('?') || first_other.is_some_and(|i| lead(QUESTION_WORDS, i).is_some());
+    ((yes || echo) && !other && !asks).then_some(true)
 }
 
 /// How the engine's sentence for a typing ends when Enter follows it, so
@@ -1312,6 +1365,23 @@ mod tests {
             "ok delete that",
             "ja, slet den",
             "ja send den tak",
+            // More ways to say it.
+            "yes please do",
+            "go for it",
+            "Absolutely",
+            "of course",
+            "please do",
+            "correct",
+            "sure",
+            "do it",
+            "selvfølgelig",
+            "kør",
+            "kør på",
+            // Words after the yes do not undo it.
+            "yes send it to Ann and then open Teams",
+            "yes send it to Bo",
+            "sure thing boss",
+            "ok and now the next one",
         ] {
             assert_eq!(yes_no(yes), Some(true), "{yes:?}");
         }
@@ -1334,15 +1404,15 @@ mod tests {
             assert_eq!(yes_no(no), Some(false), "{no:?}");
         }
         for neither in [
-            "yes send it to Ann and then open Teams",
-            "okay so then",
-            "ok and now the next one",
             "yes but change the subject first",
-            "sure thing boss",
             "yeah I think",
             "okay what does it say",
-            "yes send it to Bo",
+            "ok, is that the right one?",
+            "yes, maybe later",
             "ja men ikke endnu",
+            "ja, måske",
+            "yes, not that one",
+            // With no question named, its verb alone says nothing.
             "send it",
             "please",
             "open linkedin",
@@ -1356,18 +1426,31 @@ mod tests {
 
     #[test]
     fn a_yes_must_answer_the_question_that_was_asked() {
-        // The question said back, as its own effect.
+        // The question said back, alone or with a yes, as its own effect.
         for yes in [
             "yes send it",
             "Yes, send it",
             "ja send den tak",
             "ok post it",
             "ja del den",
+            "send it",
+            "send den",
+            "Send it to Ann",
+            "reply",
         ] {
             assert_eq!(yes_no_to(yes, Some(Effect::Send)), Some(true), "{yes:?}");
         }
+        for yes in ["delete it", "slet den", "remove them", "yes delete all of them"] {
+            assert_eq!(yes_no_to(yes, Some(Effect::Delete)), Some(true), "{yes:?}");
+        }
         // Another effect's words are some other question's yes.
-        for other in ["ok delete that", "ja, slet den", "yes pay", "yes run it"] {
+        for other in [
+            "ok delete that",
+            "ja, slet den",
+            "yes pay",
+            "yes run it",
+            "delete it",
+        ] {
             assert_eq!(yes_no_to(other, Some(Effect::Send)), None, "{other:?}");
         }
         assert_eq!(
@@ -1378,6 +1461,7 @@ mod tests {
         assert_eq!(yes_no_to("yes send it", Some(Effect::Delete)), None);
         assert_eq!(yes_no_to("ja betal", Some(Effect::Pay)), Some(true));
         assert_eq!(yes_no_to("yes run it", Some(Effect::Run)), Some(true));
+        assert_eq!(yes_no_to("kør det", Some(Effect::Run)), Some(true));
         // A plain yes and a no answer whatever was asked.
         for asked in [None, Some(Effect::Send), Some(Effect::Delete)] {
             for yes in [
@@ -1388,6 +1472,10 @@ mod tests {
                 "ja det er fint",
                 "that's fine",
                 "ja, gør det bare",
+                "go for it",
+                "ja tak",
+                "yes and",
+                "okay so then",
             ] {
                 assert_eq!(yes_no_to(yes, asked), Some(true), "{yes:?} {asked:?}");
             }
@@ -1401,10 +1489,10 @@ mod tests {
                 assert_eq!(yes_no_to(no, asked), Some(false), "{no:?} {asked:?}");
             }
             for neither in [
-                "okay so then",
-                "ok and now the next one",
-                "yes and",
+                "yes but wait",
                 "ja men ikke endnu",
+                "what is it",
+                "open Teams",
             ] {
                 assert_eq!(yes_no_to(neither, asked), None, "{neither:?} {asked:?}");
             }

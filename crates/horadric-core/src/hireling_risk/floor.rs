@@ -10,10 +10,11 @@
 //!   facts alone (the control, its name, the key, the text, the program).
 //! - [`verdict`]`(ask, &heard, &call, &mut waivers)`: whether the action
 //!   goes or is asked, for every value of the `hireling_ask` setting.
-//! - [`allowance`]`(sentence, effect, &asked)`: how many actions of an
-//!   effect a sentence commands. A clause that says not to, or asks,
-//!   commands none. [`Waivers`] counts them off, so one "send it" covers
-//!   one send, and `give_back` returns one when the action failed.
+//! - [`covers`]`(sentence, effect, &asked)`: whether a sentence commands
+//!   an effect. A clause that says not to, or asks, commands nothing. A
+//!   clause that does covers every action of that effect while its turn
+//!   lasts: "delete all these spam mails" is asked about no mail of them.
+//!   [`Waivers`] remembers what the sentence covered once its turn is over.
 //! - [`wording`]`(effect, &asked, program)`: the question, built only
 //!   from local facts, never from the model's own description.
 //!
@@ -1075,17 +1076,16 @@ fn clause_commands(clause: &str, e: Effect, a: &Asked) -> bool {
     !only_asks(&ws) && verb_at(&ws, e).is_some_and(|(at, n)| !negated(&ws, at, n))
 }
 
-/// How many actions with `effect` the human's sentence commands: one for
-/// each clause that says it ("send it to Ann and send it to Bo" is two).
-/// Failing that, one when the sentence names the element itself ("click
-/// Yes") or says to press Enter and the action is that Enter. The action
-/// tells which program is in front: before a terminal, "list the files"
-/// commands the line that lists them.
-pub fn allowance(sentence: &str, effect: Effect, a: &Asked) -> usize {
+/// Whether the human's sentence commands actions with `effect`: some
+/// clause says it, or failing that the sentence names the element itself
+/// ("click Yes") or says to press Enter and the action is that Enter. A
+/// clause covers every action of the effect, not one: "reply to everyone
+/// who asked" is many sends. The action tells which program is in front:
+/// before a terminal, "list the files" commands the line that lists them.
+pub fn covers(sentence: &str, effect: Effect, a: &Asked) -> bool {
     let all = clauses(sentence);
-    let said = all.iter().filter(|c| clause_commands(c, effect, a)).count();
-    if said > 0 {
-        return said;
+    if all.iter().any(|c| clause_commands(c, effect, a)) {
+        return true;
     }
     // "Don't click Send" names the button and commands nothing.
     let plain: Vec<String> = (all.into_iter())
@@ -1101,7 +1101,7 @@ pub fn allowance(sentence: &str, effect: Effect, a: &Asked) -> usize {
     // not for another effect the model declares on top: "send it" names
     // a Send button and does not command a delete.
     let by_name = named(&plain, a) && effect_of(a).is_none_or(|own| own == effect);
-    usize::from(by_name || by_enter)
+    by_name || by_enter
 }
 
 /// Where the human's sentence came from. A sentence heard while the
@@ -1126,7 +1126,7 @@ pub struct Heard<'a> {
     pub said: Said,
     pub sentence: &'a str,
     /// The turn the sentence began, none when no turn of the human's is
-    /// under way. A new turn starts the count of waivers afresh.
+    /// under way. Once it is over the sentence covers nothing new.
     pub turn: Option<&'a str>,
 }
 
@@ -1152,23 +1152,22 @@ impl Call<'_> {
     }
 }
 
-/// The waivers a sentence has given so far, by effect: a single "send it"
-/// does not cover three sends.
+/// What a sentence has covered so far, by effect. While its turn is under
+/// way a commanding sentence covers every action of the effect; once the
+/// turn is over (the doer's report) it covers nothing it did not already,
+/// so words of an earlier turn do not go on sending.
 #[derive(Debug, Default)]
 pub struct Waivers {
     sentence: String,
     turn: Option<String>,
-    used: [usize; 4],
-    /// The dialogs still to come that confirm an action already counted
-    /// off: "delete it" and the "Are you sure?" it raises are one delete.
-    owed: [usize; 4],
+    covered: [bool; 4],
 }
 
 impl Waivers {
-    /// Starts the count afresh unless this is the sentence counted so
-    /// far: the same one in the same turn, or that one with more said
-    /// while the Hireling worked, which the app joins on a new line. The
-    /// same words said again in a new turn are a new command.
+    /// Starts afresh unless this is the sentence followed so far: the
+    /// same one in the same turn, or that one with more said while the
+    /// Hireling worked, which the app joins on a new line. The same words
+    /// said again in a new turn are a new command.
     fn follow(&mut self, sentence: &str, turn: Option<&str>) {
         let joined = !self.sentence.is_empty()
             && sentence
@@ -1176,8 +1175,7 @@ impl Waivers {
                 .is_some_and(|more| more.starts_with('\n'));
         let new_turn = turn.is_some() && turn != self.turn.as_deref();
         if !(joined || (sentence == self.sentence && !new_turn)) {
-            self.used = [0; 4];
-            self.owed = [0; 4];
+            self.covered = [false; 4];
         }
         self.sentence = sentence.to_string();
         if let Some(turn) = turn {
@@ -1185,41 +1183,32 @@ impl Waivers {
         }
     }
 
-    /// Whether the sentence still covers an action with all of `effects`,
-    /// counting it off when it does. The dialog that asks whether a
-    /// counted action is meant goes with that action and is not counted
-    /// again, or every commanded delete would be asked about after all.
+    /// Whether the sentence covers an action with all of `effects`. The
+    /// dialog that asks whether a covered action is meant ("Are you
+    /// sure?") goes with that action, even when only the element's name
+    /// was said. With no turn under way, an effect already covered once
+    /// is not covered again.
     pub fn take(&mut self, heard: &Heard, effects: &[Effect], a: &Asked) -> bool {
         self.follow(heard.sentence, heard.turn);
         let confirms = !a.texts.is_empty() && presses_in_dialog(a);
-        if confirms && !effects.is_empty() && effects.iter().all(|e| self.owed[e.at()] > 0) {
-            for e in effects {
-                self.owed[e.at()] -= 1;
-            }
+        let all_covered = effects.iter().all(|e| self.covered[e.at()]);
+        if confirms && !effects.is_empty() && all_covered {
             return true;
         }
-        let free = (effects.iter()).all(|e| self.used[e.at()] < allowance(heard.sentence, *e, a));
+        let in_turn = heard.turn.is_some();
+        let free = (effects.iter())
+            .all(|e| (in_turn || !self.covered[e.at()]) && covers(heard.sentence, *e, a));
         if free {
             for e in effects {
-                self.used[e.at()] += 1;
-                if !confirms {
-                    self.owed[e.at()] += 1;
-                }
+                self.covered[e.at()] = true;
             }
         }
         free
     }
 
-    /// Gives back the waiver an action with `effect` took, for one that
-    /// was let through and then failed: nothing was sent or deleted, so
-    /// the sentence still commands it and the next try is not asked. The
-    /// confirming dialog the failed action would have raised is no longer
-    /// awaited either.
-    pub fn give_back(&mut self, effect: Effect) {
-        let at = effect.at();
-        self.used[at] = self.used[at].saturating_sub(1);
-        self.owed[at] = self.owed[at].saturating_sub(1);
-    }
+    /// Kept so callers compile: with no count there is nothing to give
+    /// back, since a failed action's retry is covered as the first was.
+    pub fn give_back(&mut self, _effect: Effect) {}
 }
 
 /// What becomes of an action of the Hireling's.
@@ -1237,8 +1226,8 @@ pub const BY_SENTENCE: &str = "the human's own sentence asked for it";
 pub const BY_FLOOR: &str = "it neither sends, deletes, pays nor runs a command";
 
 /// Whether the Hireling's action goes or is asked, as the `hireling_ask`
-/// setting says. A waiver is counted off in `waivers` only under
-/// [`Ask::Floor`], and only when the action goes.
+/// setting says. `waivers` is kept only under [`Ask::Floor`], and only
+/// when the action goes.
 pub fn verdict(ask: Ask, heard: &Heard, call: &Call, waivers: &mut Waivers) -> Verdict {
     let effects = call.effects();
     let first = effects.first().copied();
@@ -1251,7 +1240,7 @@ pub fn verdict(ask: Ask, heard: &Heard, call: &Call, waivers: &mut Waivers) -> V
         Ask::Always => Verdict::Asks(first),
         Ask::Unasked => {
             let risk_said = !call.risky || commanded(heard.sentence, a);
-            let effects_said = (effects.iter()).all(|e| allowance(heard.sentence, *e, a) > 0);
+            let effects_said = (effects.iter()).all(|e| covers(heard.sentence, *e, a));
             match heard.said.may_waive() && risk_said && effects_said {
                 true => Verdict::Goes(Some(BY_SENTENCE)),
                 false => Verdict::Asks(first),
@@ -1868,41 +1857,36 @@ mod tests {
         let any = Asked::default();
         for (effect, yes, no) in table {
             for s in *yes {
-                assert!(allowance(s, *effect, &any) > 0, "{effect:?} by {s:?}");
+                assert!(covers(s, *effect, &any), "{effect:?} by {s:?}");
             }
             for s in *no {
-                assert_eq!(allowance(s, *effect, &any), 0, "{effect:?} not by {s:?}");
+                assert!(!covers(s, *effect, &any), "{effect:?} not by {s:?}");
             }
         }
         // One effect's word is no leave for another's.
-        assert_eq!(allowance("send it", Effect::Delete, &any), 0);
-        assert_eq!(allowance("delete it", Effect::Send, &any), 0);
-        assert_eq!(allowance("", Effect::Send, &any), 0);
+        assert!(!covers("send it", Effect::Delete, &any));
+        assert!(!covers("delete it", Effect::Send, &any));
+        assert!(!covers("", Effect::Send, &any));
     }
 
     #[test]
-    fn a_clause_is_one_action_and_a_name_or_enter_is_one() {
+    fn a_clause_a_name_or_enter_commands_the_effect() {
         let any = Asked::default();
-        assert_eq!(allowance("send it", Effect::Send, &any), 1);
-        assert_eq!(
-            allowance("send it to Ann and send it to Bo", Effect::Send, &any),
-            2
-        );
-        assert_eq!(
-            allowance("send it\nsend the other too", Effect::Send, &any),
-            2
-        );
+        assert!(covers("send it", Effect::Send, &any));
+        assert!(covers("send it to Ann and send it to Bo", Effect::Send, &any));
+        assert!(covers("send it\nsend the other too", Effect::Send, &any));
         // Named outright, or its Enter said.
         let yes = click("Button", "Yes");
-        assert_eq!(allowance("click yes", Effect::Delete, &yes), 1);
-        assert_eq!(allowance("click somewhere", Effect::Delete, &yes), 0);
+        assert!(covers("click yes", Effect::Delete, &yes));
+        assert!(!covers("click somewhere", Effect::Delete, &yes));
         let line = typed("dir", true, "Document", "");
-        assert_eq!(allowance("type dir and press enter", Effect::Run, &line), 1);
-        assert_eq!(allowance("type dir", Effect::Run, &line), 0);
-        assert_eq!(
-            allowance("press enter", Effect::Send, &click("Button", "Send")),
-            0
-        );
+        assert!(covers("type dir and press enter", Effect::Run, &line));
+        assert!(!covers("type dir", Effect::Run, &line));
+        assert!(!covers(
+            "press enter",
+            Effect::Send,
+            &click("Button", "Send")
+        ));
     }
 
     fn heard<'a>(said: Said, sentence: &'a str, turn: Option<&'a str>) -> Heard<'a> {
@@ -2042,23 +2026,17 @@ mod tests {
         ];
         for (effect, sentences) in table {
             for s in *sentences {
-                assert_eq!(allowance(s, *effect, &any), 0, "{effect:?} not by {s:?}");
+                assert!(!covers(s, *effect, &any), "{effect:?} not by {s:?}");
             }
         }
         // A click named in a clause that says not to is no leave either.
         let send = click("Button", "Send");
-        assert_eq!(allowance("don't click send", Effect::Send, &send), 0);
-        assert_eq!(allowance("what does send do", Effect::Send, &send), 0);
-        assert_eq!(allowance("click send", Effect::Send, &send), 1);
+        assert!(!covers("don't click send", Effect::Send, &send));
+        assert!(!covers("what does send do", Effect::Send, &send));
+        assert!(covers("click send", Effect::Send, &send));
         // A clause that says not to gives nothing and takes nothing away.
-        assert_eq!(
-            allowance("send it\nwait, don't send that", Effect::Send, &any),
-            1
-        );
-        assert_eq!(
-            allowance("don't send that, send the other one", Effect::Send, &any),
-            1
-        );
+        assert!(covers("send it\nwait, don't send that", Effect::Send, &any));
+        assert!(covers("don't send that, send the other one", Effect::Send, &any));
     }
 
     #[test]
@@ -2118,7 +2096,7 @@ mod tests {
         ];
         for (effect, sentences) in table {
             for s in *sentences {
-                assert_eq!(allowance(s, *effect, &any), 1, "{effect:?} by {s:?}");
+                assert!(covers(s, *effect, &any), "{effect:?} by {s:?}");
             }
         }
         // Written into something, it is typed and sent to nobody.
@@ -2127,7 +2105,7 @@ mod tests {
             "write it to a file",
             "write hello",
         ] {
-            assert_eq!(allowance(s, Effect::Send, &any), 0, "{s:?}");
+            assert!(!covers(s, Effect::Send, &any), "{s:?}");
         }
     }
 
@@ -2158,7 +2136,7 @@ mod tests {
             "vis filerne",
             "go to the src folder",
         ] {
-            assert_eq!(allowance(s, Effect::Run, &line), 1, "{s:?}");
+            assert!(covers(s, Effect::Run, &line), "{s:?}");
         }
         // Not a question, not a no, and not what no line answers.
         for s in [
@@ -2168,13 +2146,13 @@ mod tests {
             "summarize this page",
             "tell me a joke",
         ] {
-            assert_eq!(allowance(s, Effect::Run, &line), 0, "{s:?}");
+            assert!(!covers(s, Effect::Run, &line), "{s:?}");
         }
         // Only where the action is in a terminal.
         let elsewhere = typed("dir", true, "Edit", "Search");
-        assert_eq!(allowance("list the files", Effect::Run, &elsewhere), 0);
+        assert!(!covers("list the files", Effect::Run, &elsewhere));
         // And only a run: the same words command no send or delete.
-        assert_eq!(allowance("list the files", Effect::Send, &line), 0);
+        assert!(!covers("list the files", Effect::Send, &line));
     }
 
     #[test]
@@ -2279,12 +2257,12 @@ mod tests {
         };
         assert_eq!(effect_of(&in_mail), Some(Effect::Send));
         // Said by name, it is commanded.
-        assert_eq!(allowance("accept the meeting", Effect::Send, &invite), 1);
-        assert_eq!(allowance("what is this meeting", Effect::Send, &invite), 0);
+        assert!(covers("accept the meeting", Effect::Send, &invite));
+        assert!(!covers("what is this meeting", Effect::Send, &invite));
     }
 
     #[test]
-    fn a_commanded_delete_and_the_dialog_it_raises_are_one_delete() {
+    fn a_commanded_delete_covers_the_dialogs_it_raises() {
         let key = press("Delete", "ListItem", "a.docx");
         let texts = vec!["Are you sure you want to permanently delete this file?".to_string()];
         let yes = Asked {
@@ -2302,9 +2280,8 @@ mod tests {
             let mut w = Waivers::default();
             assert!(w.take(&h, &[Effect::Delete], &key));
             assert!(w.take(&h, &[Effect::Delete], &confirm));
-            // One dialog for one delete, and no second delete.
-            assert!(!w.take(&h, &[Effect::Delete], &confirm));
-            assert!(!w.take(&h, &[Effect::Delete], &key));
+            assert!(w.take(&h, &[Effect::Delete], &key));
+            assert!(w.take(&h, &[Effect::Delete], &confirm));
         }
         // Backing out of the dialog is no press of it.
         assert_eq!(effect_of(&Asked { name: "No", ..yes }), None);
@@ -2312,48 +2289,21 @@ mod tests {
         let mut w = Waivers::default();
         let other = heard(Said::SpokenQuiet, "tidy up", Some("t1"));
         assert!(!w.take(&other, &[Effect::Delete], &yes));
-        // The dialog alone takes the waiver, and is owed no second one.
-        let mut w = Waivers::default();
-        assert!(w.take(&h, &[Effect::Delete], &yes));
-        assert!(!w.take(&h, &[Effect::Delete], &yes));
-        // What is owed does not outlive the sentence.
+        // What was covered does not outlive the sentence.
         let mut w = Waivers::default();
         assert!(w.take(&h, &[Effect::Delete], &key));
         assert!(!w.take(&other, &[Effect::Delete], &yes));
     }
 
     #[test]
-    fn a_waiver_is_given_back_when_the_action_failed() {
+    fn a_failed_action_is_tried_again_unasked() {
         let send = click("Button", "Send");
         let h = heard(Said::SpokenQuiet, "send it", Some("t1"));
         let mut w = Waivers::default();
         assert!(w.take(&h, &[Effect::Send], &send));
-        assert!(!w.take(&h, &[Effect::Send], &send));
         w.give_back(Effect::Send);
         assert!(w.take(&h, &[Effect::Send], &send));
-        assert!(!w.take(&h, &[Effect::Send], &send));
-        // Only that effect, and never more than the sentence gave.
-        w.give_back(Effect::Delete);
-        w.give_back(Effect::Send);
-        w.give_back(Effect::Send);
-        w.give_back(Effect::Send);
-        assert!(w.take(&h, &[Effect::Send], &send));
-        assert!(!w.take(&h, &[Effect::Send], &send));
         assert!(!w.take(&h, &[Effect::Delete], &press("Delete", "ListItem", "a")));
-        // A failed delete awaits no dialog: the next try starts over.
-        let key = press("Delete", "ListItem", "a.docx");
-        let texts = vec!["Delete this file?".to_string()];
-        let yes = Asked {
-            texts: &texts,
-            ..click("Button", "Yes")
-        };
-        let h = heard(Said::SpokenQuiet, "delete it", Some("t1"));
-        let mut w = Waivers::default();
-        assert!(w.take(&h, &[Effect::Delete], &key));
-        w.give_back(Effect::Delete);
-        assert!(w.take(&h, &[Effect::Delete], &key));
-        assert!(w.take(&h, &[Effect::Delete], &yes));
-        assert!(!w.take(&h, &[Effect::Delete], &yes));
     }
 
     #[test]
@@ -2439,43 +2389,58 @@ mod tests {
     }
 
     #[test]
-    fn one_sentence_waives_one_action_for_each_effect() {
+    fn one_clause_covers_every_action_of_its_effect() {
         let send = click("Button", "Send");
         let delete = press("Delete", "ListItem", "a.docx");
         let mut w = Waivers::default();
-        let h = heard(Said::SpokenQuiet, "send it", Some("t1"));
-        assert!(w.take(&h, &[Effect::Send], &send));
+        let h = heard(Said::SpokenQuiet, "delete all these spam mails", Some("t1"));
+        for _ in 0..5 {
+            assert!(w.take(&h, &[Effect::Delete], &delete));
+        }
+        // Another effect was not commanded.
         assert!(!w.take(&h, &[Effect::Send], &send));
-        assert!(!w.take(&h, &[Effect::Send], &send));
-        // Another effect has a count of its own, but was not commanded.
-        assert!(!w.take(&h, &[Effect::Delete], &delete));
-        let both = heard(Said::Typed, "send it and delete the draft", Some("t2"));
-        assert!(w.take(&both, &[Effect::Send], &send));
-        assert!(w.take(&both, &[Effect::Delete], &delete));
-        assert!(!w.take(&both, &[Effect::Delete], &delete));
-        assert!(!w.take(&both, &[Effect::Send], &send));
+        let reply = heard(Said::Typed, "reply to everyone who asked", Some("t2"));
+        for _ in 0..3 {
+            assert!(w.take(&reply, &[Effect::Send], &send));
+        }
+        assert!(!w.take(&reply, &[Effect::Delete], &delete));
+        let both = heard(Said::Typed, "send it and delete the draft", Some("t3"));
+        for _ in 0..2 {
+            assert!(w.take(&both, &[Effect::Send], &send));
+            assert!(w.take(&both, &[Effect::Delete], &delete));
+        }
+        // Through the verdict too.
+        let c = call(send, true, None);
+        let mut w = Waivers::default();
+        for _ in 0..3 {
+            assert_eq!(
+                verdict(Ask::Floor, &reply, &c, &mut w),
+                Verdict::Goes(Some(BY_SENTENCE))
+            );
+        }
     }
 
     #[test]
-    fn the_count_follows_the_sentence_and_its_turn() {
+    fn what_is_covered_follows_the_sentence_and_its_turn() {
         let send = click("Button", "Send");
         let mut w = Waivers::default();
         let h = |sentence, turn| heard(Said::SpokenQuiet, sentence, turn);
+        assert!(w.take(&h("send it", Some("t1")), &[Effect::Send], &send));
         assert!(w.take(&h("send it", Some("t1")), &[Effect::Send], &send));
         // Its turn over (the doer's report), the sentence gives no more.
         assert!(!w.take(&h("send it", None), &[Effect::Send], &send));
         // Said again, it is a new command.
         assert!(w.take(&h("send it", Some("t2")), &[Effect::Send], &send));
-        assert!(!w.take(&h("send it", Some("t2")), &[Effect::Send], &send));
-        // More said while it worked is joined, in a turn of its own: what
-        // was counted off stays counted.
+        // More said while it worked is joined, and still covers.
         let joined = "send it\nand open Teams";
-        assert!(!w.take(&h(joined, Some("t3")), &[Effect::Send], &send));
-        let two = "send it\nand open Teams\nsend the other too";
-        assert!(w.take(&h(two, Some("t4")), &[Effect::Send], &send));
-        assert!(!w.take(&h(two, Some("t4")), &[Effect::Send], &send));
-        // Another sentence starts afresh.
-        assert!(w.take(&h("send that one", Some("t5")), &[Effect::Send], &send));
+        assert!(w.take(&h(joined, Some("t3")), &[Effect::Send], &send));
+        assert!(!w.take(&h(joined, None), &[Effect::Send], &send));
+        // A sentence with no turn at all covers its effect once.
+        let mut w = Waivers::default();
+        assert!(w.take(&h("send that one", None), &[Effect::Send], &send));
+        assert!(!w.take(&h("send that one", None), &[Effect::Send], &send));
+        // Words that command nothing cover nothing.
+        assert!(!w.take(&h("read me the mail", Some("t4")), &[Effect::Send], &send));
     }
 
     #[test]
