@@ -5342,6 +5342,13 @@ impl App {
             return;
         }
         self.checking = true;
+        // Claude Code's own update rides on Horadric's check: same start,
+        // same day, and never from a dev instance, which returned above.
+        std::thread::spawn(|| {
+            if let Err(e) = update::update_claude() {
+                eprintln!("horadric: claude update failed: {e}");
+            }
+        });
         let looked = Arc::clone(&self.looked);
         let notify = self.notify.0 as isize;
         std::thread::spawn(move || {

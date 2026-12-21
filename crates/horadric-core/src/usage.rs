@@ -461,11 +461,89 @@ pub const WORKFLOW_MODEL_ENV: &str = "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL";
 /// reads as "Custom" here until that list comes.
 const BUILT_IN_MODELS: &[(&str, &str)] = &[
     ("claude-fable-5-2", "Fable 5.2"),
+    ("claude-opus-5-6", "Opus 5.6"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-opus-5-5[1m]", "Opus 5.5 1M"),
+    ("claude-sonnet-5-6", "Sonnet 5.6"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("claude-haiku-5-5", "Haiku 5.5"),
 ];
+
+/// The families in the order a short list offers them, cheapest first. A
+/// family not named here comes after these, by name, so a new one shows
+/// up without a change here.
+const FAMILY_ORDER: &[&str] = &["haiku", "sonnet", "opus", "fable"];
+
+/// A model id's family and version: `claude-opus-5-6` is `("opus", [5, 6])`,
+/// `claude-haiku-4-5-20251001` is `("haiku", [4, 5])`. None for an alias
+/// such as `opus`, and for a variant such as `[1m]`, which is no newer
+/// model but the same one with a longer context.
+fn family_version(id: &str) -> Option<(&str, Vec<u32>)> {
+    let rest = id.strip_prefix("claude-")?;
+    if rest.contains('[') {
+        return None;
+    }
+    let mut parts = rest.split('-');
+    let family = parts.next().filter(|f| !f.is_empty())?;
+    let version: Vec<u32> = parts
+        .take_while(|p| p.len() <= 2)
+        .map_while(|p| p.parse().ok())
+        .collect();
+    (!version.is_empty()).then_some((family, version))
+}
+
+/// The newest model of each family in `models` (full id and name), the
+/// cheapest family first. A list Claude Code gave is read the same way,
+/// so the newest model is offered the day the CLI knows of it.
+pub fn newest_per_family<S: AsRef<str>>(models: &[(S, S)]) -> Vec<(String, String)> {
+    let mut best: Vec<(&str, Vec<u32>, &str, &str)> = Vec::new();
+    for (id, name) in models {
+        let (id, name) = (id.as_ref(), name.as_ref());
+        let Some((family, version)) = family_version(id) else {
+            continue;
+        };
+        match best.iter_mut().find(|b| b.0 == family) {
+            Some(b) if b.1 < version => *b = (family, version, id, name),
+            Some(_) => {}
+            None => best.push((family, version, id, name)),
+        }
+    }
+    let rank = |f: &str| FAMILY_ORDER.iter().position(|o| *o == f).unwrap_or(usize::MAX);
+    best.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then(a.0.cmp(b.0)));
+    best.into_iter()
+        .map(|(_, _, id, name)| (id.to_string(), name.to_string()))
+        .collect()
+}
+
+/// The newest model of `family` Horadric knows of, by full id: from what
+/// Claude Code offered last, else from the built in list.
+pub fn newest_of(family: &str) -> Option<String> {
+    newest_per_family(Setting::Model.choices())
+        .into_iter()
+        .find(|(id, _)| family_version(id).is_some_and(|(f, _)| f == family))
+        .map(|(id, _)| id)
+}
+
+/// What turns Claude Code's own updates off, in the environment or in the
+/// `env` of its settings.
+pub const NO_UPDATES_ENV: &str = "DISABLE_AUTOUPDATER";
+
+/// Whether the human turned Claude Code's updates off: `env` is
+/// [`NO_UPDATES_ENV`] in Horadric's environment, `settings` the text of
+/// Claude Code's `settings.json`. Horadric updates the CLI in its place
+/// only while it is on, since a headless session never updates itself.
+pub fn claude_updates_off(env: Option<&str>, settings: Option<&str>) -> bool {
+    let on = |v: &str| !matches!(v.trim(), "" | "0" | "false");
+    let in_settings = settings
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| match &v["env"][NO_UPDATES_ENV] {
+            serde_json::Value::String(s) => Some(on(s)),
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Number(n) => Some(n.as_f64() != Some(0.0)),
+            _ => None,
+        });
+    env.is_some_and(on) || in_settings == Some(true)
+}
 
 /// The models Claude Code offered last, so Settings lists a new model the
 /// day it ships and not the day Horadric is updated. Each new list is
@@ -829,12 +907,55 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_of_each_family_is_picked_cheapest_first() {
+        let models = [
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-opus-5-6[1m]", "Opus 5.6 1M"),
+            ("claude-sonnet-5-6", "Sonnet 5.6"),
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-opus-5-10", "Opus 5.10"),
+            ("claude-nova-1", "Nova 1"),
+            ("claude-sonnet-5", "Sonnet 5"),
+            ("claude-haiku-5-5", "Haiku 5.5"),
+            ("opus", "Opus"),
+            ("claude-fable-5-2", "Fable 5.2"),
+        ];
+        let ids: Vec<String> = newest_per_family(&models)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-haiku-5-5",
+                "claude-sonnet-5-6",
+                "claude-opus-5-10",
+                "claude-fable-5-2",
+                "claude-nova-1",
+            ]
+        );
+        let built_in = newest_per_family(BUILT_IN_MODELS);
+        assert!(built_in.iter().any(|(id, _)| id == "claude-opus-5-6"));
+    }
+
+    #[test]
+    fn claude_updates_are_off_only_when_said() {
+        assert!(!claude_updates_off(None, None));
+        assert!(!claude_updates_off(Some("0"), Some("{}")));
+        assert!(claude_updates_off(Some("1"), None));
+        assert!(claude_updates_off(None, Some(r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#)));
+        assert!(!claude_updates_off(None, Some(r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#)));
+        assert!(!claude_updates_off(None, Some("not json")));
+    }
+
+    #[test]
     fn the_models_offered_first_are_the_current_ones() {
         let ids: Vec<&str> = BUILT_IN_MODELS.iter().map(|(id, _)| *id).collect();
         for id in [
             "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-haiku-5-5",
         ] {
             assert!(ids.contains(&id), "{id}");

@@ -28,6 +28,7 @@ use std::time::{Instant, SystemTime};
 use horadric_core::hireling_doer::{self as doers, Arrives, Between, Starts, Turn, Why};
 use horadric_core::hireling_grants::{self as loans, Doer, End, NotHanded};
 use horadric_core::hireling_models as models;
+use horadric_core::usage;
 use horadric_hooks::listener::BrowserCall;
 use serde_json::{json, Value};
 
@@ -110,26 +111,27 @@ pub(crate) fn models_saved() -> (Option<String>, Option<String>) {
 }
 
 /// The models the Settings window offers each session, by id and label,
-/// after the default. A model set by hand in the state file stands too.
-pub(crate) const MODEL_CHOICES: [(&str, &str); 3] = [
-    ("claude-haiku-5-5", "Haiku 5.5"),
-    ("claude-sonnet-5-5", "Sonnet 5.5"),
-    ("claude-opus-5-5", "Opus 5.5"),
-];
+/// after the default: the newest of each family Claude Code offered last
+/// ([`usage::newest_per_family`]), so a new model is offered without a
+/// build. A model set by hand in the state file stands too.
+fn model_choices() -> Vec<(String, String)> {
+    usage::newest_per_family(usage::Setting::Model.choices())
+}
 
-/// A model's label, by its id.
+/// A model's label, by its id. An alias such as `opus` reads as "Opus".
 fn label_of(model: &str) -> String {
-    (MODEL_CHOICES.iter())
-        .find(|(id, _)| *id == model)
-        .map_or(model.to_string(), |(_, label)| label.to_string())
+    (model_choices().into_iter())
+        .find(|(id, _)| id == model)
+        .map_or_else(|| usage::pretty_id(model), |(_, label)| label)
 }
 
 /// The Settings list for a session's model: the default first, named,
 /// then each choice. With the place of `saved` in it.
 pub(crate) fn model_list(saved: Option<&str>, default: &str) -> (Vec<String>, usize) {
-    let mut labels = vec![format!("Default, {}", label_of(default))];
-    labels.extend(MODEL_CHOICES.iter().map(|(_, l)| l.to_string()));
-    let at = saved.and_then(|m| MODEL_CHOICES.iter().position(|(id, _)| *id == m));
+    let choices = model_choices();
+    let mut labels = vec![format!("Default, newest {}", label_of(default))];
+    labels.extend(choices.iter().map(|(_, l)| l.clone()));
+    let at = saved.and_then(|m| choices.iter().position(|(id, _)| id == m));
     (labels, at.map_or(0, |i| i + 1))
 }
 
@@ -137,15 +139,15 @@ pub(crate) fn model_list(saved: Option<&str>, default: &str) -> (Vec<String>, us
 pub(crate) fn model_shown(saved: Option<&str>, default: &str) -> String {
     match saved {
         Some(m) => label_of(m),
-        None => format!("Default, {}", label_of(default)),
+        None => format!("Default, newest {}", label_of(default)),
     }
 }
 
 /// The model picked at place `i` of [`model_list`]: None for the default.
 pub(crate) fn model_picked(i: usize) -> Option<String> {
     i.checked_sub(1)
-        .and_then(|i| MODEL_CHOICES.get(i))
-        .map(|(id, _)| id.to_string())
+        .and_then(|i| model_choices().into_iter().nth(i))
+        .map(|(id, _)| id)
 }
 
 /// Sets the talker's model, or the doer's, from the Settings window.

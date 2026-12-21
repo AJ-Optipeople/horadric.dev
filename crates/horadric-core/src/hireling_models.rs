@@ -19,11 +19,12 @@ use serde_json::{json, Map, Value};
 
 use crate::hireling_talk;
 
-/// The talker's model when the setting is not set.
-pub const TALKER_MODEL: &str = "claude-haiku-5-5";
+/// The talker's model when the setting is not set. An alias, so the CLI
+/// runs the newest Haiku it knows and a new release needs no build.
+pub const TALKER_MODEL: &str = "haiku";
 
-/// The doer's model when the setting is not set.
-pub const DOER_MODEL: &str = "claude-opus-5-5";
+/// The doer's model when the setting is not set, the newest Opus.
+pub const DOER_MODEL: &str = "opus";
 
 /// The hand over tool, as `horadric mcp` lists it.
 pub const HAND_OVER_TOOL: &str = "hireling_hand_over";
@@ -163,8 +164,8 @@ mod tests {
 
     #[test]
     fn a_setting_names_the_model_or_the_default_stands() {
-        assert_eq!(model_or(None, TALKER_MODEL), "claude-haiku-5-5");
-        assert_eq!(model_or(Some("  "), DOER_MODEL), "claude-opus-5-5");
+        assert_eq!(model_or(None, TALKER_MODEL), "haiku");
+        assert_eq!(model_or(Some("  "), DOER_MODEL), "opus");
         assert_eq!(
             model_or(Some(" claude-sonnet-5-5 "), TALKER_MODEL),
             "claude-sonnet-5-5"

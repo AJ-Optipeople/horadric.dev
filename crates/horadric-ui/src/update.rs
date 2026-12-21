@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use horadric_core::release::{self, hex, Manifest, Signed, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use horadric_core::usage;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Security::Cryptography::{
@@ -215,6 +216,37 @@ pub fn look(url: &str, current: &str) -> Result<Option<Manifest>, String> {
     let key = release::base64_decode(&key).ok_or("the trusted key is not base64")?;
     let manifest = verify_manifest(&key, &text)?;
     Ok(release::is_update(&manifest.version, current).then_some(manifest))
+}
+
+/// Updates Claude Code itself with `claude update`, as an interactive
+/// session does on its own. A Folio runs it headless, and headless never
+/// updates, so without this the CLI, and with it the models `initialize`
+/// offers, stay at the last version a terminal session updated to (seen
+/// 2026-12-21: 2.1.334 from 19 days before, without the 5.6 models).
+/// Skipped when the human turned Claude Code's updates off. Blocks, so it
+/// runs on a thread.
+pub fn update_claude() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let env = std::env::var(usage::NO_UPDATES_ENV).ok();
+    let settings = fs::read_to_string(crate::inventory::claude_dir().join("settings.json")).ok();
+    if usage::claude_updates_off(env.as_deref(), settings.as_deref()) {
+        return Ok(());
+    }
+    let program = crate::console::claude_program().ok_or("claude is not installed")?;
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("update")
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    for name in crate::console::inherited_env(crate::console::under_claude()) {
+        command.env_remove(name);
+    }
+    let out = command.output().map_err(|e| e.to_string())?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
 }
 
 /// A release binary is a few megabytes. This leaves room to grow and
