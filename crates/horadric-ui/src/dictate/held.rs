@@ -21,8 +21,17 @@
 //! PC played under the speech is still measured as the open ear does it,
 //! since over the speakers the sentence is less sure than typed.
 //!
+//! While the PC sounds through speakers the key's sentence is heard
+//! through Windows' echo canceller, as the open ear hears ([`Through`],
+//! decided 2026-12-21), so a video's words are taken out before anything
+//! is written down. The plain stream is buffered while the canceller
+//! opens and the first turn is always heard plain, so the first word is
+//! never lost to its start. A headset and a quiet room keep the plain
+//! stream. Where there is no canceller, or it stalls, the room is heard
+//! as it is and the sentence goes on marked so ([`keyed`]).
+//!
 //! The Hireling's own voice is cut as the key goes down (the talk key's
-//! thread does it), so no echo canceller is needed: nobody talks over it.
+//! thread does it), so nobody talks over it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -35,6 +44,7 @@ use horadric_core::hireling_trace as trace;
 use horadric_memory::speech;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use super::open::{Fed, Hears, Through};
 use super::output::Output;
 use super::{ms, Job, OVER_FLOOR, VOICE};
 
@@ -219,7 +229,25 @@ fn listen(stop: &AtomicBool) {
     let mut room = Speech::default();
     loop {
         let mut idle_since = Instant::now();
-        let got = super::record(stop, &mut |chunk: &[f32]| {
+        let mut picks = Through::default();
+        let mut fed = Fed::default();
+        // The plain stream ran while the canceller opened, and the
+        // canceller holds nothing of that time.
+        let mut opening = true;
+        let got = super::record_both(stop, true, &mut |plain: &[f32], cancelled| {
+            let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
+            let speaking = crate::voice::speaking();
+            let picked = picks.pick(mix, speaking, plain.len(), cancelled.map(<[f32]>::len));
+            let hears = match std::mem::take(&mut opening) {
+                true => Hears::Plain,
+                false => picked,
+            };
+            let through = hears == Hears::Cancelled;
+            let chunk = fed.take(hears, speaking, plain, cancelled.unwrap_or(&[]));
+            let chunk: &[f32] = &chunk;
+            if chunk.is_empty() {
+                return false;
+            }
             let (press, release) = CTL
                 .lock()
                 .map(|mut c| (c.press.take(), c.release.take()))
@@ -259,10 +287,9 @@ fn listen(stop: &AtomicBool) {
             let voiced = room.voiced(chunk);
             if voiced {
                 t.speech += chunk.len();
-                let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
                 let others = output.as_mut().and_then(Output::others);
                 t.over.add(
-                    said::apart(mix, others),
+                    said::heard(said::apart(mix, others), through),
                     (chunk.len() * 1000 / ms(1000)) as u64,
                 );
             }

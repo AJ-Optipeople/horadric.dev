@@ -814,7 +814,7 @@ impl Residual {
 
 /// What the ear hears of one turn of the microphone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hears {
+pub(super) enum Hears {
     /// The microphone as it is.
     Plain,
     /// The microphone with the PC's output taken out.
@@ -829,8 +829,8 @@ enum Hears {
 /// Which of the microphone's two streams the ear hears, turn by turn: the
 /// canceller's while the PC sounds through speakers and a moment after,
 /// the plain one in a quiet room, where recognition keeps the sound it
-/// was tuned on.
-struct Through {
+/// was tuned on. The talk key's ear hears the same way ([`super::held`]).
+pub(super) struct Through {
     /// Samples since the PC last sounded through speakers.
     quiet: usize,
     /// Samples since the canceller last handed any over.
@@ -850,7 +850,7 @@ impl Through {
     /// A turn of `plain` samples came while the PC played `mix`, the
     /// Hireling's voice `speaking` or not, the canceller handing over
     /// `cancelled` samples, None when there is no canceller.
-    fn pick(
+    pub(super) fn pick(
         &mut self,
         mix: Sample,
         speaking: bool,
@@ -898,7 +898,7 @@ impl Through {
 /// The samples the ear is given each turn, of the stream [`Through`]
 /// picked, so that going from one stream to the other neither drops
 /// sound nor says it twice.
-struct Fed {
+pub(super) struct Fed {
     /// The plain sound of the turns spent waiting for the canceller.
     withheld: Vec<f32>,
     last: Hears,
@@ -916,7 +916,7 @@ impl Default for Fed {
 impl Fed {
     /// What the ear hears of a turn that brought `plain` and `cancelled`,
     /// the Hireling's voice `speaking` or not.
-    fn take<'a>(
+    pub(super) fn take<'a>(
         &mut self,
         hears: Hears,
         speaking: bool,

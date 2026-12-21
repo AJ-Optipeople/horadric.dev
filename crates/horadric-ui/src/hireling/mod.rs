@@ -609,9 +609,10 @@ fn say_from(app: &mut App, text: String, from: Said) {
         if yes && early {
             return;
         }
-        // A video or a call can say yes as well as the human can. A no is
-        // taken from anywhere, since it can only hold the Hireling back.
-        if yes && matches!(from, Said::SpokenOverOutput) {
+        // A video or a call can say yes as well as the human can, but not
+        // with the talk key held. A no is taken from anywhere, since it
+        // can only hold the Hireling back.
+        if yes && !from.may_confirm() {
             tell("I heard a yes over other sound. Type yes to go on.");
             return;
         }

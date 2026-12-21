@@ -1111,11 +1111,23 @@ pub fn covers(sentence: &str, effect: Effect, a: &Asked) -> bool {
 pub enum Said {
     Typed,
     SpokenQuiet,
+    /// Said with the talk key held while the speakers played and nothing
+    /// took their sound out: the human's, since a video can not hold the
+    /// key, but a word of the video may be in it.
+    KeyedOverOutput,
     SpokenOverOutput,
 }
 
 impl Said {
+    /// Whether the sentence's own words are leave for what it names.
     pub fn may_waive(self) -> bool {
+        matches!(self, Said::Typed | Said::SpokenQuiet)
+    }
+
+    /// Whether a bare yes in it answers a question just put to the human:
+    /// the question names the action, so a stray word of a video in the
+    /// sentence can change nothing, and only who said yes matters.
+    pub fn may_confirm(self) -> bool {
         self != Said::SpokenOverOutput
     }
 }
@@ -2449,6 +2461,7 @@ mod tests {
         for (said, goes) in [
             (Said::Typed, true),
             (Said::SpokenQuiet, true),
+            (Said::KeyedOverOutput, false),
             (Said::SpokenOverOutput, false),
         ] {
             assert_eq!(said.may_waive(), goes);
@@ -2467,6 +2480,10 @@ mod tests {
             let v = verdict(Ask::Floor, &h, &save, &mut Waivers::default());
             assert_eq!(v, Verdict::Goes(Some(BY_FLOOR)));
         }
+        // A yes with the key held answers a question; one the open ear
+        // heard over the speakers does not.
+        assert!(Said::KeyedOverOutput.may_confirm() && Said::SpokenQuiet.may_confirm());
+        assert!(!Said::SpokenOverOutput.may_confirm());
         // A sentence over the machine's own sound uses no waiver up.
         let mut w = Waivers::default();
         let over = heard(Said::SpokenOverOutput, "send it", Some("t"));

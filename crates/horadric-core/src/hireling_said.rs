@@ -153,7 +153,8 @@ pub fn joined(a: Said, b: Said) -> Said {
     let rank = |s: Said| match s {
         Said::Typed => 0,
         Said::SpokenQuiet => 1,
-        Said::SpokenOverOutput => 2,
+        Said::KeyedOverOutput => 2,
+        Said::SpokenOverOutput => 3,
     };
     match rank(a) >= rank(b) {
         true => a,
@@ -162,16 +163,16 @@ pub fn joined(a: Said, b: Said) -> Said {
 }
 
 /// Where a sentence said with the talk key held came from, `over` what
-/// the PC played under its speech. The key proves the human meant to
-/// speak to the Hireling, so in a quiet room it is as sure as typing.
-/// Over the speakers it is still the human's: a video can not hold the
-/// key, and refusing it left the human unheard whenever a stream played
-/// on the side (decided 2026-12-21). It is then no surer than the open
-/// ear in a quiet room, since the microphone heard the video too and a
-/// word of it may be in the sentence.
+/// the PC played under its speech as the microphone heard it ([`heard`]).
+/// The key proves the human meant to speak to the Hireling, so in a quiet
+/// room, or through the echo canceller, it is as sure as typing. Over
+/// speakers nothing took out it is still the human's, since a video can
+/// not hold the key, and is not refused (decided 2026-12-21). But a word
+/// of the video may be in it, so it waives nothing on its own words: what
+/// it asks for is put back to the human first, and their yes goes.
 pub fn keyed(over: &Over) -> Said {
     match over.said() {
-        Said::SpokenOverOutput => Said::SpokenQuiet,
+        Said::SpokenOverOutput => Said::KeyedOverOutput,
         _ => Said::Typed,
     }
 }
@@ -181,6 +182,7 @@ pub fn word(said: Said) -> &'static str {
     match said {
         Said::Typed => "typed",
         Said::SpokenQuiet => "spoken quiet",
+        Said::KeyedOverOutput => "keyed over output",
         Said::SpokenOverOutput => "spoken over output",
     }
 }
@@ -251,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn said_with_the_key_held_is_typed_or_over_speakers_spoken_quiet() {
+    fn said_with_the_key_held_is_typed_unless_raw_speakers_sounded() {
         let mut quiet = Over::default();
         quiet.add(Sample::Speakers(0.0), 2000);
         assert_eq!(keyed(&quiet), Said::Typed);
@@ -260,9 +262,15 @@ mod tests {
         assert_eq!(keyed(&headset), Said::Typed);
         let mut video = Over::default();
         video.add(Sample::Speakers(0.3), 2000);
-        // A stream on the side does not make the human's words a video's.
-        assert_eq!(keyed(&video), Said::SpokenQuiet);
-        assert!(keyed(&video).may_waive());
+        // A stream on the side the canceller took out is no doubt at all.
+        let mut cancelled = Over::default();
+        cancelled.add(heard(Sample::Speakers(0.3), true), 2000);
+        assert_eq!(keyed(&cancelled), Said::Typed);
+        // Heard raw it is the human's, but a word of the video may be in
+        // it: it is not refused, and its yes answers, its words waive not.
+        let raw = keyed(&video);
+        assert_eq!(raw, Said::KeyedOverOutput);
+        assert!(raw.may_confirm() && !raw.may_waive());
     }
 
     #[test]
@@ -285,5 +293,7 @@ mod tests {
         assert_eq!(joined(SpokenOverOutput, Typed), SpokenOverOutput);
         assert_eq!(joined(SpokenQuiet, SpokenOverOutput), SpokenOverOutput);
         assert_eq!(joined(Typed, Typed), Typed);
+        assert_eq!(joined(KeyedOverOutput, SpokenQuiet), KeyedOverOutput);
+        assert_eq!(joined(KeyedOverOutput, SpokenOverOutput), SpokenOverOutput);
     }
 }
