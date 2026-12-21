@@ -199,6 +199,19 @@ unsafe extern "system" fn fire(_: HWND, _: u32, id: usize, _: u32) {
     app::push(Input::TownsChanged);
 }
 
+/// Does what a click on `row` does, now: for the Hireling, whose script
+/// answers what it asks ([`crate::acting`]). False while a question of the
+/// section waits for the human, whose answer goes by the rows' places.
+pub(crate) fn act_now(row: Row) -> bool {
+    if BUSY.with(|b| b.replace(true)) {
+        return false;
+    }
+    act(row);
+    BUSY.with(|b| b.set(false));
+    app::push(Input::TownsChanged);
+    true
+}
+
 fn choose(tone: Tone, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
     let shared = shared()?;
     dialog::show(

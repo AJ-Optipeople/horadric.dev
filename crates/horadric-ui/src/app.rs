@@ -33,7 +33,7 @@
 //! the same hosts, so an update costs a few seconds and no session notices.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::net::TcpStream;
 use std::os::windows::io::AsRawHandle;
@@ -277,6 +277,8 @@ const WM_HORADRIC_STONE: u32 = WM_APP + 29;
 /// Offer what can be done with the stone the app's `stone_menu_for`
 /// names, outside the app's borrow since a menu runs a loop of its own.
 const WM_HORADRIC_STONE_MENU: u32 = WM_APP + 30;
+/// Do what [`outside`] was given, outside the app's borrow.
+const WM_HORADRIC_ACT: u32 = WM_APP + 52;
 /// Drop the list for the row of the Settings window the app's
 /// `settings_list_for` names.
 const WM_HORADRIC_SETTINGS_LIST: u32 = WM_APP + 31;
@@ -1090,6 +1092,8 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     // The menus' Identity lines ask their questions before Settings was
     // ever opened.
     crate::vault::settings::set_shared(Rc::clone(&shared));
+    // The Hireling adds a town with Settings never opened.
+    crate::town_settings::set_shared(Rc::clone(&shared));
     reopening::load(&saved.reopen);
     let toasts = Toasts::new(Rc::clone(&shared), notify, WM_HORADRIC_TRAY);
     // From the hosts' copy, since a session that outlives this app keeps
@@ -1700,6 +1704,18 @@ unsafe extern "system" fn app_proc(
             settings_ask();
             return LRESULT(0);
         }
+        WM_HORADRIC_ACT => {
+            // Busy, as a call the app made pumped messages: later.
+            if with_app(|_| ()).is_none() {
+                let _ = PostMessageW(Some(hwnd), msg, wparam, lparam);
+                return LRESULT(0);
+            }
+            let next = OUTSIDE.with(|o| o.borrow_mut().pop_front());
+            if let Some(f) = next {
+                f();
+            }
+            return LRESULT(0);
+        }
         WM_HORADRIC_TASK_MENU => {
             if let Some(menu) = with_app(|app| app.tasks.menu.take()).flatten() {
                 runner::show_menu(menu);
@@ -1738,6 +1754,20 @@ unsafe extern "system" fn app_proc(
         let _ = PostMessageW(Some(hwnd), msg, wparam, lparam);
     }
     LRESULT(0)
+}
+
+type Outside = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// What [`outside`] waits to do.
+    static OUTSIDE: RefCell<VecDeque<Outside>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Runs `f` from the message loop, outside the app's borrow: for what may
+/// open a menu or ask something, and takes the app as it goes.
+fn outside(notify: HWND, f: impl FnOnce() + 'static) {
+    OUTSIDE.with(|o| o.borrow_mut().push_back(Box::new(f)));
+    post(notify.0 as isize, WM_HORADRIC_ACT, 0);
 }
 
 /// Runs `f` on the app unless it is already borrowed.
