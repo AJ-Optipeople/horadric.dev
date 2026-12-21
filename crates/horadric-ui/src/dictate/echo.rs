@@ -27,7 +27,7 @@
 //! it does harm.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{Interface, GUID};
 use windows::Win32::Media::Audio::{
@@ -46,6 +46,22 @@ use super::RATE;
 const AEC: GUID = GUID::from_u128(0x6f64adbe_8211_11e2_8c70_2c27d7f001fa);
 
 /// Whether echo cancelling is to be tried at all.
+/// The output device the canceller takes out the sound of, when it is not
+/// Windows' default: the DSP is pointed at the speakers that sound
+/// ([`dsp::Dsp::open`]). None for the default output.
+static REFERENCED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What [`REFERENCED`] holds.
+pub(super) fn referenced() -> Option<String> {
+    REFERENCED.lock().ok().and_then(|r| r.clone())
+}
+
+fn set_referenced(id: Option<String>) {
+    if let Ok(mut r) = REFERENCED.lock() {
+        *r = id;
+    }
+}
+
 pub(super) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("HORADRIC_HIRELING_AEC").map_or(true, |v| v.trim() != "0"))
@@ -95,10 +111,12 @@ impl Cancelled {
     ) -> Result<Self, String> {
         let why_stream = match communications(mic) {
             Ok((client, capture)) => {
+                // Windows' own canceller listens to the default output.
+                set_referenced(None);
                 return Ok(Cancelled {
                     source: Source::Stream { client, capture },
                     route: Route::Communications,
-                })
+                });
             }
             Err(e) => e,
         };
@@ -245,7 +263,12 @@ mod dsp {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::System::Com::CLSCTX_ALL;
+
+    use super::super::output::{kind, Kind};
     use super::super::{device_id, RATE};
+    use horadric_core::hireling_said::LOUD;
 
     /// `MFPKEY_WMAAECMA_*` from wmcodecdsp.h, which the `windows` crate
     /// does not carry: the one property set, told apart by number.
@@ -293,12 +316,31 @@ mod dsp {
             mic: &IMMDevice,
             devices: &IMMDeviceEnumerator,
         ) -> Result<Self, String> {
-            let capture = index(devices, eCapture, &device_id(mic).unwrap_or_default())
-                .ok_or("the microphone is not in Windows' list")?;
-            let output = devices
+            let default = devices
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| format!("no output: {e}"))?;
-            let output = device_id(&output).unwrap_or_default();
+            let default = device_id(&default).unwrap_or_default();
+            let target = sounding(devices, &default);
+            // Pointed at other speakers it may be refused: the default, as
+            // it always was, is tried then.
+            let opened = match target != default {
+                true => Dsp::open_on(mic, devices, &target)
+                    .or_else(|_| Dsp::open_on(mic, devices, &default)),
+                false => Dsp::open_on(mic, devices, &default),
+            }?;
+            super::set_referenced((opened.output != default).then(|| opened.output.clone()));
+            Ok(opened)
+        }
+
+        /// The DSP on `mic`, taking out the sound of the output `output`.
+        unsafe fn open_on(
+            mic: &IMMDevice,
+            devices: &IMMDeviceEnumerator,
+            output: &str,
+        ) -> Result<Self, String> {
+            let capture = index(devices, eCapture, &device_id(mic).unwrap_or_default())
+                .ok_or("the microphone is not in Windows' list")?;
+            let output = output.to_string();
             let render =
                 index(devices, eRender, &output).ok_or("the output is not in Windows' list")?;
             let dmo: IMediaObject = CoCreateInstance(&CWMAudioAEC, None, CLSCTX_INPROC_SERVER)
@@ -335,22 +377,29 @@ mod dsp {
             })
         }
 
-        /// Opens it again on the default output when that is no longer
-        /// the one it listens to. Kept as it is when that fails, and
-        /// tried again at the next look.
+        /// Opens it again on the speakers that sound when that is no
+        /// longer the output it listens to. Kept as it is when that fails,
+        /// and tried again at the next look.
         unsafe fn follow(&mut self) {
             if self.checked.elapsed() < RECHECK {
                 return;
             }
             self.checked = Instant::now();
-            let now = (self.devices.GetDefaultAudioEndpoint(eRender, eConsole).ok())
-                .and_then(|d| device_id(&d));
-            if now.is_none_or(|id| id == self.output) {
+            let Some(default) = (self.devices.GetDefaultAudioEndpoint(eRender, eConsole).ok())
+                .and_then(|d| device_id(&d))
+            else {
+                return;
+            };
+            if sounding(&self.devices, &default) == self.output {
                 return;
             }
             if let Ok(moved) = Dsp::open(&self.mic, &self.devices) {
+                let note = match moved.output == default {
+                    true => "on, voice capture dsp, moved with the output",
+                    false => "on, voice capture dsp, moved to other speakers that sound",
+                };
                 *self = moved;
-                super::super::echo_traced("on, voice capture dsp, moved with the output");
+                super::super::echo_traced(note);
             }
         }
 
@@ -405,6 +454,59 @@ mod dsp {
         fn drop(&mut self) {
             // SAFETY: a live COM pointer, dropped on the thread that made it.
             let _ = unsafe { self.dmo.FreeStreamingResources() };
+        }
+    }
+
+    /// The output the DSP should take the sound out of: the default when
+    /// it is speakers that sound or nothing sounds anywhere, else the
+    /// loudest other speakers that sound, a stream on the monitor's
+    /// speakers with a headset as the default.
+    unsafe fn sounding(devices: &IMMDeviceEnumerator, default: &str) -> String {
+        let peak = |d: &IMMDevice| {
+            d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                .and_then(|m| m.GetPeakValue())
+                .unwrap_or(0.0)
+        };
+        let Ok(all) = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return default.to_string();
+        };
+        let mut speakers = Vec::new();
+        for i in 0..all.GetCount().unwrap_or(0) {
+            let Ok(d) = all.Item(i) else { continue };
+            let Some(id) = device_id(&d) else { continue };
+            if kind(&d) == Kind::Speakers {
+                speakers.push((id, peak(&d)));
+            }
+        }
+        pick_output(default, &speakers)
+    }
+
+    /// [`sounding`]'s choice from `speakers`, each with its peak.
+    pub(super) fn pick_output(default: &str, speakers: &[(String, f32)]) -> String {
+        let loud = |id: &str| speakers.iter().any(|(s, p)| s == id && *p >= LOUD);
+        if loud(default) {
+            return default.to_string();
+        }
+        (speakers.iter())
+            .filter(|(_, p)| *p >= LOUD)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or_else(|| default.to_string(), |(id, _)| id.clone())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::pick_output;
+
+        #[test]
+        fn the_canceller_listens_to_the_speakers_that_sound() {
+            let s = |id: &str, p: f32| (id.to_string(), p);
+            // Speakers as the default and sounding: as always.
+            assert_eq!(pick_output("a", &[s("a", 0.3), s("b", 0.5)]), "a");
+            // A headset as the default, a stream on the monitor.
+            assert_eq!(pick_output("head", &[s("mon", 0.3), s("tv", 0.0)]), "mon");
+            // Nothing sounds: the default.
+            assert_eq!(pick_output("head", &[s("mon", 0.001)]), "head");
+            assert_eq!(pick_output("a", &[]), "a");
         }
     }
 

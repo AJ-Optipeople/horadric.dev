@@ -44,7 +44,7 @@ use horadric_core::hireling_trace as trace;
 use horadric_memory::{pieces, speech};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use super::open::{Fed, Hears, Through};
+use super::open::{handed, Fed, Hears, Through};
 use super::output::Output;
 use super::{ms, Job, OVER_FLOOR, VOICE};
 
@@ -67,6 +67,12 @@ const MIN_SPEECH: usize = ms(150);
 
 /// This many times the room's loudness may be speech ([`Speech::maybe`]).
 const MAYBE_OVER: f32 = 1.5;
+
+/// A press with less speech than [`MIN_SPEECH`] is still sent when held
+/// longer than this, the key let go of included: a soft voice under loud
+/// music may never stand clear of the room's floor, and the writer
+/// decides. Shorter is a tap of the key.
+const TAP: usize = ms(450);
 
 /// What the talk key's thread hands the ear's.
 #[derive(Default)]
@@ -209,8 +215,13 @@ struct Take {
     ahead: usize,
     /// Speech heard in it, in samples.
     speech: usize,
-    /// What the PC played under that speech.
+    /// Where the press began in `pcm`, past what was heard before it.
+    pressed: usize,
+    /// What the PC played under it.
     over: Over,
+    /// Whether the canceller came up when the microphone last opened, and
+    /// how long that took in ms.
+    echo: Option<(bool, u64)>,
     /// The key came up: send or not, once the sound reaches this length.
     ends: Option<(usize, bool)>,
 }
@@ -277,9 +288,15 @@ fn listen(stop: &AtomicBool) {
         // canceller holds nothing of that time.
         let mut opening = true;
         let got = super::record_both(stop, true, None, &mut |plain: &[f32], cancelled| {
-            let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
-            let speaking = crate::voice::speaking();
-            let picked = picks.pick(mix, speaking, plain.len(), cancelled.map(<[f32]>::len));
+            let (covered, away) = output.as_mut().map_or((0.0, 0.0), Output::elsewhere);
+            let mix = said::with_covered(
+                output.as_mut().map_or(Sample::Unknown, Output::sample),
+                covered,
+            );
+            // The voice is cut as the key goes down but counts as speaking
+            // a moment after: held, nothing is dropped as its echo.
+            let speaking = crate::voice::speaking() && !held();
+            let picked = picks.pick(mix, speaking, plain.len(), handed(plain, cancelled));
             let hears = match std::mem::take(&mut opening) {
                 true => Hears::Plain,
                 false => picked,
@@ -309,7 +326,9 @@ fn listen(stop: &AtomicBool) {
                     pcm: ring.drain(..).collect(),
                     ahead: 0,
                     speech: 0,
+                    pressed: pre,
                     over: Over::default(),
+                    echo: super::echo_opened(),
                     ends: None,
                 });
             }
@@ -333,12 +352,16 @@ fn listen(stop: &AtomicBool) {
             }
             if voiced {
                 t.speech += chunk.len();
-                let others = output.as_mut().and_then(Output::others);
-                t.over.add(
-                    said::heard(said::apart(mix, others), through),
-                    (chunk.len() * 1000 / ms(1000)) as u64,
-                );
             }
+            // All of a press is meant as speech, whether a soft voice over
+            // loud music clears the room's floor or not.
+            let others = output.as_mut().and_then(Output::others);
+            t.over.add_heard(
+                said::apart(mix, others),
+                through,
+                away,
+                (chunk.len() * 1000 / ms(1000)) as u64,
+            );
             HEARING.store(voiced, Ordering::Release);
             LEVEL.store(super::open::loudness(chunk).to_bits(), Ordering::Relaxed);
             if let Some(pcm) = t.piece() {
@@ -389,14 +412,19 @@ fn finish(t: Take) {
     if !send {
         return;
     }
-    if t.speech < MIN_SPEECH {
+    if tapped(t.speech, t.pcm.len() - t.pressed) {
         let heard = (t.speech * 1000 / ms(1000)) as u64;
-        trace::mark(&t.turn, "dropped", Some(heard), "talk key, no speech");
+        trace::mark(&t.turn, "dropped", Some(heard), "talk key, a tap");
         return;
     }
     let from = keyed(&t.over);
     trace::mark(&t.turn, "speech.end", Some(t.pcm.len() as u64), "talk key");
-    let note = format!("{}, talk key", said::word(from));
+    let echo = match t.echo {
+        Some((true, ms)) => format!("canceller opened in {ms} ms"),
+        Some((false, _)) => "no canceller".to_string(),
+        None => "canceller not tried".to_string(),
+    };
+    let note = format!("{}, talk key; {}, {echo}", said::word(from), t.over.path());
     trace::mark(&t.turn, trace::SAID, Some(t.over.percent()), &note);
     WRITING.store(true, Ordering::Release);
     let _ = super::writer().send(Job::Held {
@@ -405,6 +433,12 @@ fn finish(t: Take) {
         turn: t.turn,
         said: from,
     });
+}
+
+/// Whether a press of `held` samples, `speech` of them heard as speech,
+/// was only a tap of the key: nothing else is dropped.
+fn tapped(speech: usize, held: usize) -> bool {
+    speech < MIN_SPEECH && held < TAP
 }
 
 /// What the writer made of a held sentence, on its thread: said to the
@@ -436,7 +470,9 @@ mod tests {
             pcm: Vec::new(),
             ahead: 0,
             speech: 0,
+            pressed: 0,
             over: Over::default(),
+            echo: None,
             ends: None,
         };
         let mut went = Vec::new();
@@ -451,5 +487,14 @@ mod tests {
         assert!(all.len() - t.ahead <= pieces::LONGEST);
         t.ends = Some((t.pcm.len(), true));
         assert!(t.done());
+    }
+
+    #[test]
+    fn a_held_key_loses_no_speech_the_floor_missed_only_a_tap() {
+        // A soft voice under loud music: no chunk clears the floor.
+        assert!(!tapped(0, ms(2000)));
+        assert!(!tapped(ms(150), ms(300)));
+        // A click of the key with the let go after it.
+        assert!(tapped(0, ms(100) + AFTER_UP));
     }
 }

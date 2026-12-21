@@ -1716,6 +1716,7 @@ fn record_both(
 /// What came of it is traced, once each time it changes: the microphone
 /// is opened again every few minutes.
 unsafe fn open_echo(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Option<echo::Cancelled> {
+    let began = Instant::now();
     let (cancelled, note) = match echo::wanted() {
         false => (
             None,
@@ -1733,7 +1734,20 @@ unsafe fn open_echo(mic: &IMMDevice, devices: &IMMDeviceEnumerator) -> Option<ec
         },
     };
     echo_traced(&note);
+    if let Ok(mut last) = ECHO_OPENED.lock() {
+        *last = Some((cancelled.is_some(), began.elapsed().as_millis() as u64));
+    }
     cancelled
+}
+
+/// Whether the canceller came up the last time the microphone was opened
+/// with one wanted, and how long that took in ms: the plain stream is
+/// buffered meanwhile, so it is how late the first sound comes.
+static ECHO_OPENED: Mutex<Option<(bool, u64)>> = Mutex::new(None);
+
+/// What [`ECHO_OPENED`] holds, for a sentence's trace.
+fn echo_opened() -> Option<(bool, u64)> {
+    ECHO_OPENED.lock().ok().and_then(|e| *e)
 }
 
 /// Marks the canceller's state in a turn of its own, unless it is what was

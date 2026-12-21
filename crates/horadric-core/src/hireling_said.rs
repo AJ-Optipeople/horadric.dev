@@ -101,6 +101,22 @@ pub fn heard(sample: Sample, through: bool) -> Sample {
     }
 }
 
+/// What the PC plays through speakers, `mix` the default output and
+/// `covered` the loudest of the other speakers the echo canceller listens
+/// to: with a headset as the default and a stream on the monitor's
+/// speakers, the canceller is pointed at those, and they are what the
+/// microphone hears.
+pub fn with_covered(mix: Sample, covered: f32) -> Sample {
+    if covered < LOUD {
+        return mix;
+    }
+    match mix {
+        Sample::Speakers(peak) => Sample::Speakers(peak.max(covered)),
+        Sample::Unknown => Sample::Unknown,
+        Sample::Silent | Sample::Private => Sample::Speakers(covered),
+    }
+}
+
 /// What the PC plays as the microphone heard it, `away` the loudest any
 /// speakers other than the default output play: the canceller listens to
 /// the default output only, so sound elsewhere reaches the microphone
@@ -375,6 +391,20 @@ mod tests {
         let mut over = Over::default();
         over.add_heard(Sample::Private, false, 0.3, 2000);
         assert_eq!(over.said(), Said::SpokenOverOutput);
+    }
+
+    #[test]
+    fn speakers_the_canceller_listens_to_count_as_what_plays() {
+        assert_eq!(with_covered(Sample::Private, 0.3), Sample::Speakers(0.3));
+        assert_eq!(
+            with_covered(Sample::Speakers(0.5), 0.3),
+            Sample::Speakers(0.5)
+        );
+        assert_eq!(with_covered(Sample::Private, 0.0), Sample::Private);
+        // And heard through the canceller, that sound is taken out.
+        let mix = with_covered(Sample::Private, 0.3);
+        assert_eq!(heard_with(mix, true, 0.0), Sample::Silent);
+        assert!(!mix.echo_free());
     }
 
     #[test]

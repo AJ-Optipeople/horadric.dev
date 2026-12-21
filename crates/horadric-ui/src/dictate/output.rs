@@ -98,8 +98,9 @@ pub(super) struct Output {
     /// that was. None when they could not be listed.
     others: Option<Vec<IAudioMeterInformation>>,
     others_checked: Option<Instant>,
-    /// The other speakers than the default output, as last listed.
-    away: Vec<(IAudioMeterInformation, Option<IAudioEndpointVolume>)>,
+    /// The other speakers than the default output, as last listed, each
+    /// with its id.
+    away: Vec<(String, IAudioMeterInformation, Option<IAudioEndpointVolume>)>,
     away_checked: Option<Instant>,
 }
 
@@ -174,7 +175,9 @@ impl Output {
     /// The loudest any speakers other than the default output play this
     /// moment, 0 to 1: a headset as the default and a stream on the
     /// monitor's speakers, say. 0 when there are none or they are muted.
-    pub(super) fn elsewhere(&mut self) -> f32 {
+    /// First of those the echo canceller listens to ([`super::echo::referenced`]),
+    /// then of the rest, whose sound it can not take out.
+    pub(super) fn elsewhere(&mut self) -> (f32, f32) {
         self.follow();
         if self.away_checked.is_none_or(|at| at.elapsed() >= RELIST) {
             self.away_checked = Some(Instant::now());
@@ -182,8 +185,9 @@ impl Output {
             // SAFETY: a live COM pointer made on this thread.
             self.away = unsafe { other_speakers(&self.devices, &default) };
         }
-        let mut loudest = 0.0f32;
-        for (meter, volume) in &self.away {
+        let referenced = super::echo::referenced();
+        let (mut covered, mut loudest) = (0.0f32, 0.0f32);
+        for (id, meter, volume) in &self.away {
             // SAFETY: as above. Muted or all the way down, the room hears
             // nothing of it whatever the meter reads.
             let heard = unsafe {
@@ -193,10 +197,14 @@ impl Output {
                 })
             };
             if heard {
-                loudest = loudest.max(unsafe { meter.GetPeakValue() }.unwrap_or(0.0));
+                let peak = unsafe { meter.GetPeakValue() }.unwrap_or(0.0);
+                match referenced.as_deref() == Some(id.as_str()) {
+                    true => covered = covered.max(peak),
+                    false => loudest = loudest.max(peak),
+                }
             }
         }
-        loudest
+        (covered, loudest)
     }
 
     /// Where the sound goes now, None with no output device.
@@ -279,21 +287,21 @@ unsafe fn other_meters(sessions: &IAudioSessionManager2) -> Option<Vec<IAudioMet
 unsafe fn other_speakers(
     devices: &IMMDeviceEnumerator,
     default: &str,
-) -> Vec<(IAudioMeterInformation, Option<IAudioEndpointVolume>)> {
+) -> Vec<(String, IAudioMeterInformation, Option<IAudioEndpointVolume>)> {
     let Ok(all) = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for i in 0..all.GetCount().unwrap_or(0) {
         let Ok(device) = all.Item(i) else { continue };
-        if super::device_id(&device).is_none_or(|id| id == default) {
+        let Some(id) = super::device_id(&device).filter(|id| id != default) else {
             continue;
-        }
+        };
         if kind(&device) != Kind::Speakers {
             continue;
         }
         if let Ok(meter) = device.Activate(CLSCTX_ALL, None) {
-            out.push((meter, device.Activate(CLSCTX_ALL, None).ok()));
+            out.push((id, meter, device.Activate(CLSCTX_ALL, None).ok()));
         }
     }
     out
@@ -302,7 +310,7 @@ unsafe fn other_speakers(
 /// The form factor Windows knows `device` by. One it does not say is
 /// taken for speakers: the microphone stays deaf to the voice there, as
 /// it always was.
-unsafe fn kind(device: &IMMDevice) -> Kind {
+pub(super) unsafe fn kind(device: &IMMDevice) -> Kind {
     let form = device
         .OpenPropertyStore(STGM_READ)
         .and_then(|store| store.GetValue(&PKEY_AudioEndpoint_FormFactor))

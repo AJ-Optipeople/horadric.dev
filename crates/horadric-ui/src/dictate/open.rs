@@ -147,6 +147,18 @@ const LEARN_CHUNKS: usize = 500;
 /// of the window.
 const LEFTOVER_AT: f32 = 0.9;
 
+/// Until enough of the leftover is learned, it is taken for this share of
+/// what plays, so a video's first words through a canceller nothing was
+/// learned of yet are not taken for speech. A guess, not a measure: the
+/// bar it makes is held to [`PRIOR_MOST`].
+const PRIOR_SHARE: f32 = 0.02;
+
+/// The most the guessed bar may stand, an RMS of full scale: a quiet
+/// leftover's words stay under it, a voice at the microphone clears it,
+/// and a voice under it that is learned as leftover is near the floor of
+/// speech anyway.
+const PRIOR_MOST: f32 = 0.01;
+
 /// What the leftover is set against when the output's meter reads less:
 /// the meter is a moment behind, and the room rings on after it falls.
 const LEAST_OUT: f32 = said::LOUD;
@@ -436,7 +448,13 @@ fn listen(gen: u64, stop: &AtomicBool) {
                     ACTING.load(Ordering::Relaxed),
                 );
                 // Speakers nobody could ask about may sound: deaf to the voice.
-                let mix = output.as_mut().map_or(Sample::Unknown, Output::sample);
+                // Speakers the canceller is pointed at count as what plays;
+                // others it can not take out are heard whole.
+                let (covered, away) = output.as_mut().map_or((0.0, 0.0), Output::elsewhere);
+                let mix = said::with_covered(
+                    output.as_mut().map_or(Sample::Unknown, Output::sample),
+                    covered,
+                );
                 let speaking = crate::voice::speaking();
                 // What the PC plays through speakers the microphone hears
                 // too, the voice and a video alike: only through the
@@ -450,7 +468,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
                     true => said::apart(mix, output.as_mut().and_then(Output::others)),
                     false => mix,
                 };
-                ear.set_away(output.as_mut().map_or(0.0, Output::elsewhere));
+                ear.set_away(away);
                 ear.set_level(match mix {
                     Sample::Speakers(peak) => peak,
                     _ => 0.0,
@@ -840,7 +858,7 @@ impl Residual {
     fn least(&self, out: f32, voice: bool) -> f32 {
         match self.share() {
             _ if voice && self.heard < SETTLE => f32::INFINITY,
-            None => 0.0,
+            None => (PRIOR_SHARE * out * MARGIN).min(PRIOR_MOST),
             Some(share) => share * out.max(LEAST_OUT) * MARGIN,
         }
     }
@@ -2566,6 +2584,20 @@ mod tests {
             assert!(heard >= ms(1500), "{db} dB: {heard}");
             assert!(first < ms(1500), "{db} dB: {first}");
         }
+    }
+
+    #[test]
+    fn a_video_through_a_canceller_nothing_is_learned_of_is_held_to_a_guess() {
+        let mut ear = OpenEar::new();
+        // A quiet leftover of a loud video, from its first chunk.
+        let (heard, _) = through_canceller(&mut ear, &left_of_video(0.008, 0.4), 0.8);
+        assert_eq!(heard, 0);
+        // A voice at the microphone is heard from its first word.
+        let mut ear = OpenEar::new();
+        let mut parts = vec![0.001; 10];
+        parts.extend([0.05; 25]);
+        let (heard, first) = through_canceller(&mut ear, &parts, 0.8);
+        assert_eq!((heard, first), (ms(500), ms(200)));
     }
 
     #[test]
