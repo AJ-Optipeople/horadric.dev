@@ -7,7 +7,8 @@
 //! when the orb comes up (no model call), each task sent into it as a new
 //! prompt, rotated by the talker's own rule
 //! ([`crate::hireling_talk::rotate`]) and ended when the orb has been away
-//! long or the PC locks. Who holds which program while a task lasts is
+//! long. A lock ends nothing: the human talks with the Hireling from a
+//! phone. Who holds which program while a task lasts is
 //! [`crate::hireling_grants`]'s.
 //!
 //! Starts are counted, and a doer that failed to come up is not started
@@ -67,9 +68,9 @@ impl NoStart {
         match self {
             NoStart::TooMany => {
                 "The doer was started too often in the last minutes, so it is not started again \
-                 now. Tell the user, and do the task yourself if it is short."
+                 for a while. Do the task yourself now, with your own tools."
             }
-            NoStart::Failed => "The doer could not start. Tell the user.",
+            NoStart::Failed => "The doer could not start. Do the task yourself, with your own tools.",
         }
     }
 }
@@ -130,20 +131,25 @@ pub enum Between {
 /// What becomes of the idle doer: `context` how full its context is in
 /// percent (None before it was measured), `quiet` since its last task
 /// ended or it came up, `orb_away` how long the orb has been away (None
-/// while it is up), `locked` whether the PC is locked.
-pub fn between(
-    context: Option<f32>,
-    quiet: Duration,
-    orb_away: Option<Duration>,
-    locked: bool,
-) -> Between {
-    if locked || orb_away.is_some_and(|d| d >= ORB_AWAY) {
+/// while it is up). With the orb away it must have been quiet as long too:
+/// the human hands tasks over from a phone with the orb away for hours,
+/// and a doer ended after each would run into [`MOST_STARTS`].
+pub fn between(context: Option<f32>, quiet: Duration, orb_away: Option<Duration>) -> Between {
+    if quiet >= ORB_AWAY && orb_away.is_some_and(|d| d >= ORB_AWAY) {
         return Between::End;
     }
     match talk::rotate(context.unwrap_or(0.0), quiet.as_secs()) {
         true => Between::Rotate,
         false => Between::Keep,
     }
+}
+
+/// Whether a doer whose turn runs shows life, so its task goes on however
+/// long it takes: a tool of its is under way, or its session was heard of
+/// (`unheard` ago) since the last look or so. Only one that shows none for
+/// the loan's whole quiet hangs.
+pub fn shows_life(tool_open: bool, unheard: Option<Duration>) -> bool {
+    tool_open || unheard.is_some_and(|d| d < Duration::from_secs(60))
 }
 
 /// How long the doer's report waits for a talker that is coming up
@@ -297,21 +303,27 @@ mod tests {
     #[test]
     fn the_idle_doer_is_kept_rotated_by_the_talkers_rule_or_ended() {
         let short = Duration::from_secs(60);
-        assert_eq!(between(Some(10.0), short, None, false), Between::Keep);
-        assert_eq!(between(None, short, None, false), Between::Keep);
+        assert_eq!(between(Some(10.0), short, None), Between::Keep);
+        assert_eq!(between(None, short, None), Between::Keep);
         let full = talk::ROTATE_AT_PERCENT;
-        assert_eq!(between(Some(full), short, None, false), Between::Rotate);
+        assert_eq!(between(Some(full), short, None), Between::Rotate);
         let quiet = Duration::from_secs(talk::ROTATE_QUIET_SECS);
-        assert_eq!(between(Some(1.0), quiet, None, false), Between::Rotate);
-        // The orb away a while is kept; away long, or locked, ends it.
+        assert_eq!(between(Some(1.0), quiet, None), Between::Rotate);
+        // The orb away a while is kept; away long and unused ends it.
         let away = Some(ORB_AWAY - Duration::from_secs(1));
-        assert_eq!(between(Some(1.0), short, away, false), Between::Keep);
-        assert_eq!(
-            between(Some(1.0), short, Some(ORB_AWAY), false),
-            Between::End
-        );
-        assert_eq!(between(Some(1.0), short, None, true), Between::End);
-        assert_eq!(between(Some(full), quiet, None, true), Between::End);
+        assert_eq!(between(Some(1.0), ORB_AWAY, away), Between::Keep);
+        assert_eq!(between(Some(1.0), ORB_AWAY, Some(ORB_AWAY)), Between::End);
+        // Used from a phone a moment ago: kept for the next task.
+        assert_eq!(between(Some(1.0), short, Some(ORB_AWAY)), Between::Keep);
+    }
+
+    #[test]
+    fn a_doer_at_work_shows_life_and_only_a_hung_one_does_not() {
+        let long = Some(Duration::from_secs(60 * 60));
+        assert!(shows_life(true, long));
+        assert!(shows_life(false, Some(Duration::from_secs(5))));
+        assert!(!shows_life(false, long));
+        assert!(!shows_life(false, None));
     }
 
     #[test]
