@@ -64,8 +64,12 @@ fn tools_for(hireling: bool) -> Vec<Value> {
         tool(
             "hireling_sessions",
             "The sessions Horadric runs, or one project's: each one's name, id, project, whether \
-             it works, waits or is done, and the last thing it said. Reads only.",
-            json!({ "project": s("A project's name or folder; left out, every project") }),
+             it works, waits or is done, and the start of the last thing it said. Name one \
+             session to read all of its last reply. Reads only.",
+            json!({
+                "project": s("A project's name or folder; left out, every project"),
+                "session": s("A session's name or id, for all of its last reply"),
+            }),
             &[],
         ),
         tool(

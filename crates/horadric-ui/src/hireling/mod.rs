@@ -328,13 +328,6 @@ pub(crate) fn offered() -> String {
     with(|s| s.offered.clone())
 }
 
-/// Where [`sentence`] came from. With no sentence of the human's at hand
-/// nobody vouches for anything, which is what spoken over output means to
-/// the rules.
-pub(crate) fn said() -> Said {
-    vouched().said
-}
-
 /// The words of the human's that vouch for what the Hireling does: what
 /// a risky action is judged by.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -723,8 +716,9 @@ struct OrbReply {
 fn answers_orb(app: &App, text: &str, turn: Option<&str>) -> Option<OrbReply> {
     let up = app.takeover_orb_up()?;
     // Against the effect asked about: "ok delete that" is no yes to
-    // "Send this?".
-    let yes = horadric_core::hireling_risk::yes_no_to(text, up.effect)?;
+    // "Send this?". Against its words too: "yes send it to Ann" to "Send
+    // this to Ann?" only says it back.
+    let yes = horadric_core::hireling_risk::yes_no_about(text, up.effect, &up.question)?;
     let early = answered_early(up.asked, turn.and_then(turn_began), trace::now());
     Some(OrbReply {
         id: up.id,
