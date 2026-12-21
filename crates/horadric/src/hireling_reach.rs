@@ -8,8 +8,9 @@
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
 //!
-//! The lore tools are answered in this process, so the app's rules for
-//! the Hireling would never see them: [`lore_args`] asks the app first.
+//! The lore tools are answered in this process, which knows neither which
+//! folder a project's name means nor whether the human stopped the
+//! Hireling: [`lore_args`] asks the app first.
 
 use serde_json::{json, Map, Value};
 
@@ -75,7 +76,7 @@ fn tools_for(hireling: bool) -> Vec<Value> {
         tool(
             "hireling_show",
             "Shows a project, or one session of it, on Horadric's stage, the window where the \
-             human works with sessions.",
+             human works with sessions. A project with no session gets a new one.",
             json!({
                 "project": s("The project's name or folder"),
                 "session": s("A session's name or id, to bring that one forward"),
@@ -233,12 +234,9 @@ fn answer(
 
 /// The arguments lore tool `name` is answered with for a Hireling
 /// session, None for any other session or tool, whose `args` stand. The
-/// Hireling runs in no project and names one, and what it names came from
-/// a model that reads the screen: the app says which folder that is, of
-/// the projects it knows only, and a note is left only when the app's
-/// rules for what the Hireling changes let this turn leave one (the
-/// talker, a turn the human began, their own words, not stopped). The
-/// answer's `project` is the app's folder or absent, never the model's.
+/// Hireling runs in no project and names one: the app says which folder
+/// that is. A note asks the app also with none named, since the human may
+/// have the Hireling stopped.
 pub(crate) fn lore_args(
     name: &str,
     args: &Value,
@@ -309,7 +307,7 @@ mod tests {
         let a = json!({ "text": "x", "project": "C:/Users/Ann/.ssh" });
         assert!(vouched(true, "lore_note", &a, &mut app).unwrap().is_err());
         assert!(vouched(true, "lore_find", &a, &mut app).unwrap().is_err());
-        // A note to its own memory still asks: the app's rules decide.
+        // A note to its own memory still asks: the human may have stopped it.
         let a = json!({ "text": "likes short answers" });
         let v = vouched(true, "lore_note", &a, &mut app).unwrap().unwrap();
         assert_eq!(v, a);

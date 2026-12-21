@@ -1453,6 +1453,16 @@ pub(super) fn worth_saying(text: &str) -> bool {
     !bare.is_empty() && !NOT_SAID.contains(&bare.as_str())
 }
 
+/// The same for words said with the talk key held: the human meant to
+/// speak, so "thank you" is said, and only a mark such as "[Music]" is
+/// not.
+pub(super) fn keyed_words(text: &str) -> bool {
+    let text = text.trim().trim_end_matches('.');
+    let mark = (text.starts_with('[') && text.ends_with(']'))
+        || (text.starts_with('(') && text.ends_with(')'));
+    !mark && text.contains(char::is_alphanumeric)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2493,5 +2503,9 @@ mod tests {
         assert!(worth_saying("Open the settings."));
         assert!(worth_saying("Stop."));
         assert!(worth_saying("Thank you, close it."));
+        // With the key held they were said, all but a mark for no words.
+        assert!(keyed_words("Thank you.") && keyed_words("you"));
+        assert!(!keyed_words("[BLANK_AUDIO]") && !keyed_words("(music)"));
+        assert!(!keyed_words(" . "));
     }
 }

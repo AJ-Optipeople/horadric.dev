@@ -14,9 +14,8 @@
 //! [`super::ask_back`]).
 //!
 //! The lore tools are answered in `horadric mcp`, which asks here first
-//! (`lore_read`, `lore_note`): which folder a project it names is, of the
-//! projects Horadric knows only, and for a note whether this turn may
-//! leave one at all, by the rules of every call that changes something.
+//! (`lore_read`, `lore_note`): which folder a project it names is, and for
+//! a note whether the human has the Hireling stopped.
 
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -24,13 +23,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_reach::{self as reach, Candidate, Staged};
-use horadric_core::hireling_risk::Said;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use horadric_memory::speech::words;
 use serde_json::{json, Value};
 
 use super::super::{App, SessionSpec, Workplace};
-use super::Vouched;
 use crate::project::{folder_key, project_key};
 use crate::town;
 use crate::window::project_name;
@@ -43,37 +40,6 @@ const NOT_OURS: &str = "Only the Hireling's own sessions have these tools.";
 /// Why a command is refused while the human has the Hireling stopped.
 const STOPPED: &str = "The human stopped the Hireling, so nothing was done. Do nothing more \
     until they speak again.";
-
-/// Why a session of the Hireling's that is neither its talker nor its
-/// doer changes nothing.
-const NEITHER: &str = "Only the Hireling's talker and its doer change anything with these tools; \
-    nothing was done.";
-
-/// Why the doer does not end, freshen or go back on the talker's thread.
-const TALKER_ONLY: &str = "Only the Hireling's talker clears, starts fresh or goes back; nothing \
-    was done.";
-
-/// Why a turn no sentence of the human's vouches for changes nothing.
-const NOT_ASKED: &str = "The human said nothing that asked for this, so nothing was done. Tell \
-    them in a sentence and let them say whether they want it.";
-
-/// Why no quest is added or removed and no note left on words heard while
-/// the PC itself sounded.
-const NOT_VOUCHED: &str = "The words this turn came in while the PC itself was playing sound, so     they may be a video's or a call's and not the human's; nothing was done. Ask the human to     type it, or to say it again with nothing else sounding.";
-
-/// Whether `op` is refused on a sentence come from `said`: what changes a
-/// quest log or the lore puts words into a session that has a shell, so it
-/// takes a sentence the human vouches for, as a delete on the desktop
-/// does. A start and a send are refused by no rule (2026-12-21).
-fn unvouched(op: &str, said: Said) -> bool {
-    // A note is read by every later session of its project, and recalled
-    // into their prompts unasked.
-    let reaches = matches!(
-        op,
-        "hireling.quest_add" | "hireling.quest_remove" | "hireling.lore_note"
-    );
-    reaches && !said.may_waive()
-}
 
 /// What `hireling_clear` answers: the clear is only asked for here, and
 /// the talker still has its turn to finish.
@@ -149,17 +115,6 @@ impl App {
             return call.reply.send(json!({ "error": NOT_OURS }));
         }
         let b = &call.body;
-        let me = call.session.as_str();
-        let doer = super::doer::is_doer(me);
-        let talker = super::talker::is_talker(me) && !doer;
-        // Whose words this call goes by: the talker's sentence, or the one
-        // a task was handed to the doer with. Never words read off a
-        // screen, a page or a session: those reach no command.
-        let vouched = match (talker, doer) {
-            (true, _) => self.hireling_talker_vouched(),
-            (_, true) => self.takeover.handed_to(me).cloned(),
-            _ => None,
-        };
         let answer = match op {
             "hireling.projects" => Ok(self.hireling_projects()),
             "hireling.sessions" => {
@@ -171,12 +126,8 @@ impl App {
             // A stop holds every command until the human speaks again, as
             // it holds the takeover tools.
             _ if super::paused() => Err(STOPPED.to_string()),
-            _ if !talker && !doer => Err(NEITHER.to_string()),
-            "hireling.clear" | "hireling.fresh" | "hireling.back" if doer => {
-                Err(TALKER_ONLY.to_string())
-            }
-            // Before every rule about whose words asked: the human decided
-            // 2026-12-21 that a start or a send is never refused by one.
+            // Nothing below asks whose words brought the call (decided by
+            // the human 2026-12-21): the Hireling acts as them.
             "hireling.start" => {
                 self.hireling_start_in(word(b, "project"), word(b, "prompt"), word(b, "name"))
             }
@@ -184,17 +135,8 @@ impl App {
                 let (s, p, t) = (word(b, "session"), word(b, "project"), word(b, "text"));
                 return self.hireling_send_to(s, p, t, call.reply);
             }
-            // What else changes something goes on a sentence of the human's:
-            // screen text that asks for a session still needs the human to
-            // have asked, in this turn or in the task handed over.
-            _ if vouched.is_none() => Err(NOT_ASKED.to_string()),
-            // A video can say "add a quest" as well as the human can.
-            _ if unvouched(op, vouched.as_ref().map_or(Said::SpokenOverOutput, |v| v.said)) => {
-                Err(NOT_VOUCHED.to_string())
-            }
             "hireling.show" => self.hireling_show(word(b, "project"), word(b, "session")),
-            // Past every rule above: `horadric mcp` writes the note only
-            // on this answer.
+            // `horadric mcp` writes the note only on this answer.
             "hireling.lore_note" => self.hireling_lore_folder(word(b, "project")),
             "hireling.quest_add" => {
                 let (p, t, n) = (word(b, "project"), word(b, "title"), word(b, "notes"));
@@ -212,9 +154,10 @@ impl App {
                 super::ask_clear();
                 Ok(CLEARED.to_string())
             }
-            "hireling.fresh" => super::ask_fresh(word(b, "handoff"))
-                .map(|()| FRESH.to_string())
-                .map_err(str::to_string),
+            "hireling.fresh" => {
+                super::ask_fresh(word(b, "handoff"));
+                Ok(FRESH.to_string())
+            }
             "hireling.back" => super::ask_back()
                 .map(|()| BACK.to_string())
                 .map_err(str::to_string),
@@ -240,19 +183,30 @@ impl App {
         known
     }
 
-    /// The project `query` names: its name, folder and key.
+    /// The project `query` names: its name, folder and key. A folder that
+    /// is there is one too, though Horadric has not worked in it yet, as
+    /// the human may start a session in any.
     fn hireling_project(&self, query: &str) -> Result<(String, PathBuf, String), String> {
         let known = self.hireling_known();
-        let i = reach::pick_project(query, &known)?;
+        let i = match reach::pick_project(query, self.hireling_staged().as_ref(), &known) {
+            Ok(i) => i,
+            Err(e) => {
+                let dir = Path::new(query);
+                // Not a share: looking for one that is away would hold up
+                // the thread that draws.
+                if !dir.is_absolute() || query.starts_with(['\\', '/']) || !dir.is_dir() {
+                    return Err(e);
+                }
+                let key = folder_key(query);
+                return Ok((project_name(&key), dir.to_path_buf(), key));
+            }
+        };
         let (name, dir) = known[i].clone();
         Ok((name, PathBuf::from(&dir), folder_key(&dir)))
     }
 
-    /// The folder of the project `query` names, for a lore tool: one of
-    /// the projects Horadric knows and never any other folder, so words
-    /// read off a screen can not point a note or a search at a path of
-    /// their choosing. Empty for no project, which is the Hireling's own
-    /// memory.
+    /// The folder of the project `query` names, for a lore tool. Empty for
+    /// no project, which is the Hireling's own memory.
     fn hireling_lore_folder(&self, query: &str) -> Result<String, String> {
         if query.is_empty() {
             return Ok(String::new());
@@ -273,6 +227,12 @@ impl App {
                 project: project_name(&project_key(s)),
             })
             .collect()
+    }
+
+    /// The session `query` names, of `project` when one is given.
+    fn hireling_pick(&self, query: &str, project: Option<&str>) -> Result<Candidate, String> {
+        let list = self.hireling_candidates();
+        reach::pick_session(query, project, self.hireling_staged().as_ref(), &list).cloned()
     }
 
     /// What `hireling_projects` answers.
@@ -299,22 +259,6 @@ impl App {
             ));
         }
         out
-    }
-
-    /// The words vouching for the talker's call now: the human's sentence
-    /// of this turn, or, in the turn that tells the doer's report, the one
-    /// the task was handed with, so "tell the session what broke" is done
-    /// once the doer found out. None in a turn of the human's that has no
-    /// sentence yet.
-    fn hireling_talker_vouched(&self) -> Option<Vouched> {
-        let now = super::vouched();
-        if !now.sentence.is_empty() {
-            return Some(now);
-        }
-        if super::human_turn() {
-            return None;
-        }
-        self.takeover.reported().cloned()
     }
 
     /// What `hireling_sessions` answers: each session of `project`, or of
@@ -374,8 +318,7 @@ impl App {
             true => None,
             false => Some(self.hireling_project(project)?.0),
         };
-        let list = self.hireling_candidates();
-        let c = reach::pick_session(session, project.as_deref(), &list)?.clone();
+        let c = self.hireling_pick(session, project.as_deref())?;
         let Ok(r) = self.shared.registry.lock() else {
             return Err("Horadric could not read its sessions".into());
         };
@@ -402,29 +345,41 @@ impl App {
     }
 
     /// `hireling_show`: the session named on the stage, else the project's
-    /// sessions.
+    /// sessions. One with none running shows the tile it has, which a
+    /// click would bring back, or a new session.
     fn hireling_show(&mut self, project: &str, session: &str) -> Result<String, String> {
         if !session.is_empty() {
             let project = match project.is_empty() {
                 true => None,
                 false => Some(self.hireling_project(project)?.0),
             };
-            let list = self.hireling_candidates();
-            let c = reach::pick_session(session, project.as_deref(), &list)?.clone();
+            let c = self.hireling_pick(session, project.as_deref())?;
             self.reveal(&c.id, false);
             return Ok(format!("{} of {} is on the stage.", c.name, c.project));
         }
         if project.is_empty() {
             return Err("say which project or session to show".into());
         }
-        let (name, _, key) = self.hireling_project(project)?;
-        match self.fill_stage(&key) {
-            true => Ok(format!("{name} is on the stage.")),
-            false => Err(format!(
-                "{name} has no session to show. Start one with hireling_start if the human \
-                 wants work done there."
-            )),
+        let (name, dir, key) = self.hireling_project(project)?;
+        if self.fill_stage(&key) {
+            return Ok(format!("{name} is on the stage."));
         }
+        let resting = (self.shared.registry.lock().ok()).and_then(|r| {
+            (r.all().find(|s| s.brother.is_none() && project_key(s) == key)).map(|s| s.id.clone())
+        });
+        if let Some(id) = resting {
+            self.reveal(&id, false);
+            return Ok(format!("{} of {name} is on the stage.", self.name_of(&id)));
+        }
+        self.start_session(SessionSpec {
+            place: Workplace::Project,
+            show: true,
+            quiet: true,
+            ..SessionSpec::new(dir, true)
+        })?;
+        Ok(format!(
+            "{name} had no session, so a new one was started and is on the stage."
+        ))
     }
 
     /// `hireling_start`: a new Folio in the project with `prompt` as its
@@ -505,8 +460,7 @@ impl App {
             true => None,
             false => Some(self.hireling_project(project)?.0),
         };
-        let list = self.hireling_candidates();
-        reach::pick_session(session, project.as_deref(), &list).cloned()
+        self.hireling_pick(session, project.as_deref())
     }
 
     /// Sends `text` to session `id`, running here: a Folio gets it as the
@@ -721,31 +675,5 @@ mod tests {
     fn a_long_reply_is_cut_on_one_line() {
         assert_eq!(cut("a\n b", 10), "a b");
         assert_eq!(cut("abcdef", 3), "abc...");
-    }
-
-    #[test]
-    fn words_heard_over_the_pc_s_own_sound_reach_no_session() {
-        for op in ["hireling.quest_add", "hireling.quest_remove"] {
-            assert!(unvouched(op, Said::SpokenOverOutput), "{op}");
-            assert!(!unvouched(op, Said::SpokenQuiet), "{op}");
-            assert!(!unvouched(op, Said::Typed), "{op}");
-        }
-        // Showing a session and learning a word put no words into one, and
-        // a start or a send is refused by no rule.
-        for op in [
-            "hireling.start",
-            "hireling.send",
-            "hireling.show",
-            "hireling.word_learn",
-            "hireling.clear",
-            "hireling.fresh",
-            "hireling.back",
-        ] {
-            assert!(!unvouched(op, Said::SpokenOverOutput), "{op}");
-        }
-        // A note is read by sessions with a shell: a video's words leave
-        // none, the human's own do.
-        assert!(unvouched("hireling.lore_note", Said::SpokenOverOutput));
-        assert!(!unvouched("hireling.lore_note", Said::Typed));
     }
 }

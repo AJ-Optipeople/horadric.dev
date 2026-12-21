@@ -372,7 +372,7 @@ pub(super) fn heard(epoch: u64, text: Result<String, String>, turn: String, from
         return;
     }
     match text {
-        Ok(text) if super::open::worth_saying(&text) => {
+        Ok(text) if super::open::keyed_words(&text) => {
             crate::app::hireling::heard_open(text, Some(turn), from)
         }
         Ok(_) => trace::mark(&turn, "dropped", None, "no words"),
