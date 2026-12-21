@@ -15,13 +15,13 @@
 //! The allow rule for what a reflex opens or starts ([`may_open`],
 //! [`may_start`]): a web address with http or https and a host with a known
 //! ending, or an entry of the Start menu (its Apps folder, which holds the
-//! Start menu's shortcuts and the Store apps, or the App Paths key) that
-//! starts a program. Never a path or a command line as said: the grammar
+//! Start menu's shortcuts and the Store apps, or the App Paths key),
+//! whatever it is called. Never a path or a command line as said: the grammar
 //! takes no path at all, so a program is named only by what the Start menu
 //! calls it, and a site only by an address the browser is handed whole.
 
 use super::{
-    ends, is, joined, norm, risky, starts, then_more, words_of, Word, FILLER, LEAD, PROGRAMS, TAIL,
+    ends, is, joined, norm, starts, then_more, words_of, Word, FILLER, LEAD, PROGRAMS, TAIL,
 };
 use crate::desk_apps;
 
@@ -1309,69 +1309,16 @@ pub struct StartApp {
     pub how: Starts,
 }
 
-/// Files a Start menu shortcut may start that are no program, or a
-/// program that runs whatever it is handed.
-const NOT_PROGRAMS: &[&str] = &[
-    ".bat",
-    ".cmd",
-    ".ps1",
-    ".vbs",
-    ".vbe",
-    ".js",
-    ".jse",
-    ".wsf",
-    ".wsh",
-    ".msi",
-    ".msc",
-    ".reg",
-    ".hta",
-    ".scr",
-    ".url",
-    ".lnk",
-    ".txt",
-    ".pdf",
-    ".chm",
-    ".htm",
-    ".html",
-    ".rtf",
-    ".doc",
-    ".docx",
-    ".ini",
-    ".appref-ms",
-    ".com",
-    ".cpl",
-    ".jar",
-    ".py",
-];
-
-/// The allow rule for a program a reflex starts: an entry of the Start
-/// menu that starts a program, never Horadric itself, and none whose name
-/// is a risky word ("Uninstall X", "Reset Y").
+/// Whether an entry of the Start menu can be started at all. What it is
+/// called is no reason against it: the human said its name, and could
+/// click it there themselves (decided 2026-12-21).
 pub fn may_start(app: &StartApp) -> bool {
-    if risky(&app.name).is_some() || desk_apps::own_refusal(&app.name).is_some() {
-        return false;
-    }
-    let ends_in = |s: &str, list: &[&str]| {
-        let low = s.to_ascii_lowercase();
-        list.iter().any(|e| low.ends_with(e))
-    };
     match &app.how {
-        Starts::Folder(id) => {
-            let id = id.trim();
-            if id.is_empty() || desk_apps::own_refusal(id).is_some() {
-                return false;
-            }
-            let pathish = id.contains(['\\', '/', ':']);
-            if pathish {
-                ends_in(id, &[".exe"]) && !id.to_ascii_lowercase().starts_with("http")
-            } else {
-                !ends_in(id, NOT_PROGRAMS)
-            }
-        }
+        Starts::Folder(id) => !id.trim().is_empty(),
         Starts::Exe(path) => {
             let b = path.as_bytes();
             let absolute = b.len() > 3 && b[1] == b':' && b[2] == b'\\';
-            absolute && ends_in(path, &[".exe"])
+            absolute && path.to_ascii_lowercase().ends_with(".exe")
         }
     }
 }

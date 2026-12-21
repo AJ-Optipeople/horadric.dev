@@ -38,7 +38,7 @@ use horadric_hooks::listener::BrowserCall;
 use serde_json::{json, Value};
 
 use super::super::App;
-use super::{guard, inbox, on_it, reflex, with};
+use super::{inbox, on_it, reflex, with};
 use crate::orb::{self, OrbState};
 
 /// A sentence the talker has before its pause is over.
@@ -233,7 +233,7 @@ impl App {
         // Stopped, the app refuses the talker's every call, a look too,
         // until the human's next sentence: a turn before that would only
         // hear that it is stopped.
-        let refused = guard::front_refused().is_some() || super::paused();
+        let refused = super::paused();
         let standing = with(|s| {
             let quiet = s.last_turn.map_or(0, |t| t.elapsed().as_secs());
             rules::Standing {
@@ -291,12 +291,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|a| rules::same(&a.words, text))
         });
-        // An answer to the orb's question and a window the Hireling does
-        // nothing in are `say`'s to tell.
-        if !fits
-            || super::answers_orb(self, text, None).is_some()
-            || guard::front_refused().is_some()
-        {
+        // An answer to the orb's question is `say`'s to tell.
+        if !fits || super::answers_orb(self, text, None).is_some() {
             return false;
         }
         let Some(a) = with(|s| s.ahead.take()) else {

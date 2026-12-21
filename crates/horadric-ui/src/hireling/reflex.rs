@@ -5,8 +5,8 @@
 //! [`try_reflex`] is asked first by [`super::say`] for every sentence. On
 //! the thread that draws it does only what is quick: the grammar
 //! (`horadric_core::reflex::parse`), whose session the act would be (the
-//! talker's), and whether the program in front may be acted in at all:
-//! not elevated, not the orb and not one the companion never reads. The
+//! talker's), and whether a reflex can act in the program in front: not
+//! one that runs as administrator, which is the talker's, nor the orb. The
 //! talker is granted any other program at its first call, as the human's
 //! command is the approval, so a reflex needs no grant before it.
 //! What passes goes to the reflexes' own thread, which reads the window's
@@ -21,11 +21,9 @@
 //! the touch and the double Esc, the cube's snap. The one
 //! difference is that a reflex's call never puts a question: what the app
 //! would ask it refuses ([`crate::reflex_engine::WOULD_ASK`]), and the
-//! sentence goes to the talker, which asks. Unless the `hireling_ask`
-//! setting is Always, a risky target passes the reflex's own check
-//! (`reflex::decide_with`) and the app judges the call: under the floor,
-//! the default since 2026-12-20, what the human's sentence commanded
-//! goes, so "click Send" is a reflex too; only one match still counts.
+//! sentence goes to the talker. A risky target is a reflex like any other
+//! (decided 2026-12-21): the human said "click Send", so it is clicked.
+//! Only one match still counts.
 //!
 //! A sentence the reflex can not take goes back through
 //! [`super::heard`] and so to [`super::say`] again, marked so it is not
@@ -40,7 +38,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use horadric_core::hireling_risk::Ask;
 use horadric_core::hireling_trace as trace;
 use horadric_core::reflex::{self as rx, Act, Command, Dir, Element, Front, Win};
 use horadric_core::tree_diff::Item;
@@ -82,9 +79,6 @@ struct Job {
     hwnd: isize,
     program: String,
     title: String,
-    /// The `hireling_ask` setting may not ask before a risky target: the
-    /// app judges the call by it as it judges the talker's.
-    risky_goes: bool,
     /// The human's stops when it was taken on ([`super::stops_now`]).
     stops: u64,
 }
@@ -262,9 +256,6 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
         return miss("no window in front");
     };
     let hwnd = h.0 as isize;
-    if crate::companion::front::never_read(hwnd) {
-        return miss("never read");
-    }
     if super::super::takeover::above_me(hwnd) {
         return miss("elevated");
     }
@@ -282,7 +273,6 @@ pub(super) fn try_reflex(text: &str, turn: &str) -> Option<Done> {
         hwnd,
         program,
         title: title_of(hwnd),
-        risky_goes: super::ask_setting() != Ask::Always,
         stops: super::stops_now(),
     };
     if !send(Work::Reflex(job)) {
@@ -518,7 +508,7 @@ fn run(job: Job) {
         },
     };
     let shown: Vec<Win> = wins.iter().map(|(_, w)| w.clone()).collect();
-    let act = match rx::decide_with(&job.command, &front, &shown, job.risky_goes) {
+    let act = match rx::decide_with(&job.command, &front, &shown, true) {
         Ok(a) => a,
         Err(why) => {
             // "open Notepad" with nothing called Notepad in front.
@@ -718,7 +708,7 @@ fn program_of(hwnd: isize) -> String {
 
 /// The top level windows a human would switch to, with their handles:
 /// shown, not cloaked, not a tool window or an owned one, with a title,
-/// and none the companion never reads or that runs as administrator.
+/// and none that runs as administrator.
 fn windows() -> Vec<(isize, Win)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         // SAFETY: `l` is the Vec handed to EnumWindows below, alive for
@@ -747,9 +737,7 @@ fn windows() -> Vec<(isize, Win)> {
                 IsWindowVisible(h).as_bool() && !tool && !owned && cloaked == 0
             }
         })
-        .filter(|&id| {
-            !crate::companion::front::never_read(id) && !super::super::takeover::above_me(id)
-        })
+        .filter(|&id| !super::super::takeover::above_me(id))
         .filter_map(|id| {
             let title = title_of(id);
             let exe = program_of(id);

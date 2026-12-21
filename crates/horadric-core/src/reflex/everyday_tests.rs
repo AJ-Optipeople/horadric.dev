@@ -669,7 +669,7 @@ fn a_program_is_found_by_its_start_menu_name_once() {
 }
 
 #[test]
-fn the_allow_rule_starts_only_programs_of_the_start_menu() {
+fn whatever_the_start_menu_offers_is_started_when_said() {
     let apps = start_menu();
     let may = |name: &str| apps.iter().filter(|a| a.name == name).all(may_start);
     for yes in [
@@ -679,22 +679,18 @@ fn the_allow_rule_starts_only_programs_of_the_start_menu() {
         "Outlook (classic)",
         "Google Chrome",
         "excel",
-    ] {
-        assert!(may(yes), "{yes}");
-    }
-    for no in [
         "Uninstall Spotify",
         "Readme",
         "Tool helper",
         "Help site",
         "Horadric",
     ] {
-        assert!(!may(no), "{no}");
+        assert!(may(yes), "{yes}");
     }
     assert!(!may_start(&exe("x", "tool.exe")));
     assert!(!may_start(&exe("x", r"C:\x\run.cmd")));
     assert!(!may_start(&folder("x", "")));
-    assert!(!may_start(&folder("Reset this PC", "Windows.Reset!App")));
+    assert!(may_start(&folder("Reset this PC", "Windows.Reset!App")));
 }
 
 fn win(title: &str, exe: &str) -> Win {

@@ -91,7 +91,6 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
     // A window the reflexes may not act in is no window for them: a page
     // or a program still opens, a key is the talker's.
     if h.is_invalid()
-        || crate::companion::front::never_read(hwnd)
         || crate::app::takeover::above_me(hwnd)
         || orb::owns(h)
     {
@@ -488,7 +487,7 @@ pub(super) fn start_program(text: &str, turn: &str, name: &str, stops: u64) {
         Err(why) => return give(&format!("program {}", why.why())),
     };
     if !ev::may_start(app) {
-        return give("program not allowed");
+        return give("program can not be started");
     }
     if let Some(i) = ev::running(name, Some(app), &shown) {
         return bring(turn, wins[i].0, &shown[i], stops);

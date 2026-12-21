@@ -141,15 +141,19 @@ pub(crate) fn human_front() -> Option<HWND> {
 /// each window before; keep one per talker session and pass it each time.
 /// `may_read` says whether the session may look at a program, by its
 /// process id and file name (its grants). None when there is nothing to
-/// tell: no window, one never read or not granted, no reader, or a read
-/// that did not come in time.
+/// tell: no window, one not granted, no reader, or a read that did not
+/// come in time. The list of what the companion never watches does not
+/// count here (decided 2026-12-21): the Hireling sees what the human sees.
+/// Only a password manager is not told unasked with every sentence, so no
+/// saved password goes along with words about something else; the Hireling
+/// can still look at one and act in it when that is the task.
 pub fn front_state(seen: &mut Seen, may_read: impl Fn(u32, &str) -> bool) -> Option<String> {
     let h = human_front()?;
     let id = h.0 as isize;
-    if never_read(id) {
+    let (pid, program) = watch::program_of(h);
+    if never::keeps_passwords(&program) {
         return None;
     }
-    let (pid, program) = watch::program_of(h);
     if !may_read(pid, &program) {
         return None;
     }
