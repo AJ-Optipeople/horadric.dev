@@ -1037,7 +1037,7 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .chain(crate::remote::tools())
         .chain(crate::desk::tools())
         .chain(crate::trail::tools())
-        .chain(crate::hand_over::tools())
+        .chain((crate::hand_over::tools().into_iter()).filter(crate::hireling_reach::is_given))
         .chain(crate::hireling_reach::tools())
         .chain(lore_tools())
         .map(|t| always_loaded(t, serves_hireling()))
