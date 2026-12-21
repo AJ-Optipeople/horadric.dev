@@ -126,17 +126,30 @@ const SPEECH_SHARE: usize = 4;
 /// it ([`Residual`]) and hears no speech: no one cuts in before the voice
 /// has said a word, and the leftover is loudest before the canceller has
 /// learned the room. Not for any other sound: a ding in the middle of a
-/// sentence must not make the ear deaf to the human.
+/// sentence must not make the ear deaf to the human, and what is learned
+/// of the leftover covers a video from its start ([`Residual`]).
 const SETTLE: usize = ms(400);
 
 /// Speech through the canceller is at least this many times as loud as
-/// its leftover of the voice: 6 dB, which the human's voice close to the
-/// microphone clears and the leftover's own peaks do not.
+/// its leftover: 6 dB, which the human's voice close to the microphone
+/// clears and the leftover's own peaks do not.
 const MARGIN: f32 = 2.0;
 
-/// The leftover's loudness learned falls to half in this long without a
-/// chunk as loud, so one loud moment does not raise the bar for good.
-const RESIDUAL_HALF: usize = ms(2000);
+/// The leftover is learned as its loudness over the output's, the
+/// canceller leaving a share of what plays, over this many of the last
+/// chunks heard with nobody speaking: 10 s. Long, so a voice that rises
+/// slowly under the bar is a small part of it and can not lift the bar
+/// ahead of itself, as a peak that followed every chunk did.
+const LEARN_CHUNKS: usize = 500;
+
+/// Of those shares, the one this far up is the leftover's: above most of
+/// its own peaks, and moved by a rising voice only once that is a tenth
+/// of the window.
+const LEFTOVER_AT: f32 = 0.9;
+
+/// What the leftover is set against when the output's meter reads less:
+/// the meter is a moment behind, and the room rings on after it falls.
+const LEAST_OUT: f32 = said::LOUD;
 
 /// The ear stays on the canceller this long after the PC last sounded
 /// through speakers: the room rings on after the output's meter falls,
@@ -430,6 +443,10 @@ fn listen(gen: u64, stop: &AtomicBool) {
                     true => said::apart(mix, output.as_mut().and_then(Output::others)),
                     false => mix,
                 };
+                ear.set_level(match mix {
+                    Sample::Speakers(peak) => peak,
+                    _ => 0.0,
+                });
                 ear.set_output(sample, speaking, through);
                 // While a phone has the voice the PC speakers are silent, so
                 // the room near the PC would barge in on a reply it never
@@ -762,6 +779,8 @@ struct OpenEar {
     /// What the PC plays, and whether the Hireling's voice speaks, as of
     /// this chunk (see [`OpenEar::set_output`]).
     output: Sample,
+    /// How loud the whole output plays (see [`OpenEar::set_level`]).
+    out: f32,
     speaking: bool,
     /// What the PC played under this phrase's speech.
     over: Over,
@@ -776,10 +795,13 @@ struct OpenEar {
 /// What the echo canceller leaves of the PC's sound: learned while it
 /// sounds and nobody speaks, so speech over it is told from it. Kept from
 /// one time to the next, since the room and the canceller stay the same.
+/// Learned against how loud the output plays ([`LEARN_CHUNKS`]), so a
+/// video that starts or grows louder raises the bar at once, and the
+/// human's own voice, which the output knows nothing of, does not.
 #[derive(Default)]
 struct Residual {
-    /// The leftover's loudness, a peak that falls slowly.
-    peak: f32,
+    /// Each chunk's loudness over the output's, newest last.
+    shares: VecDeque<f32>,
     /// How much has been heard through the canceller this time the voice
     /// speaks, for [`SETTLE`].
     heard: usize,
@@ -791,23 +813,37 @@ struct Residual {
 }
 
 impl Residual {
+    /// The leftover's share of the output, once enough is learned.
+    fn share(&self) -> Option<f32> {
+        if self.shares.len() < SETTLE / ms(20) {
+            return None;
+        }
+        let mut all: Vec<f32> = self.shares.iter().copied().collect();
+        let at = ((all.len() - 1) as f32 * LEFTOVER_AT) as usize;
+        Some(*all.select_nth_unstable_by(at, f32::total_cmp).1)
+    }
+
     /// How loud speech through the canceller must be as the next chunk
-    /// comes in, the Hireling's `voice` speaking or not: under the voice
-    /// nothing can be while it settles.
-    fn least(&self, voice: bool) -> f32 {
-        match voice && self.heard < SETTLE {
-            true => f32::INFINITY,
-            false => self.peak * MARGIN,
+    /// comes in, the output playing `out` loud and the Hireling's `voice`
+    /// speaking or not: nothing can be while it settles.
+    fn least(&self, out: f32, voice: bool) -> f32 {
+        match self.share() {
+            _ if voice && self.heard < SETTLE => f32::INFINITY,
+            None => 0.0,
+            Some(share) => share * out.max(LEAST_OUT) * MARGIN,
         }
     }
 
-    /// A chunk `rms` loud and `len` long came through the canceller, and
-    /// was `speech` or not. Speech teaches nothing of the leftover.
-    fn heard(&mut self, rms: f32, len: usize, speech: bool) {
+    /// A chunk `rms` loud and `len` long came through the canceller, the
+    /// output playing `out` loud, and was `speech` or not. Speech teaches
+    /// nothing of the leftover.
+    fn heard(&mut self, rms: f32, out: f32, len: usize, speech: bool) {
         self.heard += len;
         if !speech && !self.spoken {
-            let fall = 0.5f32.powf(len as f32 / RESIDUAL_HALF as f32);
-            self.peak = rms.max(self.peak * fall);
+            if self.shares.len() >= LEARN_CHUNKS {
+                self.shares.pop_front();
+            }
+            self.shares.push_back(rms / out.max(LEAST_OUT));
         }
     }
 }
@@ -1026,6 +1062,7 @@ impl OpenEar {
             weighed: None,
             level: Level::default(),
             output: Sample::Silent,
+            out: 0.0,
             speaking: false,
             over: Over::default(),
             barged: false,
@@ -1050,9 +1087,15 @@ impl OpenEar {
         (self.output, self.speaking) = (output, speaking);
         self.through = through;
         self.ear.least = match through {
-            true => self.residual.least(speaking),
+            true => self.residual.least(self.out, speaking),
             false => 0.0,
         };
+    }
+
+    /// How loud the whole output plays as the next chunk is heard, the
+    /// Hireling's voice too, 0 to 1: what the canceller's leftover follows.
+    fn set_level(&mut self, out: f32) {
+        self.out = out;
     }
 
     fn set_turn(&mut self, pace: Pace, asked: bool, acting: bool) {
@@ -1124,7 +1167,7 @@ impl OpenEar {
         if self.through {
             let speech = self.ear.voiced && self.ear.last_voice == self.end;
             let rms = super::speech::loudness(chunk);
-            self.residual.heard(rms, chunk.len(), speech);
+            self.residual.heard(rms, self.out, chunk.len(), speech);
         }
         if !self.ear.voiced {
             self.residual.spoken = false;
@@ -2392,7 +2435,7 @@ mod tests {
         assert_eq!(counted(&mut ear, 1.0, plain), ms(1000));
         // The ding flips the ear onto the canceller: every word still counts.
         assert_eq!(counted(&mut ear, 1.0, ding), ms(1000));
-        assert_eq!(ear.residual.peak, 0.0);
+        assert!(ear.residual.shares.is_empty());
         assert_eq!(counted(&mut ear, 1.0, plain), ms(1000));
         // And when the human begins just after the sound did.
         let mut ear = OpenEar::new();
@@ -2401,6 +2444,85 @@ mod tests {
             ear.hear(&c, EVERY);
         }
         assert_eq!(counted(&mut ear, 1.0, ding), ms(1000));
+    }
+
+    /// The loudness of each 20 ms of what the canceller leaves of a video:
+    /// syllables at `loud`, softer between, `secs` long.
+    fn left_of_video(loud: f32, secs: f32) -> Vec<f32> {
+        let n = (secs / 0.02) as usize;
+        (0..n)
+            .map(|i| match i % 13 < 8 {
+                true => loud,
+                false => loud / 4.0,
+            })
+            .collect()
+    }
+
+    /// A command over `under`, the leftover: a voice whose syllables rise
+    /// over 1.5 s from 30 dB under `db` over the leftover's syllables to
+    /// `db`, then hold for 2.5 s, softer between syllables as speech is.
+    fn rising_over(under: &[f32], loud: f32, db: f32) -> Vec<f32> {
+        let peak = loud * 10f32.powf(db / 20.0);
+        (0..200)
+            .map(|i| {
+                let rise = (i as f32 / 75.0).min(1.0);
+                let env = peak * 10f32.powf((rise - 1.0) * 30.0 / 20.0);
+                let voice = match i % 14 < 10 {
+                    true => env,
+                    false => env / 5.0,
+                };
+                let left = under[i % under.len()];
+                (voice * voice + left * left).sqrt()
+            })
+            .collect()
+    }
+
+    /// Plays chunks of `rms` through the canceller, the output at `out`:
+    /// the speech the ear counted and where its first came.
+    fn through_canceller(ear: &mut OpenEar, rms: &[f32], out: f32) -> (usize, usize) {
+        let (before, at) = (ear.ear.voiced_len, ear.end);
+        let mut first = None;
+        for &r in rms {
+            ear.set_level(out);
+            ear.set_output(Sample::Speakers(out), false, true);
+            let was = ear.ear.voiced;
+            ear.hear(&sound(r, 0.02)[0], EVERY);
+            if ear.ear.voiced && !was && first.is_none() {
+                first = Some(ear.ear.first_voice - at);
+            }
+        }
+        (ear.ear.voiced_len - before, first.unwrap_or(usize::MAX))
+    }
+
+    #[test]
+    fn a_voice_rising_slowly_over_the_leftover_is_heard_from_early_on() {
+        let loud = 0.015;
+        for db in [10.0, 14.0, 20.0, 30.0] {
+            let mut ear = OpenEar::new();
+            let under = left_of_video(loud, 10.0);
+            // Ten seconds of the video alone teach the leftover.
+            let (alone, _) = through_canceller(&mut ear, &under, 0.3);
+            assert_eq!(alone, 0, "{db} dB");
+            let (heard, first) = through_canceller(&mut ear, &rising_over(&under, loud, db), 0.3);
+            // Most of the 2.5 s held and some of the rise count as speech,
+            // and the first of it within the rise.
+            assert!(heard >= ms(1500), "{db} dB: {heard}");
+            assert!(first < ms(1500), "{db} dB: {first}");
+        }
+    }
+
+    #[test]
+    fn the_leftover_alone_never_passes_for_speech() {
+        let mut ear = OpenEar::new();
+        // Loud and soft passages: the leftover follows what plays.
+        for out in [0.3, 0.05, 0.6, 0.3] {
+            let (heard, _) = through_canceller(&mut ear, &left_of_video(0.05 * out, 5.0), out);
+            assert_eq!(heard, 0, "{out}");
+        }
+        // A video that starts loud, once a leftover is learned, raises the
+        // bar at once: no settling needed.
+        let (heard, _) = through_canceller(&mut ear, &left_of_video(0.05, 2.0), 1.0);
+        assert_eq!(heard, 0);
     }
 
     #[test]
@@ -2412,7 +2534,7 @@ mod tests {
         assert_eq!(counted(&mut ear, 1.0, plain), ms(1000));
         // The voice settles, as ever, and then the human is heard again.
         assert_eq!(counted(&mut ear, 1.0, voice), ms(1000) - SETTLE);
-        assert_eq!(ear.residual.peak, 0.0);
+        assert!(ear.residual.shares.is_empty());
     }
 
     #[test]
