@@ -17,9 +17,9 @@
 //! Nothing heard is written down or kept past that unless the key is held.
 //!
 //! A sentence goes on as the human's own ([`keyed`]): the key proves they
-//! meant to speak to the Hireling, but not that the words were theirs if
-//! the speakers played meanwhile, so what the PC played under the speech
-//! is measured as the open ear does it.
+//! meant to speak to the Hireling, the speakers playing or not. What the
+//! PC played under the speech is still measured as the open ear does it,
+//! since over the speakers the sentence is less sure than typed.
 //!
 //! The Hireling's own voice is cut as the key goes down (the talk key's
 //! thread does it), so no echo canceller is needed: nobody talks over it.

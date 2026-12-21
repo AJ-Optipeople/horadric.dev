@@ -163,13 +163,15 @@ pub fn joined(a: Said, b: Said) -> Said {
 
 /// Where a sentence said with the talk key held came from, `over` what
 /// the PC played under its speech. The key proves the human meant to
-/// speak to the Hireling, so in a quiet room it is as sure as typing. It
-/// does not prove whose words the microphone heard: a video playing
-/// through speakers while the key is held is heard as well, so then it
-/// stays spoken over output, and commands nothing on the floor.
+/// speak to the Hireling, so in a quiet room it is as sure as typing.
+/// Over the speakers it is still the human's: a video can not hold the
+/// key, and refusing it left the human unheard whenever a stream played
+/// on the side (decided 2026-12-21). It is then no surer than the open
+/// ear in a quiet room, since the microphone heard the video too and a
+/// word of it may be in the sentence.
 pub fn keyed(over: &Over) -> Said {
     match over.said() {
-        Said::SpokenOverOutput => Said::SpokenOverOutput,
+        Said::SpokenOverOutput => Said::SpokenQuiet,
         _ => Said::Typed,
     }
 }
@@ -249,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn said_with_the_key_held_is_typed_unless_the_pc_sounded() {
+    fn said_with_the_key_held_is_typed_or_over_speakers_spoken_quiet() {
         let mut quiet = Over::default();
         quiet.add(Sample::Speakers(0.0), 2000);
         assert_eq!(keyed(&quiet), Said::Typed);
@@ -258,7 +260,9 @@ mod tests {
         assert_eq!(keyed(&headset), Said::Typed);
         let mut video = Over::default();
         video.add(Sample::Speakers(0.3), 2000);
-        assert_eq!(keyed(&video), Said::SpokenOverOutput);
+        // A stream on the side does not make the human's words a video's.
+        assert_eq!(keyed(&video), Said::SpokenQuiet);
+        assert!(keyed(&video).may_waive());
     }
 
     #[test]
