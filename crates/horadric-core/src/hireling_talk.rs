@@ -179,40 +179,51 @@ pub const BUILT_IN: &[&str] = &["WebSearch", "WebFetch"];
 pub const FILE_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 
 /// Where the Hireling may read the human's files (decided 2026-12-21):
-/// the folders a person keeps their own documents in. `~` is the user's
+/// the folders a person keeps their own documents in, under their own
+/// names, their Danish ones, and where OneDrive moved them (`OneDrive*`
+/// also matches a work account's "OneDrive - Acme"). `~` is the user's
 /// profile folder.
 const FILES_ALLOWED: &[&str] = &[
     "Read(~/Documents/**)",
     "Read(~/Downloads/**)",
     "Read(~/Desktop/**)",
+    "Read(~/Dokumenter/**)",
+    "Read(~/Overførsler/**)",
+    "Read(~/Skrivebord/**)",
+    "Read(~/OneDrive*/Documents/**)",
+    "Read(~/OneDrive*/Dokumenter/**)",
+    "Read(~/OneDrive*/Desktop/**)",
+    "Read(~/OneDrive*/Skrivebord/**)",
 ];
 
 /// What stays closed inside those folders and everywhere else: keys,
 /// secrets and app data. A deny rule wins over an allow, so a key kept
 /// in Documents is closed too. What is read could be carried off by a
 /// fetch that a page talked the model into, so the prompt also forbids
-/// putting a file's contents in a web request.
+/// putting a file's contents in a web request. Each starts with `//`, the
+/// root of every drive: a bare `**/` is read from the session's folder,
+/// and a `.env` in Documents was readable that way (tried 2026-12-21).
 const FILES_DENIED: &[&str] = &[
     "Read(~/AppData/**)",
-    "Read(**/AppData/**)",
-    "Read(**/.ssh/**)",
-    "Read(**/.gnupg/**)",
-    "Read(**/.aws/**)",
-    "Read(**/.azure/**)",
-    "Read(**/.env)",
-    "Read(**/.env.*)",
-    "Read(**/*.env)",
-    "Read(**/.git-credentials)",
-    "Read(**/*credential*)",
-    "Read(**/*secret*)",
-    "Read(**/*password*)",
-    "Read(**/id_rsa*)",
-    "Read(**/id_ed25519*)",
-    "Read(**/*.pem)",
-    "Read(**/*.key)",
-    "Read(**/*.pfx)",
-    "Read(**/*.p12)",
-    "Read(**/*.kdbx)",
+    "Read(//**/AppData/**)",
+    "Read(//**/.ssh/**)",
+    "Read(//**/.gnupg/**)",
+    "Read(//**/.aws/**)",
+    "Read(//**/.azure/**)",
+    "Read(//**/.env)",
+    "Read(//**/.env.*)",
+    "Read(//**/*.env)",
+    "Read(//**/.git-credentials)",
+    "Read(//**/*credential*)",
+    "Read(//**/*secret*)",
+    "Read(//**/*password*)",
+    "Read(//**/id_rsa*)",
+    "Read(//**/id_ed25519*)",
+    "Read(//**/*.pem)",
+    "Read(//**/*.key)",
+    "Read(//**/*.pfx)",
+    "Read(//**/*.p12)",
+    "Read(//**/*.kdbx)",
 ];
 
 /// Claude Code's own tools, denied as well as left out of `--tools`, so a
@@ -812,8 +823,15 @@ mod tests {
         for rule in ["Read(~/Documents/**)", "Read(~/Downloads/**)", "Read(~/Desktop/**)"] {
             assert!(allowed.contains(&rule.to_string()), "{rule}");
         }
-        for rule in ["Read(**/.ssh/**)", "Read(~/AppData/**)", "Read(**/.env)"] {
+        for rule in ["Read(//**/.ssh/**)", "Read(~/AppData/**)", "Read(//**/.env)"] {
             assert!(denied.contains(&rule.to_string()), "{rule}");
+        }
+        // A deny read from the session's own folder misses the human's.
+        for rule in FILES_DENIED.iter().filter(|r| !r.starts_with("Read(~/")) {
+            assert!(rule.starts_with("Read(//"), "{rule}");
+        }
+        for rule in ["Read(~/OneDrive*/Documents/**)", "Read(~/Dokumenter/**)"] {
+            assert!(allowed.contains(&rule.to_string()), "{rule}");
         }
         assert!(allowed.iter().all(|r| !r.contains("AppData") && !r.contains(".ssh")));
         // Research is done in place, not in a browser, the doer or a session.
