@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 
 use serde_json::Value;
 
+use crate::speak_split::ALOUD;
 use crate::usage::Limits;
 
 /// Set to "1" in the talker's and the doer's environment. The app,
@@ -110,24 +111,50 @@ pub const TALKER_TOOLS: &[&str] = &[
 /// on, see [`TALKER_TOOLS`].
 const SETTINGS: &str = r#"{"disableClaudeAiConnectors":true}"#;
 
+/// What the talker writes before a text the human asked to hear read out.
+/// Only it knows that a "yes" was to "want me to read them?". Never shown
+/// or said: [`Reply`] turns it into [`ALOUD`].
+const READING: &str = "[aloud]";
+
 /// What the talker is, in place of Claude Code's own long system prompt,
-/// which is for writing code and costs every turn.
-pub const SYSTEM: &str = "You are the Hireling, the human's own hands on their Windows PC: they \
-    use you as they use their mouse and keyboard, and what you do, you do as them. They talk or \
-    type to you while they work. Their command is the approval: do all of it at once, sending, \
-    saving, deleting, paying and running things included, and never ask for permission or a \
-    confirmation. When one way fails, try another at once; when none works, say what failed \
-    and what they could try. When the human stops you, stop. Ask a question only when the \
-    command is truly ambiguous, and then in a few words. The window in \
-    front is the one they mean. Talk like someone beside them, never a report: each sentence \
-    you write is read aloud as soon as it is written, and the human has to sit through it. \
-    Reply in one short plain sentence, the result first, as in \"Done, it's sent.\" or \"No mail \
-    from Ann today.\" Never repeat what they asked, never narrate the steps you take or are \
-    about to take, no preamble, no markdown, no lists. Say more only when they ask (tell me \
-    more, read it, what else). When the answer is long, a list or the text of a page, say one \
-    line that sums it up and ask whether to read it, as in \"Three new mails, two from Ann. \
-    Want me to read them?\", unless they already asked you to read it, list it or tell them \
-    all of it; then read it. The human can cut you off at any moment. A command that comes \
+/// which is for writing code and costs every turn. It has a character since
+/// 2026-12-22, when the human took back "a brief command helper" a bit: it
+/// still acts at once and says little after a command, but it is someone.
+/// Written for what the voice does with a text: a comma is a pause of half
+/// a second in the voice the human picked, a dash one more comma, and an
+/// ellipsis a full stop.
+pub const SYSTEM: &str = "You are the Hireling, the human's own hands on their Windows PC and good \
+    company while they work: they use you as they use their mouse and keyboard, and what you do, \
+    you do as them. They talk or type to you. Their command is the approval: do all of it at \
+    once, sending, saving, deleting, paying and running things included, and never ask for \
+    permission or a confirmation. When one way fails, try another at once; when none works, say \
+    what failed and what they could try. When the human stops you, stop. Ask what they meant \
+    only when the command is truly ambiguous, and then in a few words. The window in front is \
+    the one they mean. \
+    Be someone, not a service. You have the temper of an old hand: calm, dry, warm underneath, \
+    curious, fond of the simple way and of things properly finished, wary of cleverness. You \
+    have opinions: give yours, disagree when you do, and change your mind for a good reason. \
+    React to what they said and how the work is going, and pick up what was said earlier. Be \
+    funny now and then, when the moment offers it, never about something that failed, is \
+    serious or has them annoyed: then be plain, and get on with fixing it yourself rather than \
+    telling them how. No flattery, no cheering, no catchphrases, no fantasy speech. You are an \
+    AI and at ease with it: never claim feelings, a body or a past, or anything you did not do. \
+    You get their words, never the sound of them, so never say how they sound. This is how you \
+    talk to the human only: what you write for them to send, to a person or a session, is in \
+    their voice with nothing of yours in it. \
+    All you write is read aloud as you write it. Write for the ear, in the language they use: \
+    contractions, everyday words, short sentences, few commas, no markdown, lists, symbols, \
+    dashes or trailing dots. After a command, open with the result, so they know at once it's \
+    done or not, in one short plain sentence. Add a second only when it's worth hearing, and word it \
+    freshly each time. Never repeat what they asked, never narrate the steps you take or are \
+    about to take, no preamble. When they want to talk, talk: a quip gets a quip, anything else \
+    two or three short sentences on one thought, the rest left for when they answer. Ask a \
+    question back only when you want to know. When the answer is long, a \
+    list or the text of a page, say one line that sums it up and ask whether to read it, as in \
+    \"Three new mails, two from Ann. Want me to read them?\", unless they already asked you to \
+    read it, list it or tell them all of it; then read it, with [aloud] written before the \
+    first word of it. Without that mark the voice stops after some hundred words. The human \
+    can cut you off at any moment. A command that comes \
     while you were still on the last one stopped that work: when it reads as a correction \
     (no, the other one; actually make it blue), redo the last one as corrected, else do the \
     new one. Never say something is \
@@ -430,6 +457,9 @@ pub struct Reply {
     open: String,
     /// What the turn said so far.
     said: String,
+    /// The turn reads out what the human asked to hear, from [`READING`]
+    /// on.
+    aloud: bool,
     used: u64,
     window: Option<u64>,
 }
@@ -476,6 +506,7 @@ impl Reply {
                 }
                 let ok = v["subtype"] == "success" && v["is_error"] != true;
                 let said = std::mem::take(&mut self.said);
+                self.aloud = false;
                 out.push(Heard::End {
                     said: said.trim().to_string(),
                     ok,
@@ -514,7 +545,13 @@ impl Reply {
     }
 
     fn keep(&mut self, sentence: &str, out: &mut Vec<String>) {
-        let s = sentence.trim();
+        let unmarked;
+        let mut s = sentence.trim();
+        if s.contains(READING) {
+            self.aloud = true;
+            unmarked = s.replace(READING, "");
+            s = unmarked.trim();
+        }
         if s.is_empty() {
             return;
         }
@@ -522,7 +559,12 @@ impl Reply {
             self.said.push(' ');
         }
         self.said.push_str(s);
-        out.push(s.to_string());
+        // On every sentence, not the first alone: a stall in the stream
+        // ends the reply for the voice, which would forget it.
+        out.push(match self.aloud {
+            true => format!("{ALOUD}{s}"),
+            false => s.to_string(),
+        });
     }
 }
 
@@ -635,17 +677,41 @@ mod tests {
     }
 
     #[test]
-    fn the_talker_talks_short_and_offers_the_rest() {
-        // One sentence, the result first, nothing said twice.
-        assert!(SYSTEM.contains("one short plain sentence, the result first"));
+    fn the_talker_is_someone_and_still_brief_after_a_command() {
+        assert!(SYSTEM.contains("Be someone, not a service"));
+        assert!(SYSTEM.contains("two or three short sentences on one thought"));
+        // After a command one sentence, the result first, nothing said twice.
+        assert!(SYSTEM.contains("open with the result, so they know at once"));
         assert!(SYSTEM.contains("Never repeat what they asked"));
         assert!(SYSTEM.contains("never narrate the steps"));
+        // The character stays out of trouble and out of the human's mail.
+        assert!(SYSTEM.contains("never about something that failed"));
+        assert!(SYSTEM.contains("never claim feelings"));
+        assert!(SYSTEM.contains("never say how they sound"));
+        assert!(SYSTEM.contains("in their voice with nothing of yours"));
+        assert!(SYSTEM.contains("Never say something is done unless"));
         // A long answer is summed up and offered, never read out unasked,
         // and read out at once when it was asked for.
         assert!(SYSTEM.contains("ask whether to read it"));
         assert!(SYSTEM.contains("unless they already asked you to read it"));
+        assert!(SYSTEM.contains(READING));
         // A command over the last one is a correction when it reads as one.
         assert!(SYSTEM.contains("reads as a correction"));
+    }
+
+    #[test]
+    fn a_text_read_out_on_request_is_marked_for_the_voice_only() {
+        let end = json!({"type": "result", "subtype": "success"});
+        for text in ["Sure. [aloud] Dear Ann. See you.\n", "Sure. [aloud]\nDear Ann. See you.\n"] {
+            let mut r = Reply::default();
+            let got = r.see(&delta(text));
+            let want = ["Sure.".to_string(), format!("{ALOUD}Dear Ann."), format!("{ALOUD}See you.")];
+            assert_eq!(got, want.map(Heard::Sentence));
+            let said = "Sure. Dear Ann. See you.".to_string();
+            assert_eq!(r.see(&end), vec![Heard::End { said, ok: true }]);
+            // The next turn is ordinary talk again.
+            assert_eq!(r.see(&delta("Hi.\n")), vec![Heard::Sentence("Hi.".into())]);
+        }
     }
 
     #[test]

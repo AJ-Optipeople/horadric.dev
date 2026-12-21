@@ -6,9 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How many sentences of one reply are spoken. The rest is on screen: a
-/// voice reading a long reply holds the human longer than reading it does.
-pub const MOST: usize = 3;
+/// How many words of one reply are spoken, in whole sentences: some forty
+/// seconds, room for real talk, while a wall of text nobody asked to hear
+/// is left on screen. A reply marked [`ALOUD`] is spoken to its end.
+pub const MOST: usize = 100;
+
+/// Begins a sentence of a text the human asked to have read out, which has
+/// no [`MOST`]. In the text itself, since that is all that passes from the
+/// talker to the voice, and a character with no shape and no sound, since
+/// the orb shows the same text.
+pub const ALOUD: char = '\u{2063}';
 
 /// A sentence with no end in sight is cut at a comma once this long, so a
 /// run-on first sentence does not hold the voice back.
@@ -35,8 +42,13 @@ pub struct Feed {
     line_start: bool,
     /// Inside a fenced code block, which is never read out.
     fence: bool,
-    /// Sentences given out so far, up to [`MOST`].
+    /// Words given out so far, up to [`MOST`].
     said: usize,
+    /// A sentence went past [`MOST`]: none after it is spoken either, so
+    /// no short one is heard out of its place.
+    full: bool,
+    /// The human asked to hear this one whole, see [`ALOUD`].
+    aloud: bool,
     /// Stopped by the human: the rest of this reply is dropped.
     hushed: bool,
 }
@@ -48,6 +60,8 @@ impl Default for Feed {
             line_start: true,
             fence: false,
             said: 0,
+            full: false,
+            aloud: false,
             hushed: false,
         }
     }
@@ -64,7 +78,8 @@ impl Feed {
         if self.hushed {
             return Vec::new();
         }
-        self.rest.push_str(chunk);
+        self.aloud |= chunk.contains(ALOUD);
+        self.rest.extend(chunk.chars().filter(|&c| c != ALOUD));
         self.cut(false)
     }
 
@@ -114,15 +129,21 @@ impl Feed {
         while let Some((text, used, line_end)) = self.next(done) {
             self.rest.drain(..used);
             self.line_start = line_end;
-            if self.said >= MOST {
+            if self.full && !self.aloud {
                 continue;
             }
             if let Some(s) = text.as_deref().and_then(clean) {
-                self.said += 1;
+                let words = s.split_whitespace().count();
+                // The first is always heard: silence is no answer.
+                self.full = self.said > 0 && self.said + words > MOST;
+                if self.full && !self.aloud {
+                    continue;
+                }
+                self.said += words;
                 out.push(s);
             }
         }
-        if self.said >= MOST && !done {
+        if self.full && !self.aloud && !done {
             // Nothing more of this reply is spoken; holding it is waste.
             self.rest.clear();
         }
@@ -735,7 +756,8 @@ mod tests {
             vec![
                 "Done.",
                 "The file is voice.rs now!",
-                "It runs off the UI thread."
+                "It runs off the UI thread.",
+                "Stop cuts it."
             ]
         );
     }
@@ -753,9 +775,35 @@ mod tests {
     }
 
     #[test]
-    fn a_long_reply_is_cut_to_the_first_sentences() {
-        let out = whole("One. Two. Three. Four. Five.");
-        assert_eq!(out, vec!["One.", "Two.", "Three."]);
+    fn talk_is_spoken_whole_and_a_wall_of_text_is_not() {
+        let talk = "I'd keep it. It's dull. Dull is what you want there. What broke? ";
+        assert_eq!(whole(talk).len(), 4);
+        let ten = "Word word word word word word word word word word. ";
+        assert_eq!(whole(&ten.repeat(30)).len(), MOST / 10);
+        assert_eq!(by_char(&ten.repeat(30)), whole(&ten.repeat(30)));
+        // Nothing short slips out after the sentence that was too long.
+        let nine = ten.repeat(9);
+        let late = format!("{nine}Word{} end. Bye.", " word".repeat(20));
+        assert_eq!(whole(&late).len(), 9);
+        // One endless first sentence is still an answer.
+        assert_eq!(whole(&format!("Go{}.", " on".repeat(150))).len(), 1);
+    }
+
+    #[test]
+    fn what_the_human_asked_to_hear_is_read_to_its_end() {
+        let ten = "Word word word word word word word word word word. ";
+        let mut f = Feed::new();
+        let mut out = f.push(&format!("{ALOUD}{}", ten.repeat(30)));
+        out.extend(f.finish());
+        assert_eq!(out.len(), 30);
+        assert!(!out.concat().contains(ALOUD));
+        // The next reply is ordinary talk again.
+        assert_eq!(f.push(&ten.repeat(30)).len(), MOST / 10);
+        // Asked for after a long lead, it is still read.
+        assert_eq!(f.push(&format!("{ALOUD}{ten}\n")).len(), 1);
+        // And the human's stop ends it like any other.
+        f.hush();
+        assert!(f.push(&format!("{ALOUD}{ten}\n")).is_empty());
     }
 
     #[test]
