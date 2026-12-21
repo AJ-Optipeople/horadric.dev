@@ -1870,7 +1870,8 @@ fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
         p.remove("risky");
     };
     for t in &mut tools {
-        for (_, asked, instead) in FOR_HIRELING.iter().filter(|(n, ..)| t["name"] == *n) {
+        let name = t["name"].clone();
+        for (_, asked, instead) in FOR_HIRELING.iter().filter(|(n, ..)| name == *n) {
             let said = t["description"].as_str().unwrap_or_default().replace(asked, instead);
             t["description"] = json!(said);
         }
