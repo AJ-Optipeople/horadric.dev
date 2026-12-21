@@ -521,13 +521,16 @@ pub fn environment(triggers: &[Trigger], repo: &str) -> Option<String> {
 
 /// The model's full name as the cloud takes it, from the name a quest's
 /// `Model:` line gives: the newest of that family Horadric knows of
-/// ([`horadric_core::usage::newest_of`]). Sonnet where it names none.
+/// ([`horadric_core::usage::newest_of`], which falls back on the built in
+/// list for a family the CLI did not offer). Sonnet where it names none.
 pub fn model(name: Option<&str>) -> String {
     let family = match name {
         Some(f @ ("haiku" | "opus")) => f,
         _ => "sonnet",
     };
-    horadric_core::usage::newest_of(family).unwrap_or_else(|| format!("claude-{family}"))
+    // The built in list has every family named here, so the alias is only
+    // a last word that still names a model.
+    horadric_core::usage::newest_of(family).unwrap_or_else(|| family.to_string())
 }
 
 /// Runs git in `dir` for `limit` at most. With `ssh`, the command git

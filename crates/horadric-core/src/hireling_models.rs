@@ -46,6 +46,27 @@ pub fn is_model_word(m: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
 }
 
+/// The models a Settings list offers, by id and label, with `saved` kept
+/// as an entry of its own when it is none of them, and the place of
+/// `saved` in the result. An older pick, such as a model the CLI no longer
+/// lists, is shown and stays picked, so confirming the list never swaps it
+/// for the default behind the human's back.
+pub fn choices_keeping(
+    mut choices: Vec<(String, String)>,
+    saved: Option<&str>,
+    label: impl Fn(&str) -> String,
+) -> (Vec<(String, String)>, Option<usize>) {
+    let Some(saved) = saved.map(str::trim).filter(|m| !m.is_empty()) else {
+        return (choices, None);
+    };
+    if let Some(at) = choices.iter().position(|(id, _)| id == saved) {
+        return (choices, Some(at));
+    }
+    choices.push((saved.to_string(), label(saved)));
+    let at = choices.len() - 1;
+    (choices, Some(at))
+}
+
 /// `args` with its `--model` set to `model`, in the `--model=` form, and
 /// any other model flag taken out.
 fn with_model(args: Vec<String>, model: &str) -> Vec<String> {
@@ -112,7 +133,8 @@ pub fn talker_args(model: &str, plugins: &[String]) -> Vec<String> {
 /// allowed list it shares with the talker. Its effort stays the human's
 /// default: it is there for the hard tasks.
 pub fn doer_args(model: &str, plugins: &[String]) -> Vec<String> {
-    let args = with_model(hireling_talk::args(), model);
+    let system = format!("{}", crate::hireling_grants::DOER_SYSTEM);
+    let args = with_model(hireling_talk::args_for(&system), model);
     let args = with_listed(
         args,
         "--disallowedTools",
@@ -157,6 +179,24 @@ pub fn quiet_settings(mut args: Vec<String>, plugins: &[String]) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_model_off_the_list_is_kept() {
+        let choices = || {
+            vec![
+                ("claude-haiku-5-5".to_string(), "Haiku 5.5".to_string()),
+                ("claude-opus-5-6".to_string(), "Opus 5.6".to_string()),
+            ]
+        };
+        let label = |m: &str| format!("<{m}>");
+        let (list, at) = choices_keeping(choices(), None, label);
+        assert_eq!((list.len(), at), (2, None));
+        let (list, at) = choices_keeping(choices(), Some("claude-opus-5-6"), label);
+        assert_eq!((list.len(), at), (2, Some(1)));
+        let (list, at) = choices_keeping(choices(), Some("claude-opus-5-5"), label);
+        assert_eq!(at, Some(2));
+        assert_eq!(list[2], ("claude-opus-5-5".into(), "<claude-opus-5-5>".into()));
+    }
 
     fn models(args: &[String]) -> Vec<&String> {
         args.iter().filter(|a| a.starts_with("--model")).collect()

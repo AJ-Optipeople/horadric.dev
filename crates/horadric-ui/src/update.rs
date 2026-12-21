@@ -218,6 +218,10 @@ pub fn look(url: &str, current: &str) -> Result<Option<Manifest>, String> {
     Ok(release::is_update(&manifest.version, current).then_some(manifest))
 }
 
+/// Where an admin's settings for Claude Code live on Windows. They win
+/// over the user's, so an update turned off there stays off.
+const MANAGED_SETTINGS: &str = r"C:\Program Files\ClaudeCode\managed-settings.json";
+
 /// Updates Claude Code itself with `claude update`, as an interactive
 /// session does on its own. A Folio runs it headless, and headless never
 /// updates, so without this the CLI, and with it the models `initialize`
@@ -228,9 +232,15 @@ pub fn look(url: &str, current: &str) -> Result<Option<Manifest>, String> {
 pub fn update_claude() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let env = std::env::var(usage::NO_UPDATES_ENV).ok();
-    let settings = fs::read_to_string(crate::inventory::claude_dir().join("settings.json")).ok();
-    if usage::claude_updates_off(env.as_deref(), settings.as_deref()) {
+    let settings: Vec<String> = [
+        crate::inventory::claude_dir().join("settings.json"),
+        PathBuf::from(MANAGED_SETTINGS),
+    ]
+    .iter()
+    .filter_map(|p| fs::read_to_string(p).ok())
+    .collect();
+    let settings: Vec<&str> = settings.iter().map(String::as_str).collect();
+    if usage::claude_updates_off(|name| std::env::var(name).ok(), &settings) {
         return Ok(());
     }
     let program = crate::console::claude_program().ok_or("claude is not installed")?;

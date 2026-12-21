@@ -515,34 +515,70 @@ pub fn newest_per_family<S: AsRef<str>>(models: &[(S, S)]) -> Vec<(String, Strin
         .collect()
 }
 
-/// The newest model of `family` Horadric knows of, by full id: from what
-/// Claude Code offered last, else from the built in list.
+/// [`newest_per_family`] of `learned`, with each family it lacks taken
+/// from `built_in`. A CLI list can miss a family Horadric still needs: no
+/// Haiku, or Opus only as `[1m]`, which [`family_version`] skips.
+pub fn newest_filled<S: AsRef<str>>(
+    learned: &[(S, S)],
+    built_in: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut all: Vec<(&str, &str)> = learned
+        .iter()
+        .map(|(id, name)| (id.as_ref(), name.as_ref()))
+        .collect();
+    let have: Vec<String> = all
+        .iter()
+        .filter_map(|(id, _)| family_version(id).map(|(f, _)| f.to_string()))
+        .collect();
+    all.extend(built_in.iter().copied().filter(|(id, _)| {
+        family_version(id).is_some_and(|(f, _)| !have.iter().any(|h| h == f))
+    }));
+    newest_per_family(&all)
+}
+
+/// The newest model of each family Horadric knows of: from what Claude
+/// Code offered last, each family it lacks from the built in list.
+pub fn model_families() -> Vec<(String, String)> {
+    newest_filled(Setting::Model.choices(), BUILT_IN_MODELS)
+}
+
+/// The newest model of `family` Horadric knows of, by full id
+/// ([`model_families`]).
 pub fn newest_of(family: &str) -> Option<String> {
-    newest_per_family(Setting::Model.choices())
+    model_families()
         .into_iter()
         .find(|(id, _)| family_version(id).is_some_and(|(f, _)| f == family))
         .map(|(id, _)| id)
 }
 
 /// What turns Claude Code's own updates off, in the environment or in the
-/// `env` of its settings.
-pub const NO_UPDATES_ENV: &str = "DISABLE_AUTOUPDATER";
+/// `env` of its settings: the updater itself, and all traffic that is not
+/// needed, which takes the updater with it.
+pub const NO_UPDATES_ENV: [&str; 2] = [
+    "DISABLE_AUTOUPDATER",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+];
 
-/// Whether the human turned Claude Code's updates off: `env` is
-/// [`NO_UPDATES_ENV`] in Horadric's environment, `settings` the text of
-/// Claude Code's `settings.json`. Horadric updates the CLI in its place
-/// only while it is on, since a headless session never updates itself.
-pub fn claude_updates_off(env: Option<&str>, settings: Option<&str>) -> bool {
+/// Whether the human or their admin turned Claude Code's updates off:
+/// `env` gives a variable of Horadric's environment by name, `settings`
+/// the text of each of Claude Code's settings files (the user's and the
+/// managed one). Horadric updates the CLI in its place only while it is
+/// on, since a headless session never updates itself.
+pub fn claude_updates_off(env: impl Fn(&str) -> Option<String>, settings: &[&str]) -> bool {
     let on = |v: &str| !matches!(v.trim(), "" | "0" | "false");
-    let in_settings = settings
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .and_then(|v| match &v["env"][NO_UPDATES_ENV] {
-            serde_json::Value::String(s) => Some(on(s)),
-            serde_json::Value::Bool(b) => Some(*b),
-            serde_json::Value::Number(n) => Some(n.as_f64() != Some(0.0)),
-            _ => None,
-        });
-    env.is_some_and(on) || in_settings == Some(true)
+    let parsed: Vec<serde_json::Value> = settings
+        .iter()
+        .filter_map(|s| serde_json::from_str(s).ok())
+        .collect();
+    NO_UPDATES_ENV.iter().any(|name| {
+        env(name).is_some_and(|v| on(&v))
+            || parsed.iter().any(|v| match &v["env"][*name] {
+                serde_json::Value::String(s) => on(s),
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_f64() != Some(0.0),
+                _ => false,
+            })
+    })
 }
 
 /// The models Claude Code offered last, so Settings lists a new model the
@@ -941,12 +977,49 @@ mod tests {
 
     #[test]
     fn claude_updates_are_off_only_when_said() {
-        assert!(!claude_updates_off(None, None));
-        assert!(!claude_updates_off(Some("0"), Some("{}")));
-        assert!(claude_updates_off(Some("1"), None));
-        assert!(claude_updates_off(None, Some(r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#)));
-        assert!(!claude_updates_off(None, Some(r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#)));
-        assert!(!claude_updates_off(None, Some("not json")));
+        let none = |_: &str| None;
+        let set = |name: &'static str, value: &'static str| {
+            move |n: &str| (n == name).then(|| value.to_string())
+        };
+        assert!(!claude_updates_off(none, &[]));
+        assert!(!claude_updates_off(set("DISABLE_AUTOUPDATER", "0"), &["{}"]));
+        assert!(claude_updates_off(set("DISABLE_AUTOUPDATER", "1"), &[]));
+        assert!(claude_updates_off(
+            set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            &[]
+        ));
+        assert!(claude_updates_off(none, &[r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#]));
+        assert!(!claude_updates_off(none, &[r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#]));
+        assert!(!claude_updates_off(none, &["not json"]));
+        // The managed settings speak even when the user's say nothing.
+        assert!(claude_updates_off(
+            none,
+            &[
+                "{}",
+                r#"{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":true}}"#
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_family_the_cli_lacks_comes_from_the_built_in_list() {
+        let learned = [
+            ("claude-sonnet-5-7", "Sonnet 5.7"),
+            ("claude-opus-5-6[1m]", "Opus 5.6 1M"),
+        ];
+        let ids: Vec<String> = newest_filled(&learned, BUILT_IN_MODELS)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-haiku-5-5",
+                "claude-sonnet-5-7",
+                "claude-opus-5-6",
+                "claude-fable-5-2",
+            ]
+        );
     }
 
     #[test]

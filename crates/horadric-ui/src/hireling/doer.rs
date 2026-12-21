@@ -111,11 +111,11 @@ pub(crate) fn models_saved() -> (Option<String>, Option<String>) {
 }
 
 /// The models the Settings window offers each session, by id and label,
-/// after the default: the newest of each family Claude Code offered last
-/// ([`usage::newest_per_family`]), so a new model is offered without a
-/// build. A model set by hand in the state file stands too.
+/// after the default: the newest of each family Claude Code offered last,
+/// each family it lacks from the built in list ([`usage::model_families`]),
+/// so a new model is offered without a build.
 fn model_choices() -> Vec<(String, String)> {
-    usage::newest_per_family(usage::Setting::Model.choices())
+    usage::model_families()
 }
 
 /// A model's label, by its id. An alias such as `opus` reads as "Opus".
@@ -125,13 +125,21 @@ fn label_of(model: &str) -> String {
         .map_or_else(|| usage::pretty_id(model), |(_, label)| label)
 }
 
+thread_local! {
+    /// The model ids of the list last shown, in its order after the
+    /// default, so a pick is read against what the human saw even when
+    /// the CLI's list changed while it was open.
+    static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The Settings list for a session's model: the default first, named,
-/// then each choice. With the place of `saved` in it.
+/// then each choice, and `saved` as its own line when it is none of them
+/// ([`models::choices_keeping`]). With the place of `saved` in it.
 pub(crate) fn model_list(saved: Option<&str>, default: &str) -> (Vec<String>, usize) {
-    let choices = model_choices();
+    let (choices, at) = models::choices_keeping(model_choices(), saved, label_of);
     let mut labels = vec![format!("Default, newest {}", label_of(default))];
     labels.extend(choices.iter().map(|(_, l)| l.clone()));
-    let at = saved.and_then(|m| choices.iter().position(|(id, _)| id == m));
+    SHOWN.with(|s| *s.borrow_mut() = choices.into_iter().map(|(id, _)| id).collect());
     (labels, at.map_or(0, |i| i + 1))
 }
 
@@ -143,11 +151,11 @@ pub(crate) fn model_shown(saved: Option<&str>, default: &str) -> String {
     }
 }
 
-/// The model picked at place `i` of [`model_list`]: None for the default.
+/// The model picked at place `i` of the list [`model_list`] last gave:
+/// None for the default.
 pub(crate) fn model_picked(i: usize) -> Option<String> {
-    i.checked_sub(1)
-        .and_then(|i| model_choices().into_iter().nth(i))
-        .map(|(id, _)| id)
+    let i = i.checked_sub(1)?;
+    SHOWN.with(|s| s.borrow().get(i).cloned())
 }
 
 /// Sets the talker's model, or the doer's, from the Settings window.
