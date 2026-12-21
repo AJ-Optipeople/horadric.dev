@@ -16,7 +16,10 @@
 //! into it as a new prompt, so it keeps its context, its prompt cache and
 //! what it found of the screen; rotated by the talker's rule, ended when
 //! the orb has been away long or the PC locks. A task handed over after
-//! the human spoke again stops the one on and takes its place. Never two:
+//! the human spoke again stops the one on and takes its place; one more
+//! for the same sentence is queued and goes when the one on is done. Only
+//! a turn the human's words began hands over: the doer's report brings no
+//! task of its own. Never two doers:
 //! one left by a reload is taken up, any second one ended.
 //!
 //! The models of both sessions are settings, kept with the app's state
@@ -42,9 +45,20 @@ const DOER_ID: &str = "Hireling-doer";
 /// What a doer's tile is called.
 const DOER_NAME: &str = "Hireling doer";
 
-/// Why a second hand over for one sentence of the human's is refused.
-const ONCE: &str = "A task was handed to the doer already since the user last spoke. Tell the \
-    user in a sentence what came of it, and wait for what they say next.";
+/// Why a hand over in the turn of the doer's report is refused.
+const NOT_ASKED: &str = "This turn is the doer's report, not the user's words, so nothing new \
+    was handed over. Tell the user what came of it. Next time hand over every step the user \
+    asks for in the turn they ask: the doer queues them and does them in order.";
+
+/// A task handed over while the doer was on one for the same sentence,
+/// waiting its turn.
+struct Queued {
+    asker: String,
+    task: String,
+    named: Vec<String>,
+    /// The words it was handed over under, which its loan keeps.
+    vouched: super::Vouched,
+}
 
 /// The settings as the human set them, None for the defaults.
 #[derive(Default)]
@@ -86,6 +100,8 @@ struct Watch {
     /// with it.
     cut: bool,
     starts: Starts,
+    /// Tasks waiting for the one on to be done, the oldest first.
+    queued: Vec<Queued>,
 }
 
 thread_local! {
@@ -215,6 +231,11 @@ impl App {
             .collect();
         let is_talker = self.hireling_owns(asker) && talker::is_talker(asker) && !is_doer(asker);
         let talker = is_talker.then_some(asker);
+        // The doer's report is no word of the human's: a task it brings on
+        // would be one nobody asked for.
+        if !super::human_turn() {
+            return Err(NOT_ASKED.to_string());
+        }
         let spoke = !super::with(|s| s.handed);
         let mut superseded = None;
         match loans::may_hand_over(self.takeover.loan(), asker, talker, &task) {
@@ -224,13 +245,39 @@ impl App {
                 loans::may_hand_over(self.takeover.loan(), asker, talker, &task)
                     .map_err(|e| e.text().to_string())?;
             }
+            // More asked in the same sentence: done after the task on.
+            Err(NotHanded::Busy) => {
+                let vouched = super::vouched();
+                watch(|w| {
+                    w.queued.push(Queued {
+                        asker: asker.to_string(),
+                        task,
+                        named,
+                        vouched,
+                    })
+                });
+                return Ok("Queued: the doer takes it when its task now is done. Tell the user \
+                    in a few words that it is next. You will be told what it did."
+                    .to_string());
+            }
             Err(e) => return Err(e.text().to_string()),
         }
-        if !spoke {
-            return Err(ONCE.to_string());
-        }
+        let told = self.hireling_doer_give(asker, &task, &named, superseded)?;
+        super::with(|s| s.handed = true);
+        Ok(told)
+    }
+
+    /// Gives the doer `task`, its loan the talker `asker`'s hold on the
+    /// programs `named`. What the talker is told back.
+    fn hireling_doer_give(
+        &mut self,
+        asker: &str,
+        task: &str,
+        named: &[String],
+        superseded: Option<String>,
+    ) -> Result<String, String> {
         let doer = self.hireling_doer_up(Why::Task)?;
-        let lent = self.takeover.lend(asker, &task, &named);
+        let lent = self.takeover.lend(asker, task, named);
         let line = match self.takeover.loan_mut() {
             Some(h) => {
                 h.doer = doer.clone();
@@ -245,7 +292,7 @@ impl App {
             })
             .unwrap_or_default();
         let first = watch(|w| !std::mem::replace(&mut w.tasked, true));
-        let prompt = loans::doer_prompt(&task, &lent);
+        let prompt = loans::doer_prompt(task, &lent);
         let cut = watch(|w| std::mem::take(&mut w.cut)) || superseded.is_some();
         let prompt = doers::task_prompt(&prompt, first, cut);
         watch(|w| {
@@ -259,7 +306,6 @@ impl App {
             w.said_before = said_before;
         });
         self.hireling_doer_send();
-        super::with(|s| s.handed = true);
         orb::float::set_handed(true);
         orb::set_state(OrbState::Acting);
         orb::set_line(&line);
@@ -290,6 +336,8 @@ impl App {
         let sent = watch(|w| {
             w.stopped = false;
             w.pending = None;
+            // What the sentence before queued goes with its task.
+            w.queued.clear();
             w.rested = Some(Instant::now());
             w.sent.take().is_some()
         });
@@ -615,9 +663,35 @@ impl App {
         orb::float::set_handed(false);
         orb::set_state(OrbState::Thinking);
         orb::set_line(&shown);
+        // A task stopped, gone quiet or cut by the lock takes what waited
+        // behind it along: the human stopped the run, not one step of it.
+        let next = watch(|w| match end {
+            End::Done if !w.queued.is_empty() => Some(w.queued.remove(0)),
+            _ => {
+                w.queued.clear();
+                None
+            }
+        });
+        let mut told = loans::back_line(end, &h.task, said);
+        if let Some(q) = next {
+            let given = super::lend_as(q.vouched, || {
+                self.hireling_doer_give(&q.asker, &q.task, &q.named, None)
+            });
+            told = match given {
+                Ok(_) => format!(
+                    "{told}\nThe next task asked for, \"{}\", went to the doer now. You will \
+                     be told what it did.",
+                    q.task
+                ),
+                Err(e) => format!(
+                    "{told}\nThe next task asked for, \"{}\", could not go to the doer: {e}",
+                    q.task
+                ),
+            };
+        }
         // To whichever talker is there, not the one that handed over:
         // that one may have been ended for a new topic since.
-        super::report(loans::back_line(end, &h.task, said), &h.task, said);
+        super::report(told, &h.task, said);
         self.hireling_report();
     }
 }

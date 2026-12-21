@@ -193,11 +193,11 @@ struct State {
     last_turn: Option<Instant>,
     /// The orb said a limit is near since.
     marked: bool,
-    /// A task was handed to the doer since the human's last sentence. One
-    /// per sentence: the doer's report is a turn of the talker's, which
-    /// could otherwise hand over again and again with nobody asking. The
-    /// words the doer works under are kept with its loan, apart from
-    /// `sentence` (`Takeover::lend` in `takeover.rs`).
+    /// A task was handed to the doer since the human's last sentence: one
+    /// more handed over now is queued behind it, where one after the
+    /// human spoke again takes its place. The words the doer works under
+    /// are kept with its loan, apart from `sentence` (`Takeover::lend` in
+    /// `takeover.rs`).
     handed: bool,
     /// The talker's turn now was brought by the human's own words, not by
     /// the app's report of the doer: only such a turn may start a session,
@@ -208,6 +208,18 @@ struct State {
     answered: bool,
     /// The talker's last sentence asked the human something.
     asked: bool,
+    /// That sentence, when it was asked in a turn the human's words began
+    /// and that ended well: what the human's bare yes in the next turn
+    /// agrees to ([`agreed_to`]).
+    question: String,
+    /// What the human's sentence now said yes to: the talker's question
+    /// before it, put as a command ([`agreed_to`]). The floor reads it with
+    /// the yes, so "shall I reply to Ann?" and "yes do that" is a reply
+    /// the human asked for, not one to ask about again.
+    agreed: String,
+    /// What vouches for a task the doer takes from its queue: the words
+    /// of the turn that handed it over, not the turn now ([`lend_as`]).
+    lending: Option<Vouched>,
     /// What the talker said to the human in its last turn, when the
     /// human's words began that turn and it ended well: a message it
     /// proposed there may go on the human's bare yes in the next turn
@@ -300,9 +312,14 @@ pub(crate) fn set_ask(ask: Ask) {
     ASK.set(ask);
 }
 
-/// What the human said for the command at hand, for [`Ask::Unasked`].
+/// What the human said for the command at hand, their own words only:
+/// a message sent as theirs, or a mark on the screen, takes nothing of the
+/// talker's question they said yes to.
 pub(crate) fn sentence() -> String {
-    vouched().sentence
+    with(|s| match s.ahead.is_some() || s.said.is_none() {
+        true => String::new(),
+        false => s.sentence.clone(),
+    })
 }
 
 /// What the talker said to the human in the turn before this one, for a
@@ -344,14 +361,71 @@ impl Vouched {
 /// still waits for its pause ([`ahead`]): those words are no command yet,
 /// and the sentence before them is not this turn's.
 pub(crate) fn vouched() -> Vouched {
-    with(|s| match (s.ahead.is_some(), s.said) {
-        (false, Some(said)) if !s.sentence.is_empty() => Vouched {
-            sentence: s.sentence.clone(),
-            said,
-            turn: trace::current(),
-        },
-        _ => Vouched::nobody(),
+    with(|s| {
+        if let Some(v) = &s.lending {
+            return v.clone();
+        }
+        match (s.ahead.is_some(), s.said) {
+            (false, Some(said)) if !s.sentence.is_empty() => Vouched {
+                sentence: match s.agreed.is_empty() {
+                    true => s.sentence.clone(),
+                    false => format!("{}\n{}", s.sentence, s.agreed),
+                },
+                said,
+                turn: trace::current(),
+            },
+            _ => Vouched::nobody(),
+        }
     })
+}
+
+/// Runs `f`, the hand over of a task the doer queued, with `v` vouching:
+/// the loan it makes keeps the words the task was handed over under, not
+/// whatever the turn now holds.
+pub(super) fn lend_as<R>(v: Vouched, f: impl FnOnce() -> R) -> R {
+    with(|s| s.lending = Some(v));
+    let out = f();
+    with(|s| s.lending = None);
+    out
+}
+
+/// Leads that make a talker's question an offer: what follows them is
+/// what it would do. Lower case.
+const OFFER_LEADS: &[&str] = &[
+    "do you want me to ",
+    "would you like me to ",
+    "want me to ",
+    "shall i ",
+    "should i ",
+    "can i ",
+    "may i ",
+    "vil du have at jeg ",
+    "vil du have jeg ",
+    "skal jeg ",
+    "må jeg ",
+    "kan jeg ",
+];
+
+/// The talker's question `q`, which the human said yes to, put as the
+/// command it offered: "Shall I reply to Ann that Thursday works?" is
+/// "reply to Ann that Thursday works". A question that offers nothing
+/// stays a question, which the floor reads as commanding nothing.
+fn agreed_to(q: &str) -> String {
+    let q = q.trim().trim_end_matches('?').trim_end();
+    let low = q.to_lowercase();
+    let at = (OFFER_LEADS.iter())
+        .filter_map(|lead| {
+            let i = low.find(lead)?;
+            let word_start = low[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            word_start.then_some(i + lead.len())
+        })
+        .min();
+    // Lower casing may move byte places in a sentence with letters whose
+    // cases differ in length: then the question stays whole.
+    match at {
+        Some(i) if low.len() == q.len() && q.is_char_boundary(i) => q[i..].trim().to_string(),
+        _ => format!("{q}?"),
+    }
 }
 
 /// Whether the talker's turn now carries the human's words. A turn the
@@ -570,11 +644,6 @@ fn say_from(app: &mut App, text: String, from: Said) {
     // The orb's next paint is the first the human sees of it.
     orb::trace_shown(&turn);
     orb::set_heard(&text);
-    if let Some(why) = guard::front_refused() {
-        trace::mark(&turn, "dropped", None, "elevated in front");
-        trace::end_current(&turn);
-        return tell(why);
-    }
     let busy = app.hireling_doer_acting().is_some();
     let idle = with(|s| {
         // A cut turn still ending carries no words of the human's.
@@ -592,6 +661,16 @@ fn say_from(app: &mut App, text: String, from: Said) {
         s.turn = Some(turn.clone());
         s.paused = false;
         s.handed = false;
+        // A bare yes to the talker's question is a yes to what it offered.
+        let question = std::mem::take(&mut s.question);
+        let yes = s.asked
+            && !question.is_empty()
+            && horadric_core::hireling_risk::yes_no(&text) == Some(true);
+        if yes {
+            s.agreed = agreed_to(&question);
+        } else if !joins {
+            s.agreed.clear();
+        }
         s.asked = false;
         // The rest the human went on with: what was held goes with it.
         s.held = None;
@@ -811,7 +890,13 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
     match h {
         Heard::Sentence(s) => {
             let question = s.trim_end().ends_with('?');
-            with(|st| st.asked = question);
+            with(|st| {
+                st.asked = question;
+                st.question = match question {
+                    true => s.trim().to_string(),
+                    false => String::new(),
+                };
+            });
             let first = with(|st| !std::mem::replace(&mut st.first_said, true));
             if first {
                 if let Some(turn) = with(|st| st.turn.clone()) {
@@ -852,6 +937,11 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     true => said.clone(),
                     false => String::new(),
                 };
+                // Likewise a question: a yes agrees only to what was asked
+                // in a turn of the human's that they saw end.
+                if !(ok && st.human_turn && !st.cut_out) {
+                    st.question.clear();
+                }
                 st.turn_out = false;
                 // It answered: the thread before was carried on.
                 st.went_back = false;
@@ -865,6 +955,7 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                 st.sentence = st.waiting.join("\n");
                 if st.sentence.is_empty() {
                     st.said = None;
+                    st.agreed.clear();
                 }
                 st.turn.take()
             });
@@ -1361,8 +1452,8 @@ impl App {
             .name("hireling-sentence".into())
             .spawn(move || {
                 // Any program but those never read: the Hireling is granted
-                // whatever it is pointed at (decided 2026-12-15), and an
-                // elevated window in front has the sentence refused.
+                // whatever it is pointed at (decided 2026-12-15), and a
+                // takeover call in an elevated window is refused.
                 let told = crate::companion::front::front_state(&mut seen, |_, _| true);
                 let _ = tx.send((seen, told));
                 crate::app::wake();
@@ -1947,6 +2038,21 @@ mod tests {
             reflex_took(&mut kept, &format!("click {n}"), Said::SpokenQuiet);
         }
         assert_eq!(kept.len(), REFLEXED_MOST);
+    }
+
+    #[test]
+    fn a_yes_agrees_to_what_the_question_offered() {
+        assert_eq!(
+            agreed_to("Shall I reply to Ann that Thursday works?"),
+            "reply to Ann that Thursday works"
+        );
+        assert_eq!(
+            agreed_to("Both are done. Do you want me to send it to Bo?"),
+            "send it to Bo"
+        );
+        assert_eq!(agreed_to("Skal jeg slette den?"), "slette den");
+        assert_eq!(agreed_to("Which file?"), "Which file?");
+        assert_eq!(agreed_to("Send it to Ann?"), "Send it to Ann?");
     }
 
     #[test]

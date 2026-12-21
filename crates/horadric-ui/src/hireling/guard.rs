@@ -21,8 +21,11 @@ use super::super::App;
 const ELEVATED: &str = "That program runs as administrator, which the Hireling does not \
     work in. Nothing was done.";
 
-/// Said on the orb when such a program is in front.
-const ELEVATED_FRONT: &str = "I can't act while an administrator program is in front.";
+/// Why a takeover call is refused while such a program is in front. Only
+/// the user's own desktop is off: the talker still does the rest.
+const ELEVATED_FRONT: &str = "An administrator program is in front of the user's desktop, so \
+    the Hireling can not act on that desktop now. Nothing was done there. Sessions, quests, web \
+    search, the agent's desk and the browser still work, so do the task with those if you can.";
 
 /// Why a call is refused while the human has the Hireling stopped.
 const PAUSED: &str = "The human stopped the Hireling, with the mouse, the keys or the talk \
@@ -31,10 +34,13 @@ const PAUSED: &str = "The human stopped the Hireling, with the mouse, the keys o
 
 /// Why a takeover call is refused while the PC is locked: the human talks
 /// with the Hireling from a phone (decided 2026-12-20).
-pub(super) const LOCKED: &str = "The PC is locked, so the Hireling can not use the user's     own desktop now. Nothing was done. Tell the user in one sentence; sessions, quests and     the agent's desk still work.";
+pub(super) const LOCKED: &str = "The PC is locked, so the Hireling can not use the user's own \
+    desktop now. Everything else still works: sessions, quests, web search, the agent's desk \
+    and the browser. Do the task with those if you can, and tell the user in one sentence only \
+    if it truly needs their own desktop.";
 
-/// Why the Hireling does nothing now, when a program that runs as
-/// administrator is in front.
+/// Why the Hireling's takeover calls are refused now, when a program
+/// that runs as administrator is in front.
 pub(super) fn front_refused() -> Option<&'static str> {
     if crate::hireling_touch::elevated_saved() {
         return None;
