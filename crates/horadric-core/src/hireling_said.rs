@@ -101,6 +101,20 @@ pub fn heard(sample: Sample, through: bool) -> Sample {
     }
 }
 
+/// What the PC plays as the microphone heard it, `away` the loudest any
+/// speakers other than the default output play: the canceller listens to
+/// the default output only, so sound elsewhere reaches the microphone
+/// whole, through the canceller or not, and is said so.
+pub fn heard_with(sample: Sample, through: bool, away: f32) -> Sample {
+    if away < LOUD {
+        return heard(sample, through);
+    }
+    match sample {
+        Sample::Speakers(peak) => Sample::Speakers(peak.max(away)),
+        _ => Sample::Speakers(away),
+    }
+}
+
 /// The speech of one phrase, set against what the PC played meanwhile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Over {
@@ -108,6 +122,20 @@ pub struct Over {
     speech: u64,
     /// Of it, the part the PC sounded under.
     over: u64,
+    /// Of it, the part heard through the echo canceller, for the trace.
+    through: u64,
+    /// The loudest the output played under it, in thousandths, and the
+    /// loudest sound on other speakers, for the trace.
+    loudest: u16,
+    away: u16,
+    /// The highest the open ear's bar over the canceller's leftover stood
+    /// under it, in millionths of full scale, for the trace.
+    bar: u32,
+}
+
+/// `x` of full scale in `per` parts, for the trace.
+fn parts(x: f32, per: f32) -> u32 {
+    (x.clamp(0.0, 1.0) * per) as u32
 }
 
 impl Over {
@@ -117,6 +145,51 @@ impl Over {
         if sample.sounds() {
             self.over += ms;
         }
+    }
+
+    /// `ms` of speech were heard while the default output played
+    /// `sample` and other speakers `away`, `through` the canceller or not
+    /// ([`heard_with`]).
+    pub fn add_heard(&mut self, sample: Sample, through: bool, away: f32, ms: u64) {
+        if through {
+            self.through += ms;
+        }
+        if let Sample::Speakers(peak) = sample {
+            self.loudest = self.loudest.max(parts(peak, 1000.0) as u16);
+        }
+        self.away = self.away.max(parts(away, 1000.0) as u16);
+        self.add(heard_with(sample, through, away), ms);
+    }
+
+    /// The open ear's bar over the leftover stood at `least` meanwhile.
+    pub fn bar(&mut self, least: f32) {
+        if least.is_finite() {
+            self.bar = self.bar.max(parts(least, 1_000_000.0));
+        }
+    }
+
+    /// How the phrase was heard, for the trace: which stream, how loud the
+    /// speakers played, and the bar over the leftover.
+    pub fn path(&self) -> String {
+        let share = |part: u64| match self.speech {
+            0 => 0,
+            all => part * 100 / all,
+        };
+        let mut note = format!(
+            "canceller {}% of speech, speakers up to {:.3}",
+            share(self.through),
+            f32::from(self.loudest) / 1000.0
+        );
+        if self.away > 0 {
+            note += &format!(
+                ", other speakers up to {:.3}",
+                f32::from(self.away) / 1000.0
+            );
+        }
+        if self.bar > 0 {
+            note += &format!(", leftover bar {:.4}", self.bar as f32 / 1_000_000.0);
+        }
+        note
     }
 
     /// The share of the speech the PC sounded under, in percent, for the
@@ -284,6 +357,38 @@ mod tests {
         // Without the canceller the microphone heard the speakers as they are.
         let plain = heard(Sample::Speakers(0.3), false);
         assert_eq!(said(&[plain; 100], 20), Said::SpokenOverOutput);
+    }
+
+    #[test]
+    fn said_over_sound_on_other_speakers_is_over_output_through_the_canceller_too() {
+        // A headset is the default, Twitch plays on the monitor's speakers.
+        assert_eq!(
+            heard_with(Sample::Private, false, 0.3),
+            Sample::Speakers(0.3)
+        );
+        // The canceller listens to the default output only.
+        assert_eq!(
+            heard_with(Sample::Speakers(0.1), true, 0.3),
+            Sample::Speakers(0.3)
+        );
+        assert_eq!(heard_with(Sample::Speakers(0.1), true, 0.0), Sample::Silent);
+        let mut over = Over::default();
+        over.add_heard(Sample::Private, false, 0.3, 2000);
+        assert_eq!(over.said(), Said::SpokenOverOutput);
+    }
+
+    #[test]
+    fn the_trace_says_which_stream_heard_a_phrase() {
+        let mut over = Over::default();
+        over.add_heard(Sample::Speakers(0.25), true, 0.0, 1500);
+        over.add_heard(Sample::Speakers(0.0), false, 0.0, 500);
+        over.bar(0.004);
+        over.bar(f32::INFINITY);
+        assert_eq!(
+            over.path(),
+            "canceller 75% of speech, speakers up to 0.250, leftover bar 0.0040"
+        );
+        assert_eq!(over.said(), Said::SpokenQuiet);
     }
 
     #[test]

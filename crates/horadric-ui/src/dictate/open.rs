@@ -434,7 +434,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 // What the PC plays through speakers the microphone hears
                 // too, the voice and a video alike: only through the
                 // canceller, or the PC would command itself.
-                let hears = picks.pick(mix, speaking, chunk.len(), cancelled.map(<[f32]>::len));
+                let hears = picks.pick(mix, speaking, chunk.len(), handed(chunk, cancelled));
                 let through = matches!(hears, Hears::Cancelled | Hears::Wait);
                 // Where a sentence came from is judged when it is heard
                 // ([`said::heard`]): through the canceller the PC's sound is
@@ -443,6 +443,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
                     true => said::apart(mix, output.as_mut().and_then(Output::others)),
                     false => mix,
                 };
+                ear.set_away(output.as_mut().map_or(0.0, Output::elsewhere));
                 ear.set_level(match mix {
                     Sample::Speakers(peak) => peak,
                     _ => 0.0,
@@ -525,7 +526,7 @@ fn mark_said(gen: u64, turn: &str, over: Over, kind: Option<Kind>, through: bool
         (false, true) => ", through the echo canceller",
         (false, false) => "",
     };
-    let note = format!("{}, {device}{voice}", said::word(from));
+    let note = format!("{}, {device}{voice}; {}", said::word(from), over.path());
     trace::mark(turn, trace::SAID, Some(over.percent()), &note);
     keep_said(turn, from);
 }
@@ -781,6 +782,9 @@ struct OpenEar {
     output: Sample,
     /// How loud the whole output plays (see [`OpenEar::set_level`]).
     out: f32,
+    /// How loud other speakers than the default play (see
+    /// [`OpenEar::set_away`]).
+    away: f32,
     speaking: bool,
     /// What the PC played under this phrase's speech.
     over: Over,
@@ -931,6 +935,19 @@ impl Through {
     }
 }
 
+/// How much the canceller handed over this turn of `plain`, for
+/// [`Through::pick`]: none when what it gave is all exact zeros while the
+/// microphone hears sound, which is a canceller that lost the microphone
+/// and not a quiet room, so the plain stream is heard instead.
+pub(super) fn handed(plain: &[f32], cancelled: Option<&[f32]>) -> Option<usize> {
+    let dead = |c: &[f32]| {
+        !c.is_empty()
+            && c.iter().all(|&x| x == 0.0)
+            && super::speech::loudness(plain) > super::NO_SOUND
+    };
+    cancelled.map(|c| if dead(c) { 0 } else { c.len() })
+}
+
 /// The samples the ear is given each turn, of the stream [`Through`]
 /// picked, so that going from one stream to the other neither drops
 /// sound nor says it twice.
@@ -1063,6 +1080,7 @@ impl OpenEar {
             level: Level::default(),
             output: Sample::Silent,
             out: 0.0,
+            away: 0.0,
             speaking: false,
             over: Over::default(),
             barged: false,
@@ -1096,6 +1114,12 @@ impl OpenEar {
     /// Hireling's voice too, 0 to 1: what the canceller's leftover follows.
     fn set_level(&mut self, out: f32) {
         self.out = out;
+    }
+
+    /// How loud speakers other than the default output play, which the
+    /// canceller does not take out ([`said::heard_with`]).
+    fn set_away(&mut self, away: f32) {
+        self.away = away;
     }
 
     fn set_turn(&mut self, pace: Pace, asked: bool, acting: bool) {
@@ -1180,7 +1204,11 @@ impl OpenEar {
                 // Only under speech: what the PC plays in the pause after
                 // says nothing of whose words these are.
                 let heard = (chunk.len() * 1000 / ms(1000)) as u64;
-                self.over.add(said::heard(self.output, self.through), heard);
+                self.over
+                    .add_heard(self.output, self.through, self.away, heard);
+                if self.through {
+                    self.over.bar(self.ear.least);
+                }
             }
             if self.hold_until.take().is_some() {
                 // What the hold waited for: the app's hold is its.
@@ -2373,6 +2401,25 @@ mod tests {
             // And the canceller is heard again as soon as it hands over.
             assert_eq!(t.pick(mix, false, ms(20), Some(ms(20))), Hears::Cancelled);
         }
+    }
+
+    #[test]
+    fn a_canceller_handing_over_zeros_under_sound_is_no_canceller() {
+        let voice = sound(0.05, 0.02).remove(0);
+        let hiss = sound(0.0001, 0.02).remove(0);
+        let zeros = vec![0.0; ms(20)];
+        assert_eq!(handed(&voice, Some(&zeros)), Some(0));
+        assert_eq!(handed(&voice, Some(&voice)), Some(ms(20)));
+        // A quiet room through a canceller that quiets it is no fault.
+        assert_eq!(handed(&hiss, Some(&zeros)), Some(ms(20)));
+        assert_eq!(handed(&voice, None), None);
+        // And so the plain stream is heard once the stall is waited out.
+        let mut t = Through::default();
+        let mix = Sample::Speakers(0.3);
+        let turns: Vec<Hears> = (0..5)
+            .map(|_| t.pick(mix, false, ms(20), handed(&voice, Some(&zeros))))
+            .collect();
+        assert_eq!(turns.last(), Some(&Hears::Plain), "{turns:?}");
     }
 
     #[test]

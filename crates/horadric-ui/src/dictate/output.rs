@@ -12,6 +12,11 @@
 //! program's own meter on the device ([`Output::others`]): the Hireling's
 //! voice is this process's sound, everything else is another's.
 //!
+//! Sound on other speakers than the default output reaches the
+//! microphone too, and the canceller, which listens to the default output
+//! only, can not take it out: that is read off those devices' meters
+//! ([`Output::elsewhere`]) and the sentence is marked as heard over it.
+//!
 //! Lives on the thread that made it, with COM set up there.
 
 use std::time::{Duration, Instant};
@@ -22,7 +27,7 @@ use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterI
 use windows::Win32::Media::Audio::{
     eConsole, eRender, AudioSessionStateActive, Headphones, Headset, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    PKEY_AudioEndpoint_FormFactor,
+    PKEY_AudioEndpoint_FormFactor, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt32;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
@@ -31,6 +36,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
 /// plugged in or a switch in Windows' sound menu. Short, since the answer
 /// decides whether the microphone hears the Hireling's own voice.
 const RECHECK: Duration = Duration::from_millis(500);
+
+/// How often the other speakers are listed again. Longer: a list of every
+/// device costs more than one lookup, and they seldom change.
+const RELIST: Duration = Duration::from_secs(2);
 
 /// Where the default output's sound goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,9 @@ pub(super) struct Output {
     /// that was. None when they could not be listed.
     others: Option<Vec<IAudioMeterInformation>>,
     others_checked: Option<Instant>,
+    /// The other speakers than the default output, as last listed.
+    away: Vec<(IAudioMeterInformation, Option<IAudioEndpointVolume>)>,
+    away_checked: Option<Instant>,
 }
 
 impl Output {
@@ -103,6 +115,8 @@ impl Output {
             checked: None,
             others: None,
             others_checked: None,
+            away: Vec::new(),
+            away_checked: None,
         })
     }
 
@@ -155,6 +169,34 @@ impl Output {
             loudest = loudest.max(unsafe { m.GetPeakValue() }.unwrap_or(0.0));
         }
         Some(loudest)
+    }
+
+    /// The loudest any speakers other than the default output play this
+    /// moment, 0 to 1: a headset as the default and a stream on the
+    /// monitor's speakers, say. 0 when there are none or they are muted.
+    pub(super) fn elsewhere(&mut self) -> f32 {
+        self.follow();
+        if self.away_checked.is_none_or(|at| at.elapsed() >= RELIST) {
+            self.away_checked = Some(Instant::now());
+            let default = self.now.as_ref().map(|e| e.id.clone()).unwrap_or_default();
+            // SAFETY: a live COM pointer made on this thread.
+            self.away = unsafe { other_speakers(&self.devices, &default) };
+        }
+        let mut loudest = 0.0f32;
+        for (meter, volume) in &self.away {
+            // SAFETY: as above. Muted or all the way down, the room hears
+            // nothing of it whatever the meter reads.
+            let heard = unsafe {
+                volume.as_ref().is_none_or(|v| {
+                    !v.GetMute().is_ok_and(|m| m.as_bool())
+                        && v.GetMasterVolumeLevelScalar().is_ok_and(|l| l > 0.0)
+                })
+            };
+            if heard {
+                loudest = loudest.max(unsafe { meter.GetPeakValue() }.unwrap_or(0.0));
+            }
+        }
+        loudest
     }
 
     /// Where the sound goes now, None with no output device.
@@ -229,6 +271,32 @@ unsafe fn other_meters(sessions: &IAudioSessionManager2) -> Option<Vec<IAudioMet
         }
     }
     Some(meters)
+}
+
+/// The meter and volume of every output device that is speakers, not
+/// `default`: a headset or headphones elsewhere keep their sound from the
+/// microphone too.
+unsafe fn other_speakers(
+    devices: &IMMDeviceEnumerator,
+    default: &str,
+) -> Vec<(IAudioMeterInformation, Option<IAudioEndpointVolume>)> {
+    let Ok(all) = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..all.GetCount().unwrap_or(0) {
+        let Ok(device) = all.Item(i) else { continue };
+        if super::device_id(&device).is_none_or(|id| id == default) {
+            continue;
+        }
+        if kind(&device) != Kind::Speakers {
+            continue;
+        }
+        if let Ok(meter) = device.Activate(CLSCTX_ALL, None) {
+            out.push((meter, device.Activate(CLSCTX_ALL, None).ok()));
+        }
+    }
+    out
 }
 
 /// The form factor Windows knows `device` by. One it does not say is
