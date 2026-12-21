@@ -4,7 +4,9 @@
 //! tells a session something, adds a quest to a project's log or removes
 //! one, learns or forgets a word dictation mishears, and clears the
 //! Hireling's own session, starts it fresh for a new topic or takes it back
-//! to the thread before, once its turn ends. Each is
+//! to the thread before, once its turn ends. The talker also gives, tells
+//! and stops goals, and a goal's brain ends its own and answers or
+//! interrupts the sessions it works with. Each is
 //! a call to the app, which decides; nothing is done here. Listed only to
 //! a Hireling session, as the hand over is.
 //!
@@ -12,6 +14,7 @@
 //! folder a project's name means nor whether the human stopped the
 //! Hireling: [`lore_args`] asks the app first.
 
+use horadric_core::hireling_reach::{given, role_of, Role};
 use serde_json::{json, Map, Value};
 
 use crate::mcp::{text, tool};
@@ -22,6 +25,17 @@ fn is_hireling() -> bool {
             .ok()
             .as_deref(),
     )
+}
+
+/// Which of the Hireling's sessions this process serves.
+fn role() -> Role {
+    role_of(std::env::var(horadric_hooks::SESSION_ENV).ok().as_deref())
+}
+
+/// Whether `tool` is one this process lists: a goal's brain is not given
+/// all the Hireling's tools. For the tools listed elsewhere.
+pub(crate) fn is_given(tool: &Value) -> bool {
+    given(role(), tool["name"].as_str().unwrap_or_default())
 }
 
 /// The app's op for tool `name`, None for a tool not of these.
@@ -41,18 +55,63 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_clear" => "hireling.clear",
         "hireling_fresh" => "hireling.fresh",
         "hireling_back" => "hireling.back",
+        "hireling_goal_start" => "hireling.goal_start",
+        "hireling_goal_tell" => "hireling.goal_tell",
+        "hireling_goal_stop" => "hireling.goal_stop",
+        "hireling_goals" => "hireling.goals",
+        "hireling_goal_end" => "hireling.goal_end",
+        "hireling_answer" => "hireling.answer",
+        "hireling_interrupt" => "hireling.interrupt",
         _ => return None,
     })
 }
 
 pub(crate) fn tools() -> Vec<Value> {
-    tools_for(is_hireling())
+    tools_for(is_hireling(), role())
 }
 
-fn tools_for(hireling: bool) -> Vec<Value> {
+fn tools_for(hireling: bool, role: Role) -> Vec<Value> {
     if !cfg!(windows) || !hireling {
         return Vec::new();
     }
+    let mut tools = every_tool();
+    if role == Role::Brain {
+        tools.iter_mut().for_each(in_a_brains_words);
+    }
+    tools.retain(|t| given(role, t["name"].as_str().unwrap_or_default()));
+    tools
+}
+
+/// `tool` as a goal's brain is told of it. The human has not seen what a
+/// brain writes, so it must not write as them, which is what the talker is
+/// told to do; the app puts a head on it that says whose words they are.
+fn in_a_brains_words(tool: &mut Value) {
+    let (key, about, words) = match tool["name"].as_str() {
+        Some("hireling_start") => (
+            "prompt",
+            "Starts a new session in a project, with the task as its first prompt: how work \
+             inside a project's code gets done. Horadric puts a head on it that says it comes \
+             from the Hireling, working on the human's goal, and quotes the goal. You are told \
+             when the session finishes or asks something. Answers with the session's name and id.",
+            "The task with what matters, in your own words as the Hireling working on the \
+             human's goal; never as if the human wrote it",
+        ),
+        Some("hireling_send") => (
+            "text",
+            "Sends a message to a session: the next step, or what to change. Horadric puts a \
+             head on it that says it comes from the Hireling, working on the human's goal, and \
+             quotes the goal. You are told when the session finishes or asks something.",
+            "What to tell it, in your own words as the Hireling working on the human's goal; \
+             never as if the human wrote it",
+        ),
+        _ => return,
+    };
+    tool["description"] = json!(about);
+    tool["inputSchema"]["properties"][key]["description"] = json!(words);
+}
+
+/// Every one of these tools, whoever has it.
+fn every_tool() -> Vec<Value> {
     let s = |d: &str| json!({ "type": "string", "description": d });
     vec![
         tool(
@@ -193,6 +252,77 @@ fn tools_for(hireling: bool) -> Vec<Value> {
             json!({}),
             &[],
         ),
+        tool(
+            "hireling_goal_start",
+            "Starts a goal that is worked on until it is done, by a session of its own that \
+             starts, tells and answers project sessions by itself, while you stay with the \
+             human. For an aim to be carried through, not a single message to a session. \
+             Several goals can run at once. You are told when it is done or blocked.",
+            json!({
+                "goal": s("The goal in full: what the human means, every condition and limit, and what \
+                 counts as done, adding nothing they did not say"),
+            }),
+            &["goal"],
+        ),
+        tool(
+            "hireling_goal_tell",
+            "Passes on what the human adds or changes about a running goal.",
+            json!({
+                "goal": s("The goal's id or words of it; left out, the only one that runs"),
+                "text": s("What the human adds, with all they meant and nothing they did not say"),
+            }),
+            &["text"],
+        ),
+        tool(
+            "hireling_goal_stop",
+            "Ends a running goal for good. Only when the human wants it ended.",
+            json!({
+                "goal": s("The goal's id or words of it; left out, the only one that runs"),
+            }),
+            &[],
+        ),
+        tool(
+            "hireling_goals",
+            "The goals: each one's id, words, how it goes and its sessions, and those that \
+             ended lately. Reads only.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "hireling_goal_end",
+            "Ends your goal, which nothing else does: a turn that merely ends leaves it running. \
+             The human is told what you say here.",
+            json!({
+                "outcome": { "type": "string", "enum": ["done", "blocked"],
+                    "description": "done only when everything the goal asks is there and checked; \
+                     blocked when only the human can take it further" },
+                "said": s("Done: what came of it and what you assumed on the way. Blocked: the one \
+                 question or thing you need from the human. A few plain sentences, as they are \
+                 read aloud"),
+            }),
+            &["outcome", "said"],
+        ),
+        tool(
+            "hireling_answer",
+            "Answers the question a session waits on, or the plan it wants a word on. Refused \
+             for a permission prompt, which is the human's to answer.",
+            json!({
+                "session": s("The session's name or id"),
+                "text": s("The answer: one of the choices it gave, or your own words"),
+                "project": s("The project, when the name alone could mean two sessions"),
+            }),
+            &["session", "text"],
+        ),
+        tool(
+            "hireling_interrupt",
+            "Stops what a session is doing now, as Escape would; the session stays. For one that \
+             is on the wrong track, before you send it the right one.",
+            json!({
+                "session": s("The session's name or id"),
+                "project": s("The project, when the name alone could mean two sessions"),
+            }),
+            &["session"],
+        ),
     ]
 }
 
@@ -221,7 +351,7 @@ fn answer(
         body.insert("op".into(), json!(op));
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
-            "written", "said", "handoff",
+            "written", "said", "handoff", "goal", "outcome",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));
@@ -363,14 +493,63 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        let names: Vec<String> = (tools_for(true).iter())
-            .map(|t| t["name"].as_str().unwrap_or_default().to_string())
-            .collect();
-        let expected: Vec<String> = (horadric_core::hireling_reach::TOOLS.iter())
-            .map(|t| t.to_string())
-            .collect();
-        assert_eq!(names, expected);
-        assert!(names.iter().all(|n| op_of(n).is_some()));
-        assert!(tools_for(false).is_empty());
+        use horadric_core::hireling_reach::{BRAIN_TOOLS, TOOLS};
+        let names = |role| -> Vec<String> {
+            (tools_for(true, role).iter())
+                .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        assert_eq!(names(Role::Talker), TOOLS);
+        let every = names(Role::Unknown);
+        assert_eq!(every, [TOOLS, BRAIN_TOOLS].concat());
+        assert!(every.iter().all(|n| op_of(n).is_some()));
+        assert!(tools_for(false, Role::Talker).is_empty());
+    }
+
+    #[test]
+    fn a_goals_words_reach_the_app() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut sent = Vec::new();
+        let mut app = |body: Value| {
+            sent.push(body);
+            Ok(json!({}))
+        };
+        let tell = json!({ "goal": "footer", "text": "and in Danish" });
+        let end = json!({ "outcome": "done", "said": "It is live." });
+        for (name, args) in [("hireling_goal_tell", &tell), ("hireling_goal_end", &end)] {
+            answer(true, name, args, &mut app).unwrap().unwrap();
+        }
+        assert_eq!(
+            sent,
+            [
+                json!({ "op": "hireling.goal_tell", "goal": "footer", "text": "and in Danish" }),
+                json!({ "op": "hireling.goal_end", "outcome": "done", "said": "It is live." }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_brain_is_not_told_to_write_as_the_human() {
+        if !cfg!(windows) {
+            return;
+        }
+        for (name, key) in [("hireling_start", "prompt"), ("hireling_send", "text")] {
+            let of = |role| {
+                (tools_for(true, role).into_iter())
+                    .find(|t| t["name"] == name)
+                    .unwrap()
+            };
+            let as_human = |t: &Value| {
+                t.to_string().contains("in the human's voice")
+                    || t.to_string().contains("their own prompt")
+            };
+            let brain = of(Role::Brain);
+            assert!(!as_human(&brain), "{brain}");
+            let words = &brain["inputSchema"]["properties"][key]["description"];
+            assert!(words.as_str().unwrap().contains("never as if the human"));
+            assert!(as_human(&of(Role::Talker)) && as_human(&of(Role::Doer)));
+        }
     }
 }

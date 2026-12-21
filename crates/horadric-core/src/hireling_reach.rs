@@ -28,7 +28,70 @@ pub const TOOLS: &[&str] = &[
     "hireling_clear",
     "hireling_fresh",
     "hireling_back",
+    "hireling_goal_start",
+    "hireling_goal_tell",
+    "hireling_goal_stop",
+    "hireling_goals",
 ];
+
+/// The tools only a goal's brain has beside [`TOOLS`]. The talker's prompt
+/// leaves them out: it can not use them.
+pub const BRAIN_TOOLS: &[&str] = &["hireling_goal_end", "hireling_answer", "hireling_interrupt"];
+
+/// The tools only the talker has: a goal is the human's to give, change
+/// and stop, and the talker is who they speak to.
+const TALKER_ONLY: &[&str] = &[
+    "hireling_goal_start",
+    "hireling_goal_tell",
+    "hireling_goal_stop",
+];
+
+/// What a brain is not given: the first three would end the talker's own
+/// talk with the human, and a goal is carried by its brain, not the doer.
+const NOT_A_BRAINS: &[&str] = &[
+    "hireling_clear",
+    "hireling_fresh",
+    "hireling_back",
+    crate::hireling_models::HAND_OVER_TOOL,
+];
+
+/// What the ids of the goals' brains begin with.
+pub const BRAIN_ID: &str = "hireling-goal";
+
+/// What the doer's id begins with.
+pub const DOER_ID: &str = "Hireling-doer";
+
+/// Which of the Hireling's sessions one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Talker,
+    Doer,
+    Brain,
+    /// Its id is not known, so it is offered everything and the app
+    /// refuses what is not its own.
+    Unknown,
+}
+
+/// The role of the Hireling session `id`.
+pub fn role_of(id: Option<&str>) -> Role {
+    use crate::session::made_from;
+    match id.map(str::trim) {
+        None | Some("") => Role::Unknown,
+        Some(id) if made_from(id, BRAIN_ID) => Role::Brain,
+        Some(id) if made_from(id, DOER_ID) => Role::Doer,
+        Some(_) => Role::Talker,
+    }
+}
+
+/// Whether tool `name` is listed to a session of `role`.
+pub fn given(role: Role, name: &str) -> bool {
+    match role {
+        Role::Unknown => true,
+        Role::Talker => !BRAIN_TOOLS.contains(&name),
+        Role::Doer => !BRAIN_TOOLS.contains(&name) && !TALKER_ONLY.contains(&name),
+        Role::Brain => !TALKER_ONLY.contains(&name) && !NOT_A_BRAINS.contains(&name),
+    }
+}
 
 /// What the talker is told of these tools, after its own prompt.
 pub const PROMPT: &str = "You also work for the human in Horadric, where each project is a \
@@ -59,6 +122,13 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     Horadric window is yours to work in as the human's, the orb, Settings and Horadric's \
     questions included. For everything else on the PC, use the desk tools, or the takeover \
     tools for a program that only works on the human's own desktop. \
+    When the human gives an aim to be carried through (get X done, keep going until, take care \
+    of, or a goal), call hireling_goal_start with all they meant: every condition and limit \
+    and what counts as done, nothing they did not say. Say in a few words that it is on it, \
+    and be free for the next thing: it works with the sessions by itself, and you are told \
+    when it ends. A single message for a session stays hireling_send. More words about a \
+    running goal go to hireling_goal_tell, hireling_goals says how goals go, and \
+    hireling_goal_stop ends one when they want that. \
     When the human says you misheard or misspelled a word, or spells \
     a word for you, call hireling_word_learn with what dictation wrote as heard and the right \
     spelling as meant, so their dictation writes it right from then on; hireling_word_forget \
@@ -544,6 +614,35 @@ mod tests {
         for t in TOOLS {
             assert!(t.starts_with("hireling_"), "{t}");
             assert!(PROMPT.contains(t), "{t}");
+        }
+        for t in BRAIN_TOOLS {
+            assert!(t.starts_with("hireling_"), "{t}");
+            assert!(!PROMPT.contains(t) && !TOOLS.contains(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_goal_is_the_talkers_to_give_and_its_brains_to_end() {
+        assert_eq!(role_of(Some("Hireling-4021")), Role::Talker);
+        assert_eq!(role_of(Some("Hireling-doer-4021")), Role::Doer);
+        assert_eq!(role_of(Some("hireling-goal-4021-2")), Role::Brain);
+        assert_eq!(role_of(Some(" ")), Role::Unknown);
+        assert_eq!(role_of(None), Role::Unknown);
+        for t in TOOLS {
+            assert!(given(Role::Talker, t), "{t}");
+        }
+        for t in TALKER_ONLY {
+            assert!(!given(Role::Doer, t) && !given(Role::Brain, t), "{t}");
+        }
+        for t in BRAIN_TOOLS {
+            assert!(given(Role::Brain, t) && given(Role::Unknown, t), "{t}");
+            assert!(!given(Role::Talker, t) && !given(Role::Doer, t), "{t}");
+        }
+        for t in NOT_A_BRAINS {
+            assert!(!given(Role::Brain, t) && given(Role::Doer, t), "{t}");
+        }
+        for role in [Role::Talker, Role::Doer, Role::Brain] {
+            assert!(given(role, "hireling_goals") && given(role, "hireling_send"));
         }
     }
 }
