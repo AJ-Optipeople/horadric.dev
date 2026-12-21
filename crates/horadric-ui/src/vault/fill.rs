@@ -1017,12 +1017,21 @@ fn is_stale(site: &str, loader: &str) -> bool {
     STALE.with(|s| s.borrow().get(site).is_some_and(|d| d.contains(loader)))
 }
 
-/// Asks the human, unless the login is allowed here for good, and fills.
+/// Asks the human, unless the login is allowed here for good or the
+/// Hireling's own session fills it, and fills. The Hireling is the human
+/// at work (decided 2026-12-21), and the login goes only into its own site
+/// with the password unseen, asked or not. A page on this machine is the
+/// exception for it too: the Hireling could serve that page itself, and
+/// then would read the password it was filled with.
 fn ask_then_fill(job: Job) {
     // A page on this machine can be one the agent serves itself, so it
     // is asked about every time, whatever was allowed before.
     let local = is_loopback(&job.origin);
     if !local && job.login.allowed.contains(&job.req.project) {
+        return next(job);
+    }
+    if !local && crate::app::hireling::doer::own_session(&job.req.project, &job.req.session) {
+        log(&job.req, &job.origin, "not asked: the Hireling");
         return next(job);
     }
     let host = job

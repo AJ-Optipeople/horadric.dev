@@ -4,6 +4,9 @@
 //!
 //! The answers live in memory only: a file could be edited by the agent
 //! the question is about. A yes holds until Horadric restarts.
+//!
+//! The Hireling's own sessions are not asked about: it is the human at
+//! work (decided 2026-12-21).
 
 use std::sync::Mutex;
 use std::thread;
@@ -177,10 +180,23 @@ fn step(gate: &mut Gate, project: &str, body: &Value, now: Instant) -> Option<St
     })
 }
 
+/// What the Hireling's own session gets for `remote_allow`: a yes, with
+/// nothing remembered for anyone. None for what [`step`] answers as for
+/// any session, a call that names no machine included.
+fn own_step(own: bool, body: &Value) -> Option<Value> {
+    let named = body["op"] == "remote_allow" && destination(body).is_some();
+    (own && named).then(|| json!({ "allowed": true }))
+}
+
 /// Takes `remote_allow` and `remote_forget`, and gives the reply back for
 /// any other call. Call it on the UI thread, and only for a session that
 /// showed its key: the question names the session as the one asking.
 pub fn call(project: &str, session: &str, body: &Value, reply: Reply) -> Option<Reply> {
+    let own = crate::app::hireling::doer::own_session(project, session);
+    if let Some(yes) = own_step(own, body) {
+        reply.send(yes);
+        return None;
+    }
     let step = step(&mut gate(), project, body, Instant::now());
     let dest = match step {
         None => return Some(reply),
@@ -371,6 +387,16 @@ mod tests {
             a["error"],
             "the human said no to driving box from this project; ask them before trying again"
         );
+    }
+
+    #[test]
+    fn remote_gate_does_not_ask_about_the_hirelings_own_session() {
+        let yes = Some(json!({ "allowed": true }));
+        assert_eq!(own_step(true, &allow("box")), yes);
+        assert_eq!(own_step(false, &allow("box")), None);
+        assert_eq!(own_step(true, &allow(" ")), None);
+        let forget = json!({ "op": "remote_forget", "ssh": "box" });
+        assert_eq!(own_step(true, &forget), None);
     }
 
     #[test]
