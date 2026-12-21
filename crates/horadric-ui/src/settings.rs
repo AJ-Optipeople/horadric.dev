@@ -174,8 +174,6 @@ pub enum Field {
     HirelingSimpleCube,
     /// Whether the Hireling is the band at the screen's edge, not the cube.
     HirelingEdge,
-    /// When the Hireling asks before a risky action.
-    HirelingAsk,
     /// How long the Hireling waits before it answers.
     HirelingPause,
     /// Push to talk or the open microphone.
@@ -281,7 +279,6 @@ impl Field {
             Field::HirelingEdge => {
                 "A black band along the top of the screen in place of the cube; it takes no clicks"
             }
-            Field::HirelingAsk => "What you say goes at once; this is when it asks about what you did not say",
             Field::HirelingPause => "With the open mic: how long a pause it takes for done",
             Field::HirelingTalkMode => "Hold a key to talk, or it hears every sentence while the cube is up",
             Field::HirelingTalkKey(_) => {
@@ -564,8 +561,6 @@ pub struct Hireling {
     pub simple: bool,
     /// The band at the screen's edge in place of the cube.
     pub edge: bool,
-    /// When it asks before a risky action, by its label.
-    pub ask: String,
     /// How long it waits before it answers, by its label.
     pub pause: String,
     /// Push to talk or open mic, by its label.
@@ -887,12 +882,6 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 line(Field::HirelingSimpleCube, "Simple cube", simple, sc),
                 line(Field::HirelingEdge, "At the screen's edge", edge, dc),
                 line(Field::HirelingInstant, "Instant actions", instant, ic),
-                line(
-                    Field::HirelingAsk,
-                    "Ask before risky actions",
-                    &h.ask,
-                    Control::List,
-                ),
                 line(
                     Field::HirelingPause,
                     "Wait before answering",
@@ -2586,7 +2575,6 @@ mod tests {
                 Field::HirelingSimpleCube,
                 Field::HirelingEdge,
                 Field::HirelingInstant,
-                Field::HirelingAsk,
                 Field::HirelingPause
             ]
         );

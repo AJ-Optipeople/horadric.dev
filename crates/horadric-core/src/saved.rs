@@ -257,13 +257,6 @@ pub struct SavedState {
     /// never said is on too; only turning it off in Settings writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hireling_instant: Option<bool>,
-    /// When the Hireling asks before an action, from Settings. Floor, the
-    /// default since 2026-12-20, is not written. Never was the default
-    /// before and was not written either, so a file without the field
-    /// can not tell "never chose" from "chose Never": both read as Floor,
-    /// the safer of the two, and Never chosen again is written from then.
-    #[serde(default, skip_serializing_if = "crate::hireling_risk::Ask::is_floor")]
-    pub hireling_ask: crate::hireling_risk::Ask,
     /// How long the Hireling waits before it answers, from Settings.
     /// Normal, the default, is not written.
     #[serde(default, skip_serializing_if = "crate::hireling_hush::Pace::is_normal")]
@@ -968,33 +961,28 @@ mod tests {
     }
 
     #[test]
-    fn the_hireling_acts_at_once_and_asks_nothing_unless_told_otherwise() {
-        use crate::hireling_risk::Ask;
+    fn the_hireling_acts_at_once_unless_told_otherwise_and_an_old_ask_is_dropped() {
         let old = SavedState::from_json(br#"{"version":1,"sessions":[]}"#);
         assert_eq!(old.hireling_instant, None);
-        assert_eq!(old.hireling_ask, Ask::Floor);
-        let never = SavedState {
-            hireling_ask: Ask::Never,
-            ..SavedState::default()
-        };
-        let kept = serde_json::to_string(&never).unwrap();
-        assert!(kept.contains(r#""hireling_ask":"never""#));
-        assert_eq!(
-            SavedState::from_json(kept.as_bytes()).hireling_ask,
-            Ask::Never
+        // A choice made while the Hireling could still be told to ask: the
+        // file reads as ever, and the choice is gone from the next save.
+        let asked = SavedState::from_json(
+            br#"{"version":1,"hireling_ask":"always","hireling_pause":"long"}"#,
         );
+        assert_eq!(asked.hireling_pause, crate::hireling_hush::Pace::Long);
+        assert!(!serde_json::to_string(&asked)
+            .unwrap()
+            .contains("hireling_ask"));
         let on = SavedState::from_json(br#"{"version":1,"hireling_instant":true}"#);
         assert_eq!(on.hireling_instant, Some(true));
         let set = SavedState {
             hireling_instant: Some(false),
-            hireling_ask: Ask::Unasked,
             ..SavedState::default()
         };
         let written = serde_json::to_string(&set).unwrap();
         assert!(written.contains(r#""hireling_instant":false"#));
-        assert!(written.contains(r#""hireling_ask":"unasked""#));
         let plain = serde_json::to_string(&SavedState::default()).unwrap();
-        assert!(!plain.contains("hireling_instant") && !plain.contains("hireling_ask"));
+        assert!(!plain.contains("hireling_instant"));
         assert!(!plain.contains("hireling_pause"));
         use crate::hireling_hush::Pace;
         assert_eq!(old.hireling_pause, Pace::Normal);

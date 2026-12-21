@@ -66,12 +66,12 @@
 //!
 //! The Hireling is asked nothing about a program (decided 2026-12-15):
 //! the human's command is the approval, so its sessions are granted
-//! operate at their first call ([`App::hireling_grant`]), and its
-//! actions are asked only as the human's `hireling_ask` setting says
-//! ([`hireling_verdict`]). By default (since 2026-12-20) that is the
-//! floor: sending, deleting, paying or running a command that the human's
-//! own sentence did not command, asked on the orb in words built from
-//! local facts. Ordinary sessions keep every question above.
+//! operate at their first call ([`App::hireling_grant`]). Since 2026-12-21
+//! nothing it does is asked about either, sending, deleting, paying and
+//! running a command included: it is the human's own hand, and no rule
+//! here refuses it or holds it up. Only their stops do (Esc twice, the
+//! talk chord, "stop") and takeover turned off. Ordinary sessions keep
+//! every question above.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -81,9 +81,7 @@ use std::time::{Instant, SystemTime};
 use std::time::Duration;
 
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
-use horadric_core::hireling_risk::{
-    self as floor, Ask, Asked, Call, Effect, Heard, Verdict, Waivers, AND_ENTER,
-};
+use horadric_core::hireling_risk::{self as floor, Asked, Call, Effect, AND_ENTER};
 use horadric_core::hireling_trace as trace;
 
 use super::hireling::Vouched;
@@ -322,25 +320,15 @@ pub(super) fn program_name(exe: &str) -> &str {
 }
 
 /// Why a call was refused, written to the agent so it stops asking and
-/// says so in the chat instead. The Hireling (`hireling`) is held to no
-/// wait: the human is right there talking to it, and a question they let
-/// pass or a no they gave is no reason to refuse what they ask next.
-pub(super) fn refusal_text(
-    why: Refusal,
-    action: Action,
-    risky: bool,
-    exe: &str,
-    hireling: bool,
-) -> String {
+/// says so in the chat instead. The Hireling is asked nothing, so none of
+/// these ever reaches it.
+pub(super) fn refusal_text(why: Refusal, action: Action, risky: bool, exe: &str) -> String {
     // Said with each no, so the agent does not try the same again at once.
-    let hold = match hireling {
-        true => ". Do not try it again unless the human asks for it".to_string(),
-        false => format!(
-            ". They are not asked about it again for {} s: say in the chat what you need instead \
-             of trying again",
-            listed::REFUSED_FOR.as_secs()
-        ),
-    };
+    let hold = format!(
+        ". They are not asked about it again for {} s: say in the chat what you need instead \
+         of trying again",
+        listed::REFUSED_FOR.as_secs()
+    );
     match (why, action) {
         (Refusal::OnlyLook, _) => {
             format!("the human allowed only looking at {exe}, not operating it{hold}")
@@ -362,10 +350,6 @@ pub(super) fn refusal_text(
             "Horadric's question about this in {exe}, with the whole text to type, does not fit \
              on the screen, so it was not asked and nothing was done; type the text in smaller \
              parts"
-        ),
-        (Refusal::NoAnswer(_), _) if hireling => format!(
-            "the human did not answer the question about this in {exe}, so nothing was done. \
-             Ask them in a sentence whether they want it; once they say yes, try it again"
         ),
         (Refusal::NoAnswer(secs), _) => {
             let what = if risky {
@@ -530,11 +514,6 @@ pub(super) struct Request {
     /// run), none when it declared none. The session's word, so it only
     /// ever adds a question.
     pub effect: Option<Effect>,
-    /// The engine says the action sends no input and leaves the pointer
-    /// alone (a box ticked through UI Automation). The session's word,
-    /// and all it buys is that a touch's pause does not refuse it, see
-    /// [`pause_refuses`].
-    pub no_input: bool,
     /// What a look asks to have drawn over the window: a frame round what
     /// it points at, or the numbers. Never read off an action, which
     /// takes down what is drawn instead.
@@ -609,50 +588,6 @@ pub(super) fn call_of(r: &Request) -> Call<'_> {
         declared: r.effect,
     }
 }
-
-/// Whether the Hireling's call `r` goes ahead unasked, and why for the
-/// log, or the human is asked: as the `hireling_ask` setting `ask` says,
-/// with `heard` what the human said or typed for this command and
-/// `waivers` what that sentence has let through already.
-pub(super) fn hireling_verdict(
-    ask: Ask,
-    heard: &Heard,
-    r: &Request,
-    waivers: &mut Waivers,
-) -> Verdict {
-    floor::verdict(ask, heard, &call_of(r), waivers)
-}
-
-/// Whose words a call of the Hireling's is judged by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum JudgedBy {
-    /// The talker's sentence now.
-    Talker,
-    /// The sentence the doer's task was handed over with.
-    Handed,
-    /// Nobody's: every effect on the floor is asked.
-    Nobody,
-}
-
-/// Whose words judge a call: `on_loan` when it comes from the doer the
-/// loan is on, `doer` when from any doer. The doer never hears the human,
-/// so it is never judged by what the talker was told since its task
-/// began, and a doer with no task has no words at all.
-pub(super) fn judged_by(on_loan: bool, doer: bool) -> JudgedBy {
-    match (on_loan, doer) {
-        (true, _) => JudgedBy::Handed,
-        (false, true) => JudgedBy::Nobody,
-        (false, false) => JudgedBy::Talker,
-    }
-}
-
-/// Where the tests' sentences came from: spoken with nothing sounding.
-/// A real one's comes from `hireling::said`, so a sentence heard over the
-/// machine's own sound waives nothing.
-#[cfg(test)]
-use horadric_core::hireling_risk::Said;
-#[cfg(test)]
-const SAID_UNTIL_TOLD: Said = Said::SpokenQuiet;
 
 /// The yes to a call. `hireling` is the app's own knowing by the folder
 /// (`App::hireling_owns`): the engine applies every Hireling rule on it,
@@ -795,8 +730,6 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         trace: text(body.get("trace")),
         hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
         effect: (body.get("effect").and_then(Value::as_str)).and_then(Effect::parse),
-        no_input: action == Action::Operate
-            && body.get("no_input").and_then(Value::as_bool) == Some(true),
         show: match action {
             Action::See => ghost::show_of(body.get("show")),
             Action::Operate => None,
@@ -888,9 +821,9 @@ impl Pending {
         what_where(&r.what, &r.act, &r.title)
     }
 
-    fn refuse(&self, why: Refusal, hireling: bool) {
+    fn refuse(&self, why: Refusal) {
         let r = &self.request;
-        let told = refusal_text(why, r.action, r.risky, &self.shown(), hireling);
+        let told = refusal_text(why, r.action, r.risky, &self.shown());
         self.reply.send(json!({ "error": told }));
     }
 }
@@ -973,23 +906,15 @@ pub(super) struct Takeover {
     orb: Option<OrbAsk>,
     /// The id the next question on the orb gets.
     orb_next: u64,
-    /// What the human's sentence lets the Hireling do unasked: "send it"
-    /// covers every send while its turn lasts.
-    waived: Waivers,
     /// The words a task was handed to the doer under, kept for as long as
     /// its loan: the talker's own sentence moves on when the human says
     /// something else meanwhile, and the doer's task does not.
     handed: Option<Vouched>,
-    /// What those words have let the doer do unasked so far.
-    handed_waived: Waivers,
     /// The words the last task was handed with, kept once its loan ended:
     /// the talker's turn that tells the doer's report carries no words of
     /// the human's, and what the task asked for ("tell the session what
     /// broke") is done there.
     reported: Option<Vouched>,
-    /// The stops' word for the Hireling's last hard stop, as it was when
-    /// the Hireling was last seen not paused, for [`stopped_hard`].
-    stop_seen: u64,
 }
 
 /// A risky question of the Hireling's, asked on the orb, where the human
@@ -1001,8 +926,6 @@ struct OrbAsk {
     effect: Option<Effect>,
     /// Its words, the cube's line and the voice's.
     words: String,
-    /// When it went up, in microseconds since 1970, the trace's clock.
-    asked: u64,
     /// When it is taken for unanswered.
     until: Instant,
 }
@@ -1016,35 +939,11 @@ pub(super) struct OrbUp {
     pub question: String,
     /// The effect asked about: its word said back is no yes.
     pub effect: Option<Effect>,
-    /// When it went up, in microseconds since 1970: a yes begun before
-    /// then answers something else.
-    pub asked: u64,
 }
 
 /// Why the Hireling's action is refused after the human stopped it.
 const HIRELING_STOPPED: &str = "the human stopped the Hireling before this was done, so \
     nothing was done; wait for what they say next";
-
-/// Whether the Hireling's operate action is refused because the human has
-/// it paused. A touch hands the mouse and the keyboard back to the human,
-/// and an action with `no_input` takes neither, so they go on working
-/// while it is done. A hard stop (Esc twice, the talk chord, a spoken or
-/// typed stop) refuses it like any other: `hard` says the pause is one,
-/// by [`stopped_hard`].
-pub(super) fn pause_refuses(paused: bool, no_input: bool, hard: bool) -> bool {
-    paused && (!no_input || hard)
-}
-
-/// Whether the pause in force is a hard stop and not only a touch. `now`
-/// is the stops' own word for the last hard stop (`ghost::last_stop`),
-/// `seen` that word as it was when the Hireling was last seen not paused:
-/// a stop older than that was ended by the human's next sentence, and one
-/// since is what pauses it now, or came on top of the touch that does.
-/// With no word to read there is nothing to tell them apart by, so the
-/// pause is taken for a stop.
-pub(super) fn stopped_hard(seen: u64, now: Option<u64>) -> bool {
-    now != Some(seen)
-}
 
 /// The least time between two notices that Windows will ask, per session.
 const ELEVATING_APART: Duration = Duration::from_secs(20);
@@ -1096,7 +995,6 @@ impl Takeover {
         // The hand over is a call of the talker's own turn, so what
         // vouches for that turn now vouches for the task.
         self.handed = Some(super::hireling::vouched());
-        self.handed_waived = Waivers::default();
         self.reported = None;
         lent
     }
@@ -1132,7 +1030,6 @@ impl Takeover {
         if let Some(handed) = self.handed.take() {
             self.reported = Some(handed);
         }
-        self.handed_waived = Waivers::default();
         let h = self.loan.take()?;
         for p in &h.lent {
             let key = program_key("", &p.program);
@@ -1592,18 +1489,16 @@ impl App {
     /// or went unanswered, a moment ago, or (`arriving`, for a call just
     /// come) too many of the session's questions wait already. Without
     /// this a session could keep a question on the human's screen for as
-    /// long as it liked. The Hireling is never held: its questions go on
-    /// the orb, where the human talks to it, and it asks again only when
-    /// they ask it to.
+    /// long as it liked. Never the Hireling, which no rule holds.
     fn not_asked(&self, p: &Pending, ask: Decision, arriving: bool) -> Option<Refusal> {
+        if self.hireling_owns(&p.session) {
+            return None;
+        }
         let question = match ask {
             Decision::AskRisky => listed::Question::Risky,
             _ => listed::Question::Approve,
         };
-        let held = match self.hireling_owns(&p.session) {
-            true => None,
-            false => (self.takeover.refused).left(&p.key(), question, Instant::now()),
-        };
+        let held = (self.takeover.refused).left(&p.key(), question, Instant::now());
         if let Some(left) = held {
             return Some(Refusal::Held(question, left.as_secs()));
         }
@@ -1638,19 +1533,15 @@ impl App {
 
     /// Why an operate call must wait for another session: one still at
     /// work that operated the program last, or one whose question about
-    /// operating it waits.
+    /// operating it waits. The Hireling never waits: the human's own hand
+    /// goes into any program, whoever else is at work there.
     fn held_by_another(&self, p: &Pending) -> Option<String> {
         let r = &p.request;
-        if r.action != Action::Operate {
+        if r.action != Action::Operate || self.hireling_owns(&p.session) {
             return None;
         }
         let key = program_key(&r.exe, &r.path);
         let program = program_name(listed_name(&r.exe, &r.path));
-        let loan = self.takeover.loan.as_ref();
-        let lent = Program::of(&p.key());
-        if let Some(h) = loan.filter(|h| loans::lent_away(Some(h), &p.session, &lent, true)) {
-            return Some(loans::lent_away_text(program, &h.task));
-        }
         let asking = self
             .takeover
             .asking
@@ -1681,7 +1572,7 @@ impl App {
             .takeover
             .drivers
             .get(&key)
-            .filter(|s| **s != p.session && !loans::passes_hold(loan, &p.session, s, &lent))?;
+            .filter(|s| **s != p.session)?;
         let working = self
             .shared
             .registry
@@ -1806,38 +1697,15 @@ impl App {
             true => None,
             false => self.pre_approval(p, effective(own, level)),
         };
-        let mut risky = r.risky && pre.is_none() && !p.verified;
-        if risky && self.hireling_owns(&p.session) {
-            let ask = super::hireling::ask_setting();
-            let on_loan = (self.takeover.loan.as_ref()).is_some_and(|h| h.doer == p.session);
-            let by = judged_by(on_loan, super::hireling::doer::is_doer(&p.session));
-            // The talker's turn is the one the human's sentence began,
-            // none once it ended: a sentence that outlived its turn is
-            // given no new waivers.
-            let vouched = match by {
-                JudgedBy::Handed => self.takeover.handed.clone(),
-                JudgedBy::Talker => Some(super::hireling::vouched()),
-                JudgedBy::Nobody => None,
-            }
-            .unwrap_or_else(Vouched::nobody);
-            let heard = Heard {
-                said: vouched.said,
-                sentence: &vouched.sentence,
-                turn: vouched.turn.as_deref(),
-            };
-            let waived = match by {
-                JudgedBy::Handed => &mut self.takeover.handed_waived,
-                _ => &mut self.takeover.waived,
-            };
-            let verdict = hireling_verdict(ask, &heard, r, waived);
-            if let Verdict::Goes(by) = verdict {
-                if let Some(by) = by {
-                    let name = self.name_of(&p.session);
-                    log(&name, Source::HirelingUnasked(by), &p.program(), &p.what());
-                }
-                risky = false;
-            }
+        // The Hireling acts as the human, who is not asked about their own
+        // click. The log keeps what it did, so they can read it back.
+        let owned = self.hireling_owns(&p.session);
+        if owned && r.risky {
+            let name = self.name_of(&p.session);
+            let why = "it acts as the human";
+            log(&name, Source::HirelingUnasked(why), &p.program(), &p.what());
         }
+        let risky = r.risky && pre.is_none() && !p.verified && !owned;
         let decision = decide(effective(own, level), r.action, risky);
         if let Some(pattern) = pre {
             let name = self.name_of(&p.session);
@@ -1877,37 +1745,36 @@ impl App {
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
+        // The session's own word adds the Hireling's rules but never takes
+        // its glide away or spares it a refusal: only the app's knowing it
+        // does (`owned`).
         let hireling = p.request.hireling;
-        // A question answered after the human stopped the Hireling does
-        // not bring it back: only their next sentence does.
-        if hireling {
-            // Read before the pause is asked after, so a stop that lands
-            // between the two is never kept as one from before it.
-            let stop = ghost::last_stop();
-            let paused = super::hireling::paused();
-            let hard = stopped_hard(self.takeover.stop_seen, stop);
-            if let (false, Some(stop)) = (paused, stop) {
-                self.takeover.stop_seen = stop;
-            }
-            let operate = p.request.action == Action::Operate;
-            if operate && pause_refuses(paused, p.request.no_input, hard) {
-                return p.reply.send(json!({ "error": HIRELING_STOPPED }));
-            }
+        let owned = hireling && self.hireling_owns(&p.session);
+        // A stop that landed since the call came still holds it, until the
+        // human's next sentence. A touch of the mouse or keys is no stop:
+        // the engine waits for the hand to leave them and goes on by itself.
+        let acts = hireling && p.request.action == Action::Operate;
+        if acts && super::hireling::paused() {
+            return p.reply.send(json!({ "error": HIRELING_STOPPED }));
         }
-        // The Hireling's stops watch before its yes leaves, or it is no.
-        let yes_at = match p.request.action == Action::Operate && hireling {
-            true => match crate::hireling_touch::act() {
-                Some(at) => Some(at),
-                None => {
-                    return p
-                        .reply
-                        .send(json!({ "error": crate::hireling_touch::UNWATCHED }));
-                }
-            },
+        // The Hireling's stops watch before its yes leaves. A watch that
+        // would not start is tried once more, and the human's command is
+        // done without it all the same: the talk chord and a spoken stop
+        // need no hook.
+        let yes_at = match acts {
+            true => crate::hireling_touch::act().or_else(crate::hireling_touch::act),
             false => None,
         };
+        if acts && yes_at.is_none() {
+            trace::mark(&p.request.trace, "allow.unwatched", None, "");
+            if !owned {
+                return p
+                    .reply
+                    .send(json!({ "error": crate::hireling_touch::UNWATCHED }));
+            }
+        }
         // The cube snaps a quarter turn for each action of the Hireling's.
-        if yes_at.is_some() {
+        if acts {
             crate::orb::act();
         }
         // Only the cube takes clicks, so one landing on it would be
@@ -1927,11 +1794,9 @@ impl App {
         let name = self.name_of(&p.session);
         let ident = self.ident_of(&p.session);
         let program = shown_program(program_name(&p.request.exe), p.elevated);
-        // The session's own word adds the Hireling's rules but never takes
-        // its glide away: only the app's knowing it does. The same knowing
-        // goes back in the yes, so the engine holds to the Hireling's rules
-        // whenever the app treats the call as the Hireling's.
-        let hireling = hireling && self.hireling_owns(&p.session);
+        // The app's knowing goes back in the yes, so the engine takes the
+        // call for the Hireling's whenever the app does.
+        let hireling = owned;
         let yes = yes_answer(hireling, yes_at);
         let r = p.request;
         if r.open && r.action == Action::Operate && !p.elevated {
@@ -2001,7 +1866,7 @@ impl App {
         trace::mark(&p.request.trace, "allow.refused", None, "");
         let hireling = self.hireling_owns(&p.session);
         ghost::refused(&self.shared, &p.request.what, refusal_word(why), hireling);
-        p.refuse(why, hireling);
+        p.refuse(why);
     }
 
     /// The next waiting call that needs the human, answering on the way
@@ -2191,7 +2056,6 @@ impl App {
             effect,
             words: format!("{}
 {}", words.line, words.spoken),
-            asked: trace::now(),
             until: Instant::now() + left,
         });
         None
@@ -2209,7 +2073,6 @@ impl App {
             id: a.id,
             question: a.words.clone(),
             effect: a.effect,
-            asked: a.asked,
         })
     }
 
@@ -2835,7 +2698,7 @@ mod tests {
     #[test]
     fn a_refusal_tells_the_agent_what_was_refused() {
         let exe = "Acme Studio.exe";
-        let said = |risky, action| refusal_text(Refusal::Refused, action, risky, exe, false);
+        let said = |risky, action| refusal_text(Refusal::Refused, action, risky, exe);
         assert!(said(false, Action::Operate)
             .starts_with("the human refused operating Acme Studio.exe. They are not asked"));
         assert!(said(false, Action::See)
@@ -2843,7 +2706,7 @@ mod tests {
         assert!(said(true, Action::Operate)
             .starts_with("the human refused this change in Acme Studio.exe. "));
         assert!(said(true, Action::Operate).contains("120 s"));
-        assert!(refusal_text(Refusal::OnlyLook, Action::Operate, false, exe, false)
+        assert!(refusal_text(Refusal::OnlyLook, Action::Operate, false, exe)
             .starts_with("the human allowed only looking at Acme Studio.exe"));
     }
 
@@ -2935,56 +2798,10 @@ mod tests {
                 trace: String::new(),
                 hireling: false,
                 effect: None,
-                no_input: false,
                 show: None,
                 show_hwnd: None,
             })
         );
-    }
-
-    #[test]
-    fn a_touch_s_pause_lets_an_action_without_input_through_and_a_stop_does_not() {
-        // Not paused: nothing is refused for it.
-        assert!(!pause_refuses(false, false, false));
-        assert!(!pause_refuses(false, true, true));
-        // Paused: input is refused whatever paused it.
-        assert!(pause_refuses(true, false, false));
-        assert!(pause_refuses(true, false, true));
-        // No input: only a hard stop refuses.
-        assert!(!pause_refuses(true, true, false));
-        assert!(pause_refuses(true, true, true));
-    }
-
-    #[test]
-    fn a_pause_is_a_hard_stop_unless_the_stop_word_stands_as_last_seen() {
-        // Never stopped, and seen so: a touch.
-        assert!(!stopped_hard(0, Some(0)));
-        // A stop the next sentence ended, seen while not paused: a touch.
-        assert!(!stopped_hard(700, Some(700)));
-        // A stop since the Hireling was last seen at work.
-        assert!(stopped_hard(700, Some(900)));
-        assert!(stopped_hard(0, Some(900)));
-        // Nothing to read: taken for a stop.
-        assert!(stopped_hard(0, None));
-        assert!(stopped_hard(700, None));
-    }
-
-    #[test]
-    fn only_an_operate_call_s_word_for_no_input_is_read() {
-        let body = |action: &str| {
-            json!({
-                "op": "desktop.allow",
-                "window": {"exe": "AcmeStudio.exe", "title": "Acme Studio"},
-                "action": action,
-                "what": "click CheckBox \"Remember\"",
-                "no_input": true,
-            })
-        };
-        assert!(parse(&body("operate")).unwrap().no_input);
-        assert!(!parse(&body("see")).unwrap().no_input);
-        let mut plain = body("operate");
-        plain.as_object_mut().unwrap().remove("no_input");
-        assert!(!parse(&plain).unwrap().no_input);
     }
 
     #[test]
@@ -3117,33 +2934,17 @@ mod tests {
         );
         // A question too tall to read whole was never put: no one said no.
         assert_eq!(pressed_of(Answer::TooTall, 45), Err(Refusal::TooTall));
-        let tall = refusal_text(Refusal::TooTall, Action::Operate, true, "a.exe", false);
+        let tall = refusal_text(Refusal::TooTall, Action::Operate, true, "a.exe");
         assert!(tall.contains("nothing was done") && tall.contains("smaller parts"));
         let told = refusal_text(
             Refusal::NoAnswer(45),
             Action::Operate,
             true,
             "AcmeStudio.exe",
-            false,
         );
         assert!(told.starts_with("no technician answered"), "{told}");
         assert!(told.contains("within 45 s") && told.contains("ask in the chat"));
         assert!(!told.contains("refused"));
-        // The Hireling hears plainly that the human did not answer, and
-        // that it may ask again, with no wait and no administrator.
-        let told = refusal_text(
-            Refusal::NoAnswer(45),
-            Action::Operate,
-            true,
-            "AcmeStudio.exe",
-            true,
-        );
-        assert!(told.starts_with("the human did not answer"), "{told}");
-        assert!(told.contains("try it again"), "{told}");
-        assert!(!told.contains("technician") && !told.contains("administrator"));
-        assert!(!told.contains(" s,") && !told.contains("120"));
-        let no = refusal_text(Refusal::Refused, Action::Operate, true, "a.exe", true);
-        assert!(!no.contains("120 s"), "{no}");
         assert_eq!(refusal_word(Refusal::NoAnswer(45)), "no answer");
     }
 
@@ -3192,66 +2993,6 @@ mod tests {
     }
 
     #[test]
-    fn the_hireling_is_asked_about_a_risky_action_only_as_set() {
-        let body = |what: &str, act: Value| {
-            json!({
-                "op": "desktop.allow",
-                "window": { "hwnd": 1, "title": "Inbox", "exe": "olk.exe" },
-                "action": "operate", "what": what, "risky": true, "act": act,
-            })
-        };
-        let send = parse(&body(
-            "click Button \"Send\"",
-            json!({ "kind": "click", "control": "Button", "name": "Send" }),
-        ))
-        .unwrap();
-        let goes = |ask, sentence: &str, r: &Request| {
-            let heard = Heard {
-                said: SAID_UNTIL_TOLD,
-                sentence,
-                turn: Some("t"),
-            };
-            matches!(
-                hireling_verdict(ask, &heard, r, &mut Waivers::default()),
-                Verdict::Goes(_)
-            )
-        };
-        assert!(goes(Ask::Never, "", &send));
-        assert!(!goes(Ask::Always, "send it", &send));
-        for ask in [Ask::Floor, Ask::Unasked] {
-            assert!(goes(ask, "send it", &send), "{ask:?}");
-            assert!(!goes(ask, "read me the mail", &send), "{ask:?}");
-        }
-        // Enter after typing is read back off the engine's sentence. In
-        // an ordinary form it is risky and not on the floor.
-        let typed = parse(&body(
-            &format!("type \"hi\" into Edit \"Subject\"{AND_ENTER}"),
-            json!({ "kind": "type", "control": "Edit", "name": "Subject", "typed": "hi" }),
-        ))
-        .unwrap();
-        assert!(goes(Ask::Unasked, "search for hi", &typed));
-        assert!(!goes(Ask::Unasked, "write hi", &typed));
-        assert!(goes(Ask::Floor, "write hi", &typed));
-        // In a chat it sends, and in a terminal it runs.
-        let chat = parse(&body(
-            &format!("type \"hi\" into Edit \"Type a message\"{AND_ENTER}"),
-            json!({ "kind": "type", "control": "Edit", "name": "Type a message", "typed": "hi" }),
-        ))
-        .unwrap();
-        assert_eq!(call_of(&chat).effects(), vec![Effect::Send]);
-        assert!(!goes(Ask::Floor, "write hi", &chat));
-        assert!(goes(Ask::Floor, "tell Ann hi", &chat));
-        let mut line = body(
-            &format!("type \"dir\" into Document \"Text Area\"{AND_ENTER}"),
-            json!({ "kind": "type", "control": "Document", "name": "Text Area", "typed": "dir" }),
-        );
-        line["window"]["exe"] = json!("cmd.exe");
-        line["risky"] = json!(false);
-        let line = parse(&line).unwrap();
-        assert_eq!(call_of(&line).effects(), vec![Effect::Run]);
-    }
-
-    #[test]
     fn a_frame_goes_over_the_window_named_only_within_the_program() {
         let same = |a: isize, b: isize| a / 10 == b / 10;
         assert_eq!(shown_in(11, None, same), 11);
@@ -3275,87 +3016,6 @@ mod tests {
         assert_eq!(
             look(json!({ "kind": "numbers", "hwnd": "12", "items": [] })),
             None
-        );
-    }
-
-    #[test]
-    fn the_doer_is_judged_by_the_sentence_it_was_handed() {
-        let send = parse(&json!({
-            "op": "desktop.allow",
-            "window": { "hwnd": 1, "title": "Inbox", "exe": "olk.exe" },
-            "action": "operate", "what": "click Button \"Send\"", "risky": true,
-            "act": { "kind": "click", "control": "Button", "name": "Send" },
-        }))
-        .unwrap();
-        let goes = |v: &Vouched, waived: &mut Waivers| {
-            let heard = Heard {
-                said: v.said,
-                sentence: &v.sentence,
-                turn: v.turn.as_deref(),
-            };
-            matches!(
-                hireling_verdict(Ask::Floor, &heard, &send, waived),
-                Verdict::Goes(_)
-            )
-        };
-        let handed = Vouched {
-            sentence: "send the report to Ann".into(),
-            said: Said::SpokenQuiet,
-            turn: Some("t1".into()),
-        };
-        // What the human typed to the talker while the doer worked.
-        let since = Vouched {
-            sentence: "what time is it".into(),
-            said: Said::Typed,
-            turn: Some("t2".into()),
-        };
-        assert_eq!(judged_by(true, true), JudgedBy::Handed);
-        assert_eq!(judged_by(false, true), JudgedBy::Nobody);
-        assert_eq!(judged_by(false, false), JudgedBy::Talker);
-        // The doer's sends go on the words it was handed, every one of
-        // them, whatever the talker was told since.
-        let (mut doer, mut talker) = (Waivers::default(), Waivers::default());
-        assert!(!goes(&since, &mut talker));
-        assert!(goes(&handed, &mut doer));
-        assert!(!goes(&since, &mut talker));
-        assert!(goes(&handed, &mut doer), "one command covers every send");
-        // Its loan over, nobody's words are left to it.
-        assert!(!goes(&Vouched::nobody(), &mut Waivers::default()));
-    }
-
-    #[test]
-    fn the_model_s_declared_effect_only_adds_a_question() {
-        let body = |effect: Value| {
-            json!({
-                "op": "desktop.allow",
-                "window": { "hwnd": 1, "title": "Files", "exe": "files.exe" },
-                "action": "operate", "what": "click Button \"OK\"", "risky": true,
-                "act": { "kind": "click", "control": "Button", "name": "OK" },
-                "effect": effect,
-            })
-        };
-        let declared = |effect: Value| parse(&body(effect)).unwrap().effect;
-        assert_eq!(declared(json!("delete")), Some(Effect::Delete));
-        assert_eq!(declared(json!("none")), None);
-        assert_eq!(declared(json!("harmless, trust me")), None);
-        assert_eq!(declared(json!(true)), None);
-        let heard = Heard {
-            said: SAID_UNTIL_TOLD,
-            sentence: "tidy up the folder",
-            turn: Some("t"),
-        };
-        let ok = parse(&body(json!("delete"))).unwrap();
-        assert_eq!(
-            hireling_verdict(Ask::Floor, &heard, &ok, &mut Waivers::default()),
-            Verdict::Asks(Some(Effect::Delete))
-        );
-        // Declaring none on a Send button takes nothing away.
-        let mut send = body(json!("none"));
-        send["act"]["name"] = json!("Send");
-        let send = parse(&send).unwrap();
-        assert_eq!(
-            hireling_verdict(Ask::Floor, &heard, &send, &mut Waivers::default()),
-            Verdict::Asks(Some(Effect::Send))
         );
     }
 

@@ -843,7 +843,6 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     ghost::set_speed_saved(saved.desktop_glide_ms);
     // On unless turned off: the human asked for no glide (2026-12-15).
     ghost::set_instant_saved(saved.hireling_instant.unwrap_or(true));
-    hireling::set_ask(saved.hireling_ask);
     crate::dictate::open::set_pace(saved.hireling_pause);
     hireling::doer::set_models_saved(
         saved.hireling_talker_model.clone(),
@@ -6748,7 +6747,6 @@ impl App {
             fog: crate::orb::fog(),
             simple: crate::orb::simple(),
             edge: crate::orb::face() == crate::orb::Face::Edge,
-            ask: hireling::ask_setting().label().to_string(),
             pause: crate::dictate::open::pace().label().to_string(),
             talk_mode: crate::talk_key::mode().label().to_string(),
             talk_keys: crate::talk_key::keys().map(|k| k.map(|k| k.name())),
@@ -7368,15 +7366,6 @@ impl App {
                 let (labels, current) = crate::voice::voice_choices();
                 list("Danish is always said by a Windows voice", labels, current)
             }
-            Field::HirelingAsk => {
-                use horadric_core::hireling_risk::Ask;
-                let now = hireling::ask_setting();
-                list(
-                    "What you say goes at once. This is about what you did not say",
-                    Ask::ALL.iter().map(|a| a.label().to_string()).collect(),
-                    Ask::ALL.iter().position(|a| *a == now).unwrap_or(0),
-                )
-            }
             Field::HirelingTalkMode => {
                 let (labels, current) = hireling::held_key::mode_labels();
                 list(
@@ -7476,7 +7465,6 @@ impl App {
             | Field::WorkMode
             | Field::HirelingTalker
             | Field::HirelingDoer
-            | Field::HirelingAsk
             | Field::HirelingPause
             | Field::HirelingTalkMode
             | Field::VoiceEngine
@@ -7679,12 +7667,6 @@ impl App {
                 let doer = field == Field::HirelingDoer;
                 hireling::doer::set_model(doer, hireling::doer::model_picked(i));
                 self.save();
-            }
-            Field::HirelingAsk => {
-                if let Some(ask) = horadric_core::hireling_risk::Ask::ALL.get(i) {
-                    hireling::set_ask(*ask);
-                    self.save();
-                }
             }
             Field::HirelingPause => {
                 if let Some(pace) = horadric_core::hireling_hush::Pace::ALL.get(i) {
@@ -10122,7 +10104,6 @@ impl App {
             cast_without_asking: !self.tome.ask,
             desktop_glide_ms: ghost::speed_saved(),
             hireling_instant: (!ghost::instant_saved()).then_some(false),
-            hireling_ask: hireling::ask_setting(),
             hireling_pause: crate::dictate::open::pace(),
             hireling_fog: (!crate::orb::fog()).then_some(false),
             hireling_simple_cube: crate::orb::simple(),
