@@ -26,8 +26,8 @@
 //! - Exactly one may match. Two are ambiguous, unless a role the human
 //!   said ("the Inbox folder", "knappen") leaves one.
 //! - The one found must be enabled, and neither the words said nor its
-//!   name may be risky ([`risky`]), unless the human's `hireling_ask`
-//!   setting does not ask before what is risky ([`decide_with`]).
+//!   name may be risky ([`risky`]), unless the caller lets what is risky go
+//!   ([`decide_with`]), as the Hireling's reflexes do.
 
 use crate::hireling_risk as risk;
 use crate::remote::parse_key;
@@ -1112,9 +1112,7 @@ pub fn decide(cmd: &Command, front: &Front, wins: &[Win]) -> Result<Act, Refused
 }
 
 /// [`decide`], with `risky_goes` letting a risky target through: the
-/// human's `hireling_ask` setting does not ask before it (decided
-/// 2026-12-15), and the app judges the call by that setting as it judges
-/// the talker's. The one match, an enabled target and never a program run
+/// human's own words are the approval (decided 2026-12-21). The one match, an enabled target and never a program run
 /// by opening it hold either way.
 pub fn decide_with(
     cmd: &Command,

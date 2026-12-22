@@ -10,8 +10,7 @@
 //! headphones never reaches the microphone and counts as quiet.
 //!
 //! A sentence over output still runs, since the human may well talk over
-//! music. It only commands nothing on the floor
-//! ([`crate::hireling_risk::Said::may_waive`]).
+//! music. Where it came from is kept for the trace.
 //!
 //! A sentence heard through the echo canceller is not over output
 //! ([`heard`], decided 2026-12-21: the human's voice must be heard and
@@ -28,7 +27,19 @@
 //! ([`apart`]): the human talking over the Hireling is still the human, a
 //! video talking over it is still the video.
 
-pub use crate::hireling_risk::Said;
+/// Where the human's sentence came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    Typed,
+    SpokenQuiet,
+    /// Said with the talk key held while the speakers played and nothing
+    /// took their sound out: the human's, since a video can not hold the
+    /// key, but a word of the video may be in it.
+    KeyedOverOutput,
+    /// Heard while the machine itself was sounding: it may be a video's
+    /// or a call's and not the human's.
+    SpokenOverOutput,
+}
 
 /// A peak at or above this, of full scale, is sound a microphone can
 /// hear. Minus 40 dB: under it are a silent stream's dither and the
@@ -355,11 +366,8 @@ mod tests {
         let mut cancelled = Over::default();
         cancelled.add(heard(Sample::Speakers(0.3), true), 2000);
         assert_eq!(keyed(&cancelled), Said::Typed);
-        // Heard raw it is the human's, but a word of the video may be in
-        // it: it is not refused, and its yes answers, its words waive not.
-        let raw = keyed(&video);
-        assert_eq!(raw, Said::KeyedOverOutput);
-        assert!(raw.may_confirm() && !raw.may_waive());
+        // Heard raw it is the human's, but a word of the video may be in it.
+        assert_eq!(keyed(&video), Said::KeyedOverOutput);
     }
 
     #[test]

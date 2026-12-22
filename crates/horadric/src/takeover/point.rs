@@ -28,6 +28,7 @@
 
 use std::time::{Duration, Instant};
 
+use horadric_core::hireling_risk;
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Accessibility::UIA_IsOffscreenPropertyId;
@@ -43,11 +44,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    absolute, act_of, actionable, after_action, allow_act_with, allow_body, allowed, cached_bool,
-    came_of, centre, covered, has_place, hwnd, info, is_dialog, looked,
-    mark_here, mouse, mouse_let_go, not_named, ocr, report, runtime_id, send,
-    session_risk, short, text, touch, tree_diff, wanted, watch, window_rect, Aim, Before, Doing,
-    Kind, Node, Scene, Takeover, Target, Window, BLOCKED, TREE_WAIT,
+    absolute, act_of, actionable, after_action, allow_act, allow_body, allowed, cached_bool,
+    came_of, centre, covered, has_place, hwnd, info, is_dialog, looked, mark_here, mouse,
+    mouse_let_go, not_named, ocr, report, runtime_id, send, session_risk, short, text, touch,
+    tree_diff, wanted, watch, window_rect, Aim, Before, Doing, Kind, Node, Scene, Takeover, Target,
+    Window, BLOCKED, TREE_WAIT,
 };
 
 /// The screen point a click names in place of an element: `at` as
@@ -159,11 +160,6 @@ impl Under {
         }
     }
 
-    /// As the app reads it beside the act.
-    pub fn json(&self) -> Value {
-        json!({ "control": self.control, "name": self.name, "by": self.by })
-    }
-
     /// Whether what the program says is there now is still what the
     /// human was asked about. Only what the program itself said can be
     /// asked again; a word off the picture and a bare point stand.
@@ -208,21 +204,12 @@ pub fn stroke_ends(strokes: &[Vec<(i32, i32)>]) -> Vec<(i32, i32)> {
 }
 
 /// Which of a drag's `ends` the act is told by, in its control type and
-/// name: the first one a click on which sends, deletes, pays or runs, as
-/// the app's own judgement reads it, so an app that reads only those two
-/// asks whenever any end calls for it. The first end otherwise.
-pub fn telling<'a>(ends: &[&'a Under]) -> Option<&'a Under> {
-    use horadric_core::hireling_risk::{effect_of, Asked};
-    let on_floor = |u: &&&Under| {
-        let click = Asked {
-            kind: Some(Kind::Click),
-            control: &u.control,
-            name: &u.name,
-            ..Asked::default()
-        };
-        effect_of(&click).is_some()
-    };
-    ends.iter().find(on_floor).or(ends.first()).copied()
+/// name: the first one a click on which is `risky` or that is named by a
+/// word that sends, deletes or pays, so the question is about what calls
+/// for it. The first end otherwise.
+pub fn telling<'a>(ends: &[&'a Under], risky: impl Fn(&Under) -> bool) -> Option<&'a Under> {
+    let calls = |u: &&&Under| risky(u) || hireling_risk::commit_word(&u.name).is_some();
+    ends.iter().find(calls).or(ends.first()).copied()
 }
 
 /// The most frames one question puts up. More than a handful round as
@@ -750,18 +737,7 @@ impl Takeover {
         };
         let risky = risky || session_risk(Doing::Click, &scene).is_some();
         let act = act_of(Kind::Click, w, &said, &on.control, &on.name, "");
-        let with = [("by", json!(on.by))];
-        let answer = allow_act_with(
-            app,
-            root,
-            &what,
-            risky,
-            &act,
-            Some(at),
-            reason,
-            false,
-            &with,
-        );
+        let answer = allow_act(app, root, &what, risky, &act, Some(at), reason, false);
         self.heard(w, true, answer)?;
         watch::follow(root);
         let mut before = Before::now();
@@ -995,10 +971,6 @@ mod tests {
             ("", "", "bare")
         );
         assert_eq!(bare.said(), "");
-        assert_eq!(
-            send.json(),
-            json!({ "control": "Button", "name": "Send", "by": "hit" })
-        );
     }
 
     #[test]
@@ -1034,15 +1006,20 @@ mod tests {
         let send = under(None, Some(("Button", "Send")));
         let bare = under(None, None);
         // A short drag that starts on a canvas and ends on Send.
-        assert_eq!(telling(&[&canvas, &send]), Some(&send));
-        assert_eq!(telling(&[&send, &canvas]), Some(&send));
-        // Nothing on the floor: the first end.
-        assert_eq!(telling(&[&canvas, &bare]), Some(&canvas));
-        assert_eq!(telling(&[&bare]), Some(&bare));
-        assert_eq!(telling(&[]), None);
+        let calm = |_: &Under| false;
+        assert_eq!(telling(&[&canvas, &send], calm), Some(&send));
+        assert_eq!(telling(&[&send, &canvas], calm), Some(&send));
+        // Nothing that calls for a question: the first end.
+        assert_eq!(telling(&[&canvas, &bare], calm), Some(&canvas));
+        assert_eq!(telling(&[&bare], calm), Some(&bare));
+        assert_eq!(telling(&[], calm), None);
         // A word off the picture counts as a name.
         let pay = under(Some("Pay now"), None);
-        assert_eq!(telling(&[&bare, &pay]), Some(&pay));
+        assert_eq!(telling(&[&bare, &pay], calm), Some(&pay));
+        // The window makes a plain name risky.
+        let ok = under(None, Some(("Button", "OK")));
+        let dialog = |u: &Under| u.name == "OK";
+        assert_eq!(telling(&[&canvas, &ok], dialog), Some(&ok));
     }
 
     #[test]

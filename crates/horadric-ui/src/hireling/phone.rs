@@ -145,16 +145,6 @@ pub fn event(ch: u32, e: &str) {
     }
 }
 
-/// The phone's yes or no to the question `id` the orb put.
-pub fn answer(ch: u32, id: &str, yes: bool) {
-    let Ok(id) = id.parse::<u64>() else {
-        return;
-    };
-    if is(ch) {
-        crate::app::push(crate::app::Input::Orb(Event::Answer { id, yes }));
-    }
-}
-
 /// Whether the PC is locked.
 pub fn locked() -> bool {
     ear::locked()
@@ -200,8 +190,6 @@ fn word(state: OrbState, mic: bool) -> &'static str {
         OrbState::Thinking => "thinking",
         OrbState::Acting => "acting",
         OrbState::Speaking => "speaking",
-        OrbState::Paused => "paused",
-        OrbState::Asking => "asking",
         OrbState::Error => "error",
     }
 }
@@ -256,12 +244,4 @@ pub(crate) fn line(text: &str) {
     if !text.is_empty() {
         send(json!({"t": "hireling_line", "text": text}), false);
     }
-}
-
-/// The orb asks `text`, to be answered yes or no as question `id`.
-pub(crate) fn ask(id: u64, text: &str) {
-    send(
-        json!({"t": "hireling_ask", "id": id.to_string(), "text": text}),
-        false,
-    );
 }

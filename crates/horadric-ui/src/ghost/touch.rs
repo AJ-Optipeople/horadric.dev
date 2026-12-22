@@ -9,11 +9,10 @@
 //! stop. They are out otherwise: a mouse hook is called for every move of
 //! the mouse on the machine. What counts is the human's input, never one a
 //! program sent (the engine's own included): any key down, any button
-//! down, the wheel, and movement past a few pixels (`hireling_stops`), but
-//! not movement in the second after a Yes on the orb. A touch ends
-//! nothing: the engine waits with its next input until the hand is off and
-//! goes on by itself (decided 2026-12-21). Esc twice or the talk chord
-//! stops the run.
+//! down, the wheel, and movement past a few pixels (`hireling_stops`). A
+//! touch ends nothing: the engine waits with its next input until the hand
+//! is off and goes on by itself (decided 2026-12-21). Esc twice or the talk
+//! chord stops the run.
 //!
 //! The engine that sends the input is another process, `horadric mcp`, and
 //! it must look right before every `SendInput`, after the app's yes. So the
@@ -105,14 +104,6 @@ const RUN_IDLE_US: u64 = 90_000_000;
 /// does: a human at work would otherwise keep a run nobody ended in
 /// flight, and their Esc swallowed, for as long as they work.
 const RUN_MOST_US: u64 = 900_000_000;
-/// When the human last said Yes on the orb to a Hireling action, 0 for
-/// never: the hook spares their movement for a moment after it
-/// ([`stops::is_touch`]). Applied here, by not writing the touch at all,
-/// so every look before a `SendInput` agrees.
-static ORB_YES: AtomicU64 = AtomicU64::new(0);
-/// Set while the app acts on a Yes from the orb, so the [`act`] it leads
-/// to opens the grace and an ordinary yes never does.
-static ON_ORB_YES: AtomicBool = AtomicBool::new(false);
 
 /// The shared memory's first word, 0 until it was made.
 static MEMORY: AtomicUsize = AtomicUsize::new(0);
@@ -158,27 +149,16 @@ const STALLED_US: u64 = 250_000;
 pub(crate) const WINDOWS_ASKS: &str =
     "Windows is asking you for administrator rights for my helper. Only you can answer it.";
 
-/// Why a Hireling action was refused when [`act`] could not watch it.
-/// Since 2026-12-21 [`act`] always answers with a time, so this is never
-/// said.
-pub(crate) const UNWATCHED: &str = "Horadric could not watch the human's mouse and keys, and \
-    the Hireling does not act without that watch; nothing was done";
-
 /// A run of the Hireling's is in flight from now: the hooks go in, if they
 /// are not, before this returns. Called right before the app answers yes
 /// to a Hireling session's operate action, every time, since the time of
-/// that yes goes into the memory for the engine. Always Some, with that
-/// time: hooks that will not go in are tried again with every beat, and
-/// the Hireling is not held up for them (decided 2026-12-21).
-pub(crate) fn act() -> Option<u64> {
+/// that yes goes into the memory for the engine, and is what this says.
+/// Hooks that will not go in are tried again with every beat, and the
+/// Hireling is not held up for them (decided 2026-12-21).
+pub(crate) fn act() -> u64 {
     let kept = memory().is_some();
     // Found now if it is up, so what it heard before this run is behind it.
     from_helper();
-    // Before the run is in flight, so the first move after the Yes is
-    // already spared.
-    if ON_ORB_YES.swap(false, Ordering::AcqRel) {
-        ORB_YES.store(clock(), Ordering::Release);
-    }
     // The yes counts from before the wait for the hooks, so a stop during
     // it is a stop of this action.
     let now = clock();
@@ -189,7 +169,7 @@ pub(crate) fn act() -> Option<u64> {
         trace::mark_here("hireling.unwatched", None, "");
     }
     write(stops::W_YES, now);
-    Some(now)
+    now
 }
 
 /// Has the hook thread put the hooks in and waits for its word on it.
@@ -203,17 +183,6 @@ fn hooks_asked_in() -> bool {
     }
     unsafe { PostThreadMessageW(pump, ACT, WPARAM(0), LPARAM(0)) }.is_ok()
         && rx.recv_timeout(READY_WAIT) == Ok(true)
-}
-
-/// Runs `answer`, the app acting on the human's Yes on the orb: the yes it
-/// gives a Hireling action spares the hand moving away from the orb. Taken
-/// back after, so a Yes that ends in a refusal leaves nothing behind for a
-/// later ordinary yes.
-pub(crate) fn on_orb_yes<T>(answer: impl FnOnce() -> T) -> T {
-    ON_ORB_YES.store(true, Ordering::Release);
-    let done = answer();
-    ON_ORB_YES.store(false, Ordering::Release);
-    done
 }
 
 /// The run is over: the turn ended, or it was stopped. The hooks come out,
@@ -784,12 +753,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 // Seen even while spared, so the first move after the
                 // grace is measured from where the pointer is then.
                 let moved = MOVES.with(|v| v.borrow_mut().see(now, m.pt.x, m.pt.y, injected));
-                let orb_yes = ORB_YES.load(Ordering::Acquire);
-                if moved
-                    && acting
-                    && stops::is_touch(Input::Move, now, orb_yes)
-                    && !helper_spares(Input::Move, now)
-                {
+                if moved && acting && !helper_spares(Input::Move, now) {
                     touch(now);
                 }
             }
@@ -798,9 +762,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 if !injected && acting =>
             {
                 let now = clock();
-                if stops::is_touch(Input::Button, now, ORB_YES.load(Ordering::Acquire))
-                    && !helper_spares(Input::Button, now)
-                {
+                if !helper_spares(Input::Button, now) {
                     touch(now);
                 }
             }

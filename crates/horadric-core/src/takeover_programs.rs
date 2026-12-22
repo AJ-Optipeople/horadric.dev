@@ -918,8 +918,7 @@ pub enum Source {
     /// Granted to the Hireling at its first call, not asked: the human's
     /// command is the approval (decided 2026-12-15).
     Hireling,
-    /// A risky action of the Hireling's done unasked, and by what: the
-    /// `hireling_ask` setting, or the human's own sentence.
+    /// A risky action of the Hireling's done unasked, and why.
     HirelingUnasked(&'static str),
 }
 

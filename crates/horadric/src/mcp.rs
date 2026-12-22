@@ -548,7 +548,7 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                     None => Err(MODE_UNKNOWN.into()),
                     #[cfg(windows)]
                     Some(Mode::Ask) => {
-                        let args = undeclared(args, serves_hireling());
+                        let args = undeclared(args, crate::takeover::serves_hireling());
                         let app = &mut self.app;
                         let mut app = |body| traced_ask(app, body);
                         self.takeover.tool(n, &args, &mut app, self.settle)
@@ -559,7 +559,7 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             }
             #[cfg(windows)]
             n if is_takeover(n) => {
-                let args = undeclared(args, serves_hireling());
+                let args = undeclared(args, crate::takeover::serves_hireling());
                 let app = &mut self.app;
                 let mut app = |body| traced_ask(app, body);
                 let mut answer = self.takeover.tool(n, &args, &mut app, self.settle);

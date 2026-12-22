@@ -1502,7 +1502,6 @@ impl Serve for Here<'_> {
             }
             Hireling::Say(text) => phone::say(ch, text.clone()),
             Hireling::Event(e) => phone::event(ch, e),
-            Hireling::Answer(id, yes) => phone::answer(ch, id, *yes),
             Hireling::Open | Hireling::Close => {}
         }
     }

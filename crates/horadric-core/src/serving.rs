@@ -1619,9 +1619,6 @@ pub enum Hireling {
     Say(String),
     /// `hush`, `stop`, `mic_on` or `mic_off`.
     Event(String),
-    /// The answer to a yes or no question, by the question's id, which
-    /// the Hireling may have made a number.
-    Answer(String, bool),
 }
 
 impl Hireling {
@@ -1633,14 +1630,6 @@ impl Hireling {
             "hireling_audio" => Hireling::Audio(text("pcm")?),
             "hireling_say" => Hireling::Say(text("text")?),
             "hireling_event" => Hireling::Event(text("e")?),
-            "hireling_answer" => {
-                let id = match &msg["id"] {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    _ => return None,
-                };
-                Hireling::Answer(id, msg["yes"].as_bool()?)
-            }
             _ => return None,
         })
     }
@@ -2355,6 +2344,7 @@ mod tests {
             0,
             || unreachable!(),
         );
+        // A page from before it stopped asking: nothing hears it.
         server.heard(
             1,
             "phone",
@@ -2393,7 +2383,6 @@ mod tests {
             [
                 "open 1",
                 "1 Audio(\"AAA\")",
-                "1 Answer(\"7\", true)",
                 "close 1",
                 "open 2",
                 "close 2",

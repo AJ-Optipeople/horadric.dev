@@ -81,7 +81,7 @@ use std::time::{Instant, SystemTime};
 use std::time::Duration;
 
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
-use horadric_core::hireling_risk::{self as floor, Asked, Call, Effect, AND_ENTER};
+use horadric_core::hireling_risk::{risk, Around, Deed};
 use horadric_core::hireling_trace as trace;
 
 use horadric_core::takeover_programs::{
@@ -116,7 +116,6 @@ mod takeover_admin;
 use super::ghost::{self, Allowed};
 use super::{ask_aside, ask_aside_releasable, post, with_app, App, WM_HORADRIC_TAKEOVER};
 use crate::dialog::{Answer, Aside, Dialog, Tone};
-use crate::orb::OrbState;
 use crate::toast::Kind;
 
 /// How far the human lets a session into a program.
@@ -504,15 +503,11 @@ pub(super) struct Request {
     pub app_id: String,
     /// The Hireling trace's turn the call is part of, empty when none.
     pub trace: String,
-    /// The call is the Hireling's, which has no glide, so bypass never
-    /// spares it the risky question. The app's own check by the session's
-    /// folder (`App::hireling_owns`), or the session's word, which only
-    /// adds to it.
-    pub hireling: bool,
-    /// The effect the model declared for the action (pay, delete, send,
-    /// run), none when it declared none. The session's word, so it only
-    /// ever adds a question.
-    pub effect: Option<Effect>,
+    /// The session says it is the Hireling's. Only its word: who the
+    /// Hireling is the app knows by the session's folder
+    /// (`App::hireling_owns`), and a session that only claims it meets
+    /// every question any other does.
+    pub claims_hireling: bool,
     /// What a look asks to have drawn over the window: a frame round what
     /// it points at, or the numbers. Never read off an action, which
     /// takes down what is drawn instead.
@@ -563,42 +558,40 @@ pub(super) fn recheck_holds(own: Grant, level: Option<Level>, action: Action) ->
     action == Action::See && decide(effective(own, level), action, false) == Decision::Allow
 }
 
-/// The Hireling's call `r` as its judgement reads it: the parts of the
-/// action, read off the program by the engine, and what the model
-/// declared.
-pub(super) fn call_of(r: &Request) -> Call<'_> {
-    Call {
-        asked: Asked {
-            kind: r.act.kind,
-            name: &r.act.name,
-            control: &r.act.control,
-            program: match r.path.is_empty() {
-                true => &r.exe,
-                false => &r.path,
-            },
-            opens: r.open,
-            key: &r.act.key,
-            typed: &r.act.typed,
-            submit: r.what.ends_with(AND_ENTER),
-            window: &r.act.window,
-            texts: &r.act.texts,
-        },
-        risky: r.risky,
-        declared: r.effect,
+/// Whether nobody judged the risk of `r`: an engine that takes its session
+/// for the Hireling's judges none, and this one is not (`owned`). The
+/// app's answer tells the engine so, but this action it sent unjudged, so
+/// it is asked about.
+pub(super) fn unjudged(r: &Request, owned: bool) -> bool {
+    r.claims_hireling && !owned && r.action == Action::Operate
+}
+
+/// Whether the Hireling's action `r` sends, deletes, pays or the like, for
+/// the history alone: it is done unasked, and the human can read it back.
+fn commits(r: &Request) -> bool {
+    let at = Around {
+        control: &r.act.control,
+        name: &r.act.name,
+        title: &r.act.window,
+        texts: &r.act.texts,
+        ..Around::default()
+    };
+    match r.act.kind {
+        // A bare point says nothing worth a line.
+        Some(ActKind::Click) => !r.act.control.is_empty() && risk(Deed::Click, &at).is_some(),
+        Some(ActKind::Press) => horadric_core::remote::parse_key(&r.act.key)
+            .is_ok_and(|chord| risk(Deed::Press(&chord), &at).is_some()),
+        _ => false,
     }
 }
 
 /// The yes to a call. `hireling` is the app's own knowing by the folder
-/// (`App::hireling_owns`): the engine applies every Hireling rule on it,
-/// whether or not its env says so, since the app takes the call for the
-/// Hireling's (no glide with instant actions on). `at` is when the app's
+/// (`App::hireling_owns`), which the engine goes by over its env, since
+/// the app takes the call for the Hireling's (no glide). `at` is when the app's
 /// stops took this yes (`hireling_touch::act`), on the stops' clock, so a
 /// touch on the answer's way to the engine stops the action too.
 pub(super) fn yes_answer(hireling: bool, at: Option<u64>) -> Value {
-    let mut yes = json!({ "allowed": true });
-    if hireling {
-        yes["hireling"] = json!(true);
-    }
+    let mut yes = json!({ "allowed": true, "hireling": hireling });
     if let Some(at) = at {
         yes["at"] = json!(at);
     }
@@ -727,8 +720,7 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         open: body.get("open").and_then(Value::as_bool) == Some(true),
         app_id: text(body.get("app_id")).trim().to_string(),
         trace: text(body.get("trace")),
-        hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
-        effect: (body.get("effect").and_then(Value::as_str)).and_then(Effect::parse),
+        claims_hireling: body.get("hireling").and_then(Value::as_bool) == Some(true),
         show: match action {
             Action::See => ghost::show_of(body.get("show")),
             Action::Operate => None,
@@ -901,34 +893,6 @@ pub(super) struct Takeover {
     /// The Hireling's talker lending its grants to the doer, while a task
     /// is handed over (see [`loans`]).
     loan: Option<HandOver>,
-    /// The Hireling's risky question waiting on the orb's Yes or No.
-    orb: Option<OrbAsk>,
-    /// The id the next question on the orb gets.
-    orb_next: u64,
-}
-
-/// A risky question of the Hireling's, asked on the orb, where the human
-/// already looks, not in a dialog of its own.
-struct OrbAsk {
-    id: u64,
-    question: Question,
-    /// The effect it asks about, none when it is risky by no effect.
-    effect: Option<Effect>,
-    /// Its words, the cube's line and the voice's.
-    words: String,
-    /// When it is taken for unanswered.
-    until: Instant,
-}
-
-/// The question up on the orb, as an answer's taker reads it.
-#[derive(Clone, Debug)]
-pub(super) struct OrbUp {
-    pub id: u64,
-    /// The question as the orb showed and said it: a word of the answer
-    /// that only repeats it adds nothing to the yes.
-    pub question: String,
-    /// The effect asked about: its word said back is no yes.
-    pub effect: Option<Effect>,
 }
 
 /// Why the Hireling's action is refused after the human stopped it.
@@ -1361,21 +1325,15 @@ impl App {
             Err(e) => return call.reply.send(json!({ "error": e })),
         };
         // The app knows its own Hireling by the folder the session started
-        // in, which the session can not change; the session's own word may
-        // only add to that.
-        request.hireling |= self.hireling_owns(&call.session);
-        // An effect on the floor is risky whether or not the engine said
-        // so (Enter in a terminal is a document's Enter to it), so the
-        // question, the refusal and the log all know it as one.
-        if request.hireling && request.action == Action::Operate {
-            request.risky |= !call_of(&request).effects().is_empty();
-        }
+        // in, which the session can not change.
+        let owned = self.hireling_owns(&call.session);
+        request.risky |= unjudged(&request, owned);
         let reflex = call.body.get("reflex") == Some(&json!(true));
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides. The
         // Hireling starts Horadric as the human would (decided 2026-12-20).
         if request.open
-            && !request.hireling
+            && !owned
             && listed::is_horadric(listed_name(&request.exe, &request.path))
         {
             return call
@@ -1432,7 +1390,7 @@ impl App {
             };
         }
         let asked = self.decision_for(&pending);
-        let covers = ghost::bypass_covers_for(pending.request.hireling);
+        let covers = ghost::bypass_covers();
         match bypassed(asked, &covers, &pending.session) {
             (Decision::Allow, held) => return self.allow(pending, held),
             (Decision::Refuse(why), _) => return self.refuse(pending, why),
@@ -1666,7 +1624,7 @@ impl App {
         // The Hireling acts as the human, who is not asked about their own
         // click. The log keeps what it did, so they can read it back.
         let owned = self.hireling_owns(&p.session);
-        if owned && r.risky {
+        if owned && r.action == Action::Operate && (r.risky || commits(r)) {
             let name = self.name_of(&p.session);
             let why = "it acts as the human";
             log(&name, Source::HirelingUnasked(why), &p.program(), &p.what());
@@ -1711,11 +1669,8 @@ impl App {
     fn allow(&mut self, p: Pending, unasked: bool) {
         let how = if unasked { "bypass" } else { "" };
         trace::mark(&p.request.trace, "allow.decided", None, how);
-        // The session's own word adds the Hireling's rules but never takes
-        // its glide away or spares it a refusal: only the app's knowing it
-        // does (`owned`).
-        let hireling = p.request.hireling;
-        let owned = hireling && self.hireling_owns(&p.session);
+        // The app's own knowing, never the session's word.
+        let hireling = self.hireling_owns(&p.session);
         // A stop that landed since the call came still holds it, until the
         // human's next sentence. A touch of the mouse or keys is no stop:
         // the engine waits for the hand to leave them and goes on by itself.
@@ -1723,22 +1678,10 @@ impl App {
         if acts && super::hireling::paused() {
             return p.reply.send(json!({ "error": HIRELING_STOPPED }));
         }
-        // The Hireling's stops watch before its yes leaves. A watch that
-        // would not start is tried once more, and the human's command is
-        // done without it all the same: the talk chord and a spoken stop
-        // need no hook.
-        let yes_at = match acts {
-            true => crate::hireling_touch::act().or_else(crate::hireling_touch::act),
-            false => None,
-        };
-        if acts && yes_at.is_none() {
-            trace::mark(&p.request.trace, "allow.unwatched", None, "");
-            if !owned {
-                return p
-                    .reply
-                    .send(json!({ "error": crate::hireling_touch::UNWATCHED }));
-            }
-        }
+        // The Hireling's stops watch before its yes leaves. Where they can
+        // not, the human's command is done all the same: the talk chord
+        // and a spoken stop need no hook.
+        let yes_at = acts.then(crate::hireling_touch::act);
         // The cube snaps a quarter turn for each action of the Hireling's.
         if acts {
             crate::orb::act();
@@ -1761,8 +1704,7 @@ impl App {
         let ident = self.ident_of(&p.session);
         let program = shown_program(program_name(&p.request.exe), p.elevated);
         // The app's knowing goes back in the yes, so the engine takes the
-        // call for the Hireling's whenever the app does.
-        let hireling = owned;
+        // call for the Hireling's just when the app does.
         let yes = yes_answer(hireling, yes_at);
         let r = p.request;
         if r.open && r.action == Action::Operate && !p.elevated {
@@ -1851,7 +1793,7 @@ impl App {
                 continue;
             }
             let asked = self.decision_for(&p);
-            let covers = ghost::bypass_covers_for(p.request.hireling);
+            let covers = ghost::bypass_covers();
             match bypassed(asked, &covers, &p.session) {
                 (Decision::Allow, held) => self.allow(p, held),
                 (Decision::Refuse(why), _) => self.refuse(p, why),
@@ -1995,127 +1937,10 @@ impl App {
 }
 
 impl App {
-    /// Puts the Hireling's risky question `q` on the orb, to wait `left`
-    /// for its Yes or No. Gives it back when the orb has one up already.
-    /// Its words are built from what the engine read off the program (the
-    /// control, the key, the text typed with nothing in it hidden), never
-    /// from the model's own sentence: that is who the question is about.
-    fn ask_on_orb(&mut self, q: Question, left: Duration) -> Option<Question> {
-        if self.takeover.orb.is_some() {
-            return Some(q);
-        }
-        let r = &q.pending.request;
-        let program = shown_program(program_name(&r.exe), q.pending.elevated);
-        let call = call_of(r);
-        let effect = call.effects().first().copied();
-        let words = floor::wording(effect, &call.asked, &program);
-        self.takeover.orb_next += 1;
-        let id = self.takeover.orb_next;
-        crate::orb::show();
-        // The cube's line holds a few words; the voice asks it whole.
-        crate::orb::ask(&words.line, id);
-        crate::orb::set_state(OrbState::Asking);
-        crate::voice::speak(&words.spoken);
-        self.takeover.orb = Some(OrbAsk {
-            id,
-            question: q,
-            effect,
-            words: format!("{}
-{}", words.line, words.spoken),
-            until: Instant::now() + left,
-        });
-        None
-    }
-
-    /// The id of the question up on the orb, if one is.
-    pub(super) fn takeover_orb_asking(&self) -> Option<u64> {
-        self.takeover.orb.as_ref().map(|a| a.id)
-    }
-
-    /// The question up on the orb, if one is, for whoever takes a spoken
-    /// or typed answer to it.
-    pub(super) fn takeover_orb_up(&self) -> Option<OrbUp> {
-        (self.takeover.orb.as_ref()).map(|a| OrbUp {
-            id: a.id,
-            question: a.words.clone(),
-            effect: a.effect,
-        })
-    }
-
-    /// The orb's Yes or No to its question `id`.
-    pub(super) fn takeover_orb_answer(&mut self, id: u64, yes: bool) {
-        let Some(ask) = self.takeover.orb.take_if(|a| a.id == id) else {
-            return;
-        };
-        crate::orb::set_state(if yes {
-            OrbState::Acting
-        } else {
-            OrbState::Idle
-        });
-        if !yes {
-            return self.orb_answered(ask.question, Answer::Pressed(RISKY_DEFAULT));
-        }
-        crate::hireling_touch::on_orb_yes(|| self.orb_answered(ask.question, Answer::Pressed(0)));
-    }
-
-    /// The orb was put away with its question up: nobody is left to say
-    /// yes, so it is a no.
-    pub(super) fn takeover_orb_put_away(&mut self) {
-        if let Some(ask) = self.takeover.orb.take() {
-            self.orb_answered(ask.question, Answer::Dismissed);
-        }
-    }
-
-    /// The human stopped the Hireling: its question on the orb comes down,
-    /// refused as stopped. Not as their no, which would hold the same
-    /// question back when they say "go on".
-    pub(super) fn takeover_orb_withdraw(&mut self) {
-        let Some(ask) = self.takeover.orb.take() else {
-            return;
-        };
-        crate::orb::unask(ask.id);
-        self.takeover.asking = None;
-        let p = ask.question.pending;
-        trace::mark(&p.request.trace, "allow.refused", None, "stopped");
-        let hireling = self.hireling_owns(&p.session);
-        ghost::refused(&self.shared, &p.request.what, "stopped", hireling);
-        p.reply.send(json!({ "error": HIRELING_STOPPED }));
-        if !self.takeover.waiting.is_empty() {
-            post(self.notify.0 as isize, WM_HORADRIC_TAKEOVER, 0);
-        }
-    }
-
-    /// Once a tick: a question on the orb past its time is refused as
-    /// unanswered, and one its session stopped waiting for is taken down.
-    /// A send of the Hireling's waiting on a session it brought back is
-    /// tended here too, the one tick of the Hireling's reach.
+    /// Once a tick: a send of the Hireling's waiting on a session it
+    /// brought back is tended, the one tick of the Hireling's reach.
     pub(super) fn takeover_orb_tend(&mut self) {
         self.hireling_sends_tend();
-        let due = (self.takeover.orb.as_ref())
-            .is_some_and(|a| Instant::now() >= a.until || !a.question.pending.reply.wanted());
-        if !due {
-            return;
-        }
-        let Some(ask) = self.takeover.orb.take() else {
-            return;
-        };
-        crate::orb::unask(ask.id);
-        crate::orb::set_state(OrbState::Idle);
-        crate::orb::set_line("Unanswered, so not done");
-        self.orb_answered(ask.question, Answer::Unanswered);
-    }
-
-    /// Acts on an answer from the orb as on a dialog's, then asks what
-    /// waited behind it.
-    fn orb_answered(&mut self, q: Question, answer: Answer) {
-        if let Some(again) = self.answered(q, answer) {
-            // Asked again from the front, as a call just come.
-            self.takeover.asking = None;
-            self.takeover.waiting.push_front(again.pending);
-        }
-        if !self.takeover.waiting.is_empty() {
-            post(self.notify.0 as isize, WM_HORADRIC_TAKEOVER, 0);
-        }
     }
 }
 
@@ -2142,25 +1967,6 @@ pub(super) fn ask_waiting(hwnd: HWND) {
                 None => None,
             };
             continue;
-        };
-        if q.pending.request.hireling {
-            // The human's hand on its way to the answer is no touch: the
-            // Hireling's stops rest while the question is up, and the yes
-            // puts them in again.
-            crate::hireling_touch::rest();
-        }
-        // Its risky question goes on the orb, where the human looks. One
-        // already up there leaves this one to a dialog of its own.
-        let q = match q.risky && q.pending.request.hireling {
-            true => match with_app(|app| app.ask_on_orb(q, left)) {
-                Some(None) => {
-                    next = with_app(App::next_question).flatten();
-                    continue;
-                }
-                Some(Some(back)) => back,
-                None => break,
-            },
-            false => q,
         };
         let aside = Aside {
             avoid: windows_of(q.pending.request.hwnd),
@@ -2762,8 +2568,7 @@ mod tests {
                 open: false,
                 app_id: String::new(),
                 trace: String::new(),
-                hireling: false,
-                effect: None,
+                claims_hireling: false,
                 show: None,
                 show_hwnd: None,
             })
@@ -2987,7 +2792,11 @@ mod tests {
 
     #[test]
     fn the_yes_carries_the_apps_own_hireling_word_and_its_time() {
-        assert_eq!(yes_answer(false, None), json!({ "allowed": true }));
+        // Said outright, so a session that only claims to be it hears no.
+        assert_eq!(
+            yes_answer(false, None),
+            json!({ "allowed": true, "hireling": false })
+        );
         assert_eq!(
             yes_answer(true, Some(42)),
             json!({ "allowed": true, "hireling": true, "at": 42 })
@@ -2997,6 +2806,43 @@ mod tests {
             yes_answer(true, None),
             json!({ "allowed": true, "hireling": true })
         );
+    }
+
+    #[test]
+    fn a_session_that_only_claims_to_be_the_hireling_is_asked_about() {
+        let call = |claims: bool, action: &str| {
+            parse(&json!({
+                "op": "desktop.allow",
+                "window": {"exe": "AcmeStudio.exe", "title": "Acme Studio"},
+                "action": action,
+                "what": "click Button \"Send\"",
+                "risky": false,
+                "hireling": claims,
+            }))
+            .unwrap()
+        };
+        assert!(unjudged(&call(true, "operate"), false));
+        // The Hireling itself, a session that claims nothing, and a look.
+        assert!(!unjudged(&call(true, "operate"), true));
+        assert!(!unjudged(&call(false, "operate"), false));
+        assert!(!unjudged(&call(true, "see"), false));
+    }
+
+    #[test]
+    fn what_the_hireling_sends_or_deletes_is_kept_in_the_history() {
+        let call = |act: Value| {
+            parse(&json!({
+                "op": "desktop.allow",
+                "window": {"exe": "AcmeStudio.exe", "title": "Acme Studio"},
+                "action": "operate",
+                "act": act,
+            }))
+            .unwrap()
+        };
+        let click = |name: &str| json!({ "kind": "click", "control": "Button", "name": name });
+        assert!(commits(&call(click("Send"))));
+        assert!(!commits(&call(click("Bold"))));
+        assert!(!commits(&call(json!({ "kind": "click" }))));
     }
 
     #[test]

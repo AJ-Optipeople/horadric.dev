@@ -229,7 +229,6 @@ impl App {
         };
         let ready = crate::folio::ready(&id);
         let acting = self.hireling_doer_acting().is_some() || reflex::busy();
-        let asking = self.takeover_orb_asking().is_some();
         // Stopped, the app refuses the talker's every call, a look too,
         // until the human's next sentence: a turn before that would only
         // hear that it is stopped.
@@ -245,7 +244,6 @@ impl App {
                 turn_out: s.turn_out && !s.cut_out,
                 waiting: !s.waiting.is_empty() || s.held.is_some(),
                 acting,
-                asking,
                 refused,
                 rotates: talk::rotate(s.reply.context_percent(), quiet),
             }
@@ -284,15 +282,14 @@ impl App {
     pub(super) fn hireling_ahead_confirm(
         &mut self,
         text: &str,
-        from: horadric_core::hireling_risk::Said,
+        from: horadric_core::hireling_said::Said,
     ) -> bool {
         let fits = with(|s| {
             s.ahead
                 .as_ref()
                 .is_some_and(|a| rules::same(&a.words, text))
         });
-        // An answer to the orb's question is `say`'s to tell.
-        if !fits || super::answers_orb(self, text, None).is_some() {
+        if !fits {
             return false;
         }
         let Some(a) = with(|s| s.ahead.take()) else {

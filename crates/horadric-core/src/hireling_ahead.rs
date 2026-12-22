@@ -76,8 +76,6 @@ pub struct Standing {
     pub waiting: bool,
     /// The doer is on a task, or a reflex acts.
     pub acting: bool,
-    /// The orb asks a question: the next words are its answer.
-    pub asking: bool,
     /// The Hireling's calls are refused now: the window in front is one
     /// it does nothing in, or the human has it stopped.
     pub refused: bool,
@@ -96,7 +94,6 @@ pub fn why_not(s: &Standing) -> Option<&'static str> {
         (s.turn_out, "a turn is out"),
         (s.waiting, "sentences wait"),
         (s.acting, "the Hireling acts"),
-        (s.asking, "the orb asks"),
         (s.refused, "calls are refused"),
         (s.rotates, "the talker rotates"),
     ]
@@ -225,10 +222,6 @@ mod tests {
             },
             Standing {
                 acting: true,
-                ..idle
-            },
-            Standing {
-                asking: true,
                 ..idle
             },
             Standing {

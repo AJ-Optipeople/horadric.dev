@@ -466,10 +466,9 @@ fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
     risk(doing, scene)
 }
 
-/// Whether this server serves the Hireling: the app sets
-/// `HORADRIC_HIRELING=1` when it starts the session, which has no shell
-/// to unset it, and a reflex's thread is the Hireling's too. Read as the
-/// stops read it.
+/// Whether this server serves the Hireling, as the stops read it: the app
+/// sets `HORADRIC_HIRELING=1` when it starts the session, its own word
+/// goes over that, and a reflex's thread is the Hireling's too.
 pub(crate) fn serves_hireling() -> bool {
     touch::hireling()
 }
@@ -688,8 +687,9 @@ pub fn allow_body(
         "point": point.map(|(x, y)| json!({ "x": x, "y": y })),
         "reason": reason,
     });
-    // The app's bypass skips the risky question, which the Hireling has no
-    // glide to stop: the session's word only ever makes the app stricter.
+    // The app goes by its own knowing of who the Hireling is: this word
+    // tells it that nothing here was judged risky, so a session it does
+    // not know for the Hireling is asked about.
     if serves_hireling() {
         body["hireling"] = json!(true);
     }
@@ -726,30 +726,8 @@ pub fn allow_act<A: FnMut(Value) -> Result<Value, String>>(
     reason: &str,
     no_input: bool,
 ) -> Result<(), String> {
-    allow_act_with(app, window, what, risky, act, point, reason, no_input, &[])
-}
-
-/// [`allow_act`] with more told of the act than its parts hold: each of
-/// `with` is put beside them under its name. For a click or a drag at a
-/// point, which names no element, this is how what stands at the point
-/// is known (`by`) and what stands at each end of a drag (`ends`).
-#[allow(clippy::too_many_arguments)]
-pub fn allow_act_with<A: FnMut(Value) -> Result<Value, String>>(
-    app: &mut A,
-    window: &Window,
-    what: &str,
-    risky: bool,
-    act: &Act,
-    point: Option<(i32, i32)>,
-    reason: &str,
-    no_input: bool,
-    with: &[(&str, Value)],
-) -> Result<(), String> {
     let mut body = allow_body(window, "operate", what, risky, point, reason);
     body["act"] = act_json(act);
-    for (name, value) in with {
-        body["act"][*name] = value.clone();
-    }
     if no_input {
         body["no_input"] = json!(true);
     }
@@ -3777,8 +3755,7 @@ impl Takeover {
                 }
                 let mut what = format!("type {:?} into {}", short(typed, 60), aim.what());
                 if submit {
-                    // Said in the one form the app reads back for the Hireling's ask.
-                    what.push_str(horadric_core::hireling_risk::AND_ENTER);
+                    what.push_str(" and press Enter");
                 }
                 let doing = Doing::Type {
                     // A dialog's default button takes Shift+Enter for Enter.
@@ -3903,7 +3880,6 @@ impl Takeover {
                     })
                     .collect();
                 let unders: Vec<&point::Under> = ends.iter().map(|(_, u)| u).collect();
-                let told = point::telling(&unders).cloned().unwrap_or_default();
                 let elevated = self.part;
                 let scene = |u: &point::Under| {
                     let scene = Scene {
@@ -3919,14 +3895,10 @@ impl Takeover {
                     };
                     session_risk(Doing::Click, &scene).is_some()
                 };
+                let told = point::telling(&unders, scene).cloned().unwrap_or_default();
                 let risky = flag("risky") || scene(&told) || unders.iter().any(|u| scene(u));
                 let act = act_of(Kind::Click, &w, &said, &told.control, &told.name, "");
-                let with = [
-                    ("by", json!(told.by)),
-                    ("ends", unders.iter().map(|u| u.json()).collect()),
-                ];
-                let answer =
-                    allow_act_with(app, &root, &what, risky, &act, first, &reason, false, &with);
+                let answer = allow_act(app, &root, &what, risky, &act, first, &reason, false);
                 self.heard(&w, true, answer)?;
                 watch::follow(&root);
                 let mut before = Before::now();
@@ -6568,23 +6540,6 @@ mod tests {
         assert!(allow_act(&mut app, &w, "press Enter", false, &act, None, "", false).is_ok());
         assert_eq!(sent["action"], "operate");
         assert_eq!(sent["act"]["kind"], "press");
-        assert!(sent["act"]["by"].is_null());
-        // A click at a point says how what stands there is known, and a
-        // drag what stands at each of its ends, beside the same parts.
-        let on = point::under(None, Some(("Button", "Send")));
-        let click = act_of(Kind::Click, &w, &said, &on.control, &on.name, "");
-        let with = [("by", json!(on.by)), ("ends", json!([on.json()]))];
-        let mut app = |body: Value| {
-            sent = body;
-            Ok(json!({ "allowed": true }))
-        };
-        let asked = allow_act_with(&mut app, &w, "drag", false, &click, None, "", false, &with);
-        assert!(asked.is_ok());
-        assert_eq!(sent["act"]["control"], "Button");
-        assert_eq!(sent["act"]["name"], "Send");
-        assert_eq!(sent["act"]["by"], "hit");
-        assert_eq!(sent["act"]["ends"][0]["name"], "Send");
-        assert_eq!(sent["act"]["texts"], json!(["Replace?"]));
     }
 
     #[test]

@@ -224,10 +224,8 @@ pub(super) fn run(job: Job) {
     }
 }
 
-/// Keys pressed in the window in front through the engine. The engine
-/// and the app judge their risk by the human's `hireling_ask` setting as
-/// for any Hireling call, and what the app would ask is given back, so
-/// nothing is judged twice here.
+/// Keys pressed in the window in front through the engine. No key
+/// is asked about, as for any Hireling call.
 fn press(job: &Job, keys: &str, said: &str) {
     let turn = job.turn.as_str();
     let (Some(engine), Some((talker, key))) = (reflex_engine::engine(), &job.talker) else {

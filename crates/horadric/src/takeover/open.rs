@@ -258,19 +258,16 @@ pub fn start_risk(exe: &str, args: &[String]) -> bool {
 }
 
 /// What the question about a start is told beside its sentence when the
-/// start `runs` its arguments as a command: the effect, "run", and the
-/// arguments whole as the text of an act of no kind. The app only knows a
-/// script by its file's ending, and `takeover_open` takes no script, so
-/// without this a shell started with a command would be asked about by
-/// nobody. The whole text, where the sentence holds 200 characters of it:
-/// what is past the cut is what a command hides in.
-pub fn runs_command(runs: bool, args: &[String]) -> Option<(&'static str, Value)> {
+/// start `runs` its arguments as a command: the arguments whole, as the
+/// text of an act of no kind, where the sentence holds 200 characters of
+/// them. What is past the cut is what a command hides in.
+pub fn runs_command(runs: bool, args: &[String]) -> Option<Value> {
     runs.then(|| {
         let act = Act {
             typed: desk_apps::arguments(args),
             ..Act::default()
         };
-        ("run", act_json(&act))
+        act_json(&act)
     })
 }
 
@@ -896,8 +893,7 @@ impl Takeover {
         let mut body = allow_body(&asking, "operate", &what, risky, None, reason);
         body["open"] = json!(true);
         body["app_id"] = json!(plan.app_id);
-        if let Some((effect, act)) = runs_command(runs, &plan.args) {
-            body["effect"] = json!(effect);
+        if let Some(act) = runs_command(runs, &plan.args) {
             body["act"] = act;
         }
         allowed(app(body)?, &what)?;
@@ -1154,11 +1150,10 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_started_with_a_command_is_told_as_a_run_with_its_whole_text() {
+    fn a_shell_started_with_a_command_is_told_with_its_whole_text() {
         let long = "x".repeat(400);
         let line = vec!["-Command".to_string(), format!("Remove-Item {long}")];
-        let (effect, act) = runs_command(start_risk("powershell.exe", &line), &line).unwrap();
-        assert_eq!(effect, "run");
+        let act = runs_command(start_risk("powershell.exe", &line), &line).unwrap();
         // Not cut as the sentence is: the question shows all of it.
         let typed = act["typed"].as_str().unwrap();
         assert!(

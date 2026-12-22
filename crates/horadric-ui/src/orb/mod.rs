@@ -17,9 +17,6 @@
 //!   empty text clears them.
 //! - [`set_line`]: a few words of what it does or says. [`set_error`]: what
 //!   went wrong, the cube red until the line fades.
-//! - [`ask`]: a risky question, by an id the answer comes back with,
-//!   answered by voice or by Y, N, Enter or Esc. [`unask`] takes it down
-//!   unanswered.
 //! - [`set_voice`]: the voice switch as the app has it.
 //! - [`set_listening`]: whether its microphone is open. [`mic_on`]:
 //!   whether its mic switch is on, which the app opens the microphone by.
@@ -47,8 +44,8 @@
 //!
 //! # What the human does on it
 //!
-//! A click on the cube mutes or unmutes the microphone; while it asks, a
-//! click takes the keyboard for the answer instead. While its voice is
+//! A click on the cube mutes or unmutes the microphone; while it asks for
+//! the talk keys, a click takes the keyboard for them instead. While its voice is
 //! heard a click only hushes it, as the first key typed to it does: the
 //! human wants a word in, not the work undone. While it thinks or acts, a
 //! click stops it. A drag moves it. A
@@ -65,8 +62,8 @@
 //! band along the top of the screen that moves with whoever speaks and
 //! takes no input at all. Everything above holds for it but what is done
 //! on the cube: no click, no drag, no menu, no typing, no line of words.
-//! The chord brings it up and puts it away, the mute shortcut mutes, a
-//! question is answered by voice, and Settings turns the cube back on.
+//! The chord brings it up and puts it away, the mute shortcut mutes,
+//! and Settings turns the cube back on.
 //! While it asks for the talk keys a tag hangs from its middle
 //! ([`tag::Tag`]) with the asking's line and hint, taking the keyboard
 //! and a click as the cube does then.
@@ -115,8 +112,6 @@ pub enum OrbState {
     Thinking,
     Acting,
     Speaking,
-    Paused,
-    Asking,
     /// The human types to it: the orb's own, while it has the keyboard.
     Typing,
     /// Something went wrong; back to idle once its line has faded.
@@ -130,8 +125,6 @@ pub enum Event {
     Summoned,
     /// A command typed to it, sent with Enter.
     Text(String),
-    /// Yes or no to the question with that id, by a key of the human's.
-    Answer { id: u64, yes: bool },
     /// The voice switch, from its menu.
     Voice(bool),
     /// The mic switch, by a click on the cube or its menu.
@@ -153,13 +146,6 @@ pub enum Event {
     Hidden,
     /// Choose the talk keys, by its menu or a click while it asks for them.
     PickKeys,
-}
-
-/// A question waiting on yes or no.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Question {
-    id: u64,
-    text: String,
 }
 
 /// The one line's words, whose they are, and until when they show.
@@ -199,7 +185,6 @@ const CARET: char = '▏';
 struct Model {
     state: OrbState,
     line: Line,
-    question: Option<Question>,
     voice: bool,
     /// The mic switch: on, the microphone is open while the orb is up.
     /// Kept while the app runs, so a mute holds when it comes up again.
@@ -236,7 +221,6 @@ impl Default for Model {
         Model {
             state: OrbState::Idle,
             line: Line::default(),
-            question: None,
             voice: true,
             mic: true,
             listening: false,
@@ -451,7 +435,7 @@ pub fn set_state(state: OrbState) {
 /// plays shows as speaking there as it does here.
 fn tell_phone() {
     let voice = crate::voice::speaking();
-    let shown = with_model(|m| shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice));
+    let shown = with_model(|m| shown_state(m.state, m.keys.is_some(), voice));
     crate::app::hireling::phone::state(shown);
 }
 
@@ -533,38 +517,6 @@ fn say(text: &str, long: Duration) {
     refresh();
 }
 
-/// Puts a question up. A newer one replaces one not yet answered, whose
-/// answer then never comes.
-pub fn ask(question: &str, id: u64) {
-    crate::app::hireling::phone::ask(id, question.trim());
-    with_model(|m| {
-        m.question = Some(Question {
-            id,
-            text: question.trim().to_string(),
-        })
-    });
-    refresh();
-}
-
-/// Takes question `id` down unanswered, when the session no longer waits
-/// on it.
-pub fn unask(id: u64) {
-    let up = with_model(|m| {
-        let up = m.question.as_ref().is_some_and(|q| q.id == id);
-        if up {
-            m.question = None;
-        }
-        up
-    });
-    if up {
-        // The keyboard was taken for the answer, which is no longer asked.
-        if with_model(|m| m.typed.is_empty()) {
-            give_back();
-        }
-        refresh();
-    }
-}
-
 /// The voice switch as the app has it, for the menu.
 pub fn set_voice(on: bool) {
     with_model(|m| m.voice = on);
@@ -599,7 +551,7 @@ pub fn set_pick(pick: Option<(String, &'static str)>, listen: bool) {
     refresh();
     if listen && window().is_some() {
         take_keys();
-    } else if !listen && with_model(|m| m.typed.is_empty() && m.question.is_none()) {
+    } else if !listen && with_model(|m| m.typed.is_empty()) {
         give_back();
     }
 }
@@ -716,14 +668,11 @@ pub fn clear_of(at: (i32, i32)) -> bool {
     }
 }
 
-/// What the cube shows at a state: the app's state, the question over it,
-/// the typing over that. `voice` is whether the voice is heard: speaking
+/// What the cube shows at a state: the app's state, the typing over it. `voice` is whether the voice is heard: speaking
 /// shows exactly while it is, since a click then only hushes it and the
 /// human must be able to tell that from a click that stops the work.
-fn shown_state(state: OrbState, asking: bool, typing: bool, voice: bool) -> OrbState {
-    if asking {
-        OrbState::Asking
-    } else if typing {
+fn shown_state(state: OrbState, typing: bool, voice: bool) -> OrbState {
+    if typing {
         OrbState::Typing
     } else {
         match state {
@@ -747,8 +696,6 @@ fn mood_of(shown: OrbState, listening: bool, hearing: bool) -> Mood {
         OrbState::Thinking => Mood::Thinking,
         OrbState::Acting => Mood::Acting,
         OrbState::Speaking => Mood::Speaking,
-        OrbState::Paused => Mood::Paused,
-        OrbState::Asking => Mood::Asking,
         OrbState::Typing => Mood::Typing,
         OrbState::Error => Mood::Error,
     }
@@ -758,7 +705,6 @@ fn mood_of(shown: OrbState, listening: bool, hearing: bool) -> Mood {
 fn hint_for(mood: Mood) -> &'static str {
     match mood {
         Mood::Muted => "click to listen",
-        Mood::Asking => "click, then y or n",
         Mood::Typing => "enter sends, esc leaves",
         Mood::Speaking => "click or esc hushes it",
         Mood::Thinking | Mood::Acting => "click stops it",
@@ -778,16 +724,11 @@ fn hint(mood: Mood, talk: Option<&str>, mic: bool, held: bool) -> String {
 }
 
 /// The line under the cube, and whether it is the Hireling's own: what is
-/// typed with its caret, else the question, else the last line while its
-/// time lasts.
+/// typed with its caret, else the last line while its time lasts.
 fn line_of(m: &Model, now: Instant) -> (String, bool) {
-    let question = m.question.as_ref().map(|q| said_line(&q.text));
-    if m.keys.is_some() && (question.is_none() || !m.typed.is_empty()) {
+    if m.keys.is_some() {
         let typed = tail(m.typed.trim_start(), LINE_CHARS - 1);
         return (format!("{typed}{CARET}"), false);
-    }
-    if let Some(q) = question {
-        return (q, true);
     }
     match m.line.until {
         Some(t) if t > now => (m.line.text.clone(), m.line.own),
@@ -804,7 +745,7 @@ fn refresh() {
     let hearing = crate::dictate::open::hearing();
     let voice = crate::voice::speaking();
     let (mood, line, fog, simple, hint) = with_model(|m| {
-        let shown = shown_state(m.state, m.question.is_some(), m.keys.is_some(), voice);
+        let shown = shown_state(m.state, m.keys.is_some(), voice);
         // Held, the human is talking: the cube listens over whatever it
         // was doing, so they see it hears them.
         let mood = match (m.held, crate::dictate::held::hearing()) {
@@ -941,14 +882,10 @@ fn on_float(e: float::Event) {
     }
 }
 
-/// A click on the cube: the answer's keyboard while it asks, a hush while
-/// its voice is heard, a stop while it works, else the mic switch. A
+/// A click on the cube: the keyboard while it asks for the talk keys, a
+/// hush while its voice is heard, a stop while it works, else the mic switch. A
 /// second click once the voice is cut stops the work, as Esc twice does.
 fn click() {
-    if with_model(|m| m.question.is_some()) {
-        take_keys();
-        return;
-    }
     if picking() {
         take_keys();
         send(Event::PickKeys);
@@ -1007,24 +944,11 @@ fn give_back() {
     }
 }
 
-/// The answer to the question up, by a key of the human's.
-fn answer(yes: bool) {
-    let Some(q) = with_model(|m| m.question.take()) else {
-        return;
-    };
-    give_back();
-    refresh();
-    send(Event::Answer { id: q.id, yes });
-}
-
 fn key(vk: u16) {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
     // AltGr is Ctrl and Alt, and types letters: no shortcut.
     let ctrl = down(VK_CONTROL) && !down(VK_MENU);
-    let (asking, empty) = with_model(|m| (m.question.is_some(), m.typed.trim().is_empty()));
     match VIRTUAL_KEY(vk) {
-        VK_RETURN if asking && empty => answer(true),
-        VK_ESCAPE if asking && empty => answer(false),
         VK_RETURN => {
             let text = with_model(|m| std::mem::take(&mut m.typed).trim().to_string());
             give_back();
@@ -1073,18 +997,10 @@ fn typed(unit: u16) {
         u if u < 0x20 || u == 0x7F => return,
         u => String::from_utf16_lossy(&[u]),
     };
-    let (asking, empty) = with_model(|m| (m.question.is_some(), m.typed.is_empty()));
     // The human started typing over the voice: what they type matters
     // more than the rest of what it was saying.
     if crate::voice::speaking() {
         send(Event::Hush);
-    }
-    if asking && empty {
-        match s.as_str() {
-            "y" | "Y" => return answer(true),
-            "n" | "N" => return answer(false),
-            _ => {}
-        }
     }
     edit(|t| t.push_str(&s));
 }
@@ -1333,22 +1249,17 @@ mod tests {
         assert_eq!(mood_of(OrbState::Thinking, false, false), Mood::Thinking);
         assert_eq!(mood_of(OrbState::Acting, true, true), Mood::Acting);
         assert_eq!(mood_of(OrbState::Speaking, true, false), Mood::Speaking);
-        assert_eq!(mood_of(OrbState::Paused, true, true), Mood::Paused);
         assert_eq!(mood_of(OrbState::Error, true, false), Mood::Error);
     }
 
     #[test]
-    fn a_question_shows_over_typing_and_typing_over_the_work() {
+    fn typing_shows_over_the_work() {
         assert_eq!(
-            shown_state(OrbState::Thinking, true, true, true),
-            OrbState::Asking
-        );
-        assert_eq!(
-            shown_state(OrbState::Thinking, false, true, true),
+            shown_state(OrbState::Thinking, true, true),
             OrbState::Typing
         );
         assert_eq!(
-            shown_state(OrbState::Thinking, false, false, false),
+            shown_state(OrbState::Thinking, false, false),
             OrbState::Thinking
         );
         assert_eq!(mood_of(OrbState::Typing, false, false), Mood::Typing);
@@ -1357,17 +1268,18 @@ mod tests {
     #[test]
     fn speaking_shows_exactly_while_the_voice_is_heard() {
         for state in [OrbState::Idle, OrbState::Thinking, OrbState::Acting] {
-            assert_eq!(shown_state(state, false, false, true), OrbState::Speaking);
+            assert_eq!(shown_state(state, false, true), OrbState::Speaking);
         }
         // Cut or done, a turn still out is at work again.
         assert_eq!(
-            shown_state(OrbState::Speaking, false, false, false),
+            shown_state(OrbState::Speaking, false, false),
             OrbState::Thinking
         );
-        // A stop or an error is never hidden behind the voice.
-        for state in [OrbState::Paused, OrbState::Error] {
-            assert_eq!(shown_state(state, false, false, true), state);
-        }
+        // An error is never hidden behind the voice.
+        assert_eq!(
+            shown_state(OrbState::Error, false, true),
+            OrbState::Error
+        );
         // The hint says what a click does then.
         assert!(hint_for(Mood::Speaking).contains("hush"));
         assert!(hint_for(Mood::Acting).contains("stops"));
@@ -1393,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn the_line_is_the_caret_the_question_or_the_last_words_in_their_time() {
+    fn the_line_is_the_caret_or_the_last_words_in_their_time() {
         let now = Instant::now();
         let mut m = Model {
             line: Line {
@@ -1405,14 +1317,8 @@ mod tests {
         };
         assert_eq!(line_of(&m, now), ("clicking reply".to_string(), true));
         assert_eq!(line_of(&m, now + SAID_FOR).0, "");
-        m.question = Some(Question {
-            id: 1,
-            text: "click Send?".into(),
-        });
-        assert_eq!(line_of(&m, now).0, "click Send?");
-        // Asked with the keyboard and nothing typed: the question stays.
         m.keys = Some(HWND::default());
-        assert_eq!(line_of(&m, now).0, "click Send?");
+        assert_eq!(line_of(&m, now).0, CARET.to_string());
         m.typed = "move it to friday at ten please".into();
         let (l, own) = line_of(&m, now);
         assert!(!own);

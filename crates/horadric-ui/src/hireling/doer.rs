@@ -52,8 +52,6 @@ struct Queued {
     asker: String,
     task: String,
     named: Vec<String>,
-    /// The words it was handed over under, which its loan keeps.
-    vouched: super::Vouched,
 }
 
 /// What the talker is told of tasks asked for that no doer has, so none
@@ -260,13 +258,11 @@ impl App {
             }
             // More asked in the same sentence: done after the task on.
             Err(NotHanded::Busy) => {
-                let vouched = super::vouched();
                 watch(|w| {
                     w.queued.push(Queued {
                         asker: asker.to_string(),
                         task,
                         named,
-                        vouched,
                     })
                 });
                 return Ok("Queued: the doer takes it when its task now is done. Tell the user \
@@ -616,7 +612,7 @@ impl App {
         let stopped = watch(|w| w.stopped);
         // A lock ends no task: the human sent it from a phone, or left it
         // running.
-        let end = (self.takeover.loan()).and_then(|h| h.end(now, state, stopped, false));
+        let end = (self.takeover.loan()).and_then(|h| h.end(now, state, stopped));
         if let Some(end) = end {
             self.hireling_hand_back(end, &said);
         }
@@ -670,7 +666,6 @@ impl App {
             End::Done => "The doer is done.".to_string(),
             End::Stopped => "The doer was stopped.".to_string(),
             End::Quiet => "The doer hung and was ended.".to_string(),
-            End::Locked => "The PC locked, so the doer was stopped.".to_string(),
             End::Gone => "The doer's session closed.".to_string(),
         };
         orb::float::set_handed(false);
@@ -696,10 +691,7 @@ impl App {
             told = format!("{told}\n{}", still_to_do(left.iter().map(|q| &q.task)));
         }
         if let Some(q) = next {
-            let given = super::lend_as(q.vouched, || {
-                self.hireling_doer_give(&q.asker, &q.task, &q.named, None)
-            });
-            told = match given {
+            told = match self.hireling_doer_give(&q.asker, &q.task, &q.named, None) {
                 Ok(_) => format!(
                     "{told}\nThe next task asked for, \"{}\", went to the doer now. You will \
                      be told what it did.",

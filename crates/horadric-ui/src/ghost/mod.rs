@@ -131,7 +131,6 @@ pub(super) use self::pointing::{numbered, numbers_wait, show, unshow};
 pub(super) use self::rules::{turn_ended, turn_of, Turn};
 pub(super) use self::shells::shell_heard;
 pub(super) use self::shown::{show_of, Aim, Kind as ShowKind, Numbered, Show as Shown};
-pub(super) use self::stopword::last_stop;
 
 const CLASS: PCWSTR = w!("HoradricGhost");
 /// The frames of what moves, beating with the display.
@@ -285,17 +284,6 @@ pub(super) fn bypass() -> bool {
 /// they watched, not for whatever else runs.
 pub(super) fn bypass_covers() -> HashSet<String> {
     BYPASS.with_borrow(Clone::clone)
-}
-
-/// [`bypass_covers`] for one call: none for the Hireling's. Bypass holds
-/// what it lets through as long as a glide, and the Hireling has no glide,
-/// so its risky action would land at once (docs/plan/skydive.md).
-pub(super) fn bypass_covers_for(hireling: bool) -> HashSet<String> {
-    if hireling {
-        HashSet::new()
-    } else {
-        bypass_covers()
-    }
 }
 
 /// When bypass ends at the latest, in seconds since 1970, while it is on.

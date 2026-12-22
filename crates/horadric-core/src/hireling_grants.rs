@@ -179,36 +179,6 @@ pub fn lent(named: &[String], grants: &[(Program, Level)], holding: &[Program]) 
     out
 }
 
-/// Whether `session` is kept from operating `program` because the talker
-/// lent it to the doer. Never: both are the human, and neither is refused
-/// a program for the other's sake.
-pub fn lent_away(
-    _h: Option<&HandOver>,
-    _session: &str,
-    _program: &Program,
-    _operate: bool,
-) -> bool {
-    false
-}
-
-/// Whether `holder`, the session that drove `program` last, does not keep
-/// `session` out: the talker and the doer of one hand over never keep each
-/// other out of any program. Any other pair is left to the app's usual
-/// rule.
-pub fn passes_hold(h: Option<&HandOver>, session: &str, holder: &str, _program: &Program) -> bool {
-    h.is_some_and(|h| {
-        !h.doer.is_empty()
-            && ((session == h.doer && holder == h.talker)
-                || (session == h.talker && holder == h.doer))
-    })
-}
-
-/// What the talker was told when it was refused a program it lent, see
-/// [`lent_away`].
-pub fn lent_away_text(program: &str, task: &str) -> String {
-    format!("The doer has {program} for \"{}\".", task.trim())
-}
-
 /// The doer's system prompt, in place of the talker's: the talker's is
 /// written for a voice (one short sentence, hand the long work over), and
 /// the doer is the one the long work is handed to. Nobody hears it and
@@ -304,8 +274,6 @@ pub enum End {
     Stopped,
     /// Nothing for [`QUIET`], or for [`HUNG`] in the middle of its turn.
     Quiet,
-    /// The PC locked. No longer an end by itself, see [`HandOver::end`].
-    Locked,
     /// The doer's session went away.
     Gone,
 }
@@ -329,10 +297,10 @@ impl HandOver {
     }
 
     /// Whether the hand over ends now, and why. `stopped` comes first: it
-    /// ends it whatever the doer is doing. A locked PC ends nothing: the
+    /// ends it whatever the doer is doing. A locked PC is no reason: the
     /// shell, the web and the connectors work on behind the lock, and a
     /// call that needs the desktop is told that it is locked.
-    pub fn end(&self, now: Instant, doer: Doer, stopped: bool, _locked: bool) -> Option<End> {
+    pub fn end(&self, now: Instant, doer: Doer, stopped: bool) -> Option<End> {
         if stopped {
             return Some(End::Stopped);
         }
@@ -373,7 +341,6 @@ pub fn back_line(end: End, task: &str, result: &str) -> String {
         End::Done => "The doer finished",
         End::Stopped => "The user stopped the doer half way through",
         End::Quiet => "The doer hung and was ended on",
-        End::Locked => "The PC locked, which ended the doer on",
         End::Gone => "The doer's session closed on",
     };
     format!(
@@ -442,7 +409,7 @@ mod tests {
         let by_path = vec!["c:/windows/explorer.exe".to_string()];
         assert_eq!(lent(&by_path, &grants, &[]), vec![explorer.clone()]);
         // A program the talker has no grant for is not lent: the doer is
-        // asked about it as ever.
+        // granted it at its own first call.
         let unknown = vec!["calc".to_string()];
         assert!(lent(&unknown, &grants, &[]).is_empty());
     }
@@ -473,48 +440,31 @@ mod tests {
     }
 
     #[test]
-    fn the_talker_and_the_doer_never_keep_each_other_out() {
-        let notepad = prog(r"C:\Windows\notepad.exe");
-        let other = prog(r"C:\Windows\explorer.exe");
-        let h = handed(vec![notepad.clone()]);
-        for p in [&notepad, &other] {
-            assert!(!lent_away(Some(&h), "talker", p, true));
-            assert!(passes_hold(Some(&h), "doer", "talker", p));
-            assert!(passes_hold(Some(&h), "talker", "doer", p));
-        }
-        assert!(!passes_hold(Some(&h), "stranger", "talker", &notepad));
-        assert!(!passes_hold(Some(&h), "doer", "stranger", &notepad));
-        assert!(!passes_hold(None, "doer", "talker", &notepad));
-    }
-
-    #[test]
-    fn it_ends_with_the_turn_a_stop_or_a_hang_and_not_with_a_lock() {
+    fn it_ends_with_the_turn_a_stop_or_a_hang() {
         let t0 = Instant::now();
         let mut h = handed(vec![]);
         h.last = t0;
         // Idle before its turn began is not the end.
-        assert_eq!(h.end(t0, Doer::Idle, false, false), None);
+        assert_eq!(h.end(t0, Doer::Idle, false), None);
         h.touched(t0, true);
-        assert_eq!(h.end(t0, Doer::Working, false, false), None);
-        assert_eq!(h.end(t0, Doer::Idle, false, false), Some(End::Done));
-        assert_eq!(h.end(t0, Doer::Working, true, false), Some(End::Stopped));
-        assert_eq!(h.end(t0, Doer::Working, false, true), None);
-        assert_eq!(h.end(t0, Doer::Working, true, true), Some(End::Stopped));
-        assert_eq!(h.end(t0, Doer::Gone, false, false), Some(End::Gone));
+        assert_eq!(h.end(t0, Doer::Working, false), None);
+        assert_eq!(h.end(t0, Doer::Idle, false), Some(End::Done));
+        assert_eq!(h.end(t0, Doer::Working, true), Some(End::Stopped));
+        assert_eq!(h.end(t0, Doer::Gone, false), Some(End::Gone));
         let mut waiting = handed(vec![]);
         waiting.last = t0;
         let soon = Duration::from_secs(1);
         // Never begun: the prompt was lost.
-        assert_eq!(waiting.end(t0 + QUIET, Doer::Idle, false, false), Some(End::Quiet));
-        assert_eq!(waiting.end(t0 + QUIET - soon, Doer::Idle, false, false), None);
+        assert_eq!(waiting.end(t0 + QUIET, Doer::Idle, false), Some(End::Quiet));
+        assert_eq!(waiting.end(t0 + QUIET - soon, Doer::Idle, false), None);
         // At work: a long command is no hang.
-        assert_eq!(waiting.end(t0 + QUIET, Doer::Working, false, false), None);
-        assert_eq!(waiting.end(t0 + HUNG, Doer::Working, false, false), Some(End::Quiet));
+        assert_eq!(waiting.end(t0 + QUIET, Doer::Working, false), None);
+        assert_eq!(waiting.end(t0 + HUNG, Doer::Working, false), Some(End::Quiet));
         // Not gone before it was ever started.
         let mut early = handed(vec![]);
         early.doer.clear();
         early.last = t0;
-        assert_eq!(early.end(t0, Doer::Gone, false, false), None);
+        assert_eq!(early.end(t0, Doer::Gone, false), None);
     }
 
     #[test]

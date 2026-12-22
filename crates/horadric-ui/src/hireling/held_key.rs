@@ -381,8 +381,7 @@ impl App {
         if orb::auto_shown() {
             let quiet = !crate::dictate::held::held()
                 && !crate::dictate::held::writing()
-                && !self.hireling_busy()
-                && self.takeover_orb_asking().is_none();
+                && !self.hireling_busy();
             let gone = with(|t| match quiet {
                 false => {
                     t.idle_since = None;

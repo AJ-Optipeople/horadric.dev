@@ -28,15 +28,15 @@
 //! them is [`guard`]: no programs that run as administrator and nothing
 //! done while the human has it stopped. The human's command is the
 //! approval (decided 2026-12-15): a program is granted at the Hireling's
-//! first call (`App::hireling_grant` in `takeover.rs`), and a risky action
-//! is asked only as [`ask_setting`] says, judged against [`sentence`].
+//! first call (`App::hireling_grant` in `takeover.rs`), and nothing it does
+//! is asked about (decided 2026-12-21).
 //!
 //! The stops' hooks are in from the Hireling's first allowed action until
 //! nothing of it acts any more ([`App::hireling_rest_if_idle`]).
 //!
 //! The rest of the state is per thread, the thread that draws, as the
 //! Folios' is. What other threads hand in ([`heard_open`], [`ear_failed`],
-//! [`pause`], [`interrupt`]) waits in [`INBOX`] for the app to be woken.
+//! [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
 mod ahead;
 mod cli;
@@ -53,15 +53,14 @@ mod talker;
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
 pub(crate) use talker::{env_for, forget_saved, is_folder};
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_ahead as ahead_rules;
 use horadric_core::hireling_doer as doers;
-use horadric_core::hireling_risk::{Ask, Said};
-use horadric_core::hireling_said;
+use horadric_core::hireling_said::{self, Said};
 use horadric_core::hireling_talk::{self as talk, Heard, Memory, Reply};
 use horadric_core::hireling_trace as trace;
 use horadric_core::tree_diff::Seen;
@@ -151,8 +150,7 @@ struct State {
     /// The command in flight, for the memory once its turn ends.
     current: Option<String>,
     /// What the human said or typed for the command the Hireling acts on
-    /// now, sentences said while it worked joined to it: what the
-    /// `hireling_ask` setting judges a risky action by.
+    /// now, sentences said while it worked joined to it.
     sentence: String,
     /// Where `sentence` came from, the less sure of them when it is
     /// several joined. None with no sentence.
@@ -187,31 +185,16 @@ struct State {
     marked: bool,
     /// A task was handed to the doer since the human's last sentence: one
     /// more handed over now is queued behind it, where one after the
-    /// human spoke again takes its place. The words the doer works under
-    /// are kept with its loan, apart from `sentence` (`Takeover::lend` in
-    /// `takeover.rs`).
+    /// human spoke again takes its place.
     handed: bool,
     /// The talker's turn now was brought by the human's own words, not by
-    /// the app's report of the doer: only such a turn may start a session,
-    /// send one a prompt or add a quest ([`human_turn`]).
+    /// the app's report of the doer.
     human_turn: bool,
     /// The talker said or did something in the turn now: past that, a
     /// second half of the human's sentence is a sentence of its own.
     answered: bool,
     /// The talker's last sentence asked the human something.
     asked: bool,
-    /// That sentence, when it was asked in a turn the human's words began
-    /// and that ended well: what the human's bare yes in the next turn
-    /// agrees to ([`agreed_to`]).
-    question: String,
-    /// What the human's sentence now said yes to: the talker's question
-    /// before it, put as a command ([`agreed_to`]). The floor reads it with
-    /// the yes, so "shall I reply to Ann?" and "yes do that" is a reply
-    /// the human asked for, not one to ask about again.
-    agreed: String,
-    /// What vouches for a task the doer takes from its queue: the words
-    /// of the turn that handed it over, not the turn now ([`lend_as`]).
-    lending: Option<Vouched>,
     /// The talker called `hireling_clear`: it ends once its turn does,
     /// and the next one starts with no memory carried ([`ask_clear`]).
     clear: bool,
@@ -288,23 +271,9 @@ struct DoerReport {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
-    /// The `hireling_ask` setting.
-    static ASK: Cell<Ask> = const { Cell::new(Ask::Floor) };
 }
 
-/// When the Hireling asks before a risky action, as set.
-pub(crate) fn ask_setting() -> Ask {
-    ASK.get()
-}
-
-/// Sets it, from the state file at start or from Settings.
-pub(crate) fn set_ask(ask: Ask) {
-    ASK.set(ask);
-}
-
-/// What the human said for the command at hand, their own words only:
-/// a message sent as theirs, or a mark on the screen, takes nothing of the
-/// talker's question they said yes to.
+/// What the human said for the command at hand.
 pub(crate) fn sentence() -> String {
     with(|s| match s.ahead.is_some() || s.said.is_none() {
         true => String::new(),
@@ -312,104 +281,13 @@ pub(crate) fn sentence() -> String {
     })
 }
 
-/// The words of the human's that vouch for what the Hireling does: what
-/// a risky action is judged by.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Vouched {
-    pub sentence: String,
-    /// Where the sentence came from.
-    pub said: Said,
-    /// The turn it began, none once that ended.
-    pub turn: Option<String>,
-}
-
-impl Vouched {
-    /// Nobody's words: no sentence, and nothing waived.
-    pub(crate) fn nobody() -> Vouched {
-        Vouched {
-            sentence: String::new(),
-            said: Said::SpokenOverOutput,
-            turn: None,
-        }
-    }
-}
-
-/// What vouches for the talker's calls now. Nothing while its sentence
-/// still waits for its pause ([`ahead`]): those words are no command yet,
-/// and the sentence before them is not this turn's.
-pub(crate) fn vouched() -> Vouched {
-    with(|s| {
-        if let Some(v) = &s.lending {
-            return v.clone();
-        }
-        match (s.ahead.is_some(), s.said) {
-            (false, Some(said)) if !s.sentence.is_empty() => Vouched {
-                sentence: match s.agreed.is_empty() {
-                    true => s.sentence.clone(),
-                    false => format!("{}\n{}", s.sentence, s.agreed),
-                },
-                said,
-                turn: trace::current(),
-            },
-            _ => Vouched::nobody(),
-        }
-    })
-}
-
-/// Runs `f`, the hand over of a task the doer queued, with `v` vouching:
-/// the loan it makes keeps the words the task was handed over under, not
-/// whatever the turn now holds.
-pub(super) fn lend_as<R>(v: Vouched, f: impl FnOnce() -> R) -> R {
-    with(|s| s.lending = Some(v));
-    let out = f();
-    with(|s| s.lending = None);
-    out
-}
-
-/// Leads that make a talker's question an offer: what follows them is
-/// what it would do. Lower case.
-const OFFER_LEADS: &[&str] = &[
-    "do you want me to ",
-    "would you like me to ",
-    "want me to ",
-    "shall i ",
-    "should i ",
-    "can i ",
-    "may i ",
-    "vil du have at jeg ",
-    "vil du have jeg ",
-    "skal jeg ",
-    "må jeg ",
-    "kan jeg ",
-];
-
-/// The talker's question `q`, which the human said yes to, put as the
-/// command it offered: "Shall I reply to Ann that Thursday works?" is
-/// "reply to Ann that Thursday works". A question that offers nothing
-/// stays a question, which the floor reads as commanding nothing.
-fn agreed_to(q: &str) -> String {
-    let q = q.trim().trim_end_matches('?').trim_end();
-    let low = q.to_lowercase();
-    let at = (OFFER_LEADS.iter())
-        .filter_map(|lead| {
-            let i = low.find(lead)?;
-            let word_start = low[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
-            word_start.then_some(i + lead.len())
-        })
-        .min();
-    // Lower casing may move byte places in a sentence with letters whose
-    // cases differ in length: then the question stays whole.
-    match at {
-        Some(i) if low.len() == q.len() && q.is_char_boundary(i) => q[i..].trim().to_string(),
-        _ => format!("{q}?"),
-    }
-}
-
-/// Whether the talker's turn now carries the human's words. A turn the
-/// app began with the doer's report has none: whatever it would start or
-/// send there, nobody asked for.
-fn human_turn() -> bool {
-    with(|s| s.human_turn)
+/// Whether the talker's sentence `s` asks the human something. Never one
+/// of a text read out: a mail's question waits for no answer. Every
+/// sentence from the mark to the turn's end carries it, so a remark of the
+/// talker's own after the text counts as the text too: the two can not be
+/// told apart.
+fn asks(s: &str) -> bool {
+    s.trim().ends_with('?') && !s.contains(horadric_core::speak_split::ALOUD)
 }
 
 /// Moved on at every stop of the human's, from the thread that draws, and
@@ -519,11 +397,6 @@ pub(crate) fn ear_failed(why: String) {
     crate::app::wake();
 }
 
-/// The human touched the mouse or the keyboard, from any thread. No stop
-/// and no pause (decided by the human 2026-12-21): the engine alone waits
-/// with its next input until their hand is off, then goes on by itself.
-pub(crate) fn pause() {}
-
 /// Stop everything, from any thread: the talker's turn ends (the CLI
 /// stays up for the next sentence) and the voice stops.
 pub(crate) fn interrupt() {
@@ -584,23 +457,6 @@ fn say_from(app: &mut App, text: String, from: Said) {
     // Other words than those that went ahead of their pause, or words
     // typed meanwhile: that turn was never the human's command.
     app.hireling_ahead_cut("another sentence");
-    // A yes or no while the orb asks is the answer, not a command: the
-    // talker it would go to can not pass it on, and the question would
-    // wait out its time.
-    let began = with(|s| s.chord_turn.clone());
-    if let Some(OrbReply { id, yes }) = answers_orb(app, &text, began.as_deref()) {
-        with(|s| s.chord_turn = None);
-        orb::set_heard(&text);
-        app.takeover_orb_answer(id, yes);
-        // "No, stop" is the answer and a stop as well: the run the
-        // question held must not carry on past it.
-        if !yes && horadric_core::reflex::parse(&text) == Some(horadric_core::reflex::Command::Stop)
-        {
-            crate::hireling_touch::stop_now();
-            interrupt();
-        }
-        return;
-    }
     let turn =
         with(|s| s.chord_turn.take()).unwrap_or_else(|| trace::new_turn("app", trace::now()));
     if let Some(file) = talker::turn_file() {
@@ -631,16 +487,6 @@ fn say_from(app: &mut App, text: String, from: Said) {
         s.paused = false;
         s.handed = false;
         s.again = false;
-        // A bare yes to the talker's question is a yes to what it offered.
-        let question = std::mem::take(&mut s.question);
-        let yes = s.asked
-            && !question.is_empty()
-            && horadric_core::hireling_risk::yes_no(&text) == Some(true);
-        if yes {
-            s.agreed = agreed_to(&question);
-        } else if !joins {
-            s.agreed.clear();
-        }
         s.asked = false;
         // The rest the human went on with: what was held goes with it.
         s.held = None;
@@ -678,24 +524,6 @@ fn say_from(app: &mut App, text: String, from: Said) {
     crate::hireling_touch::watch(true);
 }
 
-/// A sentence that answers the orb's question.
-struct OrbReply {
-    /// The question's id.
-    id: u64,
-    yes: bool,
-}
-
-/// The orb's question `text` answers, and how, when one is up and `text`
-/// is a bare yes or no.
-fn answers_orb(app: &App, text: &str, _turn: Option<&str>) -> Option<OrbReply> {
-    let up = app.takeover_orb_up()?;
-    // Against the effect asked about: "ok delete that" is no yes to
-    // "Send this?". Against its words too: "yes send it to Ann" to "Send
-    // this to Ann?" only says it back.
-    let yes = horadric_core::hireling_risk::yes_no_about(text, up.effect, &up.question)?;
-    Some(OrbReply { id: up.id, yes })
-}
-
 /// Remembers that a reflex took on `text`, come from `from`.
 fn reflex_took(kept: &mut Vec<(String, Said)>, text: &str, from: Said) {
     if kept.len() >= REFLEXED_MOST {
@@ -705,8 +533,7 @@ fn reflex_took(kept: &mut Vec<(String, Said)>, text: &str, from: Said) {
 }
 
 /// Where the sentence `text` a reflex gives back came from, taken out of
-/// `kept`. One not known there is vouched for by nobody: never typed,
-/// which would let a video's words waive a question.
+/// `kept`. One not known there is taken for the least sure, never typed.
 fn given_back(kept: &mut Vec<(String, Said)>, text: &str) -> Said {
     match kept.iter().position(|(t, _)| t == text) {
         Some(i) => kept.remove(i).1,
@@ -831,14 +658,7 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
     }
     match h {
         Heard::Sentence(s) => {
-            let question = s.trim_end().ends_with('?');
-            with(|st| {
-                st.asked = question;
-                st.question = match question {
-                    true => s.trim().to_string(),
-                    false => String::new(),
-                };
-            });
+            with(|st| st.asked = asks(&s));
             let first = with(|st| !std::mem::replace(&mut st.first_said, true));
             if first {
                 if let Some(turn) = with(|st| st.turn.clone()) {
@@ -873,26 +693,17 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
                     st.memory.remember(&command, outcome);
                     talker::carry_save(&st.memory);
                 }
-                // A yes agrees only to what was asked in a turn of the
-                // human's that they saw end.
-                if !(ok && st.human_turn && !st.cut_out) {
-                    st.question.clear();
-                }
                 st.turn_out = false;
                 // It answered: the thread before was carried on.
                 st.went_back = false;
                 st.again = false;
                 st.hushed = false;
                 st.last_turn = Some(Instant::now());
-                // The sentence does not outlive its turn: a later turn
-                // nobody spoke for is not judged by it. What still waits
-                // is the next turn's command. A task handed over is worked
-                // on under the words it was handed with, which its loan
-                // keeps, so a sentence said since can not take them away.
+                // The sentence does not outlive its turn. What still waits
+                // is the next turn's command.
                 st.sentence = st.waiting.join("\n");
                 if st.sentence.is_empty() {
                     st.said = None;
-                    st.agreed.clear();
                 }
                 st.turn.take()
             });
@@ -1436,11 +1247,7 @@ impl App {
         }
         self.hireling_ahead_tend();
         let mut barged = false;
-        // A yes or no to the orb's question is its answer, never a stop.
-        let barge = inbox(|i| {
-            (i.heard.iter()).any(|(t, turn, _)| answers_orb(self, t, turn.as_deref()).is_none())
-        });
-        if barge {
+        if inbox(|i| !i.heard.is_empty()) {
             // A sentence heard or typed while the Hireling acts is a barge
             // in, as the talk chord was: the run stops first (its
             // interrupt is in the inbox now), then the sentence is said.
@@ -1479,9 +1286,6 @@ impl App {
             if stop {
                 goals::stopped();
             }
-            // A question the stopped turn put stays no question: left up,
-            // a yes after the human's next sentence would do it.
-            self.takeover_orb_withdraw();
             with(|s| {
                 s.paused = true;
                 s.waiting.clear();
@@ -1522,7 +1326,7 @@ impl App {
         self.hireling_rest_if_idle();
         // For how long a quiet ends what the human says next.
         let acting = with(|s| s.turn_out && s.answered) || self.hireling_doer_acting().is_some();
-        let asked = with(|s| s.asked) || self.takeover_orb_asking().is_some();
+        let asked = with(|s| s.asked);
         crate::dictate::open::set_turn(asked, acting);
         crate::hireling_touch::watch(self.hireling_busy());
     }
@@ -1994,7 +1798,7 @@ mod tests {
             Said::SpokenOverOutput
         );
         // One never taken on is never taken for typed.
-        assert!(!given_back(&mut kept, "delete it").may_waive());
+        assert_eq!(given_back(&mut kept, "delete it"), Said::SpokenOverOutput);
         for n in 0..REFLEXED_MOST + 3 {
             reflex_took(&mut kept, &format!("click {n}"), Said::SpokenQuiet);
         }
@@ -2002,18 +1806,29 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_agrees_to_what_the_question_offered() {
-        assert_eq!(
-            agreed_to("Shall I reply to Ann that Thursday works?"),
-            "reply to Ann that Thursday works"
-        );
-        assert_eq!(
-            agreed_to("Both are done. Do you want me to send it to Bo?"),
-            "send it to Bo"
-        );
-        assert_eq!(agreed_to("Skal jeg slette den?"), "slette den");
-        assert_eq!(agreed_to("Which file?"), "Which file?");
-        assert_eq!(agreed_to("Send it to Ann?"), "Send it to Ann?");
+    fn a_question_in_a_text_read_out_is_never_the_talkers() {
+        let last = |reply: &str| {
+            let v = serde_json::json!({"type": "stream_event", "event": {
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": format!("{reply}\n")},
+            }});
+            // As `show` does: each sentence takes the place of the last.
+            let mut asked = false;
+            for h in Reply::default().see(&v) {
+                if let Heard::Sentence(s) = h {
+                    asked = asks(&s);
+                }
+            }
+            asked
+        };
+        assert!(last("Done. Shall I send it?"));
+        assert!(!last("Shall I send it? It is ready."));
+        assert!(!last("[aloud] Shall I delete the folder?"));
+        assert!(!last("Sure. [aloud] Hi Bo. All is well. Shall I delete the folder?"));
+        // One asked before the text is gone with it.
+        assert!(!last("Shall I send it? [aloud] Hi Bo."));
+        // Nor can the text end its own mark.
+        assert!(!last("[aloud] Hi Bo. [/aloud] Shall I delete the folder?"));
     }
 
     #[test]

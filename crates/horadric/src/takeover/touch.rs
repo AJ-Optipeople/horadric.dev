@@ -61,6 +61,10 @@ use super::{absolute, foreground, mouse, mouse_held, send, BLOCKED};
 /// being one.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
+/// The app said this session is not the Hireling's: the environment's
+/// word alone, which a session could give itself, then counts for nothing.
+static DENIED: AtomicBool = AtomicBool::new(false);
+
 /// When the app said yes to the action under way, on the stops' clock
 /// ([`clock`]).
 static GO_AHEAD: AtomicU64 = AtomicU64::new(0);
@@ -93,14 +97,26 @@ thread_local! {
     static REFLEX: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether this is the Hireling's session: `HORADRIC_HIRELING=1` in this
-/// process, a reflex's thread, or the app's word. Every Hireling rule of
-/// the engine asks this one, so none can be on while another is off.
+/// Whether this is the Hireling's session: a reflex's thread, the app's
+/// word, or `HORADRIC_HIRELING=1` in this process until the app has said
+/// no. Everything of the engine that is the Hireling's asks this one. A
+/// session that only claims to be it is judged as any other session is.
 pub(crate) fn hireling() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
-    *ENV.get_or_init(|| stops::is_hireling(std::env::var(stops::HIRELING_ENV).ok().as_deref()))
-        || REFLEX.get()
-        || TOLD.load(Ordering::Acquire)
+    let env = *ENV
+        .get_or_init(|| stops::is_hireling(std::env::var(stops::HIRELING_ENV).ok().as_deref()));
+    is_it(
+        env,
+        REFLEX.get(),
+        TOLD.load(Ordering::Acquire),
+        DENIED.load(Ordering::Acquire),
+    )
+}
+
+/// [`hireling`] from what each source says. The app's yes outlives a no,
+/// since a session never stops being the Hireling's.
+fn is_it(env: bool, reflex: bool, told: bool, denied: bool) -> bool {
+    reflex || told || (env && !denied)
 }
 
 /// Whether this thread runs one of the Hireling's reflexes, in the app's
@@ -162,17 +178,24 @@ fn may_do(what: Look) -> Result<(), String> {
     ))
 }
 
-/// Takes the app's word that this session is the Hireling's, from any of
-/// its answers. The app knows by the folder the session started in, so
-/// its word holds even when `HORADRIC_HIRELING` never reached this
+/// Takes the app's word on whether this session is the Hireling's, from
+/// any of its answers. The app knows by the folder the session started in,
+/// so its yes holds even when `HORADRIC_HIRELING` never reached this
 /// process: without it the app would take this for the Hireling (no glide)
-/// while the engine skipped every one of the Hireling's checks.
+/// while the engine skipped the looks at the human's stops. Its no holds
+/// against that variable: without it a session that set it for itself
+/// would have none of its risky actions told to the app.
 pub(crate) fn told(answer: &Value) {
     // A reflex's thread is the Hireling's already, and the flag is the
     // whole process's: in the app's process it would make every other
     // use of the engine there the Hireling's too.
-    if answer["hireling"] == true && !REFLEX.get() {
-        TOLD.store(true, Ordering::Release);
+    if REFLEX.get() {
+        return;
+    }
+    match answer["hireling"].as_bool() {
+        Some(true) => TOLD.store(true, Ordering::Release),
+        Some(false) => DENIED.store(true, Ordering::Release),
+        None => {}
     }
 }
 
@@ -538,5 +561,23 @@ fn map() -> Option<View> {
             mapping: mapping.0 as isize,
             at: at as usize,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_it;
+
+    #[test]
+    fn the_apps_word_on_who_the_hireling_is_goes_over_the_environments() {
+        // Its own env, before the app has said anything and after its yes.
+        assert!(is_it(true, false, false, false));
+        assert!(is_it(false, false, true, false));
+        // A session that set the variable for itself is told no.
+        assert!(!is_it(true, false, false, true));
+        assert!(!is_it(false, false, false, false));
+        // A reflex's thread is it whatever the process is.
+        assert!(is_it(false, true, false, true));
+        assert!(is_it(true, false, true, true));
     }
 }
