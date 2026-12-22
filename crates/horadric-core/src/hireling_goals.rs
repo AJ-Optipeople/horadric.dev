@@ -156,6 +156,9 @@ pub enum Seen {
     Asks(String),
     /// It waits on the human's approval of this.
     NeedsPermission(String),
+    /// Horadric started again under its terminal and has not found out in a
+    /// good while whether it is at work or shows a permission prompt.
+    Unclear,
     Failed(String),
     /// It is closed or was never there.
     Gone,
@@ -169,6 +172,10 @@ impl Seen {
             Seen::Finished => "finished its turn",
             Seen::Asks(_) => "waits on an answer",
             Seen::NeedsPermission(_) => "waits on a permission only the human can approve",
+            Seen::Unclear => {
+                "can not be told apart from one that waits on a permission only the human can \
+                 approve"
+            }
             Seen::Failed(_) => "failed",
             Seen::Gone => "is gone",
         }
@@ -321,7 +328,10 @@ impl What {
     fn passes(&self) -> bool {
         match self {
             What::Came { state, .. } => {
-                matches!(state.seen, Seen::Asks(_) | Seen::NeedsPermission(_))
+                matches!(
+                    state.seen,
+                    Seen::Asks(_) | Seen::NeedsPermission(_) | Seen::Unclear
+                )
             }
             What::Quiet { .. } => true,
             What::Added(_) => false,
@@ -599,6 +609,12 @@ impl Goal {
                      the goal as blocked and say what waits for the human's approval.",
                 );
             }
+            Seen::Unclear => out.push_str(
+                " Horadric started again under its terminal and nothing has said since what it is \
+                 at. What you send is held, since typed there it could answer a prompt, and goes \
+                 by itself once its turn is seen to be over. Go on with what does not depend on \
+                 it, or end the goal as blocked and ask the human to look at that terminal.",
+            ),
             Seen::Failed(why) => out.push_str(&said("The error:", why)),
             _ => {}
         }
@@ -642,10 +658,18 @@ impl Goal {
 
     /// What the human is told when the brain is given up on, for the ear.
     fn given_up(&self) -> String {
-        let waits = self.sessions.iter().find(|w| {
-            let s = w.state.as_ref().map(|s| &s.seen);
-            matches!(s, Some(Seen::NeedsPermission(_)))
-        });
+        let at = |is: fn(&Seen) -> bool| {
+            (self.sessions.iter()).find(|w| w.state.as_ref().is_some_and(|s| is(&s.seen)))
+        };
+        let waits = at(|s| matches!(s, Seen::NeedsPermission(_)));
+        if let Some(w) = at(|s| *s == Seen::Unclear).filter(|_| waits.is_none()) {
+            return format!(
+                "The session {} in {} may wait on a permission only you can approve. I can not \
+                 tell since Horadric started again, so please look at its terminal.",
+                clip(&one_line(&w.name), 80),
+                one_line(&w.project)
+            );
+        }
         match waits {
             Some(w) => format!(
                 "The session {} in {} waits on a permission only you can approve, and I could \
@@ -1221,6 +1245,23 @@ mod tests {
     use super::*;
 
     const T: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_session_that_stays_unclear_is_told_and_blames_no_one_when_given_up() {
+        let mut g = Goals::default();
+        let id = g.add("Ship it", T).unwrap();
+        g.set_brain(&id, Some("b".into()));
+        assert_eq!(g.wake(&id, true, T), Wake::Nothing);
+        g.watch(&id, "a", "Fix", "Acme", T);
+        for now in [T + 1000, T + 1000 + SETTLE] {
+            g.see(&id, "a", Seen::Unclear, T + 1000, "", now);
+        }
+        let Wake::Go(told) = g.wake(&id, false, T + 1000 + SETTLE) else {
+            panic!("not told");
+        };
+        assert!(told.contains("look at that terminal"), "{told}");
+        assert!(g.running().next().unwrap().given_up().contains("may wait"));
+    }
 
     /// A goal whose brain ran its first turn and sent to `sessions` at T.
     fn at_work(sessions: &[&str]) -> (Goals, String) {

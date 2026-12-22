@@ -79,6 +79,14 @@ const SUMMONS_MOST: u32 = 3;
 /// the talker hangs, and the sentence counts as one that failed.
 const STOP_HOLDS: Duration = Duration::from_secs(5 * 60);
 
+/// How long a terminal attached to again after a restart may say nothing,
+/// in seconds, before its goal hears that nobody can tell what it is at.
+const UNCLEAR_AFTER: u64 = 10 * 60;
+
+/// How far apart the transcript of such a terminal is read, for whether
+/// its turn is over.
+const UNSURE_APART: Duration = Duration::from_secs(5);
+
 /// What a brain whose turn the human's stop cut is told once it may go on.
 /// Not a wake of the rules', so the cut turn counts as nothing. It claims
 /// no more than is known: what the talker made of the human's words is
@@ -96,6 +104,9 @@ const GOAL_OVER: &str = "Your goal has ended, so nothing was done. End your turn
 const NO_DESKTOP: &str =
     "A session working on a goal has no hands on the user's own desktop. Have \
     a session of a project do the work, or end the goal as blocked and say what is needed there.";
+const MAY_ASK: &str = "Horadric started again and can not tell yet whether its terminal shows a \
+    permission prompt, which the key that stops a turn would answer. Nothing was done. You are \
+    woken when its turn is over, or when it stays unclear.";
 const ONLY_THE_HUMAN: &str = "It waits on a permission prompt, and only the human can approve \
     that. Nothing was done. If the goal can not go on without it, end the goal as blocked and \
     say what waits.";
@@ -155,6 +166,13 @@ struct Look {
     reply: String,
 }
 
+/// A terminal attached to again: since when it is known here to be unsure,
+/// or was last sent to, in unix seconds, and when it was last looked at.
+struct Unsure {
+    since: u64,
+    looked: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Watch {
     /// By goal.
@@ -163,6 +181,9 @@ struct Watch {
     leaving: HashMap<String, Instant>,
     pending: Vec<Pending>,
     looks: HashMap<String, Look>,
+    /// Terminals that may show a prompt nobody here has heard of
+    /// ([`App::unsure`]).
+    unsure: HashMap<String, Unsure>,
     /// Goals that ended and the human was not told of yet, the oldest
     /// first. One at a time, and only to a talker that is free.
     untold: Vec<Goal>,
@@ -444,8 +465,30 @@ fn due(last: Option<Instant>, apart: Duration, now: Instant) -> bool {
 /// Whether text may be typed into a terminal in `phase`. In one that asks,
 /// the Enter behind it could take the choice marked on a permission
 /// prompt, and in one at work such a prompt can come up between the two.
-fn takes_keys(phase: &Phase) -> bool {
-    !phase.asks() && !phase.mid_turn()
+/// After a restart the phase is a guess, so an `unsure` one is taken for
+/// one that asks. With an Enter still `due`, two texts would go as one.
+fn takes_keys(phase: &Phase, unsure: bool, due: bool) -> bool {
+    !phase.asks() && !phase.mid_turn() && !unsure && !due
+}
+
+/// What an unsure terminal is taken for, and since when: at work, never
+/// done, until it gave no sign for long. `sign` is when it last did, or
+/// when it was first seen unsure.
+fn unsure_seen(sign: u64, now: u64) -> (Seen, u64) {
+    match sign + UNCLEAR_AFTER {
+        at if now >= at => (Seen::Unclear, at),
+        _ => (Seen::Working, sign),
+    }
+}
+
+/// Why the key that stops a turn may not go to a terminal: it is a no to a
+/// prompt, which is the human's to give.
+fn no_stop(asks: bool, unsure: bool) -> Option<&'static str> {
+    match (asks, unsure) {
+        (true, _) => Some(ONLY_THE_HUMAN),
+        (false, true) => Some(MAY_ASK),
+        (false, false) => None,
+    }
 }
 
 fn unix(t: SystemTime) -> u64 {
@@ -758,9 +801,11 @@ impl App {
             w.start_errors.remove(goal);
             w.lines.retain(|(id, _)| id != goal);
             // A session started for a goal that is done still gets its task.
-            if stopped {
-                w.pending.retain(|p| p.goal != goal);
-            }
+            // One held for a terminal that may show a prompt would go at any
+            // later time, when a blocked goal may have been given anew.
+            let late =
+                |id: &str| stopped || (outcome != Outcome::Done && w.unsure.contains_key(id));
+            w.pending.retain(|p| p.goal != goal || !late(&p.session));
         });
         if stopped {
             if let Some(id) = was.brain.filter(|id| self.folios.contains_key(id)) {
@@ -847,6 +892,7 @@ impl App {
                 c.name
             ));
         }
+        let unsure = self.goal_unsure(&c.id, true);
         // Behind an open request it would wait for an answer nobody knows
         // is owed, and typed into a terminal's it could be the answer.
         match self.goal_open(&c.id) {
@@ -863,7 +909,7 @@ impl App {
         let runs = self.runs_here(&c.id);
         let takes = match self.folios.contains_key(&c.id) {
             true => crate::folio::ready(&c.id),
-            false => self.goal_phase(&c.id).is_some_and(|p| takes_keys(&p)),
+            false => self.goal_types(&c.id),
         };
         let (name, project) = (c.name.as_str(), c.project.as_str());
         if runs && takes && !waits {
@@ -881,6 +927,14 @@ impl App {
         }
         self.goal_watch(goal, &c.id, name, project);
         self.goal_pend(goal, &c.id, text);
+        if unsure {
+            return Ok(format!(
+                "{name} in {project} has not got it yet: Horadric started again and can not tell \
+                 yet whether its terminal shows a permission prompt, which your text would \
+                 answer. It goes by itself once the session's turn is over, and you are woken if \
+                 that stays unclear."
+            ));
+        }
         Ok(format!(
             "{name} in {project} can not take it this moment and gets it as soon as it can. You \
              are woken when it finishes, asks or fails."
@@ -979,6 +1033,12 @@ impl App {
         project: &str,
     ) -> Result<String, String> {
         let c = self.goal_watched(goal, session, project)?;
+        if !self.folios.contains_key(&c.id) {
+            let unsure = self.goal_unsure(&c.id, false);
+            if let Some(why) = no_stop(self.goal_asks(&c.id), unsure) {
+                return Err(why.to_string());
+            }
+        }
         match self.interrupt(&c.id) {
             true => Ok(format!("Stopped the turn of {} in {}.", c.name, c.project)),
             false => Err(format!("{} in {} has no turn to stop.", c.name, c.project)),
@@ -1048,6 +1108,44 @@ impl App {
 
     fn goal_asks(&self, id: &str) -> bool {
         self.goal_phase(id).is_some_and(|p| p.asks())
+    }
+
+    /// Whether terminal `id` takes a text typed into it now.
+    fn goal_types(&self, id: &str) -> bool {
+        let due = self.tasks.enters.iter().any(|(e, _)| e == id);
+        (self.goal_phase(id)).is_some_and(|p| takes_keys(&p, self.unsure(id), due))
+    }
+
+    /// Whether terminal `id` may show a prompt nobody here has heard of,
+    /// with its transcript asked again when that is due. `sent` when a
+    /// brain sends to it now: only what is unclear long after that is news.
+    fn goal_unsure(&mut self, id: &str, sent: bool) -> bool {
+        if self.unsure(id) {
+            let now = Instant::now();
+            let look = watch(|w| {
+                let u = w.unsure.entry(id.to_string()).or_insert(Unsure {
+                    since: unix_now(),
+                    looked: None,
+                });
+                if sent {
+                    u.since = unix_now();
+                }
+                let look = due(u.looked, UNSURE_APART, now);
+                if look {
+                    u.looked = Some(now);
+                }
+                look
+            });
+            if look {
+                // Its turn over there makes it sure.
+                self.place_unsure(id);
+            }
+        }
+        let unsure = self.unsure(id);
+        if !unsure {
+            watch(|w| w.unsure.remove(id));
+        }
+        unsure
     }
 
     /// Whether the usage limits hold every goal, as they hold the quest
@@ -1133,6 +1231,16 @@ impl App {
         if self.goals_held() {
             return;
         }
+        let mut met: HashSet<String> = (all.iter().flat_map(|g| &g.sessions))
+            .map(|w| w.id.clone())
+            .collect();
+        met.extend(watch(|w| -> Vec<String> {
+            w.pending.iter().map(|p| p.session.clone()).collect()
+        }));
+        for id in &met {
+            self.goal_unsure(id, false);
+        }
+        watch(|w| w.unsure.retain(|id, _| met.contains(id)));
         self.goal_deliver();
         let now = unix_now();
         watch(|w| {
@@ -1275,10 +1383,7 @@ impl App {
             let up = match self.folios.contains_key(&p.session) {
                 true => crate::folio::ready(&p.session),
                 false => {
-                    runs && p.since.elapsed() >= TERMINAL_SETTLES
-                        && self
-                            .goal_phase(&p.session)
-                            .is_some_and(|phase| takes_keys(&phase))
+                    runs && p.since.elapsed() >= TERMINAL_SETTLES && self.goal_types(&p.session)
                 }
             };
             // It came to ask meanwhile, which its goal is told of.
@@ -1300,13 +1405,22 @@ impl App {
                 s.since,
                 s.last_line.clone(),
                 s.waits_on.clone(),
+                s.heard_at.map_or(0, unix),
             ))
         });
         let waits = watch(|w| w.pending.iter().any(|p| p.session == id));
-        let Some((phase, since, line, tool)) = found else {
+        let Some((phase, since, line, tool, heard)) = found else {
             // Since when is not known, and must not move each second.
             return (Seen::Gone, 0, String::new());
         };
+        // Its phase is a guess, and a text held for it would else read as on
+        // its way for ever.
+        if let Some(first) = watch(|w| w.unsure.get(id).map(|u| u.since)) {
+            if !phase.asks() {
+                let (seen, since) = unsure_seen(first.max(heard), unix_now());
+                return (seen, since, String::new());
+            }
+        }
         // Its prompt is on the way, or went and no hook has said so yet.
         if !phase.asks() && (waits || crate::folio::busy(id)) {
             return (Seen::Working, unix(since), String::new());
@@ -1671,11 +1785,33 @@ mod tests {
 
     #[test]
     fn keys_go_to_no_terminal_that_asks_or_works() {
-        assert!(takes_keys(&Phase::Done));
-        assert!(takes_keys(&Phase::Waiting(WaitReason::Error("x".into()))));
-        assert!(!takes_keys(&Phase::Waiting(WaitReason::Permission)));
-        assert!(!takes_keys(&Phase::Waiting(WaitReason::Dialog)));
-        assert!(!takes_keys(&Phase::Working));
+        let takes = |p: Phase| takes_keys(&p, false, false);
+        assert!(takes(Phase::Done));
+        assert!(takes(Phase::Waiting(WaitReason::Error("x".into()))));
+        assert!(!takes(Phase::Waiting(WaitReason::Permission)));
+        assert!(!takes(Phase::Waiting(WaitReason::Dialog)));
+        assert!(!takes(Phase::Working));
+    }
+
+    #[test]
+    fn no_key_goes_to_a_terminal_that_may_ask() {
+        // Idle by a restart's guess, or with a text still to be entered.
+        assert!(!takes_keys(&Phase::Idle, true, false));
+        assert!(!takes_keys(&Phase::Idle, false, true));
+        assert_eq!(no_stop(true, false), Some(ONLY_THE_HUMAN));
+        assert_eq!(no_stop(false, true), Some(MAY_ASK));
+        assert_eq!(no_stop(false, false), None);
+    }
+
+    #[test]
+    fn an_unsure_terminal_is_never_done_and_told_of_once_it_is_silent_for_long() {
+        let sign = 1_800_000_000;
+        let at = sign + UNCLEAR_AFTER;
+        assert_eq!(unsure_seen(sign, sign), (Seen::Working, sign));
+        assert_eq!(unsure_seen(sign, at - 1), (Seen::Working, sign));
+        // The same state each second after, so it is told once.
+        assert_eq!(unsure_seen(sign, at), (Seen::Unclear, at));
+        assert_eq!(unsure_seen(sign, at + 900), (Seen::Unclear, at));
     }
 
     #[test]
