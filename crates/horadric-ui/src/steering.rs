@@ -61,6 +61,12 @@ impl App {
             return false;
         };
         c.write(b"\x1b".to_vec());
+        // At a prompt it is a no, and no hook says so.
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get_mut(id) {
+                s.typed(b"\x1b", SystemTime::now());
+            }
+        }
         true
     }
 

@@ -655,6 +655,12 @@ pub struct SavedSession {
     /// and for a session that moved here, which starts afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<u64>,
+    /// The prompts its terminal showed, for a reload to know of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<crate::prompts::Prompt>,
+    /// It was at rest and showed none, as [`crate::prompts::at_rest`] asks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rested: bool,
 }
 
 fn is_default(loot: &Loot) -> bool {
@@ -690,6 +696,8 @@ impl SavedSession {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
                 .map(|d| d.as_secs()),
+            prompts: s.prompts.open(),
+            rested: !s.unsure && matches!(s.phase, Phase::Idle | Phase::Done),
         }
     }
 
@@ -940,6 +948,8 @@ mod tests {
             runeword: None,
             chat: false,
             created: None,
+            prompts: Vec::new(),
+            rested: false,
         }
     }
 

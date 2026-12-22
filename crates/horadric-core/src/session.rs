@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ask::{self, Ask};
+use crate::ask::Ask;
+use crate::prompts::{Prompt, Prompts};
 use crate::diff::Diff;
 use crate::event::{HookEvent, ModAgent};
 use crate::rarity::{self, Loot, Rarity};
@@ -352,6 +353,17 @@ pub struct Session {
     /// when the next prompt goes. See [`Session::safeguard_refusal`].
     #[serde(skip)]
     pub safeguard: Option<SafeguardRefusal>,
+    /// The prompts its terminal shows, which hold the phase at waiting
+    /// until each is answered.
+    #[serde(skip)]
+    pub prompts: Prompts,
+    /// What the prompts cover: the phase and the line it goes back to.
+    #[serde(skip)]
+    pub under: Option<(Phase, String)>,
+    /// Horadric attached to its terminal again and no hook has said since
+    /// whether it shows a prompt. Nothing may be typed there meanwhile.
+    #[serde(skip)]
+    pub unsure: bool,
 }
 
 /// What a program says about itself in its terminal (OSC 7501), as a tile
@@ -431,6 +443,9 @@ impl Session {
             model: None,
             compacting: false,
             safeguard: None,
+            prompts: Prompts::default(),
+            under: None,
+            unsure: false,
         }
     }
 
@@ -603,8 +618,20 @@ impl Session {
         // A subagent's tools are still the agent at work.
         self.note(event, now);
         self.loot.hear(event);
+        let kind = event.is_subagent().then(|| {
+            let named = event.agent_type.as_deref().filter(|t| !t.is_empty());
+            let id = event.agent_id.as_deref().unwrap_or_default();
+            let known = || self.band.hirelings.iter().find(|h| h.id == id).map(|h| h.kind.clone());
+            named.map(str::to_string).or_else(known).unwrap_or_else(|| "agent".into())
+        });
+        self.prompts.hear(event, kind.as_deref(), now);
+        // The line the turn itself has: a prompt's is put over it below.
+        if let Some((_, line)) = &mut self.under {
+            self.last_line = std::mem::take(line);
+        }
         if event.is_subagent() {
-            return false;
+            // Its prompt shows in this terminal like any other.
+            return self.show_prompt(None, now);
         }
         // The status line says the effort only when it next runs, a hook
         // inside the turn says it now.
@@ -657,16 +684,7 @@ impl Session {
                 Some(Phase::Working)
             }
             "PermissionRequest" => {
-                if let Some(t) = &event.tool_name {
-                    self.waits_on = Some(t.clone());
-                    self.last_line = waiting_on(t);
-                    let always = event
-                        .permission_suggestions
-                        .as_ref()
-                        .and_then(Value::as_array)
-                        .is_some_and(|s| !s.is_empty());
-                    self.ask = Some(Ask::permission(t, event.tool_input.as_ref(), always, now));
-                }
+                // Said once more by a hook after the app: it stands.
                 Some(Phase::Waiting(WaitReason::Permission))
             }
             "Notification" => self.apply_notification(event, now),
@@ -755,6 +773,50 @@ impl Session {
         {
             self.compacting = false;
         }
+        // Its turn over with nothing left at work, no prompt can be open.
+        let over = match event.hook_event_name.as_str() {
+            "Stop" | "StopFailure" => !self.waiting_on_own_work(),
+            "UserPromptSubmit" | "SessionStart" | "SessionEnd" => !event.session_id.is_empty(),
+            _ => false,
+        };
+        self.unsure &= !over;
+        self.show_prompt(next, now)
+    }
+
+    /// Takes the phase `next`, or the prompt's while one is open, whose
+    /// answer then gives the phase and the line under it back. True when
+    /// the phase changed.
+    fn show_prompt(&mut self, next: Option<Phase>, now: SystemTime) -> bool {
+        let wait = |p: &Phase| {
+            matches!(p, Phase::Waiting(WaitReason::Permission | WaitReason::Dialog))
+        };
+        let next = match self.prompts.showing() {
+            Some(p) => {
+                let line = std::mem::replace(&mut self.last_line, p.line.clone());
+                let under = match (next, self.under.take()) {
+                    (Some(n), _) if !wait(&n) => n,
+                    (_, Some((was, _))) => was,
+                    // A subagent may ask after the turn it was sent from.
+                    _ if matches!(self.phase, Phase::Done | Phase::Idle) && !p.of_main() => {
+                        self.phase.clone()
+                    }
+                    _ => Phase::Working,
+                };
+                self.under = Some((under, line));
+                self.waits_on = p.tool.clone();
+                self.ask = Some(p.ask.clone());
+                Some(p.phase())
+            }
+            None => {
+                let was = self.under.take().map(|(phase, _)| phase);
+                match next {
+                    // A request answered already, told late.
+                    Some(n) if wait(&n) => was,
+                    None => was,
+                    next => next,
+                }
+            }
+        };
         let changed = match next {
             Some(phase) if phase != self.phase => {
                 self.unseen = phase == Phase::Done;
@@ -771,6 +833,55 @@ impl Session {
             self.ask = None;
         }
         changed
+    }
+
+    /// The prompt it shows was answered from here: its tool runs on, and
+    /// the next answer must not find it open. True when the phase changed.
+    pub fn prompt_answered(&mut self, now: SystemTime) -> bool {
+        self.prompts.answered() && self.uncovered(now)
+    }
+
+    /// Keys typed at its terminal by hand, which may answer the prompt.
+    pub fn typed(&mut self, bytes: &[u8], now: SystemTime) -> bool {
+        self.prompts.typed(bytes) && self.uncovered(now)
+    }
+
+    fn uncovered(&mut self, now: SystemTime) -> bool {
+        if let Some((_, line)) = &mut self.under {
+            self.last_line = std::mem::take(line);
+        }
+        self.show_prompt(None, now)
+    }
+
+    /// The prompt a Folio's card is about, the oldest of its stream: one
+    /// before it was answered there.
+    pub fn card_asks(&mut self, tool: &str, input: &Value, now: SystemTime) {
+        if self.prompts.begin_at(tool, input) {
+            self.uncovered(now);
+        }
+    }
+
+    /// Its transcript says its turn is over, so it shows no prompt.
+    pub fn at_rest(&mut self, now: SystemTime) {
+        self.unsure = false;
+        self.prompts.clear();
+        self.show_prompt(None, now);
+        if self.phase == Phase::Working {
+            self.phase = Phase::Idle;
+            self.since = now;
+        }
+    }
+
+    /// Horadric attached to its terminal again, whose hooks went nowhere
+    /// meanwhile. `open` is the prompts it showed when the state was last
+    /// written, and `rests` whether a sure sign says it shows none now
+    /// ([`crate::prompts::at_rest`]).
+    pub fn attached(&mut self, open: Vec<Prompt>, rests: bool, now: SystemTime) {
+        self.unsure = !rests;
+        if !rests {
+            self.prompts.restore(open);
+            self.show_prompt(None, now);
+        }
     }
 
     /// The tile's line while its `horadric heavy` waits for a slot, so a
@@ -1164,41 +1275,41 @@ impl Session {
             // finished is news, not a question.
             _ => return None,
         };
-        // Claude Code's `PermissionRequest` named the tool before this; other
-        // agents may name it here. The tool says more than the message.
-        if kind == "permission_prompt" {
-            if let Some(t) = &event.tool_name {
-                self.waits_on = Some(t.clone());
+        // The tool says more than the message, where an agent names it here.
+        let words = event.message.as_deref().unwrap_or(&self.last_line).to_string();
+        let line = match (&event.tool_name, &event.message) {
+            (Some(t), _) if kind == "permission_prompt" => waiting_on(t),
+            (_, Some(m)) => first_line(m),
+            _ => self.last_line.clone(),
+        };
+        match &next {
+            Phase::Waiting(WaitReason::Permission) => {
+                // A hireling's prompt shows in the parent's terminal: say
+                // whose it is.
+                let line = match self.band.asking() {
+                    Some(h) => format!("{} {line}", h.kind),
+                    None => line,
+                };
+                let tool = event.tool_name.as_deref();
+                let ask = match tool {
+                    Some(t) => Ask::permission(t, event.tool_input.as_ref(), false, now),
+                    None => Ask {
+                        tool: None,
+                        detail: words,
+                        ..Ask::permission("", None, false, now)
+                    },
+                };
+                self.prompts.notified(tool, line, ask, false);
             }
-        }
-        match (&self.waits_on, &event.message) {
-            (Some(t), _) if kind == "permission_prompt" => self.last_line = waiting_on(t),
-            (_, Some(m)) => self.last_line = first_line(m),
-            _ => {}
-        }
-        // A hireling's prompt shows in the parent's terminal: say whose it is.
-        if let Some(h) = self.band.asking().filter(|_| kind == "permission_prompt") {
-            self.last_line = format!("{} {}", h.kind, self.last_line);
-        }
-        // The `PermissionRequest` before it said more, and when it began.
-        let asked = kind == "permission_prompt"
-            && self
-                .ask
-                .as_ref()
-                .is_some_and(|a| a.kind != ask::Kind::Input);
-        if next.asks() && !asked {
-            let words = event.message.as_deref().unwrap_or(&self.last_line);
-            self.ask = Some(match (kind, &self.waits_on) {
-                ("permission_prompt", Some(t)) => {
-                    Ask::permission(t, event.tool_input.as_ref(), false, now)
+            Phase::Waiting(WaitReason::Dialog) => {
+                self.prompts.notified(None, line, Ask::input(&words, now), true);
+            }
+            _ => {
+                self.last_line = line;
+                if next.asks() {
+                    self.ask = Some(Ask::input(&words, now));
                 }
-                ("permission_prompt", None) => Ask {
-                    tool: None,
-                    detail: words.to_string(),
-                    ..Ask::permission("", None, false, now)
-                },
-                _ => Ask::input(words, now),
-            });
+            }
         }
         Some(next)
     }
@@ -2322,6 +2433,7 @@ Always."
         assert_eq!(a.detail, "echo hello > out.txt");
         let keys: Vec<_> = a.options.iter().map(|c| c.keys.as_str()).collect();
         assert_eq!(keys, ["1", "2", "\u{1b}"]);
+        s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo hello > out.txt","description":"Write \"hello\" to out.txt"}}"#), now());
 
         s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Tabs or spaces?","header":"Indentation","options":[{"label":"Tabs","description":"Use tab characters"},{"label":"Spaces","description":"Use space characters"}],"multiSelect":false}]}}"#), now());
         let a = s.ask.clone().unwrap();
@@ -2373,6 +2485,55 @@ Always."
         f.error_type = Some("rate_limit".into());
         s.apply(&f, now());
         assert_eq!(s.ask, None);
+    }
+
+    #[test]
+    fn a_prompt_holds_the_phase_while_other_tools_go_on() {
+        let hook = |name: &str, agent: &str, tool: &str, input: &str| HookEvent {
+            session_id: "c1".into(),
+            agent_id: (!agent.is_empty()).then(|| agent.into()),
+            tool_name: Some(tool.into()),
+            tool_input: Some(serde_json::json!({ "command": input })),
+            ..HookEvent::synthetic(name)
+        };
+        let mut s = Session::new("g1", "x", "");
+        s.apply(&ev("UserPromptSubmit"), now());
+        assert!(s.apply(&hook("PermissionRequest", "", "Bash", "rm"), now()));
+        assert!(!s.apply(&hook("PostToolUse", "", "Read", "b"), now()));
+        assert!(!s.apply(&hook("PreToolUse", "", "Read", "c"), now()));
+        assert_eq!(s.phase, Phase::Waiting(WaitReason::Permission));
+        assert_eq!((s.ask.as_ref().unwrap().detail.as_str(), s.last_line.as_str()), ("rm", "waiting on Bash"));
+        // Answered here, it is not there to be answered twice.
+        assert!(s.prompt_answered(now()));
+        assert_eq!((&s.phase, &s.ask, s.last_line.as_str()), (&Phase::Working, &None, "Read"));
+        assert!(!s.prompt_answered(now()));
+
+        // A subagent asks after the turn that sent it.
+        s.apply(&ev("Stop"), now());
+        assert!(s.apply(&hook("PermissionRequest", "a1", "Bash", "mv"), now()));
+        assert_eq!(s.ask.as_ref().unwrap().detail, "mv");
+        assert_eq!(s.last_line, "agent waiting on Bash");
+        assert!(s.apply(&hook("PostToolUse", "a1", "Bash", "mv"), now()));
+        assert_eq!((&s.phase, &s.ask), (&Phase::Done, &None));
+    }
+
+    #[test]
+    fn a_session_attached_again_is_unsure_until_its_turn_is_over() {
+        let mut s = Session::new("g1", "x", "");
+        s.apply(&ev("UserPromptSubmit"), now());
+        let mut p = ev("PermissionRequest");
+        p.tool_name = Some("Bash".into());
+        s.apply(&p, now());
+        let open = s.prompts.open();
+        let mut again = Session::new("g1", "x", "");
+        again.apply(&HookEvent::synthetic(HookEvent::REGISTER), now());
+        again.attached(open, false, now());
+        assert_eq!(again.phase, Phase::Waiting(WaitReason::Permission));
+        assert!(again.ask.is_some() && again.unsure);
+        again.prompt_answered(now());
+        assert!(again.unsure, "another may stand behind it");
+        again.apply(&ev("Stop"), now());
+        assert!(!again.unsure);
     }
 
     #[test]

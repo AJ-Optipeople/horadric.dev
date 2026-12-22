@@ -511,6 +511,8 @@ pub(super) fn adopt(
         runeword: None,
         chat: false,
         created: None,
+        prompts: Vec::new(),
+        rested: false,
     };
     {
         let mut n = lock(node);

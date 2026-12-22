@@ -4950,16 +4950,21 @@ impl App {
                 .claude_session_id
                 .as_deref()
                 .filter(|_| !saved.shell)
-                .and_then(|claude| transcript::mid_turn(&saved.cwd, claude))
-                .unwrap_or(false);
+                .and_then(|claude| transcript::mid_turn(&saved.cwd, claude));
             if let Ok(mut r) = self.shared.registry.lock() {
                 let now = SystemTime::now();
                 r.apply(&id, &HookEvent::synthetic(HookEvent::REGISTER), now);
                 // Between turns with agents out is not idle: an account
                 // switch would end them.
                 let waits = r.get(&id).is_some_and(|s| s.loot.waiting_on_own_work());
-                if busy || waits {
+                if busy == Some(true) || waits {
                     r.apply(&id, &HookEvent::synthetic("PreToolUse"), now);
+                }
+                // A prompt it shows is told by no hook again, so what is
+                // sent there waits until something sure says there is none.
+                if let Some(s) = r.get_mut(&id).filter(|_| !saved.shell) {
+                    let rests = horadric_core::prompts::at_rest(busy, waits, saved.rested);
+                    s.attached(saved.prompts.clone(), rests, now);
                 }
             }
             self.consoles.insert(id, console);
@@ -9599,6 +9604,9 @@ impl App {
         let event = state.event(&session.phase, session.waits_on.as_deref(), resync);
         if let Some(event) = event {
             r.apply(id, &event, SystemTime::now());
+        }
+        if let (Some((tool, input)), Some(s)) = (&state.ask, r.get_mut(id)) {
+            s.card_asks(tool, input, SystemTime::now());
         }
         drop(r);
         if state.gone {

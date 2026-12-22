@@ -233,6 +233,112 @@ impl Held {
     }
 }
 
+/// Where a session a message is held for stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// It takes a message.
+    Free,
+    /// It shows a prompt, works through one, or takes the last message in.
+    Busy,
+    /// Not running here, for now.
+    Gone,
+    /// Attached to again after a restart, and nothing tells whether it
+    /// shows a prompt.
+    Unknown,
+    Ended,
+}
+
+/// The session side of the queue, which types and tells.
+pub trait Post {
+    fn place(&mut self, id: &str) -> Place;
+    /// False when it did not take it, which is then tried again.
+    fn send(&mut self, held: &Held) -> bool;
+    /// Tells the Hireling of one lost. False when it can not hear it now.
+    fn tell(&mut self, held: &Held) -> bool;
+}
+
+/// The messages held, in the order they were sent, each with for how many
+/// ticks in a row nothing could be done about it.
+#[derive(Debug, Default)]
+pub struct Queue(Vec<(Held, u64)>);
+
+impl Queue {
+    pub fn new(held: Vec<Held>) -> Queue {
+        Queue(held.into_iter().map(|h| (h, 0)).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn held(&self) -> Vec<Held> {
+        self.0.iter().map(|(h, _)| h.clone()).collect()
+    }
+
+    pub fn push(&mut self, held: Held) {
+        self.0.push((held, 0));
+    }
+
+    /// Whether one is on its way to session `id`, so that the next goes
+    /// behind it.
+    pub fn waits(&self, id: &str) -> bool {
+        self.0.iter().any(|(h, _)| h.id == id && h.lost.is_none())
+    }
+
+    /// Once a second: at most one goes to each session, the oldest first,
+    /// so that each gets an Enter of its own. The human's stop and the
+    /// session's end lose the rest, and `within` ticks of a session gone
+    /// or unknown do too. True when the queue changed, to be saved.
+    pub fn tick(&mut self, stopped: bool, within: u64, post: &mut impl Post) -> bool {
+        let mut changed = false;
+        let mut first: Vec<String> = Vec::new();
+        let mut kept = Vec::new();
+        for (mut h, mut idle) in std::mem::take(&mut self.0) {
+            if h.lost.is_none() && stopped {
+                h.lost = Some("the human stopped the Hireling while it waited".into());
+                changed = true;
+            }
+            if h.lost.is_some() {
+                match stopped || !post.tell(&h) {
+                    true => kept.push((h, idle)),
+                    false => changed = true,
+                }
+                continue;
+            }
+            let place = post.place(&h.id);
+            idle = match place {
+                Place::Gone | Place::Unknown => idle + 1,
+                _ => 0,
+            };
+            let why = match place {
+                Place::Ended => Some("the session ended first"),
+                Place::Gone if idle >= within => Some("the session ended first"),
+                Place::Unknown if idle >= within => Some(
+                    "Horadric started again and can not tell whether that terminal shows a \
+                     prompt, which the message would have answered",
+                ),
+                _ => None,
+            };
+            if let Some(why) = why {
+                h.lost = Some(why.into());
+                changed = true;
+                kept.push((h, idle));
+                continue;
+            }
+            let turn = !first.contains(&h.id);
+            first.push(h.id.clone());
+            match turn && place == Place::Free && post.send(&h) {
+                true => changed = true,
+                false => kept.push((h, idle)),
+            }
+        }
+        // One may have come while these were sent.
+        kept.append(&mut self.0);
+        self.0 = kept;
+        changed
+    }
+}
+
 /// What `hireling_send` answers when the message waits, behind the prompt
 /// `asks` where there is one.
 pub fn waits_behind(name: &str, project: &str, asks: Option<&str>) -> String {
@@ -248,6 +354,16 @@ pub fn waits_behind(name: &str, project: &str, asks: Option<&str>) -> String {
              waits there."
         ),
     }
+}
+
+/// What `hireling_send` answers when Horadric started again and nothing
+/// has told since whether the session's terminal shows a prompt.
+pub fn waits_unsure(name: &str, project: &str) -> String {
+    format!(
+        "Not delivered yet: Horadric started again and can not tell yet whether {name} in \
+         {project} shows a prompt, which the message would answer. It goes by itself once the \
+         session's turn is over, and you are told if it can not."
+    )
 }
 
 /// A session the tools can name.
@@ -506,6 +622,100 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Desk {
+        place: Place,
+        takes: bool,
+        hears: bool,
+        sent: Vec<String>,
+        told: Vec<String>,
+    }
+
+    impl Post for Desk {
+        fn place(&mut self, _: &str) -> Place {
+            self.place
+        }
+        fn send(&mut self, h: &Held) -> bool {
+            if self.takes {
+                self.sent.push(h.text.clone());
+            }
+            self.takes
+        }
+        fn tell(&mut self, h: &Held) -> bool {
+            if self.hears {
+                self.told.push(h.undelivered());
+            }
+            self.hears
+        }
+    }
+
+    fn desk(place: Place) -> Desk {
+        Desk { place, takes: true, hears: true, sent: Vec::new(), told: Vec::new() }
+    }
+
+    fn held(id: &str, text: &str) -> Held {
+        Held {
+            id: id.into(),
+            name: id.into(),
+            project: "acme".into(),
+            text: text.into(),
+            lost: None,
+        }
+    }
+
+    #[test]
+    fn held_messages_go_in_order_one_at_a_time_and_once() {
+        let mut q = Queue::new(vec![held("a", "1"), held("a", "2"), held("b", "3")]);
+        let mut d = desk(Place::Busy);
+        assert!(!q.tick(false, 3, &mut d) && d.sent.is_empty());
+        d.place = Place::Free;
+        assert!(q.tick(false, 3, &mut d));
+        assert_eq!(d.sent, ["1", "3"]);
+        assert!(q.waits("a") && !q.waits("b"));
+        // One it does not take stays, and is not lost.
+        d.takes = false;
+        assert!(!q.tick(false, 3, &mut d));
+        d.takes = true;
+        assert!(q.tick(false, 3, &mut d) && q.is_empty());
+        assert!(!q.tick(false, 3, &mut d));
+        assert_eq!(d.sent, ["1", "3", "2"]);
+    }
+
+    #[test]
+    fn a_stop_or_an_end_loses_them_and_the_hireling_is_told_once() {
+        let mut q = Queue::new(vec![held("a", "1")]);
+        let mut d = desk(Place::Free);
+        assert!(q.tick(true, 3, &mut d));
+        assert!(!q.waits("a") && d.sent.is_empty() && d.told.is_empty());
+        d.hears = false;
+        assert!(!q.tick(false, 3, &mut d) && q.held().len() == 1);
+        d.hears = true;
+        assert!(q.tick(false, 3, &mut d) && q.is_empty());
+        assert_eq!((d.sent.len(), d.told.len()), (0, 1));
+
+        q.push(held("a", "2"));
+        d.place = Place::Ended;
+        q.tick(false, 3, &mut d);
+        q.tick(false, 3, &mut d);
+        assert!(q.is_empty() && d.sent.is_empty() && d.told.len() == 2);
+    }
+
+    #[test]
+    fn after_a_reload_they_wait_for_the_terminal_to_be_known_but_not_for_ever() {
+        let before = Queue::new(vec![held("a", "1"), held("a", "2")]);
+        let mut q = Queue::new(before.held());
+        let mut d = desk(Place::Unknown);
+        q.tick(false, 3, &mut d);
+        d.place = Place::Free;
+        q.tick(false, 3, &mut d);
+        assert_eq!(d.sent, ["1"]);
+        d.place = Place::Unknown;
+        for _ in 0..4 {
+            q.tick(false, 3, &mut d);
+        }
+        assert!(q.is_empty() && d.sent == ["1"]);
+        assert!(d.told[0].contains("can not tell"), "{:?}", d.told);
+    }
 
     fn c(id: &str, name: &str, project: &str) -> Candidate {
         Candidate {

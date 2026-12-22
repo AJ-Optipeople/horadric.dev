@@ -93,6 +93,7 @@ pub mod placing;
 pub mod portal;
 pub mod presence;
 pub mod program_status;
+pub mod prompts;
 pub mod rarity;
 pub mod reflex;
 pub mod registry;

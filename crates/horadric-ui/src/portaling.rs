@@ -1259,6 +1259,11 @@ impl Serve for Here<'_> {
         } else if let Some(c) = self.0.consoles.get(id) {
             c.note_typed_from_afar();
             c.write(data.as_bytes().to_vec());
+            if let Ok(mut r) = self.0.shared.registry.lock() {
+                if let Some(s) = r.get_mut(id) {
+                    s.typed(data.as_bytes(), SystemTime::now());
+                }
+            }
         }
     }
 

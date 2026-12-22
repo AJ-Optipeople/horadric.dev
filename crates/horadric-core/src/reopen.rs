@@ -91,6 +91,8 @@ mod tests {
                 runeword: None,
                 chat: true,
                 created: None,
+                prompts: Vec::new(),
+                rested: false,
             },
             project: project.into(),
             at: 0,

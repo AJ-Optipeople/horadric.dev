@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use horadric_core::ask::{Ask, Kind};
-use horadric_core::hireling_reach::{self as reach, Candidate, Held, Staged};
+use horadric_core::hireling_reach::{self as reach, Candidate, Held, Place, Queue, Staged};
+use horadric_core::prompts::{at_rest, Prompt};
 use horadric_core::saved::SavedState;
 use horadric_core::session::Phase;
 use horadric_hooks::listener::{BrowserCall, Reply};
@@ -86,20 +87,24 @@ struct Waiting {
 
 thread_local! {
     static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
-    /// Messages for sessions that show a prompt, and for how many ticks in
-    /// a row each found its session not running.
-    static HELD: RefCell<Vec<(Held, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Messages for sessions that can not take them yet.
+    static HELD: RefCell<Queue> = RefCell::new(Queue::default());
+    /// The prompts open when the state was last saved for them, and how
+    /// many ticks there were.
+    static OPEN: RefCell<(Vec<Prompt>, u64)> = const { RefCell::new((Vec::new(), 0)) };
 }
+
+/// How many ticks apart the transcript of a terminal attached to again is
+/// read, for whether its turn is over.
+const READ_EVERY: u64 = 5;
 
 /// The messages held before the reload.
 pub(crate) fn load(saved: &SavedState) {
-    HELD.with(|h| {
-        *h.borrow_mut() = saved.hireling_held.iter().map(|h| (h.clone(), 0)).collect();
-    });
+    HELD.set(Queue::new(saved.hireling_held.clone()));
 }
 
 pub(crate) fn save(saved: &mut SavedState) {
-    saved.hireling_held = HELD.with(|h| h.borrow().iter().map(|(h, _)| h.clone()).collect());
+    saved.hireling_held = HELD.with(|h| h.borrow().held());
 }
 
 fn word<'a>(body: &'a Value, key: &str) -> &'a str {
@@ -595,6 +600,11 @@ impl App {
         if !self.folios.contains_key(id) {
             let c = self.consoles.get(id).filter(|c| c.exit_code().is_none())?;
             c.write(choice.keys.into_bytes());
+            // Its command may run for long: a second yes must not find the
+            // prompt open and type its key into nothing.
+            if let Some(s) = self.shared.registry.lock().ok()?.get_mut(id) {
+                s.prompt_answered(std::time::SystemTime::now());
+            }
             return Some(Ok(format!("Answered with \"{}\".", choice.label)));
         }
         if ask.kind == Kind::Question {
@@ -630,27 +640,29 @@ impl App {
             return answer.map(|a| format!("{name} in {project}: {a}"));
         }
         let folio = self.folios.contains_key(id);
-        let queued = HELD.with(|h| h.borrow().iter().any(|(h, _)| h.id == id && h.lost.is_none()));
+        let queued = HELD.with(|h| h.borrow().waits(id));
         let holds = match folio {
-            true => !crate::folio::ready(id),
-            false => asks.is_some(),
+            true => !crate::folio::ready(id) && asks.is_some(),
+            // Behind the one typed a moment ago too, whose Enter is still to
+            // come: the two would go as one.
+            false => asks.is_some() || self.enter_due(id) || self.unsure(id),
         };
         let told = asks.as_ref().map(Ask::told);
-        if queued || (holds && asks.is_some()) {
+        if queued || holds {
             HELD.with(|h| {
-                h.borrow_mut().push((
-                    Held {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        project: project.to_string(),
-                        text: text.to_string(),
-                        lost: None,
-                    },
-                    0,
-                ))
+                h.borrow_mut().push(Held {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    project: project.to_string(),
+                    text: text.to_string(),
+                    lost: None,
+                })
             });
             self.save();
-            return Ok(reach::waits_behind(name, project, told.as_deref()));
+            return Ok(match told.is_none() && !folio && self.unsure(id) {
+                true => reach::waits_unsure(name, project),
+                false => reach::waits_behind(name, project, told.as_deref()),
+            });
         }
         let went = match folio {
             true => crate::folio::prompt_human(id, text),
@@ -707,64 +719,65 @@ impl App {
         }
     }
 
-    /// Once a tick: the messages held behind a prompt go once it is gone,
-    /// one for each session at a time, so that each gets its own Enter.
-    /// The human's stop and the session's end drop them, and the Hireling
-    /// is told of those once the human has spoken again.
+    /// Whether a text typed into terminal `id` still waits for its Enter.
+    fn enter_due(&self, id: &str) -> bool {
+        self.tasks.enters.iter().any(|(e, _)| e == id)
+    }
+
+    /// Whether terminal `id` was attached to again and may show a prompt
+    /// nobody here has heard of.
+    pub(crate) fn unsure(&self, id: &str) -> bool {
+        self.consoles.contains_key(id)
+            && (self.shared.registry.lock()).is_ok_and(|r| r.get(id).is_some_and(|s| s.unsure))
+    }
+
+    /// Once a tick: the messages held go to the sessions that take them
+    /// now ([`Queue::tick`]). The prompts open are saved as they change, so
+    /// that a restart knows of them.
     fn held_tend(&mut self, stopped: bool) {
-        let held = HELD.with(|h| std::mem::take(&mut *h.borrow_mut()));
-        if held.is_empty() {
-            return;
+        let open: Vec<Prompt> = (self.shared.registry.lock())
+            .map(|r| {
+                let mut all: Vec<_> = r.all().filter(|s| self.consoles.contains_key(&s.id)).collect();
+                all.sort_by(|a, b| a.id.cmp(&b.id));
+                all.into_iter().flat_map(|s| s.prompts.open()).collect()
+            })
+            .unwrap_or_default();
+        let mut changed = OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            o.1 += 1;
+            let new = o.0 != open;
+            o.0 = open;
+            new
+        });
+        let mut queue = HELD.take();
+        if !queue.is_empty() {
+            changed |= queue.tick(stopped, BACK_WITHIN.as_secs(), self);
         }
-        let before = held.len();
-        let mut changed = false;
-        let mut behind = std::collections::HashSet::new();
-        let mut kept = Vec::new();
-        for (mut h, mut gone) in held {
-            if h.lost.is_none() && stopped {
-                h.lost = Some("the human stopped the Hireling while it waited".into());
-                changed = true;
-            }
-            if h.lost.is_some() {
-                if stopped || !super::report_undelivered(&h) {
-                    kept.push((h, gone));
-                }
-                continue;
-            }
-            let runs = self.runs_here(&h.id) || self.prompt_of(&h.id).is_some();
-            let ended = (self.shared.registry.lock()).is_ok_and(|r| {
-                r.get(&h.id).is_none_or(|s| matches!(s.phase, Phase::Ended))
-            });
-            gone = if runs { 0 } else { gone + 1 };
-            if ended || gone >= BACK_WITHIN.as_secs() {
-                h.lost = Some("the session ended first".into());
-                changed = true;
-                kept.push((h, gone));
-                continue;
-            }
-            let folio = self.folios.contains_key(&h.id);
-            let free = match folio {
-                true => crate::folio::ready(&h.id),
-                false => {
-                    runs && self.prompt_of(&h.id).is_none()
-                        && !self.tasks.enters.iter().any(|(id, _)| *id == h.id)
-                }
-            };
-            let first = behind.insert(h.id.clone());
-            let went = first
-                && free
-                && match folio {
-                    true => crate::folio::prompt_human(&h.id, &h.text),
-                    false => self.send_prompt(&h.id, &h.text),
-                };
-            if !went {
-                kept.push((h, gone));
-            }
-        }
-        changed |= kept.len() != before;
-        HELD.with(|h| *h.borrow_mut() = kept);
+        HELD.set(queue);
         if changed {
             self.save();
+        }
+    }
+
+    /// Where terminal `id`, attached to again, stands by its transcript: a
+    /// turn over there leaves no prompt.
+    pub(crate) fn place_unsure(&mut self, id: &str) -> Place {
+        let Ok(mut r) = self.shared.registry.lock() else {
+            return Place::Busy;
+        };
+        let Some(s) = r.get_mut(id) else {
+            return Place::Ended;
+        };
+        let mid = (s.claude_session_id.as_deref())
+            .and_then(|c| horadric_hooks::transcript::mid_turn(&s.cwd, c));
+        match mid {
+            _ if at_rest(mid, s.waiting_on_own_work(), false) => {
+                s.at_rest(std::time::SystemTime::now());
+                Place::Free
+            }
+            None => Place::Unknown,
+            // The turn goes on or waits on a prompt: its end tells.
+            Some(_) => Place::Busy,
         }
     }
 
@@ -840,6 +853,44 @@ impl App {
             Some(id) => self.reveal(&id, false),
             None => crate::orb::set_line("Nothing to show yet: the Hireling has no session up."),
         }
+    }
+}
+
+impl reach::Post for App {
+    fn place(&mut self, id: &str) -> Place {
+        let ended = (self.shared.registry.lock())
+            .is_ok_and(|r| r.get(id).is_none_or(|s| matches!(s.phase, Phase::Ended)));
+        let asks = self.prompt_of(id).is_some();
+        if ended {
+            Place::Ended
+        } else if self.folios.contains_key(id) && (crate::folio::ready(id) || asks) {
+            match crate::folio::ready(id) {
+                true => Place::Free,
+                false => Place::Busy,
+            }
+        } else if !self.runs_here(id) {
+            Place::Gone
+        } else if asks || self.enter_due(id) || self.folios.contains_key(id) {
+            Place::Busy
+        } else if self.unsure(id) {
+            match OPEN.with(|o| o.borrow().1).is_multiple_of(READ_EVERY) {
+                true => self.place_unsure(id),
+                false => Place::Unknown,
+            }
+        } else {
+            Place::Free
+        }
+    }
+
+    fn send(&mut self, h: &Held) -> bool {
+        match self.folios.contains_key(&h.id) {
+            true => crate::folio::prompt_human(&h.id, &h.text),
+            false => self.send_prompt(&h.id, &h.text),
+        }
+    }
+
+    fn tell(&mut self, h: &Held) -> bool {
+        super::report_undelivered(h)
     }
 }
 

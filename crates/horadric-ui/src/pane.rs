@@ -1731,6 +1731,13 @@ impl Pane {
             selected || scrolled
         });
         self.console.note_typed();
+        // An answer to the prompt it shows: no hook tells of one before
+        // the command it allowed is over.
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get_mut(&self.console.id) {
+                s.typed(&bytes, std::time::SystemTime::now());
+            }
+        }
         self.caret_since.set(Instant::now());
         self.keyed.set(Some(Instant::now()));
         self.console.write(bytes);

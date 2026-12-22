@@ -4,6 +4,7 @@
 
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::session::{Phase, WaitReason};
@@ -16,7 +17,7 @@ pub const DETAIL_MAX: usize = 2000;
 /// on Claude Code's prompt.
 const ESC: &str = "\u{1b}";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     /// May it run a tool.
     Permission,
@@ -37,13 +38,13 @@ impl Kind {
 }
 
 /// A choice on the agent's prompt, and what to type to pick it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
     pub keys: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub kind: Kind,
     pub tool: Option<String>,
