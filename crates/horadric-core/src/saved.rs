@@ -313,6 +313,9 @@ pub struct SavedState {
     /// on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hireling_goals_cut: Vec<String>,
+    /// Messages the Hireling holds for sessions that show a prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hireling_held: Vec<crate::hireling_reach::Held>,
     /// Whether the Hireling's cube floats in fog (orb/float.rs). None is
     /// on, the default, so a state file that never said is on too; only
     /// turning it off in Settings writes it.

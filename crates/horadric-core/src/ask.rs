@@ -6,6 +6,8 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
+use crate::session::{Phase, WaitReason};
+
 /// The most of a command or a question a phone is sent. A heredoc can run
 /// to pages, and a card shows a few lines.
 pub const DETAIL_MAX: usize = 2000;
@@ -125,6 +127,73 @@ impl Ask {
         }
     }
 
+    /// Whether a terminal in `phase` shows a prompt that takes keys, so
+    /// that text typed there, or the Enter behind it, could choose on it.
+    /// A question put in plain words is not one: the reply is typed.
+    pub fn takes_keys(phase: &Phase, ask: Option<&Ask>) -> bool {
+        match phase {
+            Phase::Waiting(WaitReason::Permission | WaitReason::Dialog) => true,
+            Phase::Waiting(WaitReason::Input) => ask.is_some_and(|a| a.kind != Kind::Input),
+            _ => false,
+        }
+    }
+
+    /// The choice `text` is and nothing more: its name, its number, or a
+    /// yes, a no or an always in English or Danish. None for any other
+    /// words, which are a message and must choose nothing.
+    pub fn answered_by(&self, text: &str) -> Option<Choice> {
+        let said = bare(text);
+        if said.is_empty() || self.kind == Kind::Input {
+            return None;
+        }
+        if let Some(c) = (self.options.iter()).find(|c| {
+            bare(&c.label) == said || bare(c.label.split('(').next().unwrap_or_default()) == said
+        }) {
+            return Some(c.clone());
+        }
+        if let Some(n) = number(&said) {
+            return match self.options.get(n - 1) {
+                // The number as the prompt itself counts, which may offer a
+                // choice the hook did not tell of.
+                Some(c) => Some(choice(&c.label, &n.to_string())),
+                None if self.options.is_empty() || self.kind == Kind::Permission => {
+                    Some(choice(&n.to_string(), &n.to_string()))
+                }
+                None => None,
+            };
+        }
+        let sense = sense(text)?;
+        let mut same = (self.options.iter()).filter(|c| {
+            let first = c.label.split([',', '(', '.', ':']).next().unwrap_or_default();
+            self::sense(first) == Some(sense)
+        });
+        match (same.next(), same.next(), sense) {
+            (Some(c), None, _) => Some(c.clone()),
+            // A plan's prompt, whose choices no hook tells.
+            (None, _, Sense::Yes) if self.unnamed() => Some(choice("Yes", "1")),
+            (None, _, Sense::No) if self.unnamed() => Some(choice("No", ESC)),
+            _ => None,
+        }
+    }
+
+    fn unnamed(&self) -> bool {
+        self.options.is_empty() && self.kind == Kind::Permission
+    }
+
+    /// What is asked and what it can be answered with, to be told on.
+    pub fn told(&self) -> String {
+        let tool = match (&self.tool, &self.kind) {
+            (Some(t), Kind::Permission) => format!("May it use {t}? "),
+            _ => String::new(),
+        };
+        let names: Vec<&str> = self.options.iter().map(|c| c.label.as_str()).collect();
+        let choices = match names.is_empty() {
+            true => String::new(),
+            false => format!(" Choices: {}.", names.join(", ")),
+        };
+        format!("{tool}{}{choices}", self.detail).trim().to_string()
+    }
+
     /// As a phone is sent it, `since` in Unix seconds.
     pub fn to_json(&self) -> Value {
         let options: Vec<Value> = self
@@ -144,6 +213,63 @@ impl Ask {
             "since": since,
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sense {
+    Yes,
+    No,
+    Always,
+}
+
+/// Lower case, with only single spaces between the words.
+fn bare(text: &str) -> String {
+    let text = text.to_lowercase().replace(['\'', '\u{2019}'], "");
+    let words: Vec<&str> = (text.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.join(" ")
+}
+
+/// A choice's number, from 1 to 9, alone or with a word that says it is one.
+fn number(said: &str) -> Option<usize> {
+    let n = said.rsplit_once(' ').map_or(Some(said), |(before, n)| {
+        let of = ["option", "choice", "number", "valg", "nummer", "mulighed"];
+        of.contains(&before).then_some(n)
+    })?;
+    n.parse().ok().filter(|n| (1..=9).contains(n))
+}
+
+/// Whether `text` says yes, no or always and nothing else: every part of
+/// it does, and they agree. "No, use port 80" is more than a no.
+fn sense(text: &str) -> Option<Sense> {
+    let mut parts = (text.split([',', '.', '!', ';', '\n']))
+        .map(bare)
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.as_str() {
+            "yes" | "y" | "yeah" | "yep" | "yup" | "sure" | "ok" | "okay" | "allow" | "approve"
+            | "approved" | "go ahead" | "do it" | "yes please" | "please do" | "allow it"
+            | "approve it" | "yes go ahead" | "yes do it" | "ja" | "jo" | "jep" | "ja tak"
+            | "tillad" | "godkend" | "tillad det" | "godkend det" | "gør det" | "ja gør det" => {
+                Some(Sense::Yes)
+            }
+            "no" | "n" | "nope" | "deny" | "refuse" | "reject" | "decline" | "no thanks"
+            | "no thank you" | "dont" | "dont do it" | "nej" | "næ" | "nej tak" | "afvis"
+            | "lad være" => Some(Sense::No),
+            "always" | "yes always" | "always allow" | "allow always" | "dont ask again"
+            | "altid" | "ja altid" | "tillad altid" | "spørg ikke igen" => Some(Sense::Always),
+            _ => None,
+        });
+    let mut sense = parts.next()??;
+    for next in parts {
+        sense = match (sense, next?) {
+            (a, b) if a == b => a,
+            // "Yes, always."
+            (Sense::Yes, Sense::Always) => Sense::Always,
+            _ => return None,
+        };
+    }
+    Some(sense)
 }
 
 fn choice(label: &str, keys: &str) -> Choice {
@@ -226,6 +352,65 @@ mod tests {
         let labels: Vec<_> = a.options.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["Yes", "Always", "No"]);
         assert_eq!(a.options[1].keys, "2");
+    }
+
+    #[test]
+    fn only_words_that_are_an_answer_choose() {
+        let keys = |a: &Ask, said: &str| a.answered_by(said).map(|c| c.keys);
+        let may = Ask::permission("Bash", Some(&json!({"command": "ls"})), true, t0());
+        for yes in ["Yes.", "ja", "Ja tak!", "Yes, go ahead", "1", "option 1"] {
+            assert_eq!(keys(&may, yes).as_deref(), Some("1"), "{yes}");
+        }
+        for no in ["no", "Nej", "nej tak"] {
+            assert_eq!(keys(&may, no).as_deref(), Some(ESC), "{no}");
+        }
+        for always in ["always", "Ja, altid", "2"] {
+            assert_eq!(keys(&may, always).as_deref(), Some("2"), "{always}");
+        }
+        // The prompt counts its own choices.
+        assert_eq!(keys(&may, "3").as_deref(), Some("3"));
+        for message in [
+            "No, use port 80",
+            "Yes, but run the tests first",
+            "Also fix the footer",
+            "10",
+            "",
+        ] {
+            assert_eq!(keys(&may, message), None, "{message}");
+        }
+        // Always was not offered.
+        let once = Ask::permission("Bash", None, false, t0());
+        assert_eq!(keys(&once, "always"), None);
+        // A plan's choices are not known.
+        let plan = Ask::permission("ExitPlanMode", None, false, t0());
+        assert_eq!(keys(&plan, "yes").as_deref(), Some("1"));
+        assert_eq!(keys(&plan, "nej").as_deref(), Some(ESC));
+
+        let which = |options: Value| {
+            let q = json!({"questions": [{"question": "Which?", "options": options}]});
+            Ask::question(&q, t0()).unwrap()
+        };
+        let color = which(json!([{"label": "Red (Recommended)"}, {"label": "No preference"}]));
+        assert_eq!(keys(&color, "red").as_deref(), Some("1"));
+        assert_eq!(keys(&color, "2").as_deref(), Some("2"));
+        for none in ["no", "yes", "3", "blue"] {
+            assert_eq!(keys(&color, none), None, "{none}");
+        }
+        let go = which(json!([{"label": "Yes, ship it"}, {"label": "Nej"}]));
+        assert_eq!(keys(&go, "ja").as_deref(), Some("1"));
+        assert_eq!(keys(&go, "no").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_question_in_plain_words_is_answered_by_typing() {
+        let waits = |r| Phase::Waiting(r);
+        let words = Ask::input("Which port?", t0());
+        assert!(!Ask::takes_keys(&waits(WaitReason::Input), Some(&words)));
+        assert!(!Ask::takes_keys(&Phase::Working, None));
+        assert!(!Ask::takes_keys(&waits(WaitReason::Error("x".into())), None));
+        assert!(Ask::takes_keys(&waits(WaitReason::Permission), None));
+        assert!(Ask::takes_keys(&waits(WaitReason::Dialog), Some(&words)));
+        assert_eq!(words.answered_by("yes"), None);
     }
 
     #[test]

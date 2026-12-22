@@ -46,7 +46,7 @@ pub(crate) mod goals;
 mod guard;
 pub(crate) mod held_key;
 pub(crate) mod phone;
-mod reach;
+pub(super) mod reach;
 pub(crate) mod reflex;
 mod settings;
 mod talker;
@@ -788,6 +788,16 @@ pub(super) fn report(told: String, task: &str, said: &str) {
             since: Instant::now(),
         })
     });
+}
+
+/// Has the talker told that `held` never went. False when it is not the
+/// moment: the human's own turn goes first.
+fn report_undelivered(held: &horadric_core::hireling_reach::Held) -> bool {
+    let free = with(|s| !s.turn_out && s.waiting.is_empty() && s.reports.is_empty());
+    if free {
+        report(held.undelivered(), &held.text, "");
+    }
+    free
 }
 
 /// A talker is gone, by whoever's doing: what it asked for itself, and

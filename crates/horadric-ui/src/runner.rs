@@ -115,7 +115,14 @@ impl Host for App {
         App::send_prompt(self, id, text)
     }
     fn press_enter(&mut self, id: &str) {
-        if let Some(c) = self.consoles.get(id).filter(|c| c.exit_code().is_none()) {
+        let live = self.consoles.get(id).filter(|c| c.exit_code().is_none());
+        if live.is_some() && self.prompt_of(id).is_some() {
+            // A prompt came up between the text and its Enter, which would
+            // take the choice marked on it: pressed once that is answered.
+            self.tasks.enters.push((id.to_string(), std::time::Instant::now()));
+            return;
+        }
+        if let Some(c) = live {
             c.write(b"\r".to_vec());
         }
     }

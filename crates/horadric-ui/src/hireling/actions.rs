@@ -574,7 +574,12 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                     .map(|s| format!("{}: {s}", name(id)))
                     .map_err(|e| format!("{}: {e}", name(id)));
             }
-            terminal_card(id, card, &name(id))
+            let say = match card {
+                Card::Allow => "yes",
+                Card::Always => "always",
+                Card::Refuse => "no",
+            };
+            terminal_answer(id, say, &name(id))
         }
         Deed::AnswerQuestion => {
             let id = t.session()?;
@@ -583,11 +588,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                 answers.insert(0, first);
             }
             if !chat(id) {
-                return Err(format!(
-                    "{} is a terminal: read its options with hireling_sessions and type the \
-                     number with hireling_send.",
-                    name(id)
-                ));
+                return match answers.as_slice() {
+                    [one] => terminal_answer(id, one, &name(id)),
+                    _ => Err("Say the one answer to give, by its name or number.".into()),
+                };
             }
             folio::answer_question(id, &answers).map(|s| format!("{}: {s}", name(id)))
         }
@@ -723,26 +727,18 @@ fn stone_label(s: &crate::render::TomeStone) -> Option<String> {
     s.label.clone()
 }
 
-/// Answers the prompt a terminal session waits on with the keys the human
-/// has for it: Enter takes the first choice, Esc refuses.
-fn terminal_card(id: &str, card: Card, name: &str) -> Result<String, String> {
-    if card == Card::Always {
-        return Err(format!(
-            "{name} is a terminal, whose choices are its own: type the number with hireling_send."
-        ));
-    }
-    let done = app(|a| {
-        let asks = a.shared.registry.lock().ok()?.get(id)?.phase.asks();
-        let c = a.consoles.get(id).filter(|c| asks && c.exit_code().is_none())?;
-        let keys: &[u8] = if card == Card::Allow { b"\r" } else { b"\x1b" };
-        c.write(keys.to_vec());
-        Some(())
-    })?;
-    match (done, card) {
-        (None, _) => Err(format!("{name} waits on nothing.")),
-        (Some(()), Card::Refuse) => Ok(format!("Refused what {name} asked.")),
-        (Some(()), _) => Ok(format!("Allowed what {name} asked.")),
-    }
+/// Answers the prompt a terminal session shows with `text`, by the keys
+/// the human has for it.
+fn terminal_answer(id: &str, text: &str, name: &str) -> Result<String, String> {
+    app(|a| {
+        let ask = a.prompt_of(id).ok_or(format!("{name} waits on nothing."))?;
+        let told = ask.told();
+        let answer = a.answer_prompt(id, &ask, text);
+        answer.unwrap_or_else(|| {
+            Err(format!("That is no answer {name} takes, so nothing was typed. It asks: {told}"))
+        })
+    })?
+    .map(|s| format!("{name}: {s}"))
 }
 
 /// Whether running the line ends the Hireling's turn with it, so the

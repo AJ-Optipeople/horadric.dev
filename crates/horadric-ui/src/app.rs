@@ -851,6 +851,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
         saved.hireling_doer_model.clone(),
     );
     hireling::goals::load(&saved);
+    hireling::reach::load(&saved);
     crate::orb::set_fog(saved.hireling_fog.unwrap_or(true));
     crate::orb::set_simple(saved.hireling_simple_cube);
     crate::orb::set_face(saved.hireling_face);
@@ -10218,6 +10219,7 @@ impl App {
         };
         hireling::held_key::save(&mut state);
         hireling::goals::save(&mut state);
+        hireling::reach::save(&mut state);
         state
     }
 
