@@ -211,11 +211,13 @@ pub(crate) fn is_doer(id: &str) -> bool {
 }
 
 /// Whether session `id`, of the project `key` the app knows it by, is the
-/// Hireling's own, the talker or the doer, for the questions it is spared.
-/// Both the folder it was started in, which a session can not change, and
-/// the name the app gave it. The caller has shown the session's key.
+/// Hireling's own, the talker or the doer, for the questions it is spared:
+/// started by the app, and by its id no goal's brain. The caller has shown
+/// the session's key.
 pub(crate) fn own_session(key: &str, id: &str) -> bool {
-    talker::is_folder(std::path::Path::new(key)) && (talker::is_talker(id) || is_doer(id))
+    super::owns(id)
+        && talker::is_folder(std::path::Path::new(key))
+        && (talker::is_talker(id) || is_doer(id))
 }
 
 impl App {

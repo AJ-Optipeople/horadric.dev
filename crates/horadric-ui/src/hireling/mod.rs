@@ -53,7 +53,7 @@ mod settings;
 mod talker;
 
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
-pub(crate) use owned::own;
+pub(crate) use owned::{all_met, disown, met, no_start, own, owns};
 pub(crate) use talker::{env_for, forget_saved, is_folder};
 
 use std::cell::RefCell;

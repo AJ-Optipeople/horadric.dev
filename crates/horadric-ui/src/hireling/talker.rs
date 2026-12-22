@@ -1,10 +1,9 @@
 //! Starting the talker: its folder, its flags and its environment.
 //!
-//! The app knows a Hireling session by its folder, `hireling` in the
-//! state folder, as it knows the companion's by `companion`. The session
-//! can not change the folder it was started in, so it can not opt out of
-//! the rules hung on it. The doer works in the same folder and is under
-//! the same rules; the talker is told from it by its name.
+//! The app knows a Hireling session by having started it ([`super::owned`]),
+//! never by its folder or its name, which another session could give one it
+//! starts. They all work in one folder, `hireling` in the state folder; the
+//! talker is told from the doer beside it by its name.
 //!
 //! The folder is the Hireling's home, its memory and its rules, and never
 //! a project (decided 2026-12-15): its sessions belong to the orb. They are
@@ -30,8 +29,8 @@ pub(crate) fn folder() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Whether `dir` is the Hireling's folder, by its project key as
-/// [`App::hireling_owns`] goes by a session's.
+/// Whether `dir` is the Hireling's folder, by its project key. It says
+/// nothing of whose a session in it is ([`App::hireling_owns`]).
 pub(crate) fn is_folder(dir: &Path) -> bool {
     is_key(&folder_key(&dir.to_string_lossy()))
 }
@@ -163,12 +162,10 @@ impl App {
         })
     }
 
-    /// Whether session `id` is one of the Hireling's, the talker or the
-    /// doer: its project is the Hireling's folder.
+    /// Whether session `id` is one of the Hireling's: the talker, the doer
+    /// or a goal's brain, started by the app itself.
     pub(crate) fn hireling_owns(&self, id: &str) -> bool {
-        // Not by `folder`, which makes the folder: a make that failed for a
-        // moment would take every Hireling rule off its sessions.
-        self.project_of(id).is_some_and(|key| is_key(&key))
+        super::owns(id)
     }
 
     /// Starts the talker: hidden, quiet, a Folio with only the takeover
@@ -224,9 +221,9 @@ pub(crate) fn forget_saved(saved: &mut horadric_core::SavedState) {
 }
 
 /// What a Hireling session's process gets in its environment beside a
-/// session's own, by the folder it starts in: nothing for any other.
-pub(crate) fn env_for(dir: &Path) -> Vec<(String, String)> {
-    match is_folder(dir) {
+/// session's own: nothing for any other session `id`.
+pub(crate) fn env_for(id: &str) -> Vec<(String, String)> {
+    match super::owns(id) {
         true => talk::env(),
         false => Vec::new(),
     }

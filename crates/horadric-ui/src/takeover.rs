@@ -585,7 +585,7 @@ fn commits(r: &Request) -> bool {
     }
 }
 
-/// The yes to a call. `hireling` is the app's own knowing by the folder
+/// The yes to a call. `hireling` is the app's own knowing by the id
 /// (`App::hireling_owns`), which the engine goes by over its env, since
 /// the app takes the call for the Hireling's (no glide). `at` is when the app's
 /// stops took this yes (`hireling_touch::act`), on the stops' clock, so a
@@ -1324,8 +1324,7 @@ impl App {
             Ok(r) => r,
             Err(e) => return call.reply.send(json!({ "error": e })),
         };
-        // The app knows its own Hireling by the folder the session started
-        // in, which the session can not change.
+        // The app knows its own Hireling by having started it itself.
         let owned = self.hireling_owns(&call.session);
         request.risky |= unjudged(&request, owned);
         let reflex = call.body.get("reflex") == Some(&json!(true));

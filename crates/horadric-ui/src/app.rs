@@ -5208,6 +5208,9 @@ impl App {
         let folder = folder_name(&cwd);
         let base = name.clone().unwrap_or_else(|| folder.clone());
         let id = self.unique_id(&base);
+        if let Some(why) = hireling::no_start(&cwd, &id) {
+            return Err(why);
+        }
         let branch = name.as_deref().unwrap_or("session").to_string();
         let shown = name.unwrap_or(folder);
         let cwd = self.own_tree(&id, &branch, cwd, &args, agent, own_tree);
@@ -5845,6 +5848,11 @@ impl App {
             .is_some_and(|c| c.exit_code().is_none())
         {
             return Err(format!("{id} is already running"));
+        }
+        if matches!(run, Run::Agent(_)) {
+            if let Some(why) = hireling::no_start(&cwd, id) {
+                return Err(why);
+            }
         }
         // An attached pane is started like a shell, untagged: the session's
         // hooks come from the daemon, not from this console.
@@ -8202,6 +8210,14 @@ impl App {
     }
 
     fn unique_id(&self, base: &str) -> String {
+        let id = self.free_id(base);
+        // One of the Hireling's may have had it, gone by itself since: an id
+        // counts the seconds of a day.
+        hireling::disown(&id);
+        id
+    }
+
+    fn free_id(&self, base: &str) -> String {
         let id = session_id(base, SystemTime::now());
         let taken = |candidate: &str| {
             self.consoles.contains_key(candidate)
@@ -9261,6 +9277,9 @@ impl App {
         }
         let folder = folder_name(&dir);
         let id = id.unwrap_or_else(|| self.unique_id(name.as_deref().unwrap_or(&folder)));
+        if let Some(why) = hireling::no_start(&dir, &id) {
+            return Err(why);
+        }
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
@@ -9288,6 +9307,9 @@ impl App {
         };
         if let Err(e) = started {
             self.tasks.prompts.remove(&id);
+            if !existed {
+                hireling::disown(&id);
+            }
             // A worktree the session never started in holds nothing.
             if let Some((w, _)) = self.new_trees.remove(&id) {
                 worktree::remove(w);
@@ -9393,7 +9415,7 @@ impl App {
             "1".into(),
         ));
         env_set.extend(self.shared.defaults().env());
-        env_set.extend(hireling::env_for(&dir));
+        env_set.extend(hireling::env_for(id));
         // The host, claude and `horadric mcp` all mark in the turn, and in
         // this app's file whatever their own state folder would be.
         let file = horadric_core::hireling_trace::path(horadric_hooks::state_dir().as_deref());
@@ -9473,7 +9495,7 @@ impl App {
             ..HookEvent::synthetic(HookEvent::REGISTER)
         };
         if let Ok(mut r) = self.shared.registry.lock() {
-            if hireling::is_folder(dir) {
+            if hireling::owns(id) {
                 r.hide(id);
             }
             r.apply(id, &register, SystemTime::now());
@@ -9496,6 +9518,13 @@ impl App {
     fn reattach_folios(&mut self) {
         for found in crate::folio::reattach() {
             let crate::folio::Found { id, dir, tag } = found;
+            hireling::met(&id, &dir);
+            // A brain nobody wrote down would be refused its calls for good:
+            // its goal starts another instead.
+            if hireling::goals::is_brain(&id) && hireling::no_start(&dir, &id).is_some() {
+                crate::folio::close(&id);
+                continue;
+            }
             // Saved as a paused chat too: the host it still has wins.
             if let Some(saved) = self.paused.remove(&id) {
                 self.folio_args.insert(id.clone(), saved.args);
@@ -9507,6 +9536,7 @@ impl App {
             self.folios
                 .insert(id.clone(), Console::folio(id.clone(), serial, id));
         }
+        hireling::all_met();
         self.reconcile(true);
     }
 
