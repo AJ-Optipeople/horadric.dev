@@ -118,6 +118,11 @@ fn is_it(env: bool, reflex: bool, told: bool, denied: bool) -> bool {
     reflex || told || (env && !denied)
 }
 
+/// Whether the app has not said yet who this session is.
+pub(crate) fn unsaid() -> bool {
+    !REFLEX.get() && !TOLD.load(Ordering::Acquire) && !DENIED.load(Ordering::Acquire)
+}
+
 /// Whether this thread runs one of the Hireling's reflexes, in the app's
 /// own process.
 pub(crate) fn in_reflex() -> bool {

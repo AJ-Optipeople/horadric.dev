@@ -559,6 +559,11 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             }
             #[cfg(windows)]
             n if is_takeover(n) => {
+                // How a call is judged goes by who the session is. Before
+                // the app has said, there is only this process's own claim.
+                if crate::takeover::touch::unsaid() {
+                    let _ = (self.mode)();
+                }
                 let args = undeclared(args, crate::takeover::serves_hireling());
                 let app = &mut self.app;
                 let mut app = |body| traced_ask(app, body);

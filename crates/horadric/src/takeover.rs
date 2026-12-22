@@ -2658,11 +2658,12 @@ fn send_on(inputs: &[INPUT]) -> bool {
 }
 
 fn send_when(may: bool, inputs: &[INPUT]) -> bool {
-    if !may {
-        return false;
-    }
-    let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-    n as usize == inputs.len()
+    may && put_in(inputs) == inputs.len()
+}
+
+/// Sends `inputs` past every stop. How many of them Windows took.
+fn put_in(inputs: &[INPUT]) -> usize {
+    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
 /// Whether the window in front is still of the program with process id
@@ -2914,24 +2915,30 @@ fn glide_in(w: &Window, drag: &Drag, desk: [i32; 4], done: &mut usize) -> Result
         lift.extend(keys(true).collect::<Vec<_>>().into_iter().rev());
         // Sent past `send`'s stops: a stop must never leave the human's
         // button or Shift held down.
-        let let_go = |lift: &[INPUT]| unsafe {
-            SendInput(lift, std::mem::size_of::<INPUT>() as i32);
+        let let_go = |lift: &[INPUT]| {
+            put_in(lift);
         };
-        let stopped = |why: &str| {
-            let more = if i > 0 {
-                format!(" ({i} of {n} strokes were done)")
-            } else {
-                String::new()
-            };
-            format!("{why}, so the drag stopped and the button was let go{more}")
+        let more = match i {
+            0 => String::new(),
+            _ => format!(" ({i} of {n} strokes were done)"),
         };
-        front_is(w.pid).map_err(|why| stopped(&why))?;
+        let stopped =
+            |why: &str| format!("{why}, so the drag stopped and the button was let go{more}");
+        let not_begun = |why: &str| format!("{why}, so the button was not pressed{more}");
+        front_is(w.pid).map_err(|why| not_begun(&why))?;
         let mut press: Vec<INPUT> = keys(false).collect();
         press.push(mouse(fx, fy, at));
         press.push(mouse(fx, fy, at | down));
-        if !send(&press) {
-            let_go(&lift);
-            return Err(stopped(BLOCKED));
+        // The button is the last of it, so with any of it left out only the
+        // keys that went in are let go. A button up here would be of a
+        // button the human holds, and drop what they drag.
+        let went = if touch::may_send() { put_in(&press) } else { 0 };
+        if went < press.len() {
+            let held: Vec<INPUT> = keys(true).take(went).collect();
+            if !held.is_empty() {
+                let_go(&held);
+            }
+            return Err(not_begun(BLOCKED));
         }
         thread::sleep(Duration::from_millis(drag::PRESS_MS));
         for (j, &p) in path[1..].iter().enumerate() {
@@ -3074,6 +3081,42 @@ fn value_now(el: &IUIAutomationElement) -> Option<String> {
         let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
         Ok(p.CurrentValue()?.to_string())
     })
+}
+
+/// Whether a field has any of its text selected, None when it does not say.
+fn selects(el: &IUIAutomationElement) -> Option<bool> {
+    read_on_the_side(el, |el| unsafe {
+        let p = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+        let ranges = p.GetSelection()?;
+        for i in 0..ranges.Length()? {
+            if !ranges.GetElement(i)?.GetText(1)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// The key that puts the caret where typing goes on in a field the human's
+/// hand was in between: `left` when the keyboard had gone from it, `ends`
+/// when it ends in what was typed so far, `selected` as [`selects`] says.
+/// A field may select all it holds as it gets the keyboard, and the next
+/// character would replace it.
+fn caret_back(
+    left: bool,
+    ends: bool,
+    selected: Option<bool>,
+) -> Option<(&'static [u16], u16)> {
+    const VK_END: u16 = 0x23;
+    const VK_RIGHT: u16 = 0x27;
+    match (left, ends, selected) {
+        (_, true, _) => Some((&[VK_CONTROL], VK_END)),
+        // To the end of what is selected, which is then kept.
+        (_, _, Some(true)) => Some((&[], VK_RIGHT)),
+        // It may be selected and does not say: End keeps it either way.
+        (true, _, None) => Some((&[], VK_END)),
+        _ => None,
+    }
 }
 
 /// Another program can hold the clipboard open for a moment.
@@ -5257,22 +5300,23 @@ impl Takeover {
     /// type on after `so_far`. Left alone where it still is, since many
     /// fields select all they hold when given the keyboard, and the next
     /// key would then replace what was typed; where it was gone, the caret
-    /// is put back at the end of a field that ends in what was typed.
+    /// is put back at the end of a field that ends in what was typed. What
+    /// is selected there is never typed over, see [`caret_back`].
     fn focus_again(&mut self, w: &Window, aim: &Aim, so_far: &str) -> Result<(), String> {
-        const VK_END: u16 = 0x23;
         bring_forward(w)?;
         let there = self.focused_element(w).and_then(|el| runtime_id(&el));
-        if there.is_some() && there == runtime_id(&aim.el) {
-            return Ok(());
+        let left = there.is_none() || there != runtime_id(&aim.el);
+        if left {
+            self.focus(w, aim)?;
         }
-        self.focus(w, aim)?;
-        let ends = value_now(&aim.el).is_some_and(|v| {
-            let plain = |t: &str| t.replace("\r\n", "\n");
-            plain(&v).trim_end().ends_with(plain(so_far).trim_end())
-        });
-        match ends {
-            true => send_strokes(w.pid, &chord_strokes(&[VK_CONTROL], VK_END)),
-            false => Ok(()),
+        let ends = left
+            && value_now(&aim.el).is_some_and(|v| {
+                let plain = |t: &str| t.replace("\r\n", "\n");
+                plain(&v).trim_end().ends_with(plain(so_far).trim_end())
+            });
+        match caret_back(left, ends, selects(&aim.el)) {
+            Some((mods, vk)) => send_strokes(w.pid, &chord_strokes(mods, vk)),
+            None => Ok(()),
         }
     }
 
@@ -5954,6 +5998,21 @@ unsafe fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_on_never_replaces_what_the_field_selected() {
+        let key = |left, ends, sel| caret_back(left, ends, sel).map(|(m, k)| (m.len(), k));
+        // The keyboard never left and nothing is selected: the caret stays.
+        assert_eq!(key(false, false, Some(false)), None);
+        assert_eq!(key(false, false, None), None);
+        // Selected as it got the keyboard, or by the human in between.
+        assert_eq!(key(true, false, Some(true)), Some((0, 0x27)));
+        assert_eq!(key(false, false, Some(true)), Some((0, 0x27)));
+        assert_eq!(key(true, false, Some(false)), None);
+        // It does not say what is selected.
+        assert_eq!(key(true, false, None), Some((0, 0x23)));
+        assert_eq!(key(true, true, Some(true)), Some((1, 0x23)));
+    }
 
     #[test]
     fn a_drag_point_of_the_picture_is_found_in_the_window() {
