@@ -309,6 +309,10 @@ pub struct SavedState {
     /// reload until they speak again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hireling_goals_paused: bool,
+    /// The goals' sessions whose turn that stop cut, still to be told to go
+    /// on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hireling_goals_cut: Vec<String>,
     /// Whether the Hireling's cube floats in fog (orb/float.rs). None is
     /// on, the default, so a state file that never said is on too; only
     /// turning it off in Settings writes it.

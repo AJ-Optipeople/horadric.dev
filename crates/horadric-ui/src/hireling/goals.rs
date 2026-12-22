@@ -71,12 +71,22 @@ const UNSEEN: u64 = 30;
 /// How far apart a talker is brought up to tell an end.
 const SUMMON_APART: Duration = Duration::from_secs(60);
 
-/// What a brain whose turn the human's stop cut is told once they speak
-/// again. Not a wake of the rules', so the cut turn counts as nothing.
-const GO_ON: &str = "The human stopped the Hireling, which cut your last turn short. They spoke \
-    again since and did not end your goal, so go on where you were. A tool call that was cut may \
-    have done part of its work: look before you do it again. If all that is left now is to wait \
-    for a session, end your turn.";
+/// How often a talker is brought up for ends in a row before a toast says
+/// them.
+const SUMMONS_MOST: u32 = 3;
+
+/// How long after the human's last sentence a stop still holds the goals
+/// at most, for a talker that hangs on it.
+const STOP_HOLDS: Duration = Duration::from_secs(5 * 60);
+
+/// What a brain whose turn the human's stop cut is told once it may go on.
+/// Not a wake of the rules', so the cut turn counts as nothing. It claims
+/// no more than is known: what the talker made of the human's words is
+/// known only by the goal still running.
+const GO_ON: &str = "The human stopped the Hireling, which cut your last turn short or refused a \
+    call of yours. They have spoken since and your goal still runs, so go on where you were. A \
+    tool call that was cut may have done part of its work: look before you do it again. If all \
+    that is left now is to wait for a session, end your turn.";
 
 const STOPPED: &str = "The human stopped the Hireling, so nothing was done. End your turn now: \
     you are woken when the goal goes on.";
@@ -163,10 +173,26 @@ struct Watch {
     tried: HashMap<String, Instant>,
     /// Brains whose turn the human's stop cut, to be told to go on.
     cut: HashSet<String>,
+    /// What the human added to a goal while its brain was cut, by goal: it
+    /// goes with the word to go on. The rules' wake with it comes only
+    /// after that turn, which would be too late for a "don't publish it".
+    added: HashMap<String, Vec<String>>,
+    /// The human stopped the Hireling, and what they said since is not
+    /// seen to yet ([`App::goals_stopped`]).
+    stopped: bool,
+    /// When they last said something.
+    spoke: Option<Instant>,
+    /// Why the last start of a goal's brain failed, by goal.
+    start_errors: HashMap<String, String>,
     /// When the goals were last seen to, in unix seconds.
     tended: u64,
     /// When a talker was last brought up for an end.
     summoned: Option<Instant>,
+    /// How often in a row, with none that got ready and no word of the
+    /// human's.
+    summons: u32,
+    /// The untold ends a toast has said.
+    toasted: HashSet<String>,
 }
 
 thread_local! {
@@ -185,7 +211,13 @@ fn watch<R>(f: impl FnOnce(&mut Watch) -> R) -> R {
 /// The goals as the app that ran before left them.
 pub(crate) fn load(saved: &SavedState) {
     goals(|g| *g = saved.hireling_goals.clone());
-    watch(|w| w.untold = saved.hireling_goals_untold.clone());
+    watch(|w| {
+        w.untold = saved.hireling_goals_untold.clone();
+        w.cut = saved.hireling_goals_cut.iter().cloned().collect();
+        // A brain still cut means the stop was not seen to yet, whether
+        // the human spoke since or not.
+        w.stopped = saved.hireling_goals_paused || !w.cut.is_empty();
+    });
     super::with(|s| s.paused = saved.hireling_goals_paused);
 }
 
@@ -194,6 +226,81 @@ pub(crate) fn save(saved: &mut SavedState) {
     saved.hireling_goals = goals(|g| g.clone());
     saved.hireling_goals_untold = watch(|w| w.untold.clone());
     saved.hireling_goals_paused = super::with(|s| s.paused);
+    saved.hireling_goals_cut = watch(|w| w.cut.iter().cloned().collect());
+    // A set has no order, and another one would look like a change.
+    saved.hireling_goals_cut.sort();
+}
+
+/// Whether an interrupt asked for `interrupts` times has a stop of the
+/// human's in it (the word, Esc twice, the chord, a click), not only the
+/// one a sentence said over the Hireling at work raises (`barged`). That
+/// sentence corrects the talker or the doer, and leaves the goals alone.
+pub(super) fn is_stop(interrupts: u32, barged: bool) -> bool {
+    interrupts > u32::from(barged)
+}
+
+/// The human stopped the Hireling: the goals are held until what they say
+/// next is seen to.
+pub(super) fn stopped() {
+    watch(|w| {
+        w.stopped = true;
+        w.spoke = None;
+    });
+}
+
+/// A sentence of the human's is taken on.
+pub(super) fn human_spoke() {
+    watch(|w| {
+        w.spoke = Some(Instant::now());
+        w.summons = 0;
+    });
+}
+
+/// Whether a stop is over for the goals, `since` the human's last sentence:
+/// once nothing of theirs is `open`, or it has been too long.
+fn stop_over(open: bool, since: Duration) -> bool {
+    !open || since >= STOP_HOLDS
+}
+
+/// What to do about ends nobody was told of, with the cube up and no
+/// talker to say them.
+#[derive(Debug, PartialEq)]
+enum Summon {
+    Wait,
+    Try,
+    GiveUp,
+}
+
+/// `tries` since a talker last got ready or the human spoke, the last of
+/// them at `last`. Given up only once that one had its time too.
+fn summon(tries: u32, last: Option<Instant>, now: Instant) -> Summon {
+    match due(last, SUMMON_APART, now) {
+        false => Summon::Wait,
+        true if tries < SUMMONS_MOST => Summon::Try,
+        true => Summon::GiveUp,
+    }
+}
+
+/// What a cut brain is told to go on with, with what the human `added` to
+/// the goal meanwhile.
+fn go_on(added: &[String]) -> String {
+    match added.is_empty() {
+        true => GO_ON.to_string(),
+        false => format!(
+            "{GO_ON}\n\nThe human adds to the goal, and this goes before what you were doing (you \
+             may be told it a second time later, which is nothing new):\n<<<\n{}\n>>>",
+            added.join("\n")
+        ),
+    }
+}
+
+/// What the human is told when a goal's brain is not started again: `why`
+/// by the rules, unless the start itself failed with `error`.
+fn no_brain(why: &str, error: Option<&str>) -> String {
+    match error {
+        Some(e) => format!("I could not start a session to work on it. The error was: {e}"),
+        None => why.to_string(),
+    }
 }
 
 /// The human's stop cuts the turn of session `id`: when it is a brain's,
@@ -525,7 +632,11 @@ impl App {
             | "hireling.hand_over"
             // The stage is where the human looks meanwhile.
             | "hireling.show" => Err(TALKER_ONLY.to_string()),
-            _ if super::paused() => Err(STOPPED.to_string()),
+            _ if self.goals_stopped() => {
+                // Told to end its turn, so it has to be told to go on too.
+                cut(id);
+                Err(STOPPED.to_string())
+            }
             "hireling.start" => {
                 self.goal_start_in(&goal, word(b, "project"), word(b, "prompt"), word(b, "name"))
             }
@@ -593,6 +704,8 @@ impl App {
         watch(|w| {
             w.brains.remove(goal);
             w.tried.remove(goal);
+            w.added.remove(goal);
+            w.start_errors.remove(goal);
             w.lines.retain(|(id, _)| id != goal);
             // A session started for a goal that is done still gets its task.
             if stopped {
@@ -605,16 +718,24 @@ impl App {
             }
             return;
         }
+        was.outcome = Some((outcome, said.trim().to_string()));
         // With no cube up nobody hears the talker say it for a while.
         if orb::window().is_none() {
-            let (kind, title) = match outcome {
-                Outcome::Done => (Kind::Done, "Goal done"),
-                _ => (Kind::Waiting, "Goal blocked"),
-            };
-            self.toasts.show(kind, title, &short(&was.text, 160));
+            self.goal_toast(&was);
         }
-        was.outcome = Some((outcome, said.trim().to_string()));
         watch(|w| w.untold.push(was));
+    }
+
+    /// Shows the end of `goal` as a toast, once.
+    fn goal_toast(&mut self, goal: &Goal) {
+        if !watch(|w| w.toasted.insert(goal.id.clone())) {
+            return;
+        }
+        let (kind, title) = match goal.outcome {
+            Some((Outcome::Done, _)) => (Kind::Done, "Goal done"),
+            _ => (Kind::Waiting, "Goal blocked"),
+        };
+        self.toasts.show(kind, title, &short(&goal.text, 160));
     }
 
     /// `hireling_start` of a brain. The session comes up without a prompt
@@ -886,6 +1007,48 @@ impl App {
         self.too_full(now).is_some() || self.held_until(now).is_some()
     }
 
+    /// Whether the human's stop holds the goals: until they speak again,
+    /// and then until what they said is seen to. "Drop that goal" ends the
+    /// stop when it is said, but the goal only once the talker has acted
+    /// on it, and nothing may go on for that goal in between.
+    fn goals_stopped(&self) -> bool {
+        if super::paused() {
+            return true;
+        }
+        if !watch(|w| w.stopped) {
+            return false;
+        }
+        let since = watch(|w| w.spoke.get_or_insert_with(Instant::now).elapsed());
+        let over = stop_over(self.human_unheeded(), since);
+        if over {
+            watch(|w| w.stopped = false);
+        }
+        !over
+    }
+
+    /// Whether the human is speaking, or what they said waits or is what
+    /// the talker works on, or it asked them something back.
+    fn human_unheeded(&self) -> bool {
+        use crate::dictate::{held, open};
+        let speaking = open::hearing() || open::phone::hearing() || held::held() || held::hearing();
+        let (open, talker) = super::with(|s| {
+            let open = s.turn_out
+                || !s.waiting.is_empty()
+                || s.held.is_some()
+                || s.superseded
+                || s.ahead.is_some()
+                || s.asked;
+            (open, s.talker.clone())
+        });
+        // One a reload left at the human's sentence is not taken up yet.
+        let talker = talker.or_else(|| self.hireling_find_talker());
+        speaking
+            || open
+            || super::inbox(|i| !i.heard.is_empty() || !i.said.is_empty())
+            || super::reflex::busy()
+            || talker.as_deref().is_some_and(crate::folio::busy)
+    }
+
     /// Once a second: ended goals told and their brains let go, and unless
     /// the human or a usage limit holds them, each running goal's waiting
     /// prompts, sessions and brain seen to.
@@ -893,7 +1056,7 @@ impl App {
         self.goal_let_go();
         let all: Vec<Goal> = goals(|g| g.running().cloned().collect());
         self.goal_lines(&all);
-        if super::paused() {
+        if self.goals_stopped() {
             return;
         }
         self.goal_tell_ended();
@@ -928,8 +1091,12 @@ impl App {
             if watch(|w| w.cut.contains(&brain)) {
                 // Not while the turn cut still ends, or it would be folded
                 // into that one.
-                if !crate::folio::busy(&brain) && crate::folio::prompt(&brain, GO_ON) {
-                    watch(|w| w.cut.remove(&brain));
+                let text = go_on(&watch(|w| w.added.get(&goal.id).cloned()).unwrap_or_default());
+                if !crate::folio::busy(&brain) && crate::folio::prompt(&brain, &text) {
+                    watch(|w| {
+                        w.cut.remove(&brain);
+                        w.added.remove(&goal.id);
+                    });
                 }
                 continue;
             }
@@ -977,12 +1144,27 @@ impl App {
             (s.talker.clone(), free)
         });
         let up = talker.as_deref().is_some_and(crate::folio::running);
+        if talker.as_deref().is_some_and(crate::folio::ready) {
+            watch(|w| w.summons = 0);
+        }
         if !up && free && orb::window().is_some() {
             // The cube is there and nobody to speak for it.
             let now = Instant::now();
-            if watch(|w| due(w.summoned, SUMMON_APART, now)) {
-                watch(|w| w.summoned = Some(now));
-                self.hireling_summon();
+            match watch(|w| summon(w.summons, w.summoned, now)) {
+                Summon::Wait => {}
+                Summon::Try => {
+                    watch(|w| {
+                        w.summoned = Some(now);
+                        w.summons += 1;
+                    });
+                    self.hireling_summon();
+                }
+                // They stay untold, for the talker the human brings up.
+                Summon::GiveUp => {
+                    for goal in watch(|w| w.untold.clone()) {
+                        self.goal_toast(&goal);
+                    }
+                }
             }
             return;
         }
@@ -991,6 +1173,7 @@ impl App {
             return;
         }
         let goal = watch(|w| w.untold.remove(0));
+        watch(|w| w.toasted.remove(&goal.id));
         let said = goal.outcome.as_ref().map_or("", |(_, s)| s.as_str());
         super::report(told(&goal), &goal.text, said);
         self.hireling_report();
@@ -1240,7 +1423,9 @@ impl App {
         }
         watch(|w| w.tried.insert(goal.id.clone(), at));
         if let Err(why) = goals(|g| g.may_brain(&goal.id, now)) {
-            return self.goal_over(&goal.id, Outcome::Blocked, &why);
+            let error = watch(|w| w.start_errors.remove(&goal.id));
+            let said = no_brain(&why, error.as_deref());
+            return self.goal_over(&goal.id, Outcome::Blocked, &said);
         }
         let Some(dir) = talker::folder() else {
             return self.goal_over(
@@ -1265,11 +1450,17 @@ impl App {
         });
         match started {
             Ok(id) => {
-                watch(|w| w.brains.insert(goal.id.clone(), Brain::new(&id, true)));
+                watch(|w| {
+                    w.start_errors.remove(&goal.id);
+                    w.brains.insert(goal.id.clone(), Brain::new(&id, true));
+                });
                 goals(|g| g.set_brain(&goal.id, Some(id)));
             }
             // Tried again at the next look, for as often as it may be.
-            Err(e) => eprintln!("horadric: a goal's session did not start: {e}"),
+            Err(e) => {
+                eprintln!("horadric: a goal's session did not start: {e}");
+                watch(|w| w.start_errors.insert(goal.id.clone(), e.to_string()));
+            }
         }
     }
 
@@ -1320,6 +1511,12 @@ fn goal_tell(query: &str, text: &str) -> Result<String, String> {
     }
     let goal = goals(|g| g.pick(query).cloned())?;
     goals(|g| g.tell(&goal.id, text))?;
+    watch(|w| {
+        if goal.brain.as_ref().is_some_and(|b| w.cut.contains(b)) {
+            let added = w.added.entry(goal.id.clone()).or_default();
+            added.push(text.to_string());
+        }
+    });
     Ok(format!(
         "The session working on \"{}\" gets that now.",
         short(&goal.text, 200)
@@ -1412,6 +1609,48 @@ mod tests {
         };
         let told = asks_first(&c, &open);
         assert!(told.contains("Which?\n- Red") && told.contains("hireling_answer"));
+    }
+
+    #[test]
+    fn a_barge_in_alone_is_no_stop() {
+        assert!(!is_stop(1, true));
+        assert!(is_stop(1, false));
+        // Esc twice just before the sentence.
+        assert!(is_stop(2, true));
+        assert!(!is_stop(0, false));
+    }
+
+    #[test]
+    fn a_stop_holds_until_the_humans_words_are_seen_to_or_too_long_ago() {
+        let soon = Duration::from_secs(2);
+        assert!(!stop_over(true, soon));
+        assert!(stop_over(false, soon));
+        assert!(!stop_over(true, STOP_HOLDS - soon));
+        assert!(stop_over(true, STOP_HOLDS));
+    }
+
+    #[test]
+    fn a_talker_that_can_not_start_is_given_up_after_its_tries() {
+        let then = Instant::now();
+        assert_eq!(summon(0, None, then), Summon::Try);
+        assert_eq!(summon(1, Some(then), then), Summon::Wait);
+        assert_eq!(summon(2, Some(then), then + SUMMON_APART), Summon::Try);
+        assert_eq!(summon(3, Some(then), then), Summon::Wait);
+        assert_eq!(summon(3, Some(then), then + SUMMON_APART), Summon::GiveUp);
+    }
+
+    #[test]
+    fn a_cut_brain_goes_on_with_what_the_human_added() {
+        assert_eq!(go_on(&[]), GO_ON);
+        let told = go_on(&["do not publish it".to_string()]);
+        assert!(told.starts_with(GO_ON) && told.contains("do not publish it"));
+    }
+
+    #[test]
+    fn a_goal_with_no_brain_says_the_error_of_its_start() {
+        assert_eq!(no_brain("kept closing", None), "kept closing");
+        let told = no_brain("kept closing", Some("no claude found"));
+        assert!(told.contains("no claude found") && !told.contains("kept closing"));
     }
 
     #[test]

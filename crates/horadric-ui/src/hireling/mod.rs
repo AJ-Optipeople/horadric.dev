@@ -451,6 +451,9 @@ struct Inbox {
     /// Why the microphone or the speech model failed, last told.
     failed: Option<String>,
     interrupt: bool,
+    /// How many times `interrupt` was asked for, to tell a barge in alone
+    /// from one with a stop beside it ([`goals::is_stop`]).
+    interrupts: u32,
     /// The human began speaking again just after a sentence went.
     resumed: bool,
     /// What they began came to nothing said.
@@ -466,6 +469,7 @@ static INBOX: Mutex<Inbox> = Mutex::new(Inbox {
     heard: Vec::new(),
     failed: None,
     interrupt: false,
+    interrupts: 0,
     resumed: false,
     released: false,
     early: Vec::new(),
@@ -523,7 +527,10 @@ pub(crate) fn pause() {}
 /// Stop everything, from any thread: the talker's turn ends (the CLI
 /// stays up for the next sentence) and the voice stops.
 pub(crate) fn interrupt() {
-    inbox(|i| i.interrupt = true);
+    inbox(|i| {
+        i.interrupt = true;
+        i.interrupts += 1;
+    });
     crate::app::wake();
 }
 
@@ -570,6 +577,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
         return;
     }
     doer::human_spoke();
+    goals::human_spoke();
     // The human has the word now: whatever the voice was still saying is
     // over, and its reply's rest is not said after their sentence.
     hush_now();
@@ -1427,6 +1435,7 @@ impl App {
             with(|s| s.held = None);
         }
         self.hireling_ahead_tend();
+        let mut barged = false;
         // A yes or no to the orb's question is its answer, never a stop.
         let barge = inbox(|i| {
             (i.heard.iter()).any(|(t, turn, _)| answers_orb(self, t, turn.as_deref()).is_none())
@@ -1436,7 +1445,7 @@ impl App {
             // in, as the talk chord was: the run stops first (its
             // interrupt is in the inbox now), then the sentence is said.
             // "Stop" is a sentence too, and a reflex.
-            crate::hireling_touch::chord_down();
+            barged = crate::hireling_touch::chord_down();
             // And the talker's turn, run or no run: what it still says or
             // does answers words the human has moved on from.
             self.hireling_supersede();
@@ -1444,12 +1453,13 @@ impl App {
         if inbox(|i| std::mem::take(&mut i.hush)) {
             hush_now();
         }
-        let (said, heard, failed, interrupt) = inbox(|i| {
+        let (said, heard, failed, interrupt, interrupts) = inbox(|i| {
             (
                 std::mem::take(&mut i.said),
                 std::mem::take(&mut i.heard),
                 i.failed.take(),
                 std::mem::take(&mut i.interrupt),
+                std::mem::take(&mut i.interrupts),
             )
         });
         if interrupt {
@@ -1464,7 +1474,11 @@ impl App {
             // And a session of the Hireling's this app has not taken up,
             // one a reload left at work: the stops' memory refuses its
             // input, but its turn would go on unseen.
-            self.hireling_stop_strays();
+            let stop = goals::is_stop(interrupts, barged);
+            self.hireling_stop_strays(stop);
+            if stop {
+                goals::stopped();
+            }
             // A question the stopped turn put stays no question: left up,
             // a yes after the human's next sentence would do it.
             self.takeover_orb_withdraw();
@@ -1492,6 +1506,7 @@ impl App {
             }
             // The pause ended on the words the talker already has.
             if from != Said::Typed && self.hireling_ahead_confirm(&text, from) {
+                goals::human_spoke();
                 continue;
             }
             with(|s| s.chord_turn = turn);
@@ -1909,13 +1924,15 @@ impl App {
     /// known until the orb comes up again, and a task the old app handed
     /// over may still be running. A goal's brain is cut too, since it has
     /// hands of its own: its session and its goal stay, and go on once the
-    /// human speaks again.
-    fn hireling_stop_strays(&mut self) {
+    /// human speaks again. Only by a `stop`: a barge in corrects the talker
+    /// or the doer, and says nothing of a goal.
+    fn hireling_stop_strays(&mut self, stop: bool) {
         let talker = with(|s| s.talker.clone());
         let doer = self.hireling_doer_acting();
         let strays: Vec<String> = (self.folios.keys())
             .filter(|id| Some(*id) != talker.as_ref() && Some(*id) != doer.as_ref())
             .filter(|id| self.hireling_owns(id) && crate::folio::busy(id))
+            .filter(|id| stop || !goals::is_brain(id))
             .cloned()
             .collect();
         for id in strays {
