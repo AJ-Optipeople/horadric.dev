@@ -32,13 +32,13 @@ fn without(w: &str, drop: &[&str]) -> String {
     }
 }
 
-/// The row `wanted` names: "theme", "Sessions > Model", "default model".
-/// Err names the rows it could be, or that there is none.
-pub fn pick_row(rows: &[Row], wanted: &str) -> Result<usize, String> {
+/// The rows `wanted` may name, the surest way of matching first, each row
+/// once. Empty when it names none.
+fn tiers(rows: &[Row], wanted: &str) -> Vec<Vec<usize>> {
     let said = plain(wanted);
     let w = without(&said, &FILLER);
     if w.is_empty() {
-        return Err("Name a setting.".into());
+        return Vec::new();
     }
     let ways: [&dyn Fn(&Row) -> bool; 5] = [
         &|r| plain(&format!("{} {}", r.section, r.label)) == said,
@@ -55,25 +55,183 @@ pub fn pick_row(rows: &[Row], wanted: &str) -> Result<usize, String> {
         &|r| holds_words(&plain(r.label), &w),
         &|r| holds_words(&plain(&format!("{} {} {}", r.section, r.label, r.also)), &w),
     ];
+    let mut seen = vec![false; rows.len()];
+    let mut out = Vec::new();
     for way in ways {
         let hits: Vec<usize> = (0..rows.len())
-            .filter(|&i| !rows[i].label.is_empty() && way(&rows[i]))
+            .filter(|&i| !seen[i] && !rows[i].label.is_empty() && way(&rows[i]))
             .collect();
-        match hits.as_slice() {
-            [] => {}
-            [one] => return Ok(*one),
-            several => {
-                let names: Vec<String> = several
-                    .iter()
-                    .map(|&i| format!("{} > {}", rows[i].section, rows[i].label))
-                    .collect();
-                return Err(format!("\"{wanted}\" could be: {}.", names.join(", ")));
-            }
+        hits.iter().for_each(|&i| seen[i] = true);
+        if !hits.is_empty() {
+            out.push(hits);
         }
     }
-    Err(format!(
-        "There is no setting \"{wanted}\". hireling_settings lists them."
-    ))
+    out
+}
+
+/// How a value goes with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Yes,
+    No,
+    /// The row takes any words, so the value says nothing about whether it
+    /// is the one meant.
+    Any,
+}
+
+/// The row `wanted` names: "theme", "Sessions > Model", "default model".
+/// Of several, the one the value `fits`: "model" set to Opus is no
+/// dictation model, and "voice" set to a voice's name is not the switch.
+/// A row named surely whose value fits nowhere is given all the same, for
+/// the caller to say what it takes. Err names the rows it could be.
+pub fn pick_row(rows: &[Row], wanted: &str, fits: impl Fn(usize) -> Fit) -> Result<usize, String> {
+    if plain(wanted).is_empty() {
+        return Err("Name a setting.".into());
+    }
+    let tiers = tiers(rows, wanted);
+    let could = |hits: &[usize]| Err(format!("\"{wanted}\" could be: {}.", named(rows, hits)));
+    for (n, hits) in tiers.iter().enumerate() {
+        let fit: Vec<usize> = (hits.iter().copied())
+            .filter(|&i| match fits(i) {
+                Fit::Yes => true,
+                Fit::No => false,
+                Fit::Any => n == 0,
+            })
+            .collect();
+        match fit.as_slice() {
+            [] => {}
+            [one] => return Ok(*one),
+            several => return could(several),
+        }
+    }
+    match tiers.first().map(Vec::as_slice) {
+        Some([one]) => Ok(*one),
+        Some(several) => could(several),
+        None => Err(match closest(rows, wanted).as_slice() {
+            [] => format!("There is no setting \"{wanted}\". hireling_settings lists them."),
+            near => format!(
+                "There is no setting \"{wanted}\". The closest are: {}.",
+                named(rows, near)
+            ),
+        }),
+    }
+}
+
+fn named(rows: &[Row], at: &[usize]) -> String {
+    let names: Vec<String> = (at.iter())
+        .map(|&i| format!("{} > {}", rows[i].section, rows[i].label))
+        .collect();
+    names.join(", ")
+}
+
+/// Every row whose name, place or `help` holds the words of `find`, for a
+/// look; the closest ones when none does.
+pub fn find_rows(rows: &[Row], help: &[&str], find: &str) -> Vec<usize> {
+    let w = without(&plain(find), &FILLER);
+    let whole = |i: usize| {
+        let r = &rows[i];
+        plain(&format!("{} {} {} {}", r.section, r.label, r.also, help[i]))
+    };
+    let mut hits: Vec<usize> = tiers(rows, find).concat();
+    let more = (0..rows.len()).filter(|&i| !rows[i].label.is_empty() && holds_words(&whole(i), &w));
+    let more: Vec<usize> = more.filter(|i| !hits.contains(i)).collect();
+    hits.extend(more);
+    match hits.is_empty() {
+        true => closest(rows, find),
+        false => hits,
+    }
+}
+
+/// How many rows a name that fits none is answered with.
+const NEAR: usize = 8;
+
+/// The rows sharing most words with `wanted`, one letter off included.
+fn closest(rows: &[Row], wanted: &str) -> Vec<usize> {
+    let w = without(&plain(wanted), &FILLER);
+    let mut scored: Vec<(usize, usize)> = (0..rows.len())
+        .filter(|&i| !rows[i].label.is_empty())
+        .map(|i| {
+            let r = &rows[i];
+            let words = plain(&format!("{} {} {}", r.section, r.label, r.also));
+            let hits = (w.split(' ')).filter(|x| words.split(' ').any(|y| near(x, y))).count();
+            (hits, i)
+        })
+        .filter(|(hits, _)| *hits > 0)
+        .collect();
+    scored.sort_by_key(|(hits, i)| (std::cmp::Reverse(*hits), *i));
+    scored.into_iter().take(NEAR).map(|(_, i)| i).collect()
+}
+
+/// Whether two words are one, or nearly: the same start, or in longer
+/// words one letter more, less or other.
+fn near(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if short == long || (short.len() >= 4 && long.starts_with(short)) {
+        return true;
+    }
+    if short.len() < 4 || long.len() - short.len() > 1 {
+        return false;
+    }
+    let at = short.iter().zip(long.iter()).take_while(|(x, y)| x == y).count();
+    let from = if short.len() == long.len() { at + 1 } else { at };
+    short[from..] == long[at + 1..]
+}
+
+/// A shortcut as it is said, "control alt K", in the form the app writes:
+/// "Ctrl+Alt+K". What is no key's name is left for the app to refuse.
+pub fn spoken_chord(said: &str) -> String {
+    let words = key_words(said);
+    let mut out: Vec<String> = Vec::new();
+    let mut words = words.iter().map(String::as_str).peekable();
+    while let Some(w) = words.next() {
+        out.push(match (w, words.peek().copied()) {
+            ("page", Some(way @ ("up" | "down"))) => {
+                words.next();
+                format!("Page{way}")
+            }
+            ("num" | "numpad", Some(n)) if n.parse::<u8>().is_ok() => {
+                words.next();
+                format!("Num{n}")
+            }
+            _ => w.to_string(),
+        });
+    }
+    out.join("+")
+}
+
+/// A talk key as it is said, "control and mouse five", in the form the app
+/// writes: "ctrl + mouse 5". A right or left hand key is its own name.
+pub fn spoken_talk_key(said: &str) -> String {
+    let words: Vec<String> = (key_words(said).into_iter()).filter(|w| w != "button").collect();
+    let modifier = |w: &str| matches!(w, "ctrl" | "shift" | "alt");
+    let mods = words.iter().take_while(|w| modifier(w)).count();
+    let (mods, key) = words.split_at(mods);
+    let mut parts = mods.to_vec();
+    if !key.is_empty() {
+        parts.push(key.join(" "));
+    }
+    parts.join(" + ")
+}
+
+/// The words of a key or a chord, by the names the app has for them.
+fn key_words(said: &str) -> Vec<String> {
+    let said = said.to_lowercase().replace(['+', '-', ','], " ");
+    (said.split_whitespace())
+        .filter(|w| !matches!(*w, "and" | "og" | "plus" | "the" | "key"))
+        .map(|w| match w {
+            "control" => "ctrl",
+            "windows" => "win",
+            "spacebar" | "mellemrum" => "space",
+            "one" => "1",
+            "two" => "2",
+            "three" => "3",
+            "four" => "4",
+            "five" => "5",
+            w => w,
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Whether `said` means on or off, in English or Danish.
@@ -172,6 +330,10 @@ mod tests {
         Row { section: "Keys", label: "", also: "" },
     ];
 
+    fn pick(wanted: &str) -> Result<usize, String> {
+        pick_row(ROWS, wanted, |_| Fit::Yes)
+    }
+
     #[test]
     fn a_setting_is_found_by_what_it_is_called() {
         for (said, at) in [
@@ -187,16 +349,58 @@ mod tests {
             ("sounds", 0),
             ("hireling engine", 8),
         ] {
-            assert_eq!(pick_row(ROWS, said), Ok(at), "{said}");
+            assert_eq!(pick(said), Ok(at), "{said}");
         }
     }
 
     #[test]
     fn a_setting_that_could_be_two_is_answered_with_both() {
-        let two = pick_row(ROWS, "engine").unwrap_err();
+        let two = pick("engine").unwrap_err();
         assert!(two.contains("Dictation > Engine") && two.contains("Hireling > Engine"));
-        assert!(pick_row(ROWS, "coffee").is_err());
-        assert!(pick_row(ROWS, "").is_err());
+        assert!(pick("coffee").is_err());
+        assert!(pick("").is_err());
+    }
+
+    #[test]
+    fn the_value_says_which_of_two_settings_is_meant() {
+        let only = |at: usize| move |i: usize| if i == at { Fit::Yes } else { Fit::No };
+        assert_eq!(pick_row(ROWS, "engine", only(4)), Ok(4));
+        assert_eq!(pick_row(ROWS, "model", only(1)), Ok(1));
+        // "Voice" is a switch, and a voice's name fits a row named less surely.
+        assert_eq!(pick_row(ROWS, "voice", |_| Fit::No), Ok(7));
+        assert_eq!(pick_row(ROWS, "hireling voice", only(8)), Ok(7));
+        // A row that takes any words is meant only when named surely.
+        assert_eq!(pick_row(ROWS, "sounds", |_| Fit::Any), Ok(0));
+    }
+
+    #[test]
+    fn a_name_that_fits_none_is_answered_with_the_closest() {
+        let why = pick("speech model").unwrap_err();
+        assert!(why.contains("Sessions > Model") && why.contains("closest"), "{why}");
+        assert!(pick("efort").unwrap_err().contains("Sessions > Effort"));
+        assert!(near("theme", "themes") && near("colour", "color") && near("voice", "voise"));
+        assert!(!near("voice", "model") && !near("a", "b"));
+    }
+
+    #[test]
+    fn a_look_finds_rows_by_section_and_by_what_they_do() {
+        let mut help = vec![""; ROWS.len()];
+        help[3] = "How long new sessions think";
+        assert_eq!(find_rows(ROWS, &help, "hireling"), [6, 7, 8]);
+        assert_eq!(find_rows(ROWS, &help, "think"), [3]);
+        assert_eq!(find_rows(ROWS, &help, "efort"), [3]);
+        assert!(find_rows(ROWS, &help, "coffee").is_empty());
+    }
+
+    #[test]
+    fn keys_are_read_as_they_are_said() {
+        assert_eq!(spoken_chord("control alt K"), "ctrl+alt+k");
+        assert_eq!(spoken_chord("Ctrl+Shift+Space"), "ctrl+shift+space");
+        assert_eq!(spoken_chord("ctrl alt page up"), "ctrl+alt+Pageup");
+        assert_eq!(spoken_talk_key("mouse button five"), "mouse 5");
+        assert_eq!(spoken_talk_key("right control"), "right ctrl");
+        assert_eq!(spoken_talk_key("Ctrl + Mouse 5"), "ctrl + mouse 5");
+        assert_eq!(spoken_talk_key("control and shift"), "ctrl + shift");
     }
 
     const MODELS: &[(&str, &str)] = &[

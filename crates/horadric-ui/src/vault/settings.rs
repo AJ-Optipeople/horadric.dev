@@ -1107,6 +1107,241 @@ unsafe extern "system" fn fire(_: HWND, _: u32, id: usize, _: u32) {
     crate::settings::vault_changed();
 }
 
+/// Does what a click on `row`, drawn for the project `key`, does, now: for
+/// the Hireling, whose script answers what it asks ([`crate::acting`]).
+/// False while a question of these rows waits for the human, whose answer
+/// goes by the rows' places.
+pub(crate) fn act_now(key: Option<&str>, row: Row) -> bool {
+    if BUSY.with(|b| b.replace(true)) {
+        return false;
+    }
+    with_view(key, |_| ());
+    act(row);
+    BUSY.with(|b| b.set(false));
+    stale();
+    crate::settings::vault_changed();
+    true
+}
+
+/// What the Hireling can do in the Secrets section, by name: its forms
+/// filled in and saved at once, beside whatever draft the human has open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keep {
+    AddSecret,
+    AddLogin,
+    /// A name config.json asks for that is not kept.
+    Missing(String),
+    /// A new value, password or one time code seed.
+    New(secrets::ItemId, Slot),
+    /// What it is allowed always for.
+    Allowed(secrets::ItemId),
+    Forget(secrets::ItemId),
+}
+
+impl Keep {
+    /// What it takes, for the Hireling to give in one call.
+    pub(crate) fn takes(&self) -> &'static str {
+        match self {
+            Keep::AddSecret => {
+                "value: its name; answers: the secret, or clipboard to take it from there, then \
+                 whose it is (this project, its identity or everywhere)"
+            }
+            Keep::AddLogin => {
+                "value: the site; answers: the user, the password or clipboard, a one time code \
+                 seed or empty, then whose it is"
+            }
+            Keep::Missing(_) => "value: the secret, or clipboard; answers: whose it is",
+            Keep::New(_, Slot::Seed) => "value: the seed, clipboard, or none to take it away",
+            Keep::New(..) => "value: the new one, or clipboard to take it from there",
+            Keep::Allowed(_) => "value: the one to stop allowing",
+            Keep::Forget(_) => "no value",
+        }
+    }
+}
+
+/// What the project `key` keeps, for the Hireling: what can be done, what
+/// it is called, and what stands there now. Names, never a value.
+pub(crate) fn kept_rows(key: &str) -> Vec<(Keep, String, String)> {
+    if key.is_empty() || afar(key) {
+        return Vec::new();
+    }
+    with_view(Some(key), |v| {
+        let mut out = vec![
+            (Keep::AddSecret, "Add a secret".into(), String::new()),
+            (Keep::AddLogin, "Add a web login".into(), String::new()),
+        ];
+        for name in &v.missing {
+            let said = "wanted by config.json, not kept".to_string();
+            out.push((Keep::Missing(name.clone()), name.clone(), said));
+        }
+        let kinds = [
+            (store::Kind::Secret, &v.secrets),
+            (store::Kind::WebLogin, &v.logins),
+        ];
+        for (kind, list) in kinds {
+            for k in list {
+                let id = secrets::ItemId {
+                    kind,
+                    name: k.name.clone(),
+                    owner: k.owner(),
+                };
+                // Two may have one name, each with an owner of its own.
+                let twin = list.iter().filter(|o| o.name == k.name).count() > 1;
+                let name = match twin {
+                    true => format!("{} ({})", k.name, v.whose(&id.owner)),
+                    false => k.name.clone(),
+                };
+                let mut said = format!("kept, {}", v.whose(&id.owner));
+                if kind == store::Kind::Secret {
+                    out.push((Keep::New(id.clone(), Slot::Value), name.clone(), said));
+                } else {
+                    let sites: Vec<&str> = k.origins.iter().map(|o| host(o)).collect();
+                    said.push_str(&format!(", for {}", sites.join(", ")));
+                    let password = Keep::New(id.clone(), Slot::Password);
+                    out.push((password, format!("{name} password"), said));
+                    let seed = if k.totp { "kept" } else { "none" };
+                    let code = Keep::New(id.clone(), Slot::Seed);
+                    out.push((code, format!("{name} one time code"), seed.into()));
+                }
+                if !k.allowed.is_empty() {
+                    let allowed: Vec<String> = k.allowed.iter().map(|a| allowed_offer(a).0).collect();
+                    let label = format!("What {name} is always allowed for");
+                    out.push((Keep::Allowed(id.clone()), label, allowed.join(", ")));
+                }
+                out.push((Keep::Forget(id), format!("Forget {name}"), String::new()));
+            }
+        }
+        out
+    })
+}
+
+/// Does `keep` for the project `key` with what was given, in the order
+/// [`Keep::takes`] says, through the form's own checks. The answer names
+/// what was kept and never holds a value.
+pub(crate) fn kept_set(key: &str, keep: &Keep, given: &[String]) -> Result<String, String> {
+    if let Some(why) = store::problem() {
+        return Err(format!("The secrets file will not open: {why}"));
+    }
+    let home = with_view(Some(key), secrets::Home::of);
+    let first = given.first().map_or("", |s| s.trim());
+    let (deed, done) = match keep {
+        Keep::Forget(id) => (Deed::Forget(id.clone()), format!("{} is forgotten.", id.name)),
+        Keep::Allowed(id) => {
+            let entry = with_view(Some(key), |v| {
+                let i = v.find(id)? as usize;
+                let list = match id.kind {
+                    store::Kind::Secret => &v.secrets,
+                    store::Kind::WebLogin => &v.logins,
+                };
+                let lower = first.to_lowercase();
+                let named = |e: &&String| allowed_offer(e).0.to_lowercase().contains(&lower);
+                let hits: Vec<&String> = list.get(i)?.allowed.iter().filter(named).collect();
+                match hits.as_slice() {
+                    [one] => Some((*one).clone()),
+                    _ => None,
+                }
+            });
+            let Some(entry) = entry else {
+                return Err(format!("Say which one of what {} is allowed for.", id.name));
+            };
+            let what = allowed_offer(&entry).0;
+            let done = format!("{} is no longer always allowed for {what}.", id.name);
+            (Deed::Unallow(id.clone(), entry), done)
+        }
+        _ => filled(&home, keep, given)?,
+    };
+    let result = apply(&deed);
+    stale();
+    crate::settings::vault_changed();
+    result.map(|()| done)
+}
+
+/// The form of `keep` filled in with what was given: what its Save does,
+/// and the words for it.
+fn filled(home: &secrets::Home, keep: &Keep, given: &[String]) -> Result<(Deed, String), String> {
+    let mut given = given.iter();
+    let kept = |name: &str| format!("{name} is kept.");
+    let (mut form, slots, done) = match keep {
+        Keep::AddLogin => {
+            let slots = [Slot::Sites, Slot::User, Slot::Password, Slot::Seed].to_vec();
+            (Form::add_login(home), slots, kept("The web login"))
+        }
+        Keep::New(id, slot) => {
+            let done = format!("{} has a new {}.", id.name, slot.label().to_lowercase());
+            (Form::replace(home, id.clone(), *slot), vec![*slot], done)
+        }
+        Keep::Missing(name) => (Form::add_secret(home, name), vec![Slot::Value], kept(name)),
+        Keep::Allowed(_) | Keep::Forget(_) => return Err("It takes no form.".into()),
+        Keep::AddSecret => {
+            // Said aloud, a name has neither its capitals nor its _.
+            let name: String = (given.next().map_or("", |n| n.trim()).chars())
+                .map(|c| match c {
+                    ' ' | '-' => '_',
+                    c => c.to_ascii_uppercase(),
+                })
+                .collect();
+            (Form::add_secret(home, &name), vec![Slot::Value], kept(&name))
+        }
+    };
+    for slot in slots {
+        if let Some(text) = given.next() {
+            fill(&mut form, slot, text)?;
+        }
+    }
+    if let Some(whose) = given.next().filter(|w| !w.trim().is_empty()) {
+        form.whose = owner_said(home, whose)?;
+    }
+    let save = secrets::decide(&form).map_err(|wrong| {
+        let all: Vec<String> = (wrong.iter())
+            .map(|(slot, why)| format!("{}: {why}", slot.label()))
+            .collect();
+        format!("Nothing was kept. {}. It takes {}.", all.join(". "), keep.takes())
+    })?;
+    Ok((Deed::Save(save), done))
+}
+
+/// Text put in a field of a form as a paste puts it there: a secret whole
+/// or not at all. "clipboard" stands for what is on it, so that a secret
+/// need not be said, nor pass through the model.
+fn fill(form: &mut Form, slot: Slot, text: &str) -> Result<(), String> {
+    let Some(t) = form.field_mut(slot) else {
+        return Ok(());
+    };
+    if !slot.secret() {
+        t.insert(text.trim());
+        form.edited(slot);
+        return Ok(());
+    }
+    let mut copied = match text.trim().eq_ignore_ascii_case("clipboard") {
+        true => crate::clipboard::get_text().ok_or("There is no text on the clipboard.")?,
+        false => text.to_string(),
+    };
+    let taken = ask::secret_paste(&copied, t.room());
+    field::zero(&mut copied);
+    let mut taken = taken.map_err(|why| format!("Nothing was kept. {}: {why}", slot.label()))?;
+    t.insert(&taken);
+    field::zero(&mut taken);
+    form.edited(slot);
+    Ok(())
+}
+
+fn owner_said(home: &secrets::Home, said: &str) -> Result<secrets::Whose, String> {
+    let w = said.trim().to_lowercase();
+    let offers = secrets::offers(home);
+    let hit = offers.iter().find(|(whose, name)| {
+        name.to_lowercase() == w
+            || match whose {
+                secrets::Whose::Project => w.contains("project"),
+                secrets::Whose::Identity => w.contains("identity"),
+                secrets::Whose::Everywhere => w.contains("every") || w == "all",
+            }
+    });
+    hit.map(|(whose, _)| *whose).ok_or_else(|| {
+        let names: Vec<&str> = offers.iter().map(|(_, n)| n.as_str()).collect();
+        format!("Nothing was kept. Whose it is can be: {}.", names.join(", "))
+    })
+}
+
 fn shared() -> Option<Rc<Shared>> {
     SHARED.with(|s| s.borrow().clone())
 }

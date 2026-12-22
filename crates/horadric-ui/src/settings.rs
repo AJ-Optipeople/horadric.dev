@@ -2426,10 +2426,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn values() -> Values {
+    pub(crate) fn values() -> Values {
         Values {
             theme: Theme::default(),
             font: "Cascadia Mono".into(),

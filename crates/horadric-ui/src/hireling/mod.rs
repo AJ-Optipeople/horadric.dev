@@ -39,6 +39,7 @@
 //! [`pause`], [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
 mod ahead;
+mod cli;
 pub(crate) mod doer;
 pub(crate) mod goals;
 mod guard;
@@ -46,6 +47,7 @@ pub(crate) mod held_key;
 pub(crate) mod phone;
 mod reach;
 pub(crate) mod reflex;
+mod settings;
 mod talker;
 
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};

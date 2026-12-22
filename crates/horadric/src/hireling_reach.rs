@@ -52,6 +52,9 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_word_forget" => "hireling.word_forget",
         "hireling_say_learn" => "hireling.say_learn",
         "hireling_say_forget" => "hireling.say_forget",
+        "hireling_settings" => "hireling.settings",
+        "hireling_set" => "hireling.set",
+        "hireling_cli" => "hireling.cli",
         "hireling_clear" => "hireling.clear",
         "hireling_fresh" => "hireling.fresh",
         "hireling_back" => "hireling.back",
@@ -113,6 +116,7 @@ fn in_a_brains_words(tool: &mut Value) {
 /// Every one of these tools, whoever has it.
 fn every_tool() -> Vec<Value> {
     let s = |d: &str| json!({ "type": "string", "description": d });
+    let list = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
     vec![
         tool(
             "hireling_projects",
@@ -225,6 +229,38 @@ fn every_tool() -> Vec<Value> {
             &["written"],
         ),
         tool(
+            "hireling_settings",
+            "Finds settings of Horadric's and tells what each stands at and takes. Reads only.",
+            json!({
+                "find": s("A setting's name or a section's; left out, the sections"),
+                "project": s("Whose settings, for a project's own; left out, the one on the stage"),
+            }),
+            &[],
+        ),
+        tool(
+            "hireling_set",
+            "Changes a setting of Horadric's at once, or presses its button, by the name the \
+             human used, such as default model to newest Opus.",
+            json!({
+                "setting": s("Its name, near enough"),
+                "value": s("A choice by name, on or off, a shortcut's keys, or what a button asks \
+                 for; clipboard for a secret the human copied"),
+                "answers": list("What else a button asks for, in order"),
+                "project": s("Whose setting, for a project's own; left out, the one on the stage"),
+            }),
+            &["setting"],
+        ),
+        tool(
+            "hireling_cli",
+            "Runs any horadric command and gives its output.",
+            json!({
+                "args": list("The command's words after horadric, such as quest, list; help lists \
+                 the commands"),
+                "project": s("The project to run it in; left out, the one on the stage"),
+            }),
+            &["args"],
+        ),
+        tool(
             "hireling_clear",
             "Starts you over with a fresh context, as /clear would: once this turn ends, your \
              next sentence goes to a fresh session with nothing of this conversation in front \
@@ -335,6 +371,16 @@ pub(crate) fn call(
     answer(is_hireling(), name, args, app)
 }
 
+/// A word a call gave, also where it is a number or a yes: a switch set to
+/// `true` is as clear as one set to "on".
+fn plain_word(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
 fn answer(
     hireling: bool,
     name: &str,
@@ -351,11 +397,24 @@ fn answer(
         body.insert("op".into(), json!(op));
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
-            "written", "said", "handoff", "goal", "outcome",
+            "written", "said", "handoff", "goal", "outcome", "find", "setting",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));
             }
+        }
+        if let Some(v) = args.get("value").and_then(plain_word) {
+            body.insert("value".into(), json!(v));
+        }
+        for key in ["args", "answers"] {
+            // One word in place of a list of one is what a model gives now
+            // and then.
+            let list = match args.get(key) {
+                Some(Value::Array(l)) => l.iter().filter_map(plain_word).collect(),
+                Some(v) => Vec::from_iter(plain_word(v)),
+                None => continue,
+            };
+            body.insert(key.into(), json!(list));
         }
         let said = app(Value::Object(body))?;
         Ok(vec![text(said["text"].as_str().unwrap_or("Done."))])
@@ -504,6 +563,30 @@ mod tests {
         assert_eq!(every, [TOOLS, BRAIN_TOOLS].concat());
         assert!(every.iter().all(|n| op_of(n).is_some()));
         assert!(tools_for(false, Role::Talker).is_empty());
+    }
+
+    #[test]
+    fn a_setting_and_a_command_reach_the_app_as_words() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut sent = Vec::new();
+        let mut app = |body: Value| {
+            sent.push(body);
+            Ok(json!({}))
+        };
+        let set = json!({ "setting": "voice", "value": true, "answers": ["a", 2] });
+        let cli = json!({ "args": ["quest", "list"], "project": "website" });
+        for (name, args) in [("hireling_set", &set), ("hireling_cli", &cli)] {
+            answer(true, name, args, &mut app).unwrap().unwrap();
+        }
+        assert_eq!(
+            sent,
+            [
+                json!({ "op": "hireling.set", "setting": "voice", "value": "true", "answers": ["a", "2"] }),
+                json!({ "op": "hireling.cli", "args": ["quest", "list"], "project": "website" }),
+            ]
+        );
     }
 
     #[test]

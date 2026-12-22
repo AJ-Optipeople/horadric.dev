@@ -25,6 +25,9 @@ pub const TOOLS: &[&str] = &[
     "hireling_word_forget",
     "hireling_say_learn",
     "hireling_say_forget",
+    "hireling_settings",
+    "hireling_set",
+    "hireling_cli",
     "hireling_clear",
     "hireling_fresh",
     "hireling_back",
@@ -48,10 +51,16 @@ const TALKER_ONLY: &[&str] = &[
 
 /// What a brain is not given: the first three would end the talker's own
 /// talk with the human, and a goal is carried by its brain, not the doer.
+/// Horadric's settings and commands are left out until the human has said
+/// what a goal may do by itself: take the three out of here to give them,
+/// since the listing and the app both go by this.
 const NOT_A_BRAINS: &[&str] = &[
     "hireling_clear",
     "hireling_fresh",
     "hireling_back",
+    "hireling_settings",
+    "hireling_set",
+    "hireling_cli",
     crate::hireling_models::HAND_OVER_TOOL,
 ];
 
@@ -120,7 +129,11 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     neither given nor left to you, read them its question and ask what to answer. Prefer these \
     tools to clicking in Horadric's own windows; click there only for what no tool does. Every \
     Horadric window is yours to work in as the human's, the orb, Settings and Horadric's \
-    questions included. For everything else on the PC, use the desk tools, or the takeover \
+    questions included. A setting of Horadric's, such as the default model, a shortcut or your \
+    own voice, you change yourself with hireling_set, in one call by the name they used and \
+    without looking first; hireling_settings tells how one stands. Any horadric command you \
+    run with hireling_cli. Never send a session for these. For everything else on the PC, use the \
+    desk tools, or the takeover \
     tools for a program that only works on the human's own desktop. \
     When the human gives an aim to be carried through (get X done, keep going until, take care \
     of, or a goal), call hireling_goal_start with all they meant: every condition and limit \

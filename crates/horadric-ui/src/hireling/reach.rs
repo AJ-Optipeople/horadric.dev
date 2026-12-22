@@ -88,6 +88,12 @@ fn word<'a>(body: &'a Value, key: &str) -> &'a str {
     body[key].as_str().map(str::trim).unwrap_or_default()
 }
 
+/// The list of words `key` of a call holds.
+fn words_of(body: &Value, key: &str) -> Vec<String> {
+    let list = body[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    (list.iter().filter_map(Value::as_str)).map(str::to_string).collect()
+}
+
 /// `text` cut to `most` characters, keeping its lines.
 fn cut_lines(text: &str, most: usize) -> String {
     let text = text.trim();
@@ -114,6 +120,10 @@ impl App {
         if !self.hireling_owns(&call.session) {
             return call.reply.send(json!({ "error": NOT_OURS }));
         }
+        let role = reach::role_of(Some(&call.session));
+        if !reach::given(role, &op.replace('.', "_")) {
+            return call.reply.send(json!({ "error": "This session does not have that tool." }));
+        }
         let b = &call.body;
         let answer = match op {
             "hireling.projects" => Ok(self.hireling_projects()),
@@ -123,6 +133,7 @@ impl App {
             // Reading the lore is the talker's and the doer's alike, in
             // any turn: only which project is meant is answered.
             "hireling.lore_read" => self.hireling_lore_folder(word(b, "project")),
+            "hireling.settings" => self.hireling_settings(word(b, "find"), word(b, "project")),
             // A stop holds every command until the human speaks again, as
             // it holds the takeover tools.
             _ if super::paused() => Err(STOPPED.to_string()),
@@ -134,6 +145,19 @@ impl App {
             "hireling.send" => {
                 let (s, p, t) = (word(b, "session"), word(b, "project"), word(b, "text"));
                 return self.hireling_send_to(s, p, t, call.reply);
+            }
+            "hireling.set" => {
+                let wanted = super::settings::Wanted {
+                    setting: word(b, "setting").to_string(),
+                    value: word(b, "value").to_string(),
+                    answers: words_of(b, "answers"),
+                    project: word(b, "project").to_string(),
+                };
+                return self.hireling_set(wanted, call.reply);
+            }
+            "hireling.cli" => {
+                let (args, project) = (words_of(b, "args"), word(b, "project"));
+                return self.hireling_cli(args, project, call.reply);
             }
             "hireling.show" => self.hireling_show(word(b, "project"), word(b, "session")),
             // `horadric mcp` writes the note only on this answer.

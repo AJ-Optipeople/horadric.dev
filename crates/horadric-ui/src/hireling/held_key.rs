@@ -252,7 +252,7 @@ impl App {
     }
 
     /// Settings' capture of a talk key ended with `got`.
-    fn talk_captured(&mut self, slot: usize, got: Captured) {
+    pub(super) fn talk_captured(&mut self, slot: usize, got: Captured) {
         let mut keys = watch::keys();
         let other = keys[1 - slot.min(1)];
         let note = match got {
