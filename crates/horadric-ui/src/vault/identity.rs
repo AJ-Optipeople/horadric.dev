@@ -509,7 +509,7 @@ pub fn user_env_for(command: &mut Command) {
     ];
     let knob = |k: &str| {
         k.to_ascii_uppercase().starts_with("HORADRIC_")
-            && !session.iter().any(|s| s.eq_ignore_ascii_case(k))
+            && !(session.iter().chain(&console::ONE_SESSION_ENV)).any(|s| s.eq_ignore_ascii_case(k))
     };
     let carried: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(k, _)| k.to_str().is_some_and(knob))

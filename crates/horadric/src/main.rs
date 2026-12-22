@@ -352,6 +352,8 @@ fn main() -> ExitCode {
         Some("status") => status::run(),
         Some("name") => name_command(&args[1..]),
         Some("mcp") => {
+            #[cfg(windows)]
+            horadric_ui::ancestry::shed_borrowed_hireling();
             horadric_core::hireling_trace::init("mcp", horadric_hooks::state_dir().as_deref());
             mcp::run()
         }

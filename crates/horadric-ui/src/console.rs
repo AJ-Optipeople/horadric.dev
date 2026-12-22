@@ -92,13 +92,24 @@ pub(crate) const PARENT_SESSION_ENV: [&str; 11] = [
     "AI_AGENT",
 ];
 
+/// Set by Horadric for one session alone: the Hireling's mark, a session's
+/// key and its trace. A Horadric started from that session's shell would
+/// hand them to every session it starts.
+pub(crate) const ONE_SESSION_ENV: [&str; 4] = [
+    horadric_core::hireling_stops::HIRELING_ENV,
+    horadric_hooks::SECRET_KEY_ENV,
+    horadric_core::hireling_trace::TURN_ENV,
+    horadric_core::hireling_trace::FILE_ENV,
+];
+
 /// Set by Claude Code's shell tools for the commands they run, not by the
 /// person. A Horadric started from one (a dev instance, or the `reload` of
 /// an agent shipping) would hand `NO_COLOR=1` to every tile, and Claude there
 /// draws its whole screen, a mod's theme colours too, without colour.
 const TOOL_SHELL_ENV: [&str; 1] = ["NO_COLOR"];
 
-/// What a terminal Horadric starts must not inherit from it. The tool
+/// What a session or terminal Horadric starts must not inherit from it.
+/// What the app sets for the session itself goes over this. The tool
 /// shell's variables go only when Horadric itself runs under Claude Code,
 /// so a person's own `NO_COLOR` is kept.
 pub(crate) fn inherited_env(under_claude: bool) -> Vec<&'static str> {
@@ -107,7 +118,7 @@ pub(crate) fn inherited_env(under_claude: bool) -> Vec<&'static str> {
     } else {
         &[]
     };
-    [&PARENT_SESSION_ENV[..], tool].concat()
+    [&PARENT_SESSION_ENV[..], &ONE_SESSION_ENV[..], tool].concat()
 }
 
 /// Whether Horadric was started from inside a Claude Code session.
@@ -374,7 +385,8 @@ pub fn claude_command(args: &[&str]) -> Option<std::process::Command> {
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    for name in PARENT_SESSION_ENV.iter().chain(&[SESSION_ENV, OWNER_ENV]) {
+    for name in (PARENT_SESSION_ENV.iter().chain(&ONE_SESSION_ENV)).chain(&[SESSION_ENV, OWNER_ENV])
+    {
         command.env_remove(name);
     }
     Some(command)
@@ -1568,7 +1580,16 @@ mod tests {
         assert!(under.contains(&"CLAUDECODE"));
         let mine = inherited_env(false);
         assert!(!mine.contains(&"NO_COLOR"));
-        assert_eq!(mine, PARENT_SESSION_ENV);
+        assert_eq!(mine, [&PARENT_SESSION_ENV[..], &ONE_SESSION_ENV].concat());
+    }
+
+    #[test]
+    fn no_session_inherits_another_ones_key_or_the_hirelings_mark() {
+        for under in [true, false] {
+            let gone = inherited_env(under);
+            assert!(gone.contains(&"HORADRIC_HIRELING"));
+            assert!(gone.contains(&"HORADRIC_SECRET_KEY"));
+        }
     }
 
     #[test]

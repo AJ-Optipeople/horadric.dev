@@ -37,6 +37,7 @@
 //! the tests.
 //! The rest is verified on screen.
 
+pub mod ancestry;
 pub mod anim;
 pub mod art;
 pub mod board;

@@ -162,6 +162,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Not through the app, so the hosts are told here. The task list is
     // not: an item is only ever worked by a session the app started.
     let mut command = Command::new(program);
+    // Nor is it the session whose shell it is typed in: that one's key and
+    // the Hireling's mark stay behind.
+    command
+        .env_remove(horadric_hooks::SECRET_KEY_ENV)
+        .env_remove(horadric_core::hireling_stops::HIRELING_ENV);
     // The project's identity too, as an app session gets it, after what
     // another project's session left in this terminal is taken out. No
     // secret key: the app did not start this one, so `horadric secret`
