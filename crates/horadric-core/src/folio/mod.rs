@@ -638,6 +638,21 @@ fn find_step<'a>(steps: &'a mut [Step], id: &str) -> Option<&'a mut Step> {
     None
 }
 
+/// The background shell `step` left running: its task id and command. A
+/// subagent's lines carry no account of their own beside the text, so
+/// there the id is read from what Claude was told.
+fn shell_behind(step: &Step) -> Option<(&str, &str)> {
+    let Some(ResultKind::Shell(sh)) = step.result.as_ref().map(|r| &r.kind) else {
+        return None;
+    };
+    let told = || {
+        let line = step.output.lines().next()?;
+        let (_, id) = line.split_once("in background with ID: ")?;
+        id.split(|c: char| !c.is_ascii_alphanumeric()).next()
+    };
+    Some((sh.background.as_deref().or_else(told)?, &sh.command))
+}
+
 fn new_step(id: &str, tool: &str, input: &Value, began: Option<u64>) -> Step {
     Step {
         id: id.to_string(),
@@ -2433,12 +2448,26 @@ impl Folio {
         self.settle_turn() || was || rested
     }
 
-    /// The task ids of the background shells the main loop started whose
-    /// command ends by itself, see [`crate::rarity::ends_by_itself`]: its
-    /// turn's end is a wait on them. Only those the CLI lists as running,
+    /// The task ids of the background shells whose command ends by itself,
+    /// see [`crate::rarity::ends_by_itself`]: the turn's end is a wait on
+    /// them. A subagent's count too, since one that waits on its own build
+    /// is off the CLI's list until the build wakes it, and only the build
+    /// says it is not done. Only those the CLI lists as running,
     /// so one gone from the list, or never on it, holds nothing. Read from
     /// the page rather than from the hooks, so a replay finds them too.
     pub fn builds_at_work(&self) -> Vec<String> {
+        fn find(steps: &[Step], left: &mut HashSet<&str>, out: &mut Vec<String>) {
+            for step in steps {
+                if let Some((id, command)) = shell_behind(step) {
+                    if left.remove(id) && crate::rarity::ends_by_itself(command) {
+                        out.push(id.to_string());
+                    }
+                }
+                if let Some(lane) = &step.lane {
+                    find(&lane.steps, left, out);
+                }
+            }
+        }
         let mut left: HashSet<&str> = (self.background.iter())
             .filter(|t| !t.ambient && !t.is_agent())
             .map(|t| t.task_id.as_str())
@@ -2453,17 +2482,7 @@ impl Folio {
             let Block::Tools(steps) = block else {
                 continue;
             };
-            for step in steps {
-                let Some(ResultKind::Shell(sh)) = step.result.as_ref().map(|r| &r.kind) else {
-                    continue;
-                };
-                let Some(id) = sh.background.as_deref() else {
-                    continue;
-                };
-                if left.remove(id) && crate::rarity::ends_by_itself(&sh.command) {
-                    out.push(id.to_string());
-                }
-            }
+            find(steps, &mut left, &mut out);
         }
         out
     }
@@ -3459,6 +3478,42 @@ mod tests {
         // Nor one the list only knows by another id.
         f.feed(&shells_listed(&["other"]));
         assert!(f.builds_at_work().is_empty());
+    }
+
+    /// The same call, made by the subagent that Agent call `parent` sent.
+    /// Its lines have only the text, as the CLI's do.
+    fn shell_sent_by(parent: &str, id: &str, command: &str) -> [String; 2] {
+        shell_sent(id, command).map(|line| {
+            let mut v: Value = serde_json::from_str(&line).unwrap();
+            v["parent_tool_use_id"] = parent.into();
+            v.as_object_mut().unwrap().remove("tool_use_result");
+            if v["type"] == "user" {
+                v["message"]["content"][0]["content"] =
+                    format!("Command running in background with ID: {id}. Output is written to: x")
+                        .into();
+            }
+            v.to_string()
+        })
+    }
+
+    #[test]
+    fn an_agent_waiting_on_its_own_build_is_at_work_until_the_build_ends() {
+        let mut f = Folio::new();
+        let agent = serde_json::json!({"type": "assistant", "message": {"id": "m", "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {"prompt": "x"}}]}});
+        f.feed(&agent.to_string());
+        for line in shell_sent_by("toolu_a", "d1", "npm run dev") {
+            f.feed(&line);
+        }
+        for line in shell_sent_by("toolu_a", "h1", HEAVY) {
+            f.feed(&line);
+        }
+        // The CLI drops the agent and lists only what it left running.
+        f.feed(&shells_listed(&["d1", "h1"]));
+        assert_eq!(f.agents_at_work(), 0);
+        assert_eq!(f.builds_at_work(), ["h1"]);
+        f.feed(&shells_listed(&["d1"]));
+        assert!(f.builds_at_work().is_empty(), "its dev server is no wait");
     }
 
     #[test]

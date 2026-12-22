@@ -197,10 +197,12 @@ impl Loot {
         let Some(tool) = event.tool_name.as_deref() else {
             return;
         };
-        // The wakeup's own prompt is what ends its wait.
+        // The wakeup's own prompt is what ends its wait, or a call that
+        // takes it back.
         if tool == "ScheduleWakeup" {
             if ok {
-                self.waiting = true;
+                let stop = (event.tool_input.as_ref()).and_then(|i| i.get("stop"));
+                self.waiting = stop.and_then(Value::as_bool) != Some(true);
             }
             return;
         }
@@ -382,6 +384,12 @@ fn commands(line: &str) -> Vec<Command> {
             '&' | '|' | ';' | '\n' | '(' | ')' => {
                 now.words.extend(word.take());
                 let twice = matches!(c, '&' | '|') && chars.next_if_eq(&c).is_some();
+                if c == '&' && !twice && before == ')' {
+                    // A whole group is let go, its last command with it.
+                    if let Some(group) = out.last_mut() {
+                        group.let_go = true;
+                    }
+                }
                 let started = !now.words.is_empty();
                 if started {
                     // PowerShell's `&` in front of a program has nothing
@@ -393,7 +401,18 @@ fn commands(line: &str) -> Vec<Command> {
                     now.piped = c == '|' && !twice;
                 }
             }
-            c if c.is_whitespace() => now.words.extend(word.take()),
+            // A line carried on over the next, in Bash and in PowerShell.
+            '\\' | '`' if matches!(chars.peek(), Some('\n' | '\r')) => {
+                chars.next_if_eq(&'\r');
+                chars.next();
+                now.words.extend(word.take());
+            }
+            c if c.is_whitespace() => {
+                if before == ')' {
+                    last = before;
+                }
+                now.words.extend(word.take());
+            }
             c => word.get_or_insert_with(String::new).push(c),
         }
     }
@@ -427,13 +446,22 @@ pub fn ends_by_itself(line: &str) -> bool {
 }
 
 /// A command's words from its program on: a shell's keywords, variables
-/// set for it, and a `timeout` round it are not the program.
+/// set for it, where a group's output goes, and a `timeout` round it are
+/// not the program.
 fn from_program(words: &[String]) -> &[String] {
     let mut rest = words;
     while let Some(w) = rest.first() {
         let skip = match w.as_str() {
             "if" | "then" | "else" | "do" | "done" | "fi" | "{" | "}" | "!" | "time" | "env" => 1,
-            "timeout" => 2,
+            "timeout" => {
+                let mut n = 1;
+                while let Some(o) = rest.get(n).filter(|o| o.starts_with('-')) {
+                    n += 1 + usize::from(matches!(o.as_str(), "-k" | "-s"));
+                }
+                n + 1
+            }
+            w if w.ends_with('>') => 2,
+            w if w.contains(">&") || w.starts_with('>') => 1,
             w if w.contains('=') && !w.starts_with('-') => 1,
             _ => break,
         };
@@ -476,13 +504,21 @@ fn only_tells(words: &[String]) -> bool {
     let Some(first) = words.first() else {
         return true;
     };
+    // PowerShell prints a text or a variable that stands alone. One that
+    // may name a program, by a path or in a variable, is not taken for it.
+    if words.len() == 1 {
+        let text = first.contains(' ') && !first.contains(['/', '\\']);
+        if text || first.eq_ignore_ascii_case("$LASTEXITCODE") {
+            return true;
+        }
+    }
     let follows = words[1..]
         .iter()
         .any(|w| matches!(w.to_lowercase().as_str(), "-f" | "--follow" | "-wait"));
     !follows
         && matches!(
             program(first).as_str(),
-            "echo" | "printf" | "cat" | "head" | "tail" | "grep" | "sed" | "wc" | "ls" | "cd"
+            "echo" | "printf" | "cat" | "head" | "tail" | "grep" | "sed" | "wc" | "ls" | "cd" | "date"
                 | "exit" | "true" | "git" | "get-content" | "select-string" | "write-output"
                 | "write-host"
         )
@@ -561,6 +597,14 @@ mod tests {
             "Set-Location C:\\repo; & horadric heavy -- cargo test | Select-Object -Last 20",
             "SHELL_TIMEOUT=180 timeout 600 horadric heavy -- sh -c \"npm run lint && npm test\" 2>&1 | tail -15",
             "H=/c/x/horadric.exe\n# the tests; run & wait\n\"$H\" heavy -- cargo test",
+            "horadric heavy -- cargo test 2>&1 | tail -40; date -u",
+            "& horadric heavy -- cargo test; \"exit $LASTEXITCODE\"",
+            "horadric heavy -- cargo test *> out.txt; $LASTEXITCODE",
+            "(cargo test -p a rarity; cargo test -p b folio) > out.txt 2>&1; grep result out.txt",
+            "cd repo && \\\n  horadric heavy -- \\\r\n  cargo test -p a \\\n  rarity",
+            "horadric heavy -- `\r\n  cargo test",
+            "timeout -k 5 600 cargo test",
+            "timeout --kill-after=5 -s KILL 600 horadric heavy -- npm test",
             "git status && if horadric heavy -- cargo test; then echo ok; fi",
         ] {
             assert!(ends_by_itself(line), "{line}");
@@ -598,6 +642,10 @@ mod tests {
             "cargo test; tail -f log",
             "cargo build | tail -3 && npm start",
             "while true; do cargo test; sleep 5; done",
+            "(npm run dev) & cargo test",
+            "cargo build; \"C:/my apps/server.exe\"",
+            "cargo build; $server",
+            "timeout -k 5 600 npm run dev",
         ] {
             assert!(!ends_by_itself(line), "{line}");
         }
@@ -732,6 +780,16 @@ mod tests {
         l.hear(&tool("Stop", "", json!({})));
         assert!(l.waiting_on_own_work());
         l.hear(&prompt("woke"));
+        assert!(!l.waiting_on_own_work());
+    }
+
+    #[test]
+    fn a_wakeup_taken_back_is_no_wait() {
+        let mut l = Loot::default();
+        let wakeup = |input: Value| tool("PostToolUse", "ScheduleWakeup", input);
+        l.hear(&wakeup(json!({ "delaySeconds": 60, "stop": false })));
+        assert!(l.waiting_on_own_work());
+        l.hear(&wakeup(json!({ "stop": true })));
         assert!(!l.waiting_on_own_work());
     }
 

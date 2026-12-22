@@ -460,12 +460,16 @@ impl Session {
     /// and nothing was typed since its last prompt went in. A question it
     /// waits on comes back with the resume. A build or an agent a Folio's
     /// stream says runs would end with it, whatever the phase; a dev server
-    /// it left running would too, but nothing is lost with that. One a
+    /// it left running would too, but nothing is lost with that. A terminal
+    /// has only its hooks to say which agents are out. One a
     /// usage limit stopped is free whatever was typed or runs: on this
     /// account it can do nothing more.
     pub fn free_to_restart(&self, typed: Option<SystemTime>) -> bool {
         !self.shell && (self.limited()
-                || !self.phase.mid_turn() && self.no_draft(typed) && !self.stream_at_work())
+                || !self.phase.mid_turn()
+                    && self.no_draft(typed)
+                    && !self.stream_at_work()
+                    && self.loot.sent.is_empty())
     }
 
     /// The cyber safeguard refused this session's last main loop turn, for
@@ -1102,7 +1106,7 @@ impl Session {
     /// background. A Folio's stream tells its agents and builds from the
     /// rest, so a dev server, which never ends, does not count there. The
     /// hooks can not tell, and count whatever was sent.
-    fn waiting_on_own_work(&self) -> bool {
+    pub fn waiting_on_own_work(&self) -> bool {
         match &self.stream_agents {
             Some(_) => self.stream_at_work() || self.loot.waiting,
             None => self.loot.waiting_on_own_work(),
@@ -1963,6 +1967,35 @@ mod tests {
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Done, "only the dev server runs on");
         assert!(s.free_to_restart(None));
+    }
+
+    #[test]
+    fn a_question_does_not_free_a_terminal_whose_agents_are_out() {
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.apply(&ev("UserPromptSubmit"), now());
+        s.apply(&launched("a1", "toolu_a"), now());
+        for reason in [WaitReason::Input, WaitReason::Error("server_error".into())] {
+            s.phase = Phase::Waiting(reason);
+            assert!(!s.free_to_restart(None));
+        }
+        s.phase = Phase::Waiting(WaitReason::Error(RATE_LIMIT.into()));
+        assert!(s.free_to_restart(None));
+        s.phase = Phase::Waiting(WaitReason::Input);
+        s.loot.forget_work();
+        assert!(s.free_to_restart(None));
+    }
+
+    #[test]
+    fn a_folio_s_wait_is_its_builds_and_not_its_dev_server() {
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.loot.outstanding.push("toolu_dev".into());
+        s.hear_stream(Some(1), Some(vec![]), vec![]);
+        assert!(!s.waiting_on_own_work(), "the runner may nudge it");
+        // An agent off the list, waiting on its own build.
+        s.hear_stream(Some(2), Some(vec![]), vec!["h1".into()]);
+        assert!(s.waiting_on_own_work());
+        s.hear_stream(Some(2), Some(vec![("a1".into(), "Explore".into())]), vec![]);
+        assert!(s.waiting_on_own_work());
     }
 
     #[test]

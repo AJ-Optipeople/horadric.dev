@@ -5894,6 +5894,7 @@ impl App {
                     // What an earlier process sent out ended with it.
                     if !attach {
                         s.loot.forget_work();
+                        s.loot.waiting = false;
                     }
                     if let Some((w, _)) = &fresh {
                         s.worktree = Some(w.clone());
@@ -9342,6 +9343,9 @@ impl App {
         self.register_folio(id, &dir, name, resume.as_deref());
         let own_tree = (self.shared.registry.lock().ok()).and_then(|mut r| {
             let s = r.get_mut(id)?;
+            // A wakeup sleeps in the process that set it. Not so where one
+            // is only reattached, so not in `register_folio`.
+            s.loot.waiting = false;
             if let Some((w, _)) = &fresh {
                 s.worktree = Some(w.clone());
             }

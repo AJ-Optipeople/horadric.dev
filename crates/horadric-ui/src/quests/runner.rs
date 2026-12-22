@@ -2104,7 +2104,7 @@ pub(crate) trait Runner: Host {
     fn waiting_on_own_work(&self, id: &str) -> bool {
         self.registry()
             .lock()
-            .is_ok_and(|r| r.get(id).is_some_and(|s| s.loot.waiting_on_own_work()))
+            .is_ok_and(|r| r.get(id).is_some_and(|s| s.waiting_on_own_work()))
     }
 
     /// The session was nudged and stopped again after that without a
@@ -2117,7 +2117,7 @@ pub(crate) trait Runner: Host {
             return false;
         };
         r.get(id).is_some_and(|s| {
-            s.phase == Phase::Done && s.since > at && !s.loot.waiting_on_own_work()
+            s.phase == Phase::Done && s.since > at && !s.waiting_on_own_work()
         })
     }
 
