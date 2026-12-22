@@ -31,7 +31,7 @@ use horadric_core::hireling_trace as trace;
 use serde::{Deserialize, Serialize};
 
 use crate::headless::{control_request, prompt_line, Headless, Options};
-use crate::host::launch;
+use crate::host::{launch, HANDSHAKE};
 use crate::pipe::Pipe;
 use crate::wire::{
     headless_hello, headless_pipe_name, headless_pipe_prefix, read_headless_hello, too_long,
@@ -532,12 +532,15 @@ impl Hosted {
             tag: tag.to_string(),
         };
         let json = serde_json::to_vec(&spec).map_err(io::Error::other)?;
-        let connected = launch(exe, &["host", "--headless"], &json, || connect(&pipe))?;
+        let connected = launch(exe, &["host", "--headless"], &json, |by| {
+            greet(Pipe::connect(&pipe)?, by)
+        })?;
         Ok(Hosted::begin(id, connected, on_event))
     }
 
     /// Attaches to the host of session `id`, which replays its backlog
-    /// before the live tail. NotFound when there is no such host.
+    /// before the live tail. NotFound when there is no such host, TimedOut
+    /// when there is one but it says nothing. That one runs on.
     pub fn attach(
         instance: &str,
         id: &str,
@@ -553,7 +556,8 @@ impl Hosted {
         id: &str,
         make: impl FnOnce(&HostInfo) -> F,
     ) -> io::Result<Hosted> {
-        let connected = connect(&headless_pipe_name(instance, id))?;
+        let pipe = Pipe::connect(&headless_pipe_name(instance, id))?;
+        let connected = greet(pipe, Instant::now() + HANDSHAKE)?;
         let on_event = make(&connected.info);
         Ok(Hosted::begin(id, connected, on_event))
     }
@@ -756,15 +760,16 @@ struct Connected {
     incoming: Incoming,
 }
 
-/// Connects to the headless host on `pipe`. NotFound when there is none,
-/// InvalidData when it is not one this build speaks to.
-fn connect(pipe: &str) -> io::Result<Connected> {
-    let pipe = Arc::new(Pipe::connect(pipe)?);
+/// Reads the hello and the info a headless host starts with, all by
+/// `deadline`, or TimedOut. InvalidData when it is not a host this build
+/// speaks to.
+fn greet(pipe: Pipe, deadline: Instant) -> io::Result<Connected> {
+    let pipe = Arc::new(pipe);
     let mut first = [0u8; 5];
-    pipe.read_exact(&mut first)?;
+    pipe.read_exact_by(&mut first, Some(deadline))?;
     read_headless_hello(&first).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
     let mut incoming = Incoming::default();
-    let Some(LineMessage::Info(json)) = incoming.recv(&pipe) else {
+    let Some(LineMessage::Info(json)) = incoming.next(&pipe, Some(deadline))? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the headless host did not say what it runs",
@@ -788,18 +793,22 @@ struct Incoming {
 impl Incoming {
     /// The next thing the host says. None once it is gone or garbled.
     fn recv(&mut self, pipe: &Pipe) -> Option<LineMessage> {
+        self.next(pipe, None).ok().flatten()
+    }
+
+    fn next(&mut self, pipe: &Pipe, deadline: Option<Instant>) -> io::Result<Option<LineMessage>> {
         if self.buf.is_empty() {
             self.buf = vec![0u8; 64 * 1024];
         }
         loop {
             match self.decoder.take() {
-                Ok(Some(m)) => return Some(m),
+                Ok(Some(m)) => return Ok(Some(m)),
                 Ok(None) => {}
-                Err(_) => return None,
+                Err(_) => return Ok(None),
             }
-            match pipe.read(&mut self.buf) {
-                Ok(0) | Err(_) => return None,
-                Ok(n) => self.decoder.push(&self.buf[..n]),
+            match pipe.read_by(&mut self.buf, deadline)? {
+                0 => return Ok(None),
+                n => self.decoder.push(&self.buf[..n]),
             }
         }
     }
@@ -903,6 +912,29 @@ mod tests {
         assert!(!second.running());
         assert!(second.send_line("echo too late").is_err());
         ended.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// A frozen host still takes a connection. Attaching gives up on it,
+    /// whether it said nothing or only its hello, and lets go of the pipe.
+    #[test]
+    fn a_silent_headless_host_times_out() {
+        let instance = format!("silent{}", std::process::id());
+        for (id, said) in [("nothing", Vec::new()), ("hello", headless_hello().to_vec())] {
+            let server = Pipe::serve(&headless_pipe_name(&instance, id), true).unwrap();
+            let host = thread::spawn(move || {
+                server.accept().unwrap();
+                server.write_all(&said).unwrap();
+                // Returns only once the client has closed its last handle.
+                server.read(&mut [0u8; 1]).unwrap()
+            });
+            let started = Instant::now();
+            let kind = Hosted::attach(&instance, id, |_| {}).err().map(|e| e.kind());
+            let took = started.elapsed();
+            assert_eq!(kind, Some(io::ErrorKind::TimedOut));
+            assert!(took >= HANDSHAKE, "{took:?}");
+            assert!(took < HANDSHAKE + Duration::from_secs(2), "{took:?}");
+            assert_eq!(host.join().unwrap(), 0);
+        }
     }
 
     /// A client that closes and is gone at once, as an app quitting with

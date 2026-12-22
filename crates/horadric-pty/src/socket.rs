@@ -17,6 +17,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 /// What a Windows pipe name starts with, taken off for the socket's name.
 const PIPE_ROOT: &str = r"\\.\pipe\";
@@ -210,10 +211,57 @@ impl Pipe {
         }
     }
 
+    /// [`Pipe::read`], failing with TimedOut when nothing came by
+    /// `deadline`. The connection is still good after that.
+    pub fn read_by(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
+        let Some(deadline) = deadline else {
+            return self.read(buf);
+        };
+        let mut s = self.stream()?;
+        let read = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // A zero timeout is refused by the socket, not taken as now.
+            if left.is_zero() {
+                break Err(silent());
+            }
+            s.set_read_timeout(Some(left))?;
+            match s.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break Ok(0),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break Err(silent())
+                }
+                r => break r,
+            }
+        };
+        // The limit stays on the socket, and a session may be idle for
+        // hours after its handshake.
+        s.set_read_timeout(None)?;
+        read
+    }
+
     /// Fills `buf` exactly, or fails.
     pub fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
         let mut s = self.stream()?;
         s.read_exact(buf)
+    }
+
+    /// [`Pipe::read_exact`], failing with TimedOut when `buf` is not full
+    /// by `deadline`.
+    pub fn read_exact_by(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
+        let mut at = 0;
+        while at < buf.len() {
+            match self.read_by(&mut buf[at..], deadline)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => at += n,
+            }
+        }
+        Ok(())
     }
 
     pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
@@ -238,6 +286,10 @@ impl Pipe {
     pub fn cancel(&self) {
         self.disconnect();
     }
+}
+
+fn silent() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the other end said nothing")
 }
 
 /// The session ids of every live host whose socket name starts with

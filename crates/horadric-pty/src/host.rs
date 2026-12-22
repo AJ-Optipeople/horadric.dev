@@ -51,6 +51,15 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// How long a UI waits for a host it started to answer.
 const START: Duration = Duration::from_secs(10);
 
+/// How long a host already running gets to say its first words. One that
+/// is frozen still takes a connection, and the UI attaches on its own
+/// thread, so without a limit it would never draw again.
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(3);
+
+/// How long a host that ended gets to have its last error read. Something
+/// it started may still hold its stderr open.
+const LAST_ERROR: Duration = Duration::from_secs(1);
+
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
@@ -291,14 +300,22 @@ impl Remote {
     /// says.
     pub fn start(exe: &Path, spec: &Spec, job: &str) -> io::Result<Attached> {
         let json = serde_json::to_vec(spec).map_err(io::Error::other)?;
-        launch(exe, &["host"], &json, || Remote::attach(&spec.pipe, job))
+        launch(exe, &["host"], &json, |by| {
+            Remote::greet(Pipe::connect(&spec.pipe)?, job, by)
+        })
     }
 
-    /// Connects to the host serving `pipe`. NotFound when there is none.
+    /// Connects to the host serving `pipe`. NotFound when there is none,
+    /// TimedOut when there is one but it says nothing. That one runs on.
     pub fn attach(pipe: &str, job: &str) -> io::Result<Attached> {
-        let pipe = Arc::new(Pipe::connect(pipe)?);
+        Remote::greet(Pipe::connect(pipe)?, job, Instant::now() + HANDSHAKE)
+    }
+
+    /// Reads the hello and the size a host starts with, all by `deadline`.
+    fn greet(pipe: Pipe, job: &str, deadline: Instant) -> io::Result<Attached> {
+        let pipe = Arc::new(pipe);
         let mut first = [0u8; 5];
-        pipe.read_exact(&mut first)?;
+        pipe.read_exact_by(&mut first, Some(deadline))?;
         read_hello(&first).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -310,7 +327,7 @@ impl Remote {
             decoder: Decoder::default(),
             buf: vec![0u8; 64 * 1024],
         };
-        let Some(Message::Resize { cols, rows }) = incoming.recv() else {
+        let Some(Message::Resize { cols, rows }) = incoming.next(Some(deadline))? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the session host did not say its size",
@@ -383,16 +400,20 @@ impl Incoming {
     /// The next thing the host says: output, a size or the exit. None once
     /// the host is gone without saying how its program ended.
     pub fn recv(&mut self) -> Option<Message> {
+        self.next(None).ok().flatten()
+    }
+
+    fn next(&mut self, deadline: Option<Instant>) -> io::Result<Option<Message>> {
         loop {
             match self.decoder.take() {
                 Ok(Some(Message::Input(_) | Message::Kill)) => continue,
-                Ok(Some(m)) => return Some(m),
+                Ok(Some(m)) => return Ok(Some(m)),
                 Ok(None) => {}
-                Err(_) => return None,
+                Err(_) => return Ok(None),
             }
-            match self.pipe.read(&mut self.buf) {
-                Ok(0) | Err(_) => return None,
-                Ok(n) => self.decoder.push(&self.buf[..n]),
+            match self.pipe.read_by(&mut self.buf, deadline)? {
+                0 => return Ok(None),
+                n => self.decoder.push(&self.buf[..n]),
             }
         }
     }
@@ -402,12 +423,14 @@ impl Incoming {
 /// `connect` until the host answers: its result, or why the host did not
 /// start. The host leaves this process's job when it may, and has no
 /// console of its own, so it outlives this process whatever ends it.
-/// `connect` says NotFound while there is no host to connect to yet.
+/// `connect` says NotFound while there is no host to connect to yet, and
+/// is told when to give up: a host takes connections before its program
+/// has started, so a new one may be slower to answer than [`HANDSHAKE`].
 pub(crate) fn launch<T>(
     exe: &Path,
     args: &[&str],
     json: &[u8],
-    connect: impl Fn() -> io::Result<T>,
+    connect: impl Fn(Instant) -> io::Result<T>,
 ) -> io::Result<T> {
     let command = || {
         let mut c = std::process::Command::new(exe);
@@ -423,14 +446,18 @@ pub(crate) fn launch<T>(
         c
     };
     let mut child = spawn_detached(command)?;
+    let deadline = Instant::now() + START;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(json)?;
+        // On its own thread, since a host that never reads would hold a
+        // spec larger than the pipe's buffer. The write ends with the host
+        // at the latest, and a host that got half says so on stderr.
+        let json = json.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&json);
+        });
     }
     let failed = |child: &mut std::process::Child| {
-        let mut why = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut why);
-        }
+        let why = child.stderr.take().map(last_error).unwrap_or_default();
         let why = why.trim();
         io::Error::other(if why.is_empty() {
             "the session host ended at once".to_string()
@@ -438,9 +465,8 @@ pub(crate) fn launch<T>(
             why.to_string()
         })
     };
-    let deadline = Instant::now() + START;
     loop {
-        match connect() {
+        match connect(deadline) {
             Ok(a) => {
                 reap(child);
                 return Ok(a);
@@ -449,7 +475,10 @@ pub(crate) fn launch<T>(
             Err(e) => {
                 // Connected, then lost: the host failed to start its
                 // program and said why.
-                let _ = wait_for(&mut child, Duration::from_secs(2));
+                // A silent one had its time already.
+                if e.kind() != io::ErrorKind::TimedOut {
+                    let _ = wait_for(&mut child, Duration::from_secs(2));
+                }
                 return Err(match child.try_wait() {
                     Ok(Some(_)) => failed(&mut child),
                     // Alive but not a host this UI can use: it must not
@@ -475,6 +504,26 @@ pub(crate) fn launch<T>(
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// What an ended host wrote to stderr, as far as it comes within
+/// [`LAST_ERROR`].
+fn last_error(mut stderr: impl Read + Send + 'static) -> String {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + LAST_ERROR;
+    let mut said = Vec::new();
+    while let Ok(part) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        said.extend(part);
+    }
+    String::from_utf8_lossy(&said).into_owned()
 }
 
 /// Starts the host apart from this process, so it outlives it whatever
@@ -588,6 +637,51 @@ mod tests {
         }
         // TerminateProcess gives 1, a hang up 128 and SIGHUP.
         assert_eq!(exit, Some(if cfg!(windows) { 1 } else { 129 }));
+    }
+
+    /// A frozen host still takes a connection. Attaching gives up on it,
+    /// whether it said nothing or only its hello, and lets go of the pipe.
+    #[test]
+    fn a_silent_host_times_out() {
+        for (n, said) in [Vec::new(), hello().to_vec()].into_iter().enumerate() {
+            let name = format!(r"\\.\pipe\horadric-test-silent-{}-{n}", std::process::id());
+            let server = Pipe::serve(&name, true).unwrap();
+            let host = thread::spawn(move || {
+                server.accept().unwrap();
+                server.write_all(&said).unwrap();
+                // Returns only once the client has closed its last handle.
+                server.read(&mut [0u8; 1]).unwrap()
+            });
+            let started = Instant::now();
+            let kind = Remote::attach(&name, "").err().map(|e| e.kind());
+            let took = started.elapsed();
+            assert_eq!(kind, Some(io::ErrorKind::TimedOut));
+            assert!(took >= HANDSHAKE, "{took:?}");
+            assert!(took < HANDSHAKE + Duration::from_secs(2), "{took:?}");
+            assert_eq!(host.join().unwrap(), 0);
+        }
+    }
+
+    /// The limit is the handshake's alone: a session idle for longer than
+    /// it is still read.
+    #[test]
+    fn a_host_that_answered_may_be_idle_for_longer_than_the_handshake() {
+        let name = format!(r"\\.\pipe\horadric-test-idle-{}", std::process::id());
+        let server = Pipe::serve(&name, true).unwrap();
+        let host = thread::spawn(move || {
+            server.accept().unwrap();
+            server.write_all(&hello()).unwrap();
+            let size = Message::Resize { cols: 90, rows: 20 };
+            server.write_all(&size.encode()).unwrap();
+            thread::sleep(HANDSHAKE + Duration::from_millis(500));
+            let late = Message::Output(b"late".to_vec());
+            server.write_all(&late.encode()).unwrap();
+            server.flush();
+        });
+        let mut a = Remote::attach(&name, "").unwrap();
+        assert_eq!((a.cols, a.rows), (90, 20));
+        assert!(matches!(a.incoming.recv(), Some(Message::Output(b)) if b == b"late"));
+        host.join().unwrap();
     }
 
     #[cfg(windows)]

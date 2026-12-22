@@ -9,12 +9,13 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::Instant;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE,
+    LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -32,7 +33,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::wide;
@@ -137,22 +140,50 @@ impl Pipe {
     /// Reads what has arrived, at least one byte. Zero means the other end
     /// is gone.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_by(buf, None)
+    }
+
+    /// [`Pipe::read`], failing with TimedOut when nothing came by
+    /// `deadline`. The connection is still good after that.
+    pub fn read_by(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
+        // Checked up front too, so an end that sends without pause cannot
+        // carry a caller's loop past its deadline.
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(silent());
+        }
         let event = Event::new()?;
         let mut ov = OVERLAPPED {
             hEvent: event.handle(),
             ..Default::default()
         };
         let mut n = 0u32;
+        let mut gave_up = false;
         let started = unsafe { ReadFile(self.raw(), Some(buf), None, Some(&mut ov)) };
         let done = match started {
             Ok(()) => Ok(()),
-            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                if let Some(d) = deadline {
+                    let left = d.saturating_duration_since(Instant::now());
+                    // One more, since a part of a millisecond is cut off.
+                    let ms = u32::try_from(left.as_millis() + 1).unwrap_or(u32::MAX - 1);
+                    if unsafe { WaitForSingleObject(event.handle(), ms) } != WAIT_OBJECT_0 {
+                        gave_up = true;
+                        // Refused when the read ended just now, which the
+                        // result below then tells.
+                        let _ = unsafe { CancelIoEx(self.raw(), Some(&ov)) };
+                    }
+                }
+                Ok(())
+            }
             Err(e) => Err(e),
         }
+        // Waits even after a cancel: Windows writes to `buf` and `ov` until
+        // the read has ended, and one that won the race has bytes to keep.
         .and_then(|()| unsafe { GetOverlappedResult(self.raw(), &ov, &mut n, true) });
         match done {
             Ok(()) => Ok(n as usize),
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => Ok(n as usize),
+            Err(e) if gave_up && e.code() == ERROR_OPERATION_ABORTED.to_hresult() => Err(silent()),
             Err(e)
                 if e.code() == ERROR_BROKEN_PIPE.to_hresult()
                     || e.code() == ERROR_PIPE_NOT_CONNECTED.to_hresult() =>
@@ -165,9 +196,15 @@ impl Pipe {
 
     /// Fills `buf` exactly, or fails.
     pub fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_by(buf, None)
+    }
+
+    /// [`Pipe::read_exact`], failing with TimedOut when `buf` is not full
+    /// by `deadline`.
+    pub fn read_exact_by(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
         let mut at = 0;
         while at < buf.len() {
-            match self.read(&mut buf[at..])? {
+            match self.read_by(&mut buf[at..], deadline)? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => at += n,
             }
@@ -217,6 +254,10 @@ impl Pipe {
     fn raw(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
+}
+
+fn silent() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the other end said nothing")
 }
 
 /// The `windows` crate turns an error into an `io::Error` holding the
@@ -360,5 +401,23 @@ mod tests {
         server.disconnect();
         let mut buf = [0u8; 1];
         assert_eq!(client.read(&mut buf).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn a_read_that_timed_out_takes_no_bytes_with_it() {
+        let name = format!(r"\\.\pipe\horadric-test-{}-late", std::process::id());
+        let server = Pipe::serve(&name, true).unwrap();
+        let client = Pipe::connect(&name).unwrap();
+        server.accept().unwrap();
+        let mut buf = [0u8; 4];
+        let limit = std::time::Duration::from_millis(100);
+        let started = Instant::now();
+        let late = client.read_by(&mut buf, Some(started + limit));
+        assert_eq!(late.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        assert!(started.elapsed() >= limit);
+
+        server.write_all(b"late").unwrap();
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"late");
     }
 }
