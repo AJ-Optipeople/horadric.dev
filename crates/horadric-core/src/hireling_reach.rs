@@ -1,8 +1,8 @@
 //! The Hireling's reach into Horadric's projects (decided 2026-12-15,
 //! docs/plan/skydive.md): it is no project of its own, so it acts for
-//! whichever project the human names or has on the stage. It reads the
-//! human's documents and works the desk itself but has no shell, so coding
-//! in a project goes to a session of it; these tools find, start, tell and show those sessions and
+//! whichever project the human names or has on the stage. It does quick
+//! things itself, and longer coding work in a project goes to a session of
+//! it; these tools find, start, tell and show those sessions and
 //! add to a project's quest log. What is easy to get wrong without a
 //! window lives here: the tools' names, what the talker is told about
 //! them, the line about the stage each sentence carries, and which
@@ -110,8 +110,9 @@ pub fn given(role: Role, name: &str) -> bool {
 pub const PROMPT: &str = "You also work for the human in Horadric, where each project is a \
     folder with sessions of its own, and you may act for any project they name. Do what the \
     human asks yourself whenever you can: read their documents, look things up on the web, and \
-    work the desk and the browser. Only coding and shell work inside a project goes to a \
-    session of that project. Ask hireling_sessions what runs there, tell one that fits with \
+    work the desk, the browser and your shell. A quick thing in a project you do yourself too, \
+    such as a look at a file or a command; longer coding work there goes to a session of that \
+    project. For that, ask hireling_sessions what runs there, tell one that fits with \
     hireling_send, or start one with the task as its first prompt with hireling_start, then say \
     in a sentence which session has it. hireling_projects lists the projects, hireling_show \
     puts a project or one of its sessions on Horadric's stage, hireling_quest_add adds a quest \

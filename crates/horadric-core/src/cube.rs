@@ -432,13 +432,12 @@ pub enum Mood {
     Asking,
     /// The human is typing to it.
     Typing,
-    Paused,
     Muted,
     Error,
 }
 
 impl Mood {
-    pub const ALL: [Mood; 10] = [
+    pub const ALL: [Mood; 9] = [
         Mood::Listening,
         Mood::Hearing,
         Mood::Thinking,
@@ -446,7 +445,6 @@ impl Mood {
         Mood::Speaking,
         Mood::Asking,
         Mood::Typing,
-        Mood::Paused,
         Mood::Muted,
         Mood::Error,
     ];
@@ -460,7 +458,6 @@ impl Mood {
             Mood::Speaking => "speaking",
             Mood::Asking => "asking",
             Mood::Typing => "typing",
-            Mood::Paused => "paused",
             Mood::Muted => "muted",
             Mood::Error => "error",
         }
@@ -478,7 +475,6 @@ impl Mood {
             Mood::Acting => 0x3DD68C,
             Mood::Speaking => 0x9A9CFF,
             Mood::Asking => 0xFFB224,
-            Mood::Paused => 0x6E6882,
             Mood::Error => 0xE5484D,
         })
     }
@@ -512,8 +508,6 @@ const TUMBLE: f32 = TAU / 2.6;
 /// An action's snap: a quarter turn in this long, eased out past its end
 /// and back, a click you can see.
 const SNAP_DUR: f32 = 0.26;
-/// Paused leans to one side: stopped, and plainly so.
-const PAUSE_ROLL: f32 = 16.0 * PI / 180.0;
 
 /// The simulation's fixed step. A frame is drawn at most this far behind
 /// the time it is asked for, and the same events at the same times give
@@ -764,13 +758,6 @@ impl Cube {
                 spin_t = 0.0;
                 hold_yaw = Some(nearest_diag(self.yaw));
                 bright_t = 0.75;
-            }
-            Mood::Paused => {
-                spin_t = 0.0;
-                roll_t = PAUSE_ROLL;
-                bright_t = 0.7;
-                fog_speed = 0.25;
-                fog_alpha = 0.8;
             }
             Mood::Muted => {
                 spin_t = BASE_SPIN * 0.5;
@@ -1576,11 +1563,9 @@ mod tests {
     }
 
     #[test]
-    fn muted_runes_go_dark_and_paused_leans() {
+    fn muted_runes_go_dark() {
         let m = at(Mood::Muted, 3.0).frame(Treatment::Stone);
         assert!(m.ink.bright < 0.01);
-        let p = at(Mood::Paused, 3.0);
-        assert!(near(p.roll, PAUSE_ROLL, 1e-3));
     }
 
     #[test]
@@ -1654,7 +1639,7 @@ mod tests {
     fn the_rotation_is_the_view_as_a_matrix() {
         for (mood, t) in [
             (Mood::Thinking, 1.3),
-            (Mood::Paused, 2.0),
+            (Mood::Acting, 2.0),
             (Mood::Error, 0.4),
         ] {
             let c = at(mood, t);

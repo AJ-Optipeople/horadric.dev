@@ -1425,7 +1425,6 @@ pub fn bench(gpu: &Gpu) -> std::result::Result<(), String> {
                     ("listening, fog", Mood::Listening, true),
                     ("listening, no fog", Mood::Listening, false),
                     ("thinking, fog", Mood::Thinking, true),
-                    ("paused, fog", Mood::Paused, true),
                 ] {
                     let mut c = Cube::new(0.0);
                     c.set_mood(mood, 0.0);

@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn a_stone_standing_still_in_drifting_fog_is_not_drawn_again() {
         let mut c = Cube::new(0.0);
-        c.set_mood(Mood::Paused, 0.0);
+        c.set_mood(Mood::Typing, 0.0);
         c.advance(5.0, 0.0);
         let p = |t| Params {
             density: 1.0,

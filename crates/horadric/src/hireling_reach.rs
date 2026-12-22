@@ -188,7 +188,8 @@ fn every_tool() -> Vec<Value> {
         ),
         tool(
             "hireling_quest_remove",
-            "Removes a quest from a project's quest log, notes and all. Refused for a quest a              session is on or waits on review for, and for one another quest waits for with              an After: line.",
+            "Removes a quest from a project's quest log, notes and all. Refused while a \
+             session holds the quest: put it back in the log first, with hireling_do.",
             json!({
                 "project": s("The project's name or folder"),
                 "title": s("The quest's title, or its first words when those name only it"),

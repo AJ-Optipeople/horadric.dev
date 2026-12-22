@@ -91,7 +91,6 @@ fn line(mood: Mood) -> (String, bool) {
             format!("{}\u{258F}", tail("move it to fri", LINE_CHARS - 1)),
             false,
         ),
-        Mood::Paused => said("Paused, since you took the mouse or keys."),
         Mood::Error => said("That did not finish: Outlook is not answering"),
     }
 }
@@ -273,7 +272,6 @@ pub fn run(args: &[String]) -> Res<()> {
                 Mood::Listening,
                 Mood::Thinking,
                 Mood::Speaking,
-                Mood::Paused,
             ],
         )?;
         let mut treatments = Vec::new();

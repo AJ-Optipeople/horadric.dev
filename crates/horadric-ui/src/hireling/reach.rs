@@ -1,8 +1,8 @@
 //! The Hireling acting for any project, the app's side (decided
 //! 2026-12-15, docs/plan/skydive.md): the `hireling.` calls of the tools in
 //! [`horadric_core::hireling_reach`]. The Hireling is no project, so these
-//! take the project by name; work in a project's code goes to a session of
-//! that project, since the Hireling has no shell. Two calls only read
+//! take the project by name; longer work in a project's code goes to a
+//! session of that project. Two calls only read
 //! (`projects`, `sessions`); the rest change something, each through the
 //! path the human's own click takes: the stage's `reveal` and
 //! `fill_stage`, a new Folio as the cluster's plus starts one,
@@ -790,7 +790,7 @@ impl App {
     }
 
     /// `hireling_quest_remove`: `horadric quest remove --project`, which
-    /// refuses a quest a session holds or another waits for.
+    /// refuses a quest a session holds.
     fn hireling_quest_remove(&mut self, project: &str, title: &str, reply: Reply) {
         let found = self.hireling_project(project).and_then(|(name, dir, _)| {
             Ok((
