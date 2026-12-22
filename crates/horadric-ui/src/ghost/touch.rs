@@ -47,7 +47,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use horadric_core::hireling_stops::{self as stops, Buttons, EscTaps, HelperFlag, Input, Movement, Tap};
+use horadric_core::hireling_stops::{
+    self as stops, Buttons, EscTaps, HelperFlag, Input, Movement, Tap,
+};
 use horadric_core::hireling_trace as trace;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{

@@ -3722,11 +3722,14 @@ impl Pane {
     /// scrolls itself.
     pub fn scroll(&self, far: Far) -> bool {
         if let Some(key) = &self.console.folio {
-            folio::scroll(key, match far {
-                Far::Screens(n) => n as f32,
-                Far::Top => f32::MIN,
-                Far::Bottom => f32::MAX,
-            });
+            folio::scroll(
+                key,
+                match far {
+                    Far::Screens(n) => n as f32,
+                    Far::Top => f32::MIN,
+                    Far::Bottom => f32::MAX,
+                },
+            );
             return true;
         }
         if self.console.web.is_some() || self.console.sky.is_some() {

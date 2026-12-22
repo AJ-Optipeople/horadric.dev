@@ -300,7 +300,10 @@ fn started(message: &Value) -> String {
     let Some(model) = message["model"].as_str() else {
         return String::new();
     };
-    format!("{model}, {} cached, {anew} new", n("cache_read_input_tokens"))
+    format!(
+        "{model}, {} cached, {anew} new",
+        n("cache_read_input_tokens")
+    )
 }
 
 impl Stream {

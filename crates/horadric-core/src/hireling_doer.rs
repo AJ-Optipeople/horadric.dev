@@ -70,7 +70,9 @@ impl NoStart {
                 "The doer was started too often in the last minutes, so it is not started again \
                  for a while. Do the task yourself now, with your own tools."
             }
-            NoStart::Failed => "The doer could not start. Do the task yourself, with your own tools.",
+            NoStart::Failed => {
+                "The doer could not start. Do the task yourself, with your own tools."
+            }
         }
     }
 }

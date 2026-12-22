@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask::Ask;
-use crate::prompts::{Prompt, Prompts};
 use crate::diff::Diff;
 use crate::event::{HookEvent, ModAgent};
+use crate::prompts::{Prompt, Prompts};
 use crate::rarity::{self, Loot, Rarity};
 use crate::runeword::Runeword;
 use crate::title::Title;
@@ -480,7 +480,8 @@ impl Session {
     /// usage limit stopped is free whatever was typed or runs: on this
     /// account it can do nothing more.
     pub fn free_to_restart(&self, typed: Option<SystemTime>) -> bool {
-        !self.shell && (self.limited()
+        !self.shell
+            && (self.limited()
                 || !self.phase.mid_turn()
                     && self.no_draft(typed)
                     && !self.stream_at_work()
@@ -621,8 +622,17 @@ impl Session {
         let kind = event.is_subagent().then(|| {
             let named = event.agent_type.as_deref().filter(|t| !t.is_empty());
             let id = event.agent_id.as_deref().unwrap_or_default();
-            let known = || self.band.hirelings.iter().find(|h| h.id == id).map(|h| h.kind.clone());
-            named.map(str::to_string).or_else(known).unwrap_or_else(|| "agent".into())
+            let known = || {
+                self.band
+                    .hirelings
+                    .iter()
+                    .find(|h| h.id == id)
+                    .map(|h| h.kind.clone())
+            };
+            named
+                .map(str::to_string)
+                .or_else(known)
+                .unwrap_or_else(|| "agent".into())
         });
         self.prompts.hear(event, kind.as_deref(), now);
         // The line the turn itself has: a prompt's is put over it below.
@@ -788,7 +798,10 @@ impl Session {
     /// the phase changed.
     fn show_prompt(&mut self, next: Option<Phase>, now: SystemTime) -> bool {
         let wait = |p: &Phase| {
-            matches!(p, Phase::Waiting(WaitReason::Permission | WaitReason::Dialog))
+            matches!(
+                p,
+                Phase::Waiting(WaitReason::Permission | WaitReason::Dialog)
+            )
         };
         let next = match self.prompts.showing() {
             Some(p) => {
@@ -1226,8 +1239,7 @@ impl Session {
 
     /// Whether a Folio's stream says something runs that will end.
     fn stream_at_work(&self) -> bool {
-        self.stream_agents.as_ref().is_some_and(|a| !a.is_empty())
-            || !self.stream_builds.is_empty()
+        self.stream_agents.as_ref().is_some_and(|a| !a.is_empty()) || !self.stream_builds.is_empty()
     }
 
     /// Takes what a Folio's stream says runs in the background: how many
@@ -1276,7 +1288,11 @@ impl Session {
             _ => return None,
         };
         // The tool says more than the message, where an agent names it here.
-        let words = event.message.as_deref().unwrap_or(&self.last_line).to_string();
+        let words = event
+            .message
+            .as_deref()
+            .unwrap_or(&self.last_line)
+            .to_string();
         let line = match (&event.tool_name, &event.message) {
             (Some(t), _) if kind == "permission_prompt" => waiting_on(t),
             (_, Some(m)) => first_line(m),
@@ -1302,7 +1318,8 @@ impl Session {
                 self.prompts.notified(tool, line, ask, false);
             }
             Phase::Waiting(WaitReason::Dialog) => {
-                self.prompts.notified(None, line, Ask::input(&words, now), true);
+                self.prompts
+                    .notified(None, line, Ask::input(&words, now), true);
             }
             _ => {
                 self.last_line = line;
@@ -2502,10 +2519,19 @@ Always."
         assert!(!s.apply(&hook("PostToolUse", "", "Read", "b"), now()));
         assert!(!s.apply(&hook("PreToolUse", "", "Read", "c"), now()));
         assert_eq!(s.phase, Phase::Waiting(WaitReason::Permission));
-        assert_eq!((s.ask.as_ref().unwrap().detail.as_str(), s.last_line.as_str()), ("rm", "waiting on Bash"));
+        assert_eq!(
+            (
+                s.ask.as_ref().unwrap().detail.as_str(),
+                s.last_line.as_str()
+            ),
+            ("rm", "waiting on Bash")
+        );
         // Answered here, it is not there to be answered twice.
         assert!(s.prompt_answered(now()));
-        assert_eq!((&s.phase, &s.ask, s.last_line.as_str()), (&Phase::Working, &None, "Read"));
+        assert_eq!(
+            (&s.phase, &s.ask, s.last_line.as_str()),
+            (&Phase::Working, &None, "Read")
+        );
         assert!(!s.prompt_answered(now()));
 
         // A subagent asks after the turn that sent it.

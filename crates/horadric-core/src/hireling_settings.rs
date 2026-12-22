@@ -17,7 +17,19 @@ pub struct Row<'a> {
 
 /// Words that say nothing about which row or value is meant.
 const FILLER: [&str; 14] = [
-    "the", "a", "an", "my", "to", "for", "in", "of", "setting", "settings", "den", "det", "til",
+    "the",
+    "a",
+    "an",
+    "my",
+    "to",
+    "for",
+    "in",
+    "of",
+    "setting",
+    "settings",
+    "den",
+    "det",
+    "til",
     "indstilling",
 ];
 /// Words that ask for the newest of a family of models.
@@ -153,7 +165,9 @@ fn closest(rows: &[Row], wanted: &str) -> Vec<usize> {
         .map(|i| {
             let r = &rows[i];
             let words = plain(&format!("{} {} {}", r.section, r.label, r.also));
-            let hits = (w.split(' ')).filter(|x| words.split(' ').any(|y| near(x, y))).count();
+            let hits = (w.split(' '))
+                .filter(|x| words.split(' ').any(|y| near(x, y)))
+                .count();
             (hits, i)
         })
         .filter(|(hits, _)| *hits > 0)
@@ -166,15 +180,27 @@ fn closest(rows: &[Row], wanted: &str) -> Vec<usize> {
 /// words one letter more, less or other.
 fn near(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
     if short == long || (short.len() >= 4 && long.starts_with(short)) {
         return true;
     }
     if short.len() < 4 || long.len() - short.len() > 1 {
         return false;
     }
-    let at = short.iter().zip(long.iter()).take_while(|(x, y)| x == y).count();
-    let from = if short.len() == long.len() { at + 1 } else { at };
+    let at = short
+        .iter()
+        .zip(long.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let from = if short.len() == long.len() {
+        at + 1
+    } else {
+        at
+    };
     short[from..] == long[at + 1..]
 }
 
@@ -203,7 +229,9 @@ pub fn spoken_chord(said: &str) -> String {
 /// A talk key as it is said, "control and mouse five", in the form the app
 /// writes: "ctrl + mouse 5". A right or left hand key is its own name.
 pub fn spoken_talk_key(said: &str) -> String {
-    let words: Vec<String> = (key_words(said).into_iter()).filter(|w| w != "button").collect();
+    let words: Vec<String> = (key_words(said).into_iter())
+        .filter(|w| w != "button")
+        .collect();
     let modifier = |w: &str| matches!(w, "ctrl" | "shift" | "alt");
     let mods = words.iter().take_while(|w| modifier(w)).count();
     let (mods, key) = words.split_at(mods);
@@ -293,9 +321,9 @@ pub fn pick_value<S: AsRef<str>>(choices: &[(S, S)], said: &str) -> Result<usize
 /// The newest model in `choices` of the family `family`.
 fn newest<S: AsRef<str>>(choices: &[(S, S)], family: &str) -> Option<usize> {
     let of_family = |models: &[(String, String)]| -> Option<usize> {
-        let (_, at) = newest_per_family(models)
-            .into_iter()
-            .find(|(id, _)| id.strip_prefix("claude-").and_then(|r| r.split('-').next()) == Some(family))?;
+        let (_, at) = newest_per_family(models).into_iter().find(|(id, _)| {
+            id.strip_prefix("claude-").and_then(|r| r.split('-').next()) == Some(family)
+        })?;
         at.parse().ok()
     };
     // The place stands in for the name, since it is what is asked for.
@@ -308,7 +336,12 @@ fn newest<S: AsRef<str>>(choices: &[(S, S)], family: &str) -> Option<usize> {
     let by_label: Vec<(String, String)> = choices
         .iter()
         .enumerate()
-        .map(|(i, (_, l))| (format!("claude-{}", plain(l.as_ref()).replace(' ', "-")), i.to_string()))
+        .map(|(i, (_, l))| {
+            (
+                format!("claude-{}", plain(l.as_ref()).replace(' ', "-")),
+                i.to_string(),
+            )
+        })
         .collect();
     of_family(&by_id).or_else(|| of_family(&by_label))
 }
@@ -318,16 +351,56 @@ mod tests {
     use super::*;
 
     const ROWS: &[Row] = &[
-        Row { section: "General", label: "Loot sounds", also: "" },
-        Row { section: "Sessions", label: "Model", also: "default new sessions" },
-        Row { section: "Sessions", label: "Workflow model", also: "default new sessions" },
-        Row { section: "Sessions", label: "Effort", also: "default new sessions" },
-        Row { section: "Dictation", label: "Engine", also: "" },
-        Row { section: "Dictation", label: "Model", also: "" },
-        Row { section: "Hireling", label: "Talker's model", also: "" },
-        Row { section: "Hireling", label: "Voice", also: "" },
-        Row { section: "Hireling", label: "Engine", also: "" },
-        Row { section: "Keys", label: "", also: "" },
+        Row {
+            section: "General",
+            label: "Loot sounds",
+            also: "",
+        },
+        Row {
+            section: "Sessions",
+            label: "Model",
+            also: "default new sessions",
+        },
+        Row {
+            section: "Sessions",
+            label: "Workflow model",
+            also: "default new sessions",
+        },
+        Row {
+            section: "Sessions",
+            label: "Effort",
+            also: "default new sessions",
+        },
+        Row {
+            section: "Dictation",
+            label: "Engine",
+            also: "",
+        },
+        Row {
+            section: "Dictation",
+            label: "Model",
+            also: "",
+        },
+        Row {
+            section: "Hireling",
+            label: "Talker's model",
+            also: "",
+        },
+        Row {
+            section: "Hireling",
+            label: "Voice",
+            also: "",
+        },
+        Row {
+            section: "Hireling",
+            label: "Engine",
+            also: "",
+        },
+        Row {
+            section: "Keys",
+            label: "",
+            also: "",
+        },
     ];
 
     fn pick(wanted: &str) -> Result<usize, String> {
@@ -376,7 +449,10 @@ mod tests {
     #[test]
     fn a_name_that_fits_none_is_answered_with_the_closest() {
         let why = pick("speech model").unwrap_err();
-        assert!(why.contains("Sessions > Model") && why.contains("closest"), "{why}");
+        assert!(
+            why.contains("Sessions > Model") && why.contains("closest"),
+            "{why}"
+        );
         assert!(pick("efort").unwrap_err().contains("Sessions > Effort"));
         assert!(near("theme", "themes") && near("colour", "color") && near("voice", "voise"));
         assert!(!near("voice", "model") && !near("a", "b"));
@@ -431,7 +507,9 @@ mod tests {
 
     #[test]
     fn a_list_with_no_ids_has_a_newest_too() {
-        let labels: Vec<(&str, &str)> = ["Haiku 5.5", "Opus 5.5", "Opus 5.10"].map(|l| (l, l)).into();
+        let labels: Vec<(&str, &str)> = ["Haiku 5.5", "Opus 5.5", "Opus 5.10"]
+            .map(|l| (l, l))
+            .into();
         assert_eq!(pick_value(&labels, "newest opus"), Ok(2));
         let long = [("claude-opus-5-6[1m]", "Opus 5.6 1M")];
         assert_eq!(pick_value(&long, "opus"), Ok(0));
@@ -457,7 +535,12 @@ mod tests {
 
     #[test]
     fn a_value_is_found_by_part_of_its_name() {
-        let efforts = [("low", "Low"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max")];
+        let efforts = [
+            ("low", "Low"),
+            ("high", "High"),
+            ("xhigh", "Extra high"),
+            ("max", "Max"),
+        ];
         assert_eq!(pick_value(&efforts, "high"), Ok(1));
         assert_eq!(pick_value(&efforts, "extra"), Ok(2));
     }

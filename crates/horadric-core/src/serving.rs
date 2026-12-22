@@ -2380,13 +2380,7 @@ mod tests {
         server.answer(&mut serve, 0);
         assert_eq!(
             serve.hired,
-            [
-                "open 1",
-                "1 Audio(\"AAA\")",
-                "close 1",
-                "open 2",
-                "close 2",
-            ]
+            ["open 1", "1 Audio(\"AAA\")", "close 1", "open 2", "close 2",]
         );
     }
 

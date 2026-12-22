@@ -125,7 +125,9 @@ pub enum Command {
     },
     /// A search in the browser in front: "search for X". Not one with no
     /// browser in front, since in Outlook it means the mail.
-    Search { query: String },
+    Search {
+        query: String,
+    },
     /// A program by what the Start menu calls it, normalised.
     Launch(String),
     /// A key or chord in takeover's notation: "ctrl+s", "enter".
@@ -911,7 +913,10 @@ pub fn parse(text: &str) -> Option<Command> {
     if let Some(c) = chord(&plain, true) {
         return Some(Command::Press(c));
     }
-    if SEARCH_WEB.iter().any(|p| starts(ws, p) && ws.len() > p.len()) {
+    if SEARCH_WEB
+        .iter()
+        .any(|p| starts(ws, p) && ws.len() > p.len())
+    {
         return None;
     }
     if let Some(p) = SEARCH.iter().find(|p| starts(ws, p) && ws.len() > p.len()) {

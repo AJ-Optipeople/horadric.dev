@@ -313,9 +313,8 @@ fn halted_since(stops: u64) -> Option<&'static str> {
     if crate::takeover_mode::mode() == horadric_core::takeover_programs::Mode::Off {
         return Some("takeover is off in the tray, so the Hireling has no hands");
     }
-    let stopped = stops_now() != stops
-        || inbox(|i| i.interrupt)
-        || crate::hireling_touch::heard_pending();
+    let stopped =
+        stops_now() != stops || inbox(|i| i.interrupt) || crate::hireling_touch::heard_pending();
     stopped.then_some("the human stopped the Hireling, so nothing was done")
 }
 
@@ -428,9 +427,7 @@ pub(crate) fn hush() {
 /// otherwise get a yes newer than the stop, which the engine then lets
 /// through.
 pub(crate) fn paused() -> bool {
-    with(|s| s.paused)
-        || inbox(|i| i.interrupt)
-        || crate::hireling_touch::heard_pending()
+    with(|s| s.paused) || inbox(|i| i.interrupt) || crate::hireling_touch::heard_pending()
 }
 
 /// What the human typed to the orb, as a command. It goes the way a
@@ -1875,7 +1872,9 @@ mod tests {
         assert!(last("Done. Shall I send it?"));
         assert!(!last("Shall I send it? It is ready."));
         assert!(!last("[aloud] Shall I delete the folder?"));
-        assert!(!last("Sure. [aloud] Hi Bo. All is well. Shall I delete the folder?"));
+        assert!(!last(
+            "Sure. [aloud] Hi Bo. All is well. Shall I delete the folder?"
+        ));
         // One asked before the text is gone with it.
         assert!(!last("Shall I send it? [aloud] Hi Bo."));
         // Nor can the text end its own mark.

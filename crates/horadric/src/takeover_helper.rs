@@ -1608,9 +1608,7 @@ impl Gate {
             match self.ask(question, &text(&shown), what, within, since, near) {
                 Ok(()) => {}
                 Err(why)
-                    if why == TOO_TALL
-                        && part.len() > 1
-                        && crate::takeover::serves_hireling() =>
+                    if why == TOO_TALL && part.len() > 1 && crate::takeover::serves_hireling() =>
                 {
                     let half = part.start + part.len() / 2;
                     left.push_front(half..part.end);

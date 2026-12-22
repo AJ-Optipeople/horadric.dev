@@ -383,7 +383,11 @@ mod tests {
             e("PostToolUseFailure", "", "Read", "c", "x"),
         ]);
         assert_eq!(detail(&p), Some("rm"));
-        p.hear(&e("PostToolUse", "", "Bash", "a", "rm"), None, SystemTime::now());
+        p.hear(
+            &e("PostToolUse", "", "Bash", "a", "rm"),
+            None,
+            SystemTime::now(),
+        );
         assert_eq!(detail(&p), None);
     }
 
@@ -447,7 +451,16 @@ mod tests {
 
         let p = heard(&[e("PermissionRequest", "", "Bash", "", "rm")]);
         assert!(id(&p).unwrap().starts_with("at-"));
-        assert_eq!(id(&heard(&[e("PermissionRequest", "", "ExitPlanMode", "", "x")])), None);
+        assert_eq!(
+            id(&heard(&[e(
+                "PermissionRequest",
+                "",
+                "ExitPlanMode",
+                "",
+                "x"
+            )])),
+            None
+        );
         // Only a notification told of it: nobody knows the command.
         let mut p = Prompts::default();
         let ask = Ask::permission("Bash", None, false, SystemTime::now());

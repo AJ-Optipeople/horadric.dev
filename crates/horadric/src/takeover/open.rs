@@ -1020,7 +1020,12 @@ mod tests {
 
     #[test]
     fn the_hireling_opens_a_document_a_folder_or_an_address_by_its_path() {
-        for p in [r"C:\x\notes.txt", "https://example.com", "shell:startup", r"C:\x"] {
+        for p in [
+            r"C:\x\notes.txt",
+            "https://example.com",
+            "shell:startup",
+            r"C:\x",
+        ] {
             let doc = asked_by(None, Some(p), true);
             assert_eq!(doc, Ok(Asked::Document(p.into())), "{p}");
         }
@@ -1043,9 +1048,8 @@ mod tests {
             ..win(hwnd, "app.exe", pid, None)
         };
         let before = [titled(1, 5, "New Tab"), titled(2, 6, "notes backup")];
-        let find = |now: &[Window], pid| {
-            document_window(&before, now, pid, "Notes.txt").map(|w| w.hwnd)
-        };
+        let find =
+            |now: &[Window], pid| document_window(&before, now, pid, "Notes.txt").map(|w| w.hwnd);
         // A window open before that named it then is not the one.
         assert_eq!(find(&before, None), None);
         let tab = [titled(1, 5, "notes.txt - Editor"), before[1].clone()];

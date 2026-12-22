@@ -173,7 +173,8 @@ pub fn parse_for(args: &Value, hireling: bool) -> Result<Script, String> {
     let reason = args.get("reason").filter(|v| !v.is_null());
     let mut actions = Vec::with_capacity(list.len());
     for (i, a) in list.iter().enumerate() {
-        let action = one(a, window, reason, hireling).map_err(|why| format!("action {}: {why}", i + 1))?;
+        let action =
+            one(a, window, reason, hireling).map_err(|why| format!("action {}: {why}", i + 1))?;
         actions.push(action);
     }
     Ok(Script { actions })
@@ -354,7 +355,11 @@ fn one(
                 "wait_ms is a number of milliseconds. Send: {}",
                 like(a, &[("wait_ms", serde_json::json!(WAIT_DEFAULT_MS))], &[])
             ))?
-            .min(if hireling { WAIT_HIRELING_MS } else { WAIT_MOST_MS }),
+            .min(if hireling {
+                WAIT_HIRELING_MS
+            } else {
+                WAIT_MOST_MS
+            }),
     };
     Ok(Action {
         verb,

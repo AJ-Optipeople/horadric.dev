@@ -31,7 +31,12 @@ enum Does {
 fn entries(chat: &Chat) -> Vec<(Choice, Does)> {
     let mut out: Vec<(String, MenuKind, Item)> = Vec::new();
     // A list a command opened comes first: it waits for its pick.
-    if let Some(m) = chat.input.menu.as_ref().filter(|m| m.kind == MenuKind::Choice) {
+    if let Some(m) = chat
+        .input
+        .menu
+        .as_ref()
+        .filter(|m| m.kind == MenuKind::Choice)
+    {
         out.extend(m.items.iter().map(|i| (i.label.clone(), m.kind, i.clone())));
     }
     for (kind, under) in LISTS {
@@ -59,14 +64,29 @@ fn entries(chat: &Chat) -> Vec<(Choice, Does)> {
         out.push((item.label.clone(), MenuKind::Slash, item));
     }
     let picks = out.into_iter().map(|(path, kind, item)| {
-        (path, item.detail.clone(), item.current, Does::Pick(kind, item))
+        (
+            path,
+            item.detail.clone(),
+            item.current,
+            Does::Pick(kind, item),
+        )
     });
     let servers = super::super::named::servers(chat).into_iter();
-    (picks.chain(servers.map(|(path, how, d)| (path, how, false, Does::Server(d)))).enumerate())
-        .map(|(id, (path, detail, checked, does))| {
-            (Choice { id: Some(id), path, detail, checked }, does)
-        })
-        .collect()
+    (picks
+        .chain(servers.map(|(path, how, d)| (path, how, false, Does::Server(d))))
+        .enumerate())
+    .map(|(id, (path, detail, checked, does))| {
+        (
+            Choice {
+                id: Some(id),
+                path,
+                detail,
+                checked,
+            },
+            does,
+        )
+    })
+    .collect()
 }
 
 /// The lines session `id`'s chat offers, by name.
@@ -97,7 +117,10 @@ pub fn pick_named(id: &str, found: &Found) -> Result<String, String> {
         chat.input.notice = None;
         chat.input.menu = Some(Menu::new(kind, vec![item], 0));
         pick(chat, How::Click);
-        Ok(Picked::Said(came_of(chat, &format!("Picked \"{}\".", found.path))))
+        Ok(Picked::Said(came_of(
+            chat,
+            &format!("Picked \"{}\".", found.path),
+        )))
     });
     redraw(id);
     match done.unwrap_or_else(|| Err("That session is no chat.".into()))? {
@@ -130,7 +153,9 @@ fn run_command(chat: &mut Chat, text: &str) -> Result<String, String> {
     if let Some(run) = shell_command(text) {
         let run = run.to_string();
         super::super::slash::run_shell(chat, &run);
-        return Ok(format!("Running {run} there; its output shows in the chat."));
+        return Ok(format!(
+            "Running {run} there; its output shows in the chat."
+        ));
     }
     let text = match text.starts_with('/') {
         true => text.to_string(),
@@ -165,7 +190,12 @@ fn came_of(chat: &Chat, done: &str) -> String {
     if let Some(said) = &chat.input.notice {
         out.push_str(&format!(" It says: {said}"));
     }
-    if let Some(m) = chat.input.menu.as_ref().filter(|m| m.kind == MenuKind::Choice) {
+    if let Some(m) = chat
+        .input
+        .menu
+        .as_ref()
+        .filter(|m| m.kind == MenuKind::Choice)
+    {
         let rows: Vec<String> = (m.items.iter().take(40))
             .map(|i| match i.detail.is_empty() {
                 true => i.label.clone(),
@@ -195,7 +225,9 @@ pub fn go_back(id: &str, said: &str) -> Result<String, String> {
         }
         let back = match said {
             "" => Some(1),
-            said => said.split_whitespace().find_map(|w| w.parse::<usize>().ok()),
+            said => said
+                .split_whitespace()
+                .find_map(|w| w.parse::<usize>().ok()),
         };
         let at = match back {
             Some(n) if n >= 1 && n <= prompts.len() => prompts.len() - n,
@@ -216,11 +248,22 @@ pub fn go_back(id: &str, said: &str) -> Result<String, String> {
 /// What a chat waits on the human for.
 pub enum Waits {
     /// To use a tool, with what for.
-    Permission { req: String, what: String },
-    Plan { req: String },
-    Question { req: String, asks: Vec<Asked> },
+    Permission {
+        req: String,
+        what: String,
+    },
+    Plan {
+        req: String,
+    },
+    Question {
+        req: String,
+        asks: Vec<Asked>,
+    },
     /// An MCP server's form, or a page it wants opened, in words.
-    Form { req: String, asks: String },
+    Form {
+        req: String,
+        asks: String,
+    },
     /// The folder to be trusted before it starts.
     Trust,
 }
@@ -244,26 +287,36 @@ pub fn waits(id: &str) -> Option<Waits> {
             return Some(Waits::Form { req, asks });
         };
         chat.folio.blocks.iter().find_map(|b| match b {
-            Block::Ask { request_id, tool, summary, state: AskState::Waiting, .. }
-                if *request_id == first =>
-            {
-                Some(Waits::Permission {
-                    req: first.clone(),
-                    what: format!("{tool}: {}", summary.chars().take(200).collect::<String>()),
-                })
-            }
-            Block::Plan { request_id, state: AskState::Waiting, .. } if *request_id == first => {
-                Some(Waits::Plan { req: first.clone() })
-            }
-            Block::Question { request_id, questions, state: AskState::Waiting, .. }
-                if *request_id == first =>
-            {
+            Block::Ask {
+                request_id,
+                tool,
+                summary,
+                state: AskState::Waiting,
+                ..
+            } if *request_id == first => Some(Waits::Permission {
+                req: first.clone(),
+                what: format!("{tool}: {}", summary.chars().take(200).collect::<String>()),
+            }),
+            Block::Plan {
+                request_id,
+                state: AskState::Waiting,
+                ..
+            } if *request_id == first => Some(Waits::Plan { req: first.clone() }),
+            Block::Question {
+                request_id,
+                questions,
+                state: AskState::Waiting,
+                ..
+            } if *request_id == first => {
                 let asks = questions.iter().map(|q| Asked {
                     question: q.question.clone(),
                     options: q.options.iter().map(|o| o.label.clone()).collect(),
                     several: q.multi_select,
                 });
-                Some(Waits::Question { req: first.clone(), asks: asks.collect() })
+                Some(Waits::Question {
+                    req: first.clone(),
+                    asks: asks.collect(),
+                })
             }
             _ => None,
         })
@@ -291,7 +344,14 @@ pub fn answer_card(id: &str, reply: Card, text: &str) -> Result<String, String> 
                 Card::Always => ("always", "Always allowed"),
                 Card::Refuse => ("deny", "Refused"),
             };
-            (Act::Answer { req, reply: reply.into(), text }, format!("{said} {what}."))
+            (
+                Act::Answer {
+                    req,
+                    reply: reply.into(),
+                    text,
+                },
+                format!("{said} {what}."),
+            )
         }
         (Some(Waits::Plan { req }), reply) => {
             let (how, said) = match reply {
@@ -299,10 +359,21 @@ pub fn answer_card(id: &str, reply: Card, text: &str) -> Result<String, String> 
                 Card::Always => ("approve_edits", "Approved its plan, edits accepted too."),
                 Card::Refuse => ("keep", "Sent its plan back."),
             };
-            (Act::Plan { req, how: how.into(), text }, said.to_string())
+            (
+                Act::Plan {
+                    req,
+                    how: how.into(),
+                    text,
+                },
+                said.to_string(),
+            )
         }
         (Some(Waits::Question { req, .. }), Card::Refuse) => {
-            let act = Act::Pick { req, answers: Vec::new(), decline: true };
+            let act = Act::Pick {
+                req,
+                answers: Vec::new(),
+                decline: true,
+            };
             (act, "Declined its question.".to_string())
         }
         (Some(Waits::Question { asks, .. }), _) => return Err(asked(&asks)),
@@ -332,7 +403,10 @@ fn asked(asks: &[Asked]) -> String {
             format!("\"{}\" ({}{several})", a.question, a.options.join(", "))
         })
         .collect();
-    format!("It asks: {}. Answer with Answer its question and answers.", all.join("; "))
+    format!(
+        "It asks: {}. Answer with Answer its question and answers.",
+        all.join("; ")
+    )
 }
 
 /// Answers the question session `id`'s chat waits on, one of `answers`
@@ -350,12 +424,19 @@ pub fn answer_question(id: &str, answers: &[String]) -> Result<String, String> {
     if answers.len() != asks.len() || answers.iter().any(|a| a.trim().is_empty()) {
         return Err(asked(&asks));
     }
-    let picks: Vec<Vec<String>> =
-        asks.iter().zip(answers).map(|(q, said)| picked(q, said)).collect();
+    let picks: Vec<Vec<String>> = asks
+        .iter()
+        .zip(answers)
+        .map(|(q, said)| picked(q, said))
+        .collect();
     let said: Vec<String> = (asks.iter().zip(&picks))
         .map(|(q, p)| format!("\"{}\" with {}", q.question, p.join(", ")))
         .collect();
-    let act = Act::Pick { req, answers: picks, decline: false };
+    let act = Act::Pick {
+        req,
+        answers: picks,
+        decline: false,
+    };
     super::super::afar::act(id, &act)?;
     Ok(format!("Answered {}.", said.join("; ")))
 }

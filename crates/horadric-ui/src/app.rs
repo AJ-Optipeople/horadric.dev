@@ -3125,8 +3125,7 @@ const READ_GOOD: Duration = Duration::from_secs(15);
 impl ProjectRead {
     fn of(dir: &Path, held: &[String]) -> ProjectRead {
         std::thread::scope(|scope| {
-            let past =
-                scope.spawn(|| transcript::history(&dir.to_string_lossy(), held, HISTORY));
+            let past = scope.spawn(|| transcript::history(&dir.to_string_lossy(), held, HISTORY));
             let merges = scope.spawn(|| crate::quests::runner::merges(dir));
             // Only a repository's main tree can add worktrees.
             let own_trees = worktree::main_tree(dir)
@@ -3187,8 +3186,14 @@ fn project_menu(key: &str) {
     let dir = with_app(|app| app.project_dir(key)).flatten();
     // Reading transcripts and asking git are the slow part of opening the
     // menu, so they are done side by side.
-    let ready = crate::acting::armed().then(|| ProjectRead::ready(key)).flatten();
-    let ProjectRead { past, mut merges, own_trees } = match (ready, &dir) {
+    let ready = crate::acting::armed()
+        .then(|| ProjectRead::ready(key))
+        .flatten();
+    let ProjectRead {
+        past,
+        mut merges,
+        own_trees,
+    } = match (ready, &dir) {
         (Some(ready), _) => ready,
         (None, Some(d)) => {
             let held = with_app(|app| app.held_conversations()).unwrap_or_default();
@@ -9584,11 +9589,7 @@ impl App {
         if let Some(c) = conversation {
             session.follow(&c, SystemTime::now());
         }
-        session.hear_stream(
-            state.background,
-            state.agents.clone(),
-            state.builds.clone(),
-        );
+        session.hear_stream(state.background, state.agents.clone(), state.builds.clone());
         // A terminal's title comes from the transcript as hooks fire; a
         // Folio's from its stream as soon as the CLI made one up.
         if let (Some(t), None) = (&state.title, &session.title) {
@@ -10777,8 +10778,7 @@ impl App {
             Action::Hireling => {
                 // While it is seen at work, the chord is a stop before
                 // anything else, thinking or speaking as much as acting.
-                let stopped =
-                    crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
+                let stopped = crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
                 self.hireling_chord(stopped);
             }
             Action::HirelingMute => crate::orb::toggle_mic(),

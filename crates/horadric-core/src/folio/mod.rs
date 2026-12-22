@@ -3458,7 +3458,10 @@ mod tests {
             f.feed(&line);
         }
         f.feed(&shells_listed(&["d1"]));
-        assert!(f.builds_at_work().is_empty(), "a dev server alone is no wait");
+        assert!(
+            f.builds_at_work().is_empty(),
+            "a dev server alone is no wait"
+        );
         f.feed(&shells_listed(&["d1", "h1"]));
         assert_eq!(f.builds_at_work(), ["h1"]);
         // The build ends first, and the server runs on.

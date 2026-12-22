@@ -571,7 +571,9 @@ impl TerminalWindow {
         let cut = {
             let (seams, panes) = (self.seams.borrow(), self.panes.borrow());
             let web = |c: &&layout::Cut| {
-                panes.get(c.index).is_some_and(|p| p.console().web.is_some())
+                panes
+                    .get(c.index)
+                    .is_some_and(|p| p.console().web.is_some())
             };
             seams.iter().find(web).or(seams.first()).copied()
         };

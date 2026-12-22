@@ -27,9 +27,9 @@ use crate::forge::bar::{self, Button};
 use crate::forge::by_name;
 use crate::hotkey::Action;
 use crate::keys::FontStep;
+use crate::pane::Far;
 use crate::project::project_key;
 use crate::quests::{cloud, Menu, Runner as _, Warriv as _};
-use crate::pane::Far;
 use crate::window::{project_name, List};
 use crate::{asked, contextpanel, orb, questlog, web};
 
@@ -222,7 +222,10 @@ fn groups(t: &Target) -> Vec<(u8, Group)> {
     if !n.any() {
         return Group::ALL.into_iter().map(|g| (0, g)).collect();
     }
-    let at = all.iter().position(|(tier, _)| *tier > 0).unwrap_or(all.len());
+    let at = all
+        .iter()
+        .position(|(tier, _)| *tier > 0)
+        .unwrap_or(all.len());
     all.insert(at, (0, Group::Deeds));
     all
 }
@@ -334,11 +337,16 @@ fn lines(g: Group, t: &Target) -> Vec<Choice> {
         Group::Forge => (key.map_or(Vec::new(), forge_buttons).iter().enumerate())
             .map(|(i, (_, tip, lit))| line(i, tip, "", *lit))
             .collect(),
-        Group::Shortcuts => {
-            (shortcuts().enumerate()).map(|(i, a)| line(i, a.label(), "", false)).collect()
-        }
+        Group::Shortcuts => (shortcuts().enumerate())
+            .map(|(i, a)| line(i, a.label(), "", false))
+            .collect(),
         Group::Portal if !portal_open() => {
-            vec![line(0, "Open the portal", "and show a code to pair a phone with", false)]
+            vec![line(
+                0,
+                "Open the portal",
+                "and show a code to pair a phone with",
+                false,
+            )]
         }
         _ => acting::list(|| {
             click(g, t);
@@ -358,7 +366,10 @@ fn run_line(g: Group, mut found: act::Found, t: &Target, w: &mut Wanted) -> Resu
         Group::Deeds => return do_deed(act::ACTS[found.id].deed, t, w),
         Group::Forge => {
             let key = key.ok_or("Say which project.")?;
-            let (button, ..) = forge_buttons(&key).get(found.id).copied().ok_or("It is gone.")?;
+            let (button, ..) = forge_buttons(&key)
+                .get(found.id)
+                .copied()
+                .ok_or("It is gone.")?;
             return ran(w, None, &found.path, || bar::press(button, &key));
         }
         Group::Shortcuts => {
@@ -395,7 +406,10 @@ fn ran(
     let mut steps = acting::run(script, f);
     // Told in the answer in place of the window it would raise later.
     if let Some(why) = with_app(|a| a.start_failed.take()).flatten() {
-        steps.push(Step::Told { title: "The session did not start".into(), text: why });
+        steps.push(Step::Told {
+            title: "The session did not start".into(),
+            text: why,
+        });
     }
     let said = act::says(&steps);
     match (act::unfinished(&steps), menu) {
@@ -415,7 +429,9 @@ fn app<R>(f: impl FnOnce(&mut App) -> R) -> Result<R, String> {
 
 /// What a deed is given in `text`, or `what` it needs.
 fn said(w: &Wanted, what: &str) -> Result<String, String> {
-    let given = (w.text.clone()).or_else(|| w.answers.first().cloned()).unwrap_or_default();
+    let given = (w.text.clone())
+        .or_else(|| w.answers.first().cloned())
+        .unwrap_or_default();
     match given.trim() {
         "" => Err(format!("Not done: say {what} in text.")),
         s => Ok(s.to_string()),
@@ -459,9 +475,7 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let now = if fold { "folded" } else { "unfolded" };
             match was {
                 None => Err(format!("{} has no tiles up.", project_name(key))),
-                Some(was) if was == fold => {
-                    Ok(format!("{} was {now} already.", project_name(key)))
-                }
+                Some(was) if was == fold => Ok(format!("{} was {now} already.", project_name(key))),
                 Some(_) => Ok(format!("{} is {now}.", project_name(key))),
             }
         }
@@ -517,7 +531,9 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
         Deed::WarTable => {
             let id = t.session()?;
             let turned = app(|a| {
-                a.stage.as_ref().is_some_and(|s| s.with_pane(id, |p| p.turn_war_table()))
+                a.stage
+                    .as_ref()
+                    .is_some_and(|s| s.with_pane(id, |p| p.turn_war_table()))
             })?;
             match turned {
                 true => done("Turned the war table over."),
@@ -537,8 +553,11 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                 Deed::ScrollTop => Far::Top,
                 _ => Far::Bottom,
             };
-            let there =
-                app(|a| a.stage.as_ref().is_some_and(|s| s.with_pane(id, |p| _ = p.scroll(far))))?;
+            let there = app(|a| {
+                a.stage
+                    .as_ref()
+                    .is_some_and(|s| s.with_pane(id, |p| _ = p.scroll(far)))
+            })?;
             match there {
                 true => Ok(format!("Scrolled {}.", name(id))),
                 false => Err(format!("{} is not on the stage. Show it first.", name(id))),
@@ -566,7 +585,11 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
         Deed::WidenDock | Deed::NarrowDock => {
             let key = t.key()?;
             let given = w.text.as_deref().unwrap_or_default();
-            let step = if deed == Deed::WidenDock { DOCK_STEP } else { -DOCK_STEP };
+            let step = if deed == Deed::WidenDock {
+                DOCK_STEP
+            } else {
+                -DOCK_STEP
+            };
             let to = share(given)?;
             let sized = app(|a| {
                 let s = a.stage.as_ref().filter(|s| s.project() == key)?;
@@ -578,7 +601,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                     done("Sized the docked pane.")
                 }
                 Some(false) => Err("No pane is docked beside the grid.".into()),
-                None => Err(format!("{} is not on the stage. Show it first.", project_name(key))),
+                None => Err(format!(
+                    "{} is not on the stage. Show it first.",
+                    project_name(key)
+                )),
             }
         }
         Deed::FoldList | Deed::UnfoldList => {
@@ -593,7 +619,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             })?;
             let now = if fold { "folded" } else { "unfolded" };
             match was {
-                None => Err(format!("{} has no {called} in its tiles.", project_name(key))),
+                None => Err(format!(
+                    "{} has no {called} in its tiles.",
+                    project_name(key)
+                )),
                 Some(true) => Ok(format!("The {called} were {now} already.")),
                 Some(false) => {
                     super::super::push(Input::Folded);
@@ -617,10 +646,15 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let (id, words) = (t.session()?, said(w, "what to look for")?);
             app(|a| a.reveal(id, false))?;
             let there = app(|a| {
-                a.stage.as_ref().is_some_and(|s| s.with_pane(id, |p| p.find_words(&words)))
+                a.stage
+                    .as_ref()
+                    .is_some_and(|s| s.with_pane(id, |p| p.find_words(&words)))
             })?;
             match there {
-                true => Ok(format!("The find bar of {} looks for \"{words}\".", name(id))),
+                true => Ok(format!(
+                    "The find bar of {} looks for \"{words}\".",
+                    name(id)
+                )),
                 false => Err(format!("{} has no pane to look in.", name(id))),
             }
         }
@@ -628,7 +662,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let (key, to) = (t.key()?, said(w, "the address")?);
             let url = web::address(&to).ok_or_else(|| format!("\"{to}\" is no address."))?;
             app(|a| a.open_web(key, Some(&url)))?;
-            Ok(format!("The browser of {} goes to {url}.", project_name(key)))
+            Ok(format!(
+                "The browser of {} goes to {url}.",
+                project_name(key)
+            ))
         }
         Deed::ShowTab => {
             let (key, which) = (t.key()?, said(w, "which tab")?);
@@ -652,7 +689,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                 Ok(r) => (dir.to_path_buf(), r.to_string_lossy().replace('\\', "/")),
                 Err(_) => (
                     path.parent().unwrap_or(dir).to_path_buf(),
-                    path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
                 ),
             };
             app(|a| match crate::forge::kind(&path) {
@@ -666,9 +706,7 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             app(|a| a.open_forge_home(key))?;
             Ok(format!("The Forge of {} is open.", project_name(key)))
         }
-        Deed::Rewind => {
-            folio::go_back(t.session()?, w.text.as_deref().unwrap_or_default().trim())
-        }
+        Deed::Rewind => folio::go_back(t.session()?, w.text.as_deref().unwrap_or_default().trim()),
         Deed::AddFolder => {
             let (id, dir) = (t.session()?, said(w, "the folder")?);
             folio::command(id, &format!("/add-dir {dir}"))
@@ -679,7 +717,11 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                 return folio::command(id, &command);
             }
             // As any message goes: behind a prompt it shows, not into it.
-            let place = t.project.as_ref().map(|(_, n, _)| n.as_str()).unwrap_or_default();
+            let place = t
+                .project
+                .as_ref()
+                .map(|(_, n, _)| n.as_str())
+                .unwrap_or_default();
             app(|a| a.hireling_send_now(id, (&a.name_of(id), place), &command))?
         }
         Deed::StopTurn => {
@@ -771,7 +813,14 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                     "" => h.kind.clone(),
                     task => format!("{}: {task}", h.kind),
                 };
-                Some(r.get(id)?.band.hirelings.iter().map(|h| (h.id.clone(), of(h))).collect())
+                Some(
+                    r.get(id)?
+                        .band
+                        .hirelings
+                        .iter()
+                        .map(|h| (h.id.clone(), of(h)))
+                        .collect(),
+                )
             })?
             .unwrap_or_default();
             let titles = act::titled(all.iter().map(|(_, t)| t.as_str()));
@@ -790,7 +839,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let key = t.key()?;
             let mut wakes = app(|a| a.wakes_of(key))?;
             if wakes.is_empty() {
-                return Err(format!("Warriv has not been awake in {}.", project_name(key)));
+                return Err(format!(
+                    "Warriv has not been awake in {}.",
+                    project_name(key)
+                ));
             }
             let which = w.text.as_deref().or(w.answers.first().map(String::as_str));
             let which = which.or(Some(w.quest.as_str())).unwrap_or_default().trim();
@@ -865,14 +917,19 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
                 let of = |t: &Vec<_>| t.iter().filter_map(stone_label).collect();
                 tomes.get(key).map(|t| of(t)).unwrap_or_default()
             })?;
-            let from = labels.iter().position(|l| l == label).ok_or("It is not in the tome.")?;
+            let from = labels
+                .iter()
+                .position(|l| l == label)
+                .ok_or("It is not in the tome.")?;
             let to = match act::plain(&to).as_str() {
                 "first" | "top" => 0,
                 "last" | "bottom" => labels.len().saturating_sub(1),
-                n => (n.parse::<usize>().ok())
-                    .filter(|n| (1..=labels.len()).contains(n))
-                    .ok_or_else(|| format!("Say a place from 1 to {}.", labels.len()))?
-                    - 1,
+                n => {
+                    (n.parse::<usize>().ok())
+                        .filter(|n| (1..=labels.len()).contains(n))
+                        .ok_or_else(|| format!("Say a place from 1 to {}.", labels.len()))?
+                        - 1
+                }
             };
             app(|a| a.move_stone(key, from, to))?;
             Ok(format!("{label} is number {} now.", to + 1))
@@ -888,7 +945,10 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let key = t.key()?;
             match app(|a| a.skies.contains_key(key).then(|| a.close_sky(key)))? {
                 Some(()) => done("Closed the Arcane Sanctuary."),
-                None => Err(format!("{} has no Arcane Sanctuary open.", project_name(key))),
+                None => Err(format!(
+                    "{} has no Arcane Sanctuary open.",
+                    project_name(key)
+                )),
             }
         }
         Deed::CloseQuestLog => {
@@ -916,7 +976,9 @@ const DOCK_STEP: f32 = 0.1;
 /// The number in `text`, 1 when it is not there.
 fn steps(text: Option<&str>) -> Result<i32, String> {
     let plain = act::plain(text.unwrap_or_default());
-    let number = plain.split(' ').find(|w| w.bytes().any(|b| b.is_ascii_digit()));
+    let number = plain
+        .split(' ')
+        .find(|w| w.bytes().any(|b| b.is_ascii_digit()));
     match number.map(str::parse::<i32>) {
         None => Ok(1),
         Some(Ok(n)) if (1..=1000).contains(&n) => Ok(n),
@@ -963,7 +1025,9 @@ fn terminal_answer(id: &str, text: &str, name: &str) -> Result<String, String> {
         let told = ask.told();
         let answer = a.answer_prompt(id, &ask, text);
         answer.unwrap_or_else(|| {
-            Err(format!("That is no answer {name} takes, so nothing was typed. It asks: {told}"))
+            Err(format!(
+                "That is no answer {name} takes, so nothing was typed. It asks: {told}"
+            ))
         })
     })?
     .map(|s| format!("{name}: {s}"))
@@ -990,7 +1054,9 @@ fn ends_us(g: Group, path: &str) -> Option<&'static str> {
 fn headed(action: &str) -> Option<(Group, &str)> {
     let (head, rest) = action.split_once(['>', ':'])?;
     let bare = |s: &str| act::plain(s).trim_start_matches("the ").to_string();
-    let g = Group::ALL.into_iter().find(|g| bare(g.label()) == bare(head))?;
+    let g = Group::ALL
+        .into_iter()
+        .find(|g| bare(g.label()) == bare(head))?;
     Some((g, rest.trim())).filter(|(_, rest)| !rest.is_empty())
 }
 
@@ -1025,7 +1091,9 @@ fn settle(
     let ends = act::ends(action);
     let last = all.iter().map(|(tier, ..)| *tier).max().unwrap_or(0);
     let tiers: Vec<Vec<&(u8, Group, Vec<Choice>)>> = match named && ends {
-        true => (0..=last).map(|n| all.iter().filter(|a| a.0 == n).collect()).collect(),
+        true => (0..=last)
+            .map(|n| all.iter().filter(|a| a.0 == n).collect())
+            .collect(),
         false => vec![all.iter().collect()],
     };
     for tier in tiers {
@@ -1044,9 +1112,7 @@ fn settle(
         // A shortcut or a deed of the same name does it to what is in
         // front, as the first of these does.
         let places: Vec<String> = (hits.iter())
-            .filter(|(g, f)| {
-                act::ends(&f.path) && !matches!(g, Group::Deeds | Group::Shortcuts)
-            })
+            .filter(|(g, f)| act::ends(&f.path) && !matches!(g, Group::Deeds | Group::Shortcuts))
             .map(|(g, f)| format!("\"{} > {}\"", g.label(), f.path))
             .collect();
         if !named && places.len() > 1 && act::ends(&hits[0].1.path) {
@@ -1092,13 +1158,17 @@ fn find(action: &str, t: &Target) -> Result<(Group, act::Found), String> {
             return Err(format!("Nothing was done: {why}"));
         }
     }
-    let all: Vec<(u8, Group, Vec<Choice>)> =
-        groups(t).into_iter().map(|(tier, g)| (tier, g, lines(g, t))).collect();
+    let all: Vec<(u8, Group, Vec<Choice>)> = groups(t)
+        .into_iter()
+        .map(|(tier, g)| (tier, g, lines(g, t)))
+        .collect();
     if let Some(found) = settle(&all, action, t.named.any())? {
         return Ok(found);
     }
     // Said beside something it is not about.
-    let others = Group::ALL.into_iter().filter(|g| *g == Group::Deeds || !all.iter().any(|a| a.1 == *g));
+    let others = Group::ALL
+        .into_iter()
+        .filter(|g| *g == Group::Deeds || !all.iter().any(|a| a.1 == *g));
     let other = (others.filter(|_| t.named.any()))
         .find_map(|g| Some((g, act::named_line(&every(g), action).ok()??)));
     if let Some((g, found)) = other {
@@ -1112,7 +1182,10 @@ fn find(action: &str, t: &Target) -> Result<(Group, act::Found), String> {
     let mut like: Vec<String> = Vec::new();
     for (_, g, choices) in &all {
         let some = act::found_lines(choices, action);
-        like.extend(some.into_iter().map(|c| format!("{}: {}", g.label(), act::shown(c))));
+        like.extend(
+            some.into_iter()
+                .map(|c| format!("{}: {}", g.label(), act::shown(c))),
+        );
     }
     like.truncate(20);
     let more = match (&t.no_quest, like.is_empty()) {
@@ -1125,7 +1198,11 @@ fn find(action: &str, t: &Target) -> Result<(Group, act::Found), String> {
 
 /// What the answer is about, before what was done.
 fn place(g: Group, t: &Target) -> String {
-    let project = t.project.as_ref().map(|(_, n, _)| n.as_str()).unwrap_or_default();
+    let project = t
+        .project
+        .as_ref()
+        .map(|(_, n, _)| n.as_str())
+        .unwrap_or_default();
     match (g, &t.session, &t.quest, &t.stone) {
         (Group::Session | Group::Chat, Some((_, s)), ..) => format!("Session {s} in {project}: "),
         (Group::Quest, _, Some((_, _, q)), _) => format!("Quest \"{q}\": "),
@@ -1241,7 +1318,10 @@ fn files_now(what: by_name::Do, t: &Target, mut w: Wanted, reply: Reply) {
         return reply.send(json!({ "error": BUSY }));
     };
     let at = by_name::place(&key, &root);
-    let (text, answers) = (w.text.take().unwrap_or_default(), std::mem::take(&mut w.answers));
+    let (text, answers) = (
+        w.text.take().unwrap_or_default(),
+        std::mem::take(&mut w.answers),
+    );
     std::thread::spawn(move || {
         let done = by_name::run(&at, what, &text, &answers);
         outside_from(notify, move || {
@@ -1273,7 +1353,10 @@ fn told(t: &Target, find: &str) -> String {
         let whole = act::plain(g.label()) == wanted;
         let some: Vec<String> = match whole {
             true => choices.iter().map(act::shown).collect(),
-            false => act::found_lines(&choices, find).into_iter().map(act::shown).collect(),
+            false => act::found_lines(&choices, find)
+                .into_iter()
+                .map(act::shown)
+                .collect(),
         };
         if some.is_empty() || left == 0 {
             continue;
@@ -1284,7 +1367,12 @@ fn told(t: &Target, find: &str) -> String {
         };
         let some = &some[..some.len().min(left)];
         left -= some.len();
-        out.push(format!("{}{}: {}{more}", place(g, t), g.label(), some.join("; ")));
+        out.push(format!(
+            "{}{}: {}{more}",
+            place(g, t),
+            g.label(),
+            some.join("; ")
+        ));
     }
     match out.is_empty() {
         true => format!("Nothing is like \"{find}\". {}", sections(t)),
@@ -1302,7 +1390,10 @@ fn sections(t: &Target) -> String {
         })
         .map(Group::label)
         .collect();
-    format!("The sections: {}. Name one, or an action, in find.", names.join(", "))
+    format!(
+        "The sections: {}. Name one, or an action, in find.",
+        names.join(", ")
+    )
 }
 
 impl App {
@@ -1310,7 +1401,9 @@ impl App {
     pub(super) fn hireling_actions(&mut self, w: Wanted, reply: Reply) {
         match self.hireling_target(&w) {
             Err(e) => reply.send(json!({ "error": e })),
-            Ok(t) if w.find.is_empty() => reply.send(json!({ "text": format!("{}{}", sections(&t), open_now("\n")) })),
+            Ok(t) if w.find.is_empty() => {
+                reply.send(json!({ "text": format!("{}{}", sections(&t), open_now("\n")) }))
+            }
             Ok(t) => self.hireling_with(t, reply, move |t, reply| {
                 reply.send(json!({ "text": format!("{}{}", told(t, &w.find), open_now("\n")) }))
             }),
@@ -1372,7 +1465,11 @@ impl App {
             t.session = Some((c.id, c.name));
             t.named.session = true;
         }
-        let shown = self.stage.as_ref().filter(|_| staged.is_some()).map(|s| s.project());
+        let shown = self
+            .stage
+            .as_ref()
+            .filter(|_| staged.is_some())
+            .map(|s| s.project());
         if t.project.is_none() {
             t.project = shown.clone().map(|k| self.hireling_place(k));
         }
@@ -1409,12 +1506,17 @@ impl App {
     }
 
     fn hireling_knows(&self, id: &str) -> bool {
-        self.shared.registry.lock().is_ok_and(|r| r.get(id).is_some())
+        self.shared
+            .registry
+            .lock()
+            .is_ok_and(|r| r.get(id).is_some())
     }
 
     /// The project `key` as a target holds it.
     fn hireling_place(&self, key: String) -> (String, String, PathBuf) {
-        let dir = self.project_dir(&key).unwrap_or_else(|| PathBuf::from(&key));
+        let dir = self
+            .project_dir(&key)
+            .unwrap_or_else(|| PathBuf::from(&key));
         (key.clone(), project_name(&key), dir)
     }
 
@@ -1424,7 +1526,10 @@ impl App {
     fn hireling_quest(&self, t: &mut Target, key: &str, w: &Wanted) {
         let boards = self.shared.boards.borrow();
         let of = |key: &String, open: bool| -> Vec<(String, usize, String)> {
-            let tasks = boards.get(key).map(|b| b.tasks.as_slice()).unwrap_or_default();
+            let tasks = boards
+                .get(key)
+                .map(|b| b.tasks.as_slice())
+                .unwrap_or_default();
             (tasks.iter())
                 .filter(|q| !open || q.mark != horadric_core::tasks::Mark::Done)
                 .map(|q| (key.clone(), q.line, q.title.clone()))
@@ -1597,9 +1702,7 @@ fn reach(input: &Input) -> Reach {
         Input::Context(contextpanel::Ask::Close) => Reach::Act(Deed::CloseContext),
         Input::Context(_) => Reach::Menu(Group::Project),
         Input::Stone(_, None) => Reach::Menu(Group::Stones),
-        Input::Stone(..) | Input::StoneDrop(..) | Input::StoneMenu(..) => {
-            Reach::Menu(Group::Stone)
-        }
+        Input::Stone(..) | Input::StoneDrop(..) | Input::StoneMenu(..) => Reach::Menu(Group::Stone),
         Input::StoneMove(..) => Reach::Act(Deed::MoveStone),
         Input::StageActive | Input::StageMinimized => Reach::Shortcut(Action::Toggle),
     }
@@ -1623,7 +1726,11 @@ mod tests {
     /// The groups of `t` with some of the lines each has in the app.
     fn all_of(t: &Target) -> Vec<(u8, Group, Vec<Choice>)> {
         let of = |names: &[&str]| -> Vec<Choice> {
-            names.iter().enumerate().map(|(i, n)| line(i, n, "", false)).collect()
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| line(i, n, "", false))
+                .collect()
         };
         (groups(t).into_iter())
             .map(|(tier, g)| {
@@ -1656,10 +1763,23 @@ mod tests {
 
     #[test]
     fn an_action_stays_with_what_was_named() {
-        let session = Named { session: true, ..Named::default() };
-        let project = Named { project: true, ..Named::default() };
-        let quest = Named { quest: true, project: true, ..Named::default() };
-        let stone = Named { stone: true, ..Named::default() };
+        let session = Named {
+            session: true,
+            ..Named::default()
+        };
+        let project = Named {
+            project: true,
+            ..Named::default()
+        };
+        let quest = Named {
+            quest: true,
+            project: true,
+            ..Named::default()
+        };
+        let stone = Named {
+            stone: true,
+            ..Named::default()
+        };
         // Said of a runestone, it stops no session and closes no browser.
         assert_eq!(found("stop", stone), Ok(None));
         assert_eq!(found("close", stone), Ok(None));
@@ -1669,13 +1789,19 @@ mod tests {
         assert_eq!(found("stop", session), is(Group::Deeds, "Stop the turn"));
         assert_eq!(found("settings", session), Ok(None));
         assert_eq!(found("close", project), is(Group::Project, "Close project"));
-        assert_eq!(found("end all sessions", project), is(Group::Project, "End all sessions"));
+        assert_eq!(
+            found("end all sessions", project),
+            is(Group::Project, "End all sessions")
+        );
         assert_eq!(found("back", project), is(Group::Browser, "Back"));
         assert_eq!(found("remove", quest), is(Group::Quest, "Remove quest"));
         // It lands code, so a part of its name is asked about first.
         assert!(found("merge", quest).unwrap_err().contains("fix-clock"));
         assert_eq!(found("cast", stone), is(Group::Stone, "Cast"));
-        assert_eq!(found("move stone", stone), is(Group::Deeds, "Move the stone"));
+        assert_eq!(
+            found("move stone", stone),
+            is(Group::Deeds, "Move the stone")
+        );
     }
 
     #[test]
@@ -1683,7 +1809,10 @@ mod tests {
         let none = Named::default();
         let why = found("end all sessions", none).unwrap_err();
         assert!(why.contains("The tray > End all sessions"), "{why}");
-        assert_eq!(headed("The tray > End all sessions"), Some((Group::Tray, "End all sessions")));
+        assert_eq!(
+            headed("The tray > End all sessions"),
+            Some((Group::Tray, "End all sessions"))
+        );
         assert_eq!(headed("tray: Quit"), Some((Group::Tray, "Quit")));
         assert_eq!(headed("Cast > Fix the clock"), None);
     }
@@ -1695,9 +1824,15 @@ mod tests {
         assert!(share("400").is_err() && share("wide").is_err());
         assert_eq!((steps(None), steps(Some("down 3"))), (Ok(1), Ok(3)));
         assert!(steps(Some("0")).is_err());
-        assert_eq!(list_of("fold the quest log").map(|l| l.0), Some(List::Quests));
+        assert_eq!(
+            list_of("fold the quest log").map(|l| l.0),
+            Some(List::Quests)
+        );
         assert_eq!(list_of("Fold a list in the tiles"), None);
-        let project = Named { project: true, ..Named::default() };
+        let project = Named {
+            project: true,
+            ..Named::default()
+        };
         let is = |a: &str| found(a, project).unwrap().unwrap().1;
         assert_eq!(is("fold the files"), "Fold a list in the tiles");
         assert_eq!(is("fold"), "Fold the tiles");

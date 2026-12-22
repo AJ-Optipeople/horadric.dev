@@ -1839,14 +1839,26 @@ const FOR_HIRELING: &[(&str, &str, &str)] = &[
          risky one waits for the user's yes.",
         "each works exactly as the single tool does.",
     ),
-    ("takeover_do", "Up to 8 actions, run in order; ", "Any number of actions, run in order; "),
-    ("takeover_do", "(2000, at most 5000)", "(2000, at most 60000)"),
+    (
+        "takeover_do",
+        "Up to 8 actions, run in order; ",
+        "Any number of actions, run in order; ",
+    ),
+    (
+        "takeover_do",
+        "(2000, at most 5000)",
+        "(2000, at most 60000)",
+    ),
     (
         "takeover_do",
         "Every action needs an expect:",
         "Give an action an expect whenever you can tell what follows it:",
     ),
-    ("takeover_press", " Chords with the Windows key are refused.", ""),
+    (
+        "takeover_press",
+        " Chords with the Windows key are refused.",
+        "",
+    ),
     (
         "takeover_type",
         " where a line break or tab is refused except in a document (use submit or \
@@ -1877,7 +1889,10 @@ fn for_hireling(mut tools: Vec<Value>, hireling: bool) -> Vec<Value> {
     for t in &mut tools {
         let name = t["name"].clone();
         for (_, asked, instead) in FOR_HIRELING.iter().filter(|(n, ..)| name == *n) {
-            let said = t["description"].as_str().unwrap_or_default().replace(asked, instead);
+            let said = t["description"]
+                .as_str()
+                .unwrap_or_default()
+                .replace(asked, instead);
             t["description"] = json!(said);
         }
         let schema = &mut t["inputSchema"];

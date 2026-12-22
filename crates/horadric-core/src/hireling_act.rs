@@ -160,8 +160,10 @@ pub struct Found {
 /// name may stand there twice, told apart by its detail alone, and the
 /// detail may be an age that went on meanwhile.
 pub fn again(choices: &[Choice], found: &Found) -> Result<Found, String> {
-    let same: Vec<&Choice> =
-        choices.iter().filter(|c| c.id.is_some() && c.path == found.path).collect();
+    let same: Vec<&Choice> = choices
+        .iter()
+        .filter(|c| c.id.is_some() && c.path == found.path)
+        .collect();
     let one = |fits: &dyn Fn(&Choice) -> bool| {
         let mut all = same.iter().filter(|c| fits(c));
         all.next().filter(|_| all.next().is_none())
@@ -206,8 +208,14 @@ const THINGS: [&str; 9] = [
 /// The words of `s` that matter: what is done, then what to.
 fn bare(s: &str) -> (Vec<String>, Vec<&'static str>) {
     let (mut does, mut things) = (Vec::new(), Vec::new());
-    for w in plain(s).split(' ').filter(|w| !w.is_empty() && !FILL.contains(w)) {
-        match THINGS.iter().find(|t| **t == w || w.strip_suffix('s') == Some(t)) {
+    for w in plain(s)
+        .split(' ')
+        .filter(|w| !w.is_empty() && !FILL.contains(w))
+    {
+        match THINGS
+            .iter()
+            .find(|t| **t == w || w.strip_suffix('s') == Some(t))
+        {
             Some(t) => things.push(*t),
             None => does.push(match w {
                 "close" => "end".to_string(),
@@ -217,8 +225,11 @@ fn bare(s: &str) -> (Vec<String>, Vec<&'static str>) {
         }
     }
     // To open or show a thing is what picking its line does.
-    let rest: Vec<String> =
-        does.iter().filter(|w| !matches!(w.as_str(), "open" | "show")).cloned().collect();
+    let rest: Vec<String> = does
+        .iter()
+        .filter(|w| !matches!(w.as_str(), "open" | "show"))
+        .cloned()
+        .collect();
     if !rest.is_empty() || !things.is_empty() {
         does = rest;
     }
@@ -252,11 +263,31 @@ pub fn ends(path: &str) -> bool {
         let first = part.split(' ').next().unwrap_or_default();
         matches!(
             first,
-            "end" | "close" | "delete" | "remove" | "forget" | "quit" | "exit" | "stop" | "clear"
-                | "discard" | "kill" | "leave" | "disarm" | "merge" | "ship"
-        ) || ["cast out", "sign out", "log out", "start over", "switch off", "take it back"]
-            .iter()
-            .any(|w| part.starts_with(w))
+            "end"
+                | "close"
+                | "delete"
+                | "remove"
+                | "forget"
+                | "quit"
+                | "exit"
+                | "stop"
+                | "clear"
+                | "discard"
+                | "kill"
+                | "leave"
+                | "disarm"
+                | "merge"
+                | "ship"
+        ) || [
+            "cast out",
+            "sign out",
+            "log out",
+            "start over",
+            "switch off",
+            "take it back",
+        ]
+        .iter()
+        .any(|w| part.starts_with(w))
     })
 }
 
@@ -465,9 +496,28 @@ pub fn yes_button<S: AsRef<str>>(buttons: &[S]) -> Option<usize> {
 
 /// Words that back out of a question, beside a plain no.
 const NOES: [&str; 22] = [
-    "cancel", "stop", "abort", "leave it", "never mind", "nevermind", "forget it", "skip",
-    "not now", "keep it", "do not", "do not do it", "annuller", "fortryd", "afbryd",
-    "lad det være", "lad den være", "glem det", "ikke nu", "behold", "behold det", "behold den",
+    "cancel",
+    "stop",
+    "abort",
+    "leave it",
+    "never mind",
+    "nevermind",
+    "forget it",
+    "skip",
+    "not now",
+    "keep it",
+    "do not",
+    "do not do it",
+    "annuller",
+    "fortryd",
+    "afbryd",
+    "lad det være",
+    "lad den være",
+    "glem det",
+    "ikke nu",
+    "behold",
+    "behold det",
+    "behold den",
 ];
 
 /// The button `said` names, or for a yes or a no the one that goes ahead
@@ -478,8 +528,11 @@ pub fn find_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
         return Some(i);
     }
     // "No, keep it" says one thing twice, "yes, but later" does not.
-    let mut parts: Vec<&str> =
-        said.split([',', '.', ';', '!', '\n']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<&str> = said
+        .split([',', '.', ';', '!', '\n'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     if let [one] = parts.as_slice() {
         let (first, rest) = one.split_once(' ')?;
         crate::ask::sense(first)?;
@@ -506,8 +559,9 @@ fn one_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
         &|b| holds_words(b, &w),
     ];
     for way in ways {
-        let hits: Vec<usize> =
-            (0..buttons.len()).filter(|&i| way(&plain(buttons[i].as_ref()))).collect();
+        let hits: Vec<usize> = (0..buttons.len())
+            .filter(|&i| way(&plain(buttons[i].as_ref())))
+            .collect();
         match hits.as_slice() {
             [] => {}
             [one] => return Some(*one),
@@ -519,7 +573,9 @@ fn one_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
         Some(Sense::Yes) => yes_button(buttons),
         None if !NOES.contains(&w.as_str()) => None,
         Some(Sense::Always) => None,
-        _ => buttons.iter().position(|b| BACK.contains(&plain(b.as_ref()).as_str())),
+        _ => buttons
+            .iter()
+            .position(|b| BACK.contains(&plain(b.as_ref()).as_str())),
     }
 }
 
@@ -541,13 +597,22 @@ impl Asks {
             p if p.is_empty() => String::new(),
             p => format!(": {p}"),
         };
-        let mut offers = self.offers.iter().take(OFFERED).cloned().collect::<Vec<_>>().join("; ");
+        let mut offers = self
+            .offers
+            .iter()
+            .take(OFFERED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
         match self.offers.len() {
             0 => offers = "answered in words".into(),
             n if n > OFFERED => offers.push_str(&format!("; and {} more", n - OFFERED)),
             _ => {}
         }
-        format!("Question {} \"{}\"{prompt} ({offers}).", self.number, self.title)
+        format!(
+            "Question {} \"{}\"{prompt} ({offers}).",
+            self.number, self.title
+        )
     }
 }
 
@@ -793,7 +858,12 @@ const fn act(
     also: &'static [&'static str],
     needs: &'static str,
 ) -> Act {
-    Act { deed, name, also, needs }
+    Act {
+        deed,
+        name,
+        also,
+        needs,
+    }
 }
 
 /// The deeds with no menu.
@@ -801,11 +871,29 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::Show,
         "Show on the stage",
-        &["show", "open", "switch to", "go to session", "show session", "show project", "focus"],
+        &[
+            "show",
+            "open",
+            "switch to",
+            "go to session",
+            "show session",
+            "show project",
+            "focus",
+        ],
         "session or project",
     ),
-    act(Deed::Fold, "Fold the tiles", &["fold", "collapse", "fold project"], "project"),
-    act(Deed::Unfold, "Unfold the tiles", &["unfold", "expand", "unfold project"], "project"),
+    act(
+        Deed::Fold,
+        "Fold the tiles",
+        &["fold", "collapse", "fold project"],
+        "project",
+    ),
+    act(
+        Deed::Unfold,
+        "Unfold the tiles",
+        &["unfold", "expand", "unfold project"],
+        "project",
+    ),
     act(
         Deed::MoveProject,
         "Move the project",
@@ -813,15 +901,30 @@ pub const ACTS: &[Act] = &[
         "project, text: left, right, up or down",
     ),
     act(Deed::Park, "Park", &["park session"], "session"),
-    act(Deed::BringBack, "Bring back", &["unpark", "bring session back"], "session"),
+    act(
+        Deed::BringBack,
+        "Bring back",
+        &["unpark", "bring session back"],
+        "session",
+    ),
     act(
         Deed::Swap,
         "Swap panes",
         &["swap", "swap sessions", "move session", "swap tiles"],
         "session, text: the other session",
     ),
-    act(Deed::Zoom, "Zoom the pane", &["zoom", "zoom in", "maximise pane"], "session"),
-    act(Deed::Unzoom, "Show the whole grid", &["unzoom", "zoom out", "stop zooming"], ""),
+    act(
+        Deed::Zoom,
+        "Zoom the pane",
+        &["zoom", "zoom in", "maximise pane"],
+        "session",
+    ),
+    act(
+        Deed::Unzoom,
+        "Show the whole grid",
+        &["unzoom", "zoom out", "stop zooming"],
+        "",
+    ),
     act(
         Deed::WarTable,
         "Turn the war table over",
@@ -831,7 +934,13 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::Tidy,
         "Arrange the tiles",
-        &["arrange", "tidy", "tidy the tiles", "put tiles in place", "line up the tiles"],
+        &[
+            "arrange",
+            "tidy",
+            "tidy the tiles",
+            "put tiles in place",
+            "line up the tiles",
+        ],
         "",
     ),
     act(
@@ -846,8 +955,18 @@ pub const ACTS: &[Act] = &[
         &["scroll on", "page down"],
         "session, text: how many screens, 1 when left out",
     ),
-    act(Deed::ScrollTop, "Scroll to the top", &["go to the top"], "session"),
-    act(Deed::ScrollBottom, "Scroll to the bottom", &["go to the bottom"], "session"),
+    act(
+        Deed::ScrollTop,
+        "Scroll to the top",
+        &["go to the top"],
+        "session",
+    ),
+    act(
+        Deed::ScrollBottom,
+        "Scroll to the bottom",
+        &["go to the bottom"],
+        "session",
+    ),
     act(
         Deed::ScrollTiles,
         "Scroll the tiles",
@@ -857,14 +976,21 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::WidenDock,
         "Widen the docked pane",
-        &["widen the browser", "make the browser bigger", "widen the sanctuary", "grow the dock"],
+        &[
+            "widen the browser",
+            "make the browser bigger",
+            "widen the sanctuary",
+            "grow the dock",
+        ],
         "project, text: its share of the stage in percent, a step more when left out",
     ),
     act(
         Deed::NarrowDock,
         "Narrow the docked pane",
         &[
-            "narrow the browser", "make the browser smaller", "narrow the sanctuary",
+            "narrow the browser",
+            "make the browser smaller",
+            "narrow the sanctuary",
             "shrink the dock",
         ],
         "project, text: its share of the stage in percent, a step less when left out",
@@ -873,7 +999,10 @@ pub const ACTS: &[Act] = &[
         Deed::FoldList,
         "Fold a list in the tiles",
         &[
-            "fold the files", "fold the quests", "fold the quest log", "fold the runestones",
+            "fold the files",
+            "fold the quests",
+            "fold the quest log",
+            "fold the runestones",
             "fold the lists",
         ],
         "project, text: files, quests, runestones or all",
@@ -882,14 +1011,32 @@ pub const ACTS: &[Act] = &[
         Deed::UnfoldList,
         "Unfold a list in the tiles",
         &[
-            "unfold the files", "unfold the quests", "unfold the quest log",
-            "unfold the runestones", "unfold the lists",
+            "unfold the files",
+            "unfold the quests",
+            "unfold the quest log",
+            "unfold the runestones",
+            "unfold the lists",
         ],
         "project, text: files, quests, runestones or all",
     ),
-    act(Deed::FontBigger, "Bigger text", &["font bigger", "bigger font", "larger text"], ""),
-    act(Deed::FontSmaller, "Smaller text", &["font smaller", "smaller font"], ""),
-    act(Deed::FontReset, "Normal text size", &["reset font", "normal font"], ""),
+    act(
+        Deed::FontBigger,
+        "Bigger text",
+        &["font bigger", "bigger font", "larger text"],
+        "",
+    ),
+    act(
+        Deed::FontSmaller,
+        "Smaller text",
+        &["font smaller", "smaller font"],
+        "",
+    ),
+    act(
+        Deed::FontReset,
+        "Normal text size",
+        &["reset font", "normal font"],
+        "",
+    ),
     act(
         Deed::Find,
         "Find in the session",
@@ -899,17 +1046,33 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::GoTo,
         "Go to an address",
-        &["go to", "open page", "open address", "navigate", "go to page"],
+        &[
+            "go to",
+            "open page",
+            "open address",
+            "navigate",
+            "go to page",
+        ],
         "project, text: the address",
     ),
-    act(Deed::ShowTab, "Show a tab", &["switch tab", "select tab"], "project, text: its title"),
+    act(
+        Deed::ShowTab,
+        "Show a tab",
+        &["switch tab", "select tab"],
+        "project, text: its title",
+    ),
     act(
         Deed::OpenFile,
         "Open a file",
         &["open file", "show file", "view file"],
         "project, text: its path",
     ),
-    act(Deed::OpenForge, "Open the Forge", &["forge", "files"], "project"),
+    act(
+        Deed::OpenForge,
+        "Open the Forge",
+        &["forge", "files"],
+        "project",
+    ),
     act(
         Deed::NewNote,
         "New note",
@@ -989,7 +1152,12 @@ pub const ACTS: &[Act] = &[
         &["add a slide", "insert a slide"],
         "project, text: the number of the one to put it after",
     ),
-    act(Deed::DeleteSlide, "Delete a slide", &["delete slide"], "project, text: its number"),
+    act(
+        Deed::DeleteSlide,
+        "Delete a slide",
+        &["delete slide"],
+        "project, text: its number",
+    ),
     act(
         Deed::AskOfFile,
         "Say what to change in the file shown",
@@ -1002,20 +1170,36 @@ pub const ACTS: &[Act] = &[
         &["rewind", "rewind session"],
         "session, text: how many prompts back, 1 when left out",
     ),
-    act(Deed::AddFolder, "Add a folder to the chat", &["add folder"], "session, text: the folder"),
+    act(
+        Deed::AddFolder,
+        "Add a folder to the chat",
+        &["add folder"],
+        "session, text: the folder",
+    ),
     act(
         Deed::ChatCommand,
         "Run a chat command",
         &["slash command", "run command"],
         "session, text: the command with its words, such as /export",
     ),
-    act(Deed::StopTurn, "Stop the turn", &["stop", "interrupt", "stop session"], "session"),
+    act(
+        Deed::StopTurn,
+        "Stop the turn",
+        &["stop", "interrupt", "stop session"],
+        "session",
+    ),
     act(
         Deed::Approve,
         "Allow what it asks",
         &[
-            "allow", "approve", "approve permission", "approve permission card", "approve card",
-            "approve plan", "allow it once", "approve session",
+            "allow",
+            "approve",
+            "approve permission",
+            "approve permission card",
+            "approve card",
+            "approve plan",
+            "allow it once",
+            "approve session",
         ],
         "session",
     ),
@@ -1028,13 +1212,23 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::Refuse,
         "Refuse what it asks",
-        &["refuse", "deny", "reject", "refuse permission", "keep planning"],
+        &[
+            "refuse",
+            "deny",
+            "reject",
+            "refuse permission",
+            "keep planning",
+        ],
         "session, text: why",
     ),
     act(
         Deed::CommentEdit,
         "Comment on its edit",
-        &["comment on lines", "comment on the edit", "send the edit back with comments"],
+        &[
+            "comment on lines",
+            "comment on the edit",
+            "send the edit back with comments",
+        ],
         "session, text: a line for each comment, such as 42: words or 42 to 44: words, notes: \
          the reason beside them",
     ),
@@ -1047,13 +1241,23 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::AnswerQuestion,
         "Answer its question",
-        &["answer", "answer question", "fill in its form", "answer its form"],
+        &[
+            "answer",
+            "answer question",
+            "fill in its form",
+            "answer its form",
+        ],
         "session, answers: one for each question or field of a form",
     ),
     act(
         Deed::AnswerOpen,
         "Answer what Horadric asks",
-        &["answer open question", "answer the dialog", "answer the menu", "press the button"],
+        &[
+            "answer open question",
+            "answer the dialog",
+            "answer the menu",
+            "press the button",
+        ],
         "text: the question's number or title, answers: the answer",
     ),
     act(
@@ -1062,7 +1266,12 @@ pub const ACTS: &[Act] = &[
         &["restart horadric", "reload the app", "restart the app"],
         "",
     ),
-    act(Deed::TrustFolder, "Trust the folder", &["trust", "trust project"], "session"),
+    act(
+        Deed::TrustFolder,
+        "Trust the folder",
+        &["trust", "trust project"],
+        "session",
+    ),
     act(
         Deed::WatchSubagent,
         "Watch a subagent",
@@ -1072,43 +1281,97 @@ pub const ACTS: &[Act] = &[
     act(
         Deed::CloseWatch,
         "Close the watched subagent",
-        &["close subagent", "stop watching the subagent", "close the subagent's pane"],
+        &[
+            "close subagent",
+            "stop watching the subagent",
+            "close the subagent's pane",
+        ],
         "project",
     ),
     act(
         Deed::ReadWake,
         "Read a wake of Warriv",
-        &["read wake", "read warriv's wake", "read what warriv did", "show warriv's wake"],
+        &[
+            "read wake",
+            "read warriv's wake",
+            "read what warriv did",
+            "show warriv's wake",
+        ],
         "project, text: when it was or a quest it was about, the newest when left out",
     ),
-    act(Deed::ShowBrowsers, "Show the browsers it opened", &["show its browsers"], "session"),
-    act(Deed::SuggestQuests, "Suggest quests", &["give quests", "find quests"], "project"),
+    act(
+        Deed::ShowBrowsers,
+        "Show the browsers it opened",
+        &["show its browsers"],
+        "session",
+    ),
+    act(
+        Deed::SuggestQuests,
+        "Suggest quests",
+        &["give quests", "find quests"],
+        "project",
+    ),
     act(
         Deed::NewQuest,
         "New quest",
         &["add quest", "add a quest to the log"],
         "project, text: its title, notes",
     ),
-    act(Deed::AnswerQuest, "Answer a quest", &["answer quest"], "quest, text"),
-    act(Deed::ReadQuest, "Read a past quest", &["read quest"], "project, quest"),
-    act(Deed::CarryOnQuest, "Carry on a past quest", &["carry on quest"], "project, quest"),
+    act(
+        Deed::AnswerQuest,
+        "Answer a quest",
+        &["answer quest"],
+        "quest, text",
+    ),
+    act(
+        Deed::ReadQuest,
+        "Read a past quest",
+        &["read quest"],
+        "project, quest",
+    ),
+    act(
+        Deed::CarryOnQuest,
+        "Carry on a past quest",
+        &["carry on quest"],
+        "project, quest",
+    ),
     act(
         Deed::MoveStone,
         "Move the stone",
         &["move stone"],
         "stone, text: its new place, 1 for the first",
     ),
-    act(Deed::CloseFile, "Close the file", &["close file", "close view"], "project"),
+    act(
+        Deed::CloseFile,
+        "Close the file",
+        &["close file", "close view"],
+        "project",
+    ),
     act(
         Deed::CloseSanctuary,
         "Close the Arcane Sanctuary",
         &["close sanctuary"],
         "project",
     ),
-    act(Deed::CloseQuestLog, "Close the quest log", &["close quest log"], ""),
-    act(Deed::CloseContext, "Close the context panel", &["close context"], ""),
+    act(
+        Deed::CloseQuestLog,
+        "Close the quest log",
+        &["close quest log"],
+        "",
+    ),
+    act(
+        Deed::CloseContext,
+        "Close the context panel",
+        &["close context"],
+        "",
+    ),
     act(Deed::CloseSettings, "Close Settings", &[], ""),
-    act(Deed::CloseAwayCard, "Close the away card", &["close welcome back card"], ""),
+    act(
+        Deed::CloseAwayCard,
+        "Close the away card",
+        &["close welcome back card"],
+        "",
+    ),
 ];
 
 /// The deeds as lines, each id its place in [`ACTS`].
@@ -1155,7 +1418,9 @@ pub fn titled<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<Choice> {
         })
         .collect();
     for i in 0..out.len() {
-        let twins = out[..i].iter().filter(|c| twin_of(&c.path, &out[i].path) || c.path == out[i].path);
+        let twins = out[..i]
+            .iter()
+            .filter(|c| twin_of(&c.path, &out[i].path) || c.path == out[i].path);
         let n = twins.count();
         if n > 0 {
             out[i].path = format!("{} ({})", out[i].path, n + 1);
@@ -1176,7 +1441,10 @@ pub fn pick_title(titles: &[Choice], said: &str) -> Result<usize, String> {
             return Ok(f.id);
         }
     }
-    Err(format!("There is no \"{said}\". There is: {}.", names(titles.iter())))
+    Err(format!(
+        "There is no \"{said}\". There is: {}.",
+        names(titles.iter())
+    ))
 }
 
 /// The lines of `all` for `find`, in words for an answer: those that hold
@@ -1188,9 +1456,13 @@ pub fn found_lines<'a>(all: &'a [Choice], find: &str) -> Vec<&'a Choice> {
     if !whole.is_empty() {
         return whole;
     }
-    let telling: Vec<&str> =
-        w.split(' ').filter(|w| w.chars().count() > 2 && !FILL.contains(w)).collect();
-    (all.iter()).filter(|c| telling.iter().any(|w| holds_words(&text(c), w))).collect()
+    let telling: Vec<&str> = w
+        .split(' ')
+        .filter(|w| w.chars().count() > 2 && !FILL.contains(w))
+        .collect();
+    (all.iter())
+        .filter(|c| telling.iter().any(|w| holds_words(&text(c), w)))
+        .collect()
 }
 
 /// A line as an answer lists it.
@@ -1284,7 +1556,11 @@ mod tests {
 
     #[test]
     fn lines_that_read_the_same_are_numbered() {
-        let all = flatten(&[act(1, "Stop fixer"), act(2, "Stop fixer"), act(3, "Stop fixer")]);
+        let all = flatten(&[
+            act(1, "Stop fixer"),
+            act(2, "Stop fixer"),
+            act(3, "Stop fixer"),
+        ]);
         let paths: Vec<&str> = all.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, ["Stop fixer", "Stop fixer (2)", "Stop fixer (3)"]);
         assert_eq!(pick_line(&all, "stop fixer 2").unwrap().id, 2);
@@ -1316,11 +1592,18 @@ mod tests {
     fn a_name_that_does_not_settle_it_is_answered_with_the_lines() {
         let all = tray();
         let two = pick_line(&all, "site").unwrap_err();
-        assert!(two.contains("C:\\work") && two.contains("C:\\play"), "{two}");
+        assert!(
+            two.contains("C:\\work") && two.contains("C:\\play"),
+            "{two}"
+        );
         let held = pick_line(&all, "Other PCs").unwrap_err();
         assert!(held.contains("Sign out") && !held.contains("Fog"), "{held}");
-        assert!(pick_line(&all, "update").unwrap_err().contains("not be picked"));
-        assert!(pick_line(&all, "make coffee").unwrap_err().contains("Reload"));
+        assert!(pick_line(&all, "update")
+            .unwrap_err()
+            .contains("not be picked"));
+        assert!(pick_line(&all, "make coffee")
+            .unwrap_err()
+            .contains("Reload"));
         assert!(pick_line(&all, " ... ").is_err());
         // Part of a word is no word: Disarm is not Arm.
         assert!(pick_line(&flatten(&[act(1, "Disarm")]), "arm").is_err());
@@ -1350,7 +1633,11 @@ mod tests {
             Some(0),
         ),
         (
-            &["Close, leave them running", "Close and switch them off", "Cancel"],
+            &[
+                "Close, leave them running",
+                "Close and switch them off",
+                "Cancel",
+            ],
             Some(0),
         ),
         (&["Remove", "Keep"], Some(0)),
@@ -1402,7 +1689,11 @@ mod tests {
                 assert_eq!(find_button(buttons, b), Some(i), "{b}");
             }
         }
-        let close = ["End, leave them running", "End and switch them off", "Cancel"];
+        let close = [
+            "End, leave them running",
+            "End and switch them off",
+            "Cancel",
+        ];
         assert_eq!(find_button(&close, "switch off"), Some(1));
         assert_eq!(find_button(&close, "end"), None);
         assert_eq!(find_button(&close, "no"), Some(2));
@@ -1415,19 +1706,46 @@ mod tests {
         let delete = ["Delete", "Keep it"];
         let end = ["Cancel", "End"];
         for no in [
-            "no", "nej", "nej tak", "cancel", "annuller", "fortryd", "No, keep it", "lad være",
-            "nej, lad det være", "never mind", "don't", "don't do it", "keep it", "no thanks",
-            "ikke nu", "nej behold den",
+            "no",
+            "nej",
+            "nej tak",
+            "cancel",
+            "annuller",
+            "fortryd",
+            "No, keep it",
+            "lad være",
+            "nej, lad det være",
+            "never mind",
+            "don't",
+            "don't do it",
+            "keep it",
+            "no thanks",
+            "ikke nu",
+            "nej behold den",
         ] {
             assert_eq!(find_button(&delete, no), Some(1), "{no}");
         }
         for no in ["nej tak", "keep it", "no", "stop"] {
             assert_eq!(find_button(&end, no), Some(0), "{no}");
         }
-        for yes in ["yes", "ja tak", "yes, delete it", "delete", "ok", "yes delete it"] {
+        for yes in [
+            "yes",
+            "ja tak",
+            "yes, delete it",
+            "delete",
+            "ok",
+            "yes delete it",
+        ] {
             assert_eq!(find_button(&delete, yes), Some(0), "{yes}");
         }
-        for odd in ["yes, but later", "no, delete it", "do not delete it", "maybe", "always", ""] {
+        for odd in [
+            "yes, but later",
+            "no, delete it",
+            "do not delete it",
+            "maybe",
+            "always",
+            "",
+        ] {
             assert_eq!(find_button(&delete, odd), None, "{odd}");
         }
         // Nothing here backs out, so a no presses nothing.
@@ -1441,7 +1759,9 @@ mod tests {
             flatten(&[act(7, &one), act(8, two)])
         };
         let all = menu("2 min");
-        assert!(pick_line(&all, "Fix it").unwrap_err().contains("3 days ago"));
+        assert!(pick_line(&all, "Fix it")
+            .unwrap_err()
+            .contains("3 days ago"));
         for (said, id) in [("Fix it (3 days ago)", 8), ("Fix it 2 min ago", 7)] {
             let found = pick_line(&all, said).unwrap();
             assert_eq!(found.id, id);
@@ -1498,7 +1818,10 @@ mod tests {
     fn what_ends_something_is_not_run_by_a_guess() {
         let all = tray();
         for said in ["end", "end sessions", "sign"] {
-            assert!(pick_line(&all, said).unwrap_err().contains("whole name"), "{said}");
+            assert!(
+                pick_line(&all, said).unwrap_err().contains("whole name"),
+                "{said}"
+            );
         }
         let project = flatten(&[act(1, "End all sessions"), act(2, "Close project")]);
         assert_eq!(pick_line(&project, "close the project").unwrap().id, 2);

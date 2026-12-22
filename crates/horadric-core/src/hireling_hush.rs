@@ -599,7 +599,11 @@ mod tests {
         for done in [0.0, 0.1, 0.2, 0.4, 0.5, 0.65, 0.9, 0.95, 1.0] {
             for fade in [None, Some(0.4), Some(1.0), Some(1.5)] {
                 for turn in [None, Some(0.06), Some(0.5), Some(0.94), Some(f32::NAN)] {
-                    assert_eq!(sounded(done, turn, fade), faded(done, fade), "{done} {turn:?}");
+                    assert_eq!(
+                        sounded(done, turn, fade),
+                        faded(done, fade),
+                        "{done} {turn:?}"
+                    );
                 }
             }
         }

@@ -302,8 +302,7 @@ pub(crate) fn dialog(d: &Dialog) -> Option<Option<usize>> {
     });
     let yes = act::yes_button(d.buttons);
     let ends = yes.is_some_and(|i| act::ends(d.buttons[i]));
-    let unread =
-        live(|l| !l.answers.is_empty() || ends && l.text.is_some()).unwrap_or(false);
+    let unread = live(|l| !l.answers.is_empty() || ends && l.text.is_some()).unwrap_or(false);
     let pressed = named.or(yes.filter(|_| !unread));
     let Some(at) = pressed else {
         step(Step::Unanswered {
@@ -341,9 +340,8 @@ pub(crate) fn ask(a: &Ask, notes: &str) -> Option<Reply> {
         false => None,
     };
     // New notes alone leave the title as it is.
-    let given = words().or_else(|| {
-        (new_notes.is_some() && !a.initial.is_empty()).then(|| a.initial.to_string())
-    });
+    let given = words()
+        .or_else(|| (new_notes.is_some() && !a.initial.is_empty()).then(|| a.initial.to_string()));
     let settled = match given {
         None => Err(None),
         Some(text) => settle(a, &text).and_then(|text| match &new_notes {
@@ -393,7 +391,10 @@ pub(crate) fn ask(a: &Ask, notes: &str) -> Option<Reply> {
 /// so that a secret need not be said, nor pass through the model. Err says
 /// why it can not be one, never with any of it.
 pub(crate) fn secret(text: &str) -> Result<String, String> {
-    if !matches!(act::plain(text).as_str(), "clipboard" | "the clipboard" | "from the clipboard") {
+    if !matches!(
+        act::plain(text).as_str(),
+        "clipboard" | "the clipboard" | "from the clipboard"
+    ) {
         return ask::secret_paste(text, ask::MAX_SECRET);
     }
     let mut copied = (crate::clipboard::get_text())
@@ -411,7 +412,11 @@ pub(crate) fn settle(a: &Ask, text: &str) -> Result<String, Option<String>> {
         return secret(text).map_err(Some);
     }
     if text.chars().count() > ask::MAX_LEN {
-        let more = if a.notes { " Put the rest in notes." } else { "" };
+        let more = if a.notes {
+            " Put the rest in notes."
+        } else {
+            ""
+        };
         return Err(Some(format!(
             "That is longer than {} characters.{more}",
             ask::MAX_LEN
@@ -423,7 +428,9 @@ pub(crate) fn settle(a: &Ask, text: &str) -> Result<String, Option<String>> {
     };
     let near = (pick.suggest)(&text);
     let same = |s: &&ask::Suggestion| {
-        [&s.value, &s.label].iter().any(|v| v.trim().eq_ignore_ascii_case(text.trim()))
+        [&s.value, &s.label]
+            .iter()
+            .any(|v| v.trim().eq_ignore_ascii_case(text.trim()))
     };
     // By hand Enter takes the first suggestion. The Hireling does not see
     // the list, so it gets one only when no other fits.
@@ -618,14 +625,23 @@ mod tests {
 
     #[test]
     fn a_script_answers_each_menu_and_question_in_turn() {
-        let steps = run(script("rename", Some("Fixer"), &["Remove", "Cast", "again"]), || {
-            assert_eq!(popup(&items()), Some(1));
-            assert_eq!(text(&question("Name", false, None)).as_deref(), Some("Fixer"));
-            assert_eq!(press(&["Rename", "Remove", "Keep"]), Some(1));
-            assert_eq!(press(&["Not now", "Cast"]), Some(1));
-            assert_eq!(text(&question("Name", false, None)).as_deref(), Some("again"));
-            assert_eq!(text(&question("Name", false, None)), None);
-        });
+        let steps = run(
+            script("rename", Some("Fixer"), &["Remove", "Cast", "again"]),
+            || {
+                assert_eq!(popup(&items()), Some(1));
+                assert_eq!(
+                    text(&question("Name", false, None)).as_deref(),
+                    Some("Fixer")
+                );
+                assert_eq!(press(&["Rename", "Remove", "Keep"]), Some(1));
+                assert_eq!(press(&["Not now", "Cast"]), Some(1));
+                assert_eq!(
+                    text(&question("Name", false, None)).as_deref(),
+                    Some("again")
+                );
+                assert_eq!(text(&question("Name", false, None)), None);
+            },
+        );
         assert_eq!(steps.len(), 6);
         assert!(act::unfinished(&steps));
         assert!(!armed());
@@ -657,8 +673,12 @@ mod tests {
             });
         }
         // A no in the wrong place is a no all the same.
-        run(script("", Some("no"), &[]), || assert_eq!(press(&["Delete", "Keep it"]), Some(1)));
-        run(script("", Some("hmm"), &[]), || assert_eq!(press(&["Delete", "Keep it"]), None));
+        run(script("", Some("no"), &[]), || {
+            assert_eq!(press(&["Delete", "Keep it"]), Some(1))
+        });
+        run(script("", Some("hmm"), &[]), || {
+            assert_eq!(press(&["Delete", "Keep it"]), None)
+        });
     }
 
     #[test]

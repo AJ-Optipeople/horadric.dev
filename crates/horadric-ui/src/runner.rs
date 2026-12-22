@@ -118,12 +118,15 @@ impl Host for App {
         let live = self.consoles.get(id).filter(|c| c.exit_code().is_none());
         let shows = live.is_some()
             && (self.prompt_of(id).is_some()
-                || self.unsure(id) && self.place_unsure(id) == horadric_core::hireling_reach::Place::Busy);
+                || self.unsure(id)
+                    && self.place_unsure(id) == horadric_core::hireling_reach::Place::Busy);
         let live = self.consoles.get(id).filter(|c| c.exit_code().is_none());
         if shows {
             // A prompt came up between the text and its Enter, which would
             // take the choice marked on it: pressed once that is answered.
-            self.tasks.enters.push((id.to_string(), std::time::Instant::now()));
+            self.tasks
+                .enters
+                .push((id.to_string(), std::time::Instant::now()));
             return;
         }
         if let Some(c) = live {

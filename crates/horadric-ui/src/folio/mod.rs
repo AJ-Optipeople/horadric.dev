@@ -889,11 +889,19 @@ pub fn approve(id: &str) -> bool {
 /// plan, and while a reattach replays, when it may be answered already.
 pub fn permission(id: &str) -> Option<(String, String, serde_json::Value)> {
     with(id, |c| {
-        let first = c.folio.pending_asks().first().filter(|_| c.live)?.to_string();
+        let first = c
+            .folio
+            .pending_asks()
+            .first()
+            .filter(|_| c.live)?
+            .to_string();
         c.folio.blocks.iter().find_map(|b| match b {
-            Block::Ask { request_id, tool, input, .. } if *request_id == first => {
-                Some((first.clone(), tool.clone(), input.clone()))
-            }
+            Block::Ask {
+                request_id,
+                tool,
+                input,
+                ..
+            } if *request_id == first => Some((first.clone(), tool.clone(), input.clone())),
             _ => None,
         })
     })

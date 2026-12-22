@@ -162,7 +162,10 @@ mod tests {
             (0, 799, 1.17744),
         ] {
             let got: f32 = f[band * FRAMES + frame];
-            assert!((got - want).abs() < 1e-3, "{band} {frame}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{band} {frame}: {got}, not {want}"
+            );
         }
     }
 

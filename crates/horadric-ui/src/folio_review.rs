@@ -168,12 +168,24 @@ pub fn numbered(rows: &[DiffRow]) -> String {
 /// gives. A line that names no place goes on with the comment above it.
 pub fn read(rows: &[DiffRow], said: &[String]) -> Result<Vec<Comment>, String> {
     let mut out: Vec<Comment> = Vec::new();
-    for line in said.iter().flat_map(|s| s.lines()).filter(|l| !l.trim().is_empty()) {
-        let at = line.split_once(':').and_then(|(head, text)| Some((spot(head)?, head, text)));
+    for line in said
+        .iter()
+        .flat_map(|s| s.lines())
+        .filter(|l| !l.trim().is_empty())
+    {
+        let at = line
+            .split_once(':')
+            .and_then(|(head, text)| Some((spot(head)?, head, text)));
         match (at, out.last_mut()) {
             (Some((spot, head, text)), _) => {
-                let (from, to) = spot.rows(rows).map_err(|why| format!("\"{head}\" {why}."))?;
-                out.push(Comment { from, to, text: text.trim().to_string() });
+                let (from, to) = spot
+                    .rows(rows)
+                    .map_err(|why| format!("\"{head}\" {why}."))?;
+                out.push(Comment {
+                    from,
+                    to,
+                    text: text.trim().to_string(),
+                });
             }
             (None, Some(last)) => {
                 last.text.push('\n');
@@ -199,7 +211,9 @@ struct Spot {
 fn spot(head: &str) -> Option<Spot> {
     let head = head.to_lowercase();
     let (mut change, mut removed, mut numbers) = (None, false, Vec::new());
-    let mut words = head.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let mut words = head
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
     while let Some(w) = words.next() {
         match w {
             "change" => change = Some(words.next()?.parse().ok()?),
@@ -213,7 +227,12 @@ fn spot(head: &str) -> Option<Spot> {
         [a, b] if a <= b => (*a, *b),
         _ => return None,
     };
-    Some(Spot { change, removed, from, to })
+    Some(Spot {
+        change,
+        removed,
+        from,
+        to,
+    })
 }
 
 impl Spot {
@@ -466,9 +485,18 @@ mod tests {
     fn comments_are_read_from_words() {
         let rows = rows();
         let read = |s: &str| read(&rows, &[s.to_string()]);
-        let one = |from, to, text: &str| Ok(vec![Comment { from, to, text: text.into() }]);
+        let one = |from, to, text: &str| {
+            Ok(vec![Comment {
+                from,
+                to,
+                text: text.into(),
+            }])
+        };
         assert_eq!(read("2: Why: 2?"), one(2, 2, "Why: 2?"));
-        assert_eq!(read("Lines 1 to 3: Drop it\nall"), one(0, 3, "Drop it\nall"));
+        assert_eq!(
+            read("Lines 1 to 3: Drop it\nall"),
+            one(0, 3, "Drop it\nall")
+        );
         assert_eq!(read("change 1 removed 2: Keep"), one(1, 1, "Keep"));
         assert_eq!(read("change 2, removed 1: Keep"), one(5, 5, "Keep"));
         assert_eq!(read("2: a\n3: b").unwrap().len(), 2);

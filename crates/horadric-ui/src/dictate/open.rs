@@ -1376,7 +1376,11 @@ impl OpenEar {
         self.seq += 1;
         self.turn = Some((voice, self.seq));
         let from = self.ear.start.clamp(self.base, self.end) - self.base;
-        let from = from.max(self.pcm.len().saturating_sub(horadric_memory::turn::LONGEST));
+        let from = from.max(
+            self.pcm
+                .len()
+                .saturating_sub(horadric_memory::turn::LONGEST),
+        );
         out.push(Out::Judge {
             seq: self.seq,
             pcm: self.pcm[from..].to_vec(),
@@ -1982,8 +1986,16 @@ mod tests {
         let after = |turn| said_after(text, turn, 5);
         assert!(on_time(after(None), ms(1505)), "{}", after(None));
         assert!(on_time(after(Some(0.5)), ms(1505)), "{}", after(Some(0.5)));
-        assert!(on_time(after(Some(0.98)), ms(1160)), "{}", after(Some(0.98)));
-        assert!(on_time(after(Some(0.01)), ms(2253)), "{}", after(Some(0.01)));
+        assert!(
+            on_time(after(Some(0.98)), ms(1160)),
+            "{}",
+            after(Some(0.98))
+        );
+        assert!(
+            on_time(after(Some(0.01)), ms(2253)),
+            "{}",
+            after(Some(0.01))
+        );
         // A command goes as soon as ever, whatever the voice.
         for turn in [None, Some(0.98), Some(0.01)] {
             let after = said_after("Open LinkedIn in a new browser window.", turn, 5);

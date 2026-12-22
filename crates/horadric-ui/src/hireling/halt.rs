@@ -97,8 +97,9 @@ impl Halts {
     /// prompted since is at work for the human again and never ended.
     fn stuck(&self, id: &str, now: Instant) -> bool {
         self.halted.contains_key(id)
-            && (self.told.iter())
-                .any(|((s, _), (first, _))| s == id && now.saturating_duration_since(*first) >= STUCK)
+            && (self.told.iter()).any(|((s, _), (first, _))| {
+                s == id && now.saturating_duration_since(*first) >= STUCK
+            })
     }
 
     fn forget(&mut self, id: &str) {
@@ -241,7 +242,10 @@ mod tests {
         h.halted.insert("a".into(), true);
         assert!(h.begins("a", true, false), "busy with the cut one still");
         h.ended("a");
-        assert!(!h.begins("a", true, false), "busy with what they said since");
+        assert!(
+            !h.begins("a", true, false),
+            "busy with what they said since"
+        );
         h.halted.insert("a".into(), true);
         assert!(!h.begins("a", true, true), "their words wait behind it");
     }
@@ -254,7 +258,10 @@ mod tests {
         assert!(h.tell("a", &running, t).is_empty());
         h.halted.insert("a".into(), false);
         assert_eq!(h.tell("a", &running, t), running);
-        assert!(h.tell("b", &running, t).is_empty(), "the same ids elsewhere");
+        assert!(
+            h.tell("b", &running, t).is_empty(),
+            "the same ids elsewhere"
+        );
         // Told again only once it had its time.
         assert!(h.tell("a", &running, t + AGAIN / 2).is_empty());
         assert_eq!(h.tell("a", &ids(&["b2"]), t + AGAIN), ["b2"]);

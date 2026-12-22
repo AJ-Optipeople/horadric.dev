@@ -118,7 +118,8 @@ fn in_a_brains_words(tool: &mut Value) {
 /// Every one of these tools, whoever has it.
 fn every_tool() -> Vec<Value> {
     let s = |d: &str| json!({ "type": "string", "description": d });
-    let list = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
+    let list =
+        |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
     vec![
         tool(
             "hireling_projects",
@@ -440,8 +441,8 @@ fn answer(
         body.insert("op".into(), json!(op));
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
-            "written", "said", "handoff", "goal", "outcome", "find", "setting",
-            "action", "quest", "stone",
+            "written", "said", "handoff", "goal", "outcome", "find", "setting", "action", "quest",
+            "stone",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));
@@ -646,7 +647,11 @@ mod tests {
         let tell = json!({ "goal": "footer", "text": "and in Danish" });
         let end = json!({ "outcome": "done", "said": "It is live." });
         let yes = json!({ "session": "fix-1", "prompt": "toolu_1", "text": "yes" });
-        let all = [("hireling_goal_tell", &tell), ("hireling_goal_end", &end), ("hireling_answer", &yes)];
+        let all = [
+            ("hireling_goal_tell", &tell),
+            ("hireling_goal_end", &end),
+            ("hireling_answer", &yes),
+        ];
         for (name, args) in all {
             answer(true, name, args, &mut app).unwrap().unwrap();
         }

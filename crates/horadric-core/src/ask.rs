@@ -165,7 +165,11 @@ impl Ask {
         }
         let sense = sense(text)?;
         let mut same = (self.options.iter()).filter(|c| {
-            let first = c.label.split([',', '(', '.', ':']).next().unwrap_or_default();
+            let first = c
+                .label
+                .split([',', '(', '.', ':'])
+                .next()
+                .unwrap_or_default();
             self::sense(first) == Some(sense)
         });
         match (same.next(), same.next(), sense) {
@@ -440,7 +444,10 @@ mod tests {
         let words = Ask::input("Which port?", t0());
         assert!(!Ask::takes_keys(&waits(WaitReason::Input), Some(&words)));
         assert!(!Ask::takes_keys(&Phase::Working, None));
-        assert!(!Ask::takes_keys(&waits(WaitReason::Error("x".into())), None));
+        assert!(!Ask::takes_keys(
+            &waits(WaitReason::Error("x".into())),
+            None
+        ));
         assert!(Ask::takes_keys(&waits(WaitReason::Permission), None));
         assert!(Ask::takes_keys(&waits(WaitReason::Dialog), Some(&words)));
         assert_eq!(words.answered_by("yes"), None);

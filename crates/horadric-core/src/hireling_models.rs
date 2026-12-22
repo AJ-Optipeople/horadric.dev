@@ -134,10 +134,7 @@ pub fn brain_args(model: &str, plugins: &[String]) -> Vec<String> {
 
 fn strong_args(system: &str, model: &str, plugins: &[String]) -> Vec<String> {
     let mut args = with_model(hireling_talk::args_for(system), model);
-    args.push(format!(
-        "--disallowedTools={}",
-        WAIT_FOR_A_PERSON.join(",")
-    ));
+    args.push(format!("--disallowedTools={}", WAIT_FOR_A_PERSON.join(",")));
     args.push(format!("--settings={DOER_SETTINGS}"));
     quiet_settings(args, plugins)
 }
@@ -189,7 +186,10 @@ mod tests {
         assert_eq!((list.len(), at), (2, Some(1)));
         let (list, at) = choices_keeping(choices(), Some("claude-opus-5-5"), label);
         assert_eq!(at, Some(2));
-        assert_eq!(list[2], ("claude-opus-5-5".into(), "<claude-opus-5-5>".into()));
+        assert_eq!(
+            list[2],
+            ("claude-opus-5-5".into(), "<claude-opus-5-5>".into())
+        );
     }
 
     fn models(args: &[String]) -> Vec<&String> {
@@ -284,7 +284,10 @@ mod tests {
         let brain = brain_args(DOER_MODEL, &[]);
         let system = format!("--system-prompt={}", crate::hireling_goals::SYSTEM);
         assert!(brain.contains(&system));
-        assert_eq!(but_the_prompt(brain), but_the_prompt(doer_args(DOER_MODEL, &[])));
+        assert_eq!(
+            but_the_prompt(brain),
+            but_the_prompt(doer_args(DOER_MODEL, &[]))
+        );
     }
 
     #[test]

@@ -1204,7 +1204,8 @@ pub(crate) fn kept_rows(key: &str) -> Vec<(Keep, String, String)> {
                     out.push((code, format!("{name} one time code"), seed.into()));
                 }
                 if !k.allowed.is_empty() {
-                    let allowed: Vec<String> = k.allowed.iter().map(|a| allowed_offer(a).0).collect();
+                    let allowed: Vec<String> =
+                        k.allowed.iter().map(|a| allowed_offer(a).0).collect();
                     let label = format!("What {name} is always allowed for");
                     out.push((Keep::Allowed(id.clone()), label, allowed.join(", ")));
                 }
@@ -1225,7 +1226,10 @@ pub(crate) fn kept_set(key: &str, keep: &Keep, given: &[String]) -> Result<Strin
     let home = with_view(Some(key), secrets::Home::of);
     let first = given.first().map_or("", |s| s.trim());
     let (deed, done) = match keep {
-        Keep::Forget(id) => (Deed::Forget(id.clone()), format!("{} is forgotten.", id.name)),
+        Keep::Forget(id) => (
+            Deed::Forget(id.clone()),
+            format!("{} is forgotten.", id.name),
+        ),
         Keep::Allowed(id) => {
             let entry = with_view(Some(key), |v| {
                 let i = v.find(id)? as usize;
@@ -1280,7 +1284,11 @@ fn filled(home: &secrets::Home, keep: &Keep, given: &[String]) -> Result<(Deed, 
                     c => c.to_ascii_uppercase(),
                 })
                 .collect();
-            (Form::add_secret(home, &name), vec![Slot::Value], kept(&name))
+            (
+                Form::add_secret(home, &name),
+                vec![Slot::Value],
+                kept(&name),
+            )
         }
     };
     for slot in slots {
@@ -1295,7 +1303,11 @@ fn filled(home: &secrets::Home, keep: &Keep, given: &[String]) -> Result<(Deed, 
         let all: Vec<String> = (wrong.iter())
             .map(|(slot, why)| format!("{}: {why}", slot.label()))
             .collect();
-        format!("Nothing was kept. {}. It takes {}.", all.join(". "), keep.takes())
+        format!(
+            "Nothing was kept. {}. It takes {}.",
+            all.join(". "),
+            keep.takes()
+        )
     })?;
     Ok((Deed::Save(save), done))
 }
@@ -1335,7 +1347,10 @@ fn owner_said(home: &secrets::Home, said: &str) -> Result<secrets::Whose, String
     });
     hit.map(|(whose, _)| *whose).ok_or_else(|| {
         let names: Vec<&str> = offers.iter().map(|(_, n)| n.as_str()).collect();
-        format!("Nothing was kept. Whose it is can be: {}.", names.join(", "))
+        format!(
+            "Nothing was kept. Whose it is can be: {}.",
+            names.join(", ")
+        )
     })
 }
 

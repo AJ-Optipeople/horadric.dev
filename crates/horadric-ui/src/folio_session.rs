@@ -329,11 +329,7 @@ mod tests {
         let mut s = horadric_core::Session::new("t", "t", "C:/repo");
         s.apply(&HookEvent::synthetic(HookEvent::REGISTER), now);
         let mut hear = |state: State, resync: bool| {
-            s.hear_stream(
-                state.background,
-                state.agents.clone(),
-                state.builds.clone(),
-            );
+            s.hear_stream(state.background, state.agents.clone(), state.builds.clone());
             if let Some(e) = state.event(&s.phase, None, resync) {
                 s.apply(&e, now);
             }

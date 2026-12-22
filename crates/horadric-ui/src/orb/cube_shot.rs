@@ -268,11 +268,7 @@ pub fn run(args: &[String]) -> Res<()> {
             1.5,
             1.0,
             &fogs,
-            &[
-                Mood::Listening,
-                Mood::Thinking,
-                Mood::Speaking,
-            ],
+            &[Mood::Listening, Mood::Thinking, Mood::Speaking],
         )?;
         let mut treatments = Vec::new();
         for tr in Treatment::ALL {

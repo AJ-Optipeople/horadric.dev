@@ -2116,9 +2116,8 @@ pub(crate) trait Runner: Host {
         let Ok(r) = self.registry().lock() else {
             return false;
         };
-        r.get(id).is_some_and(|s| {
-            s.phase == Phase::Done && s.since > at && !s.waiting_on_own_work()
-        })
+        r.get(id)
+            .is_some_and(|s| s.phase == Phase::Done && s.since > at && !s.waiting_on_own_work())
     }
 
     /// What about this list the human should hear, as keys that stay the

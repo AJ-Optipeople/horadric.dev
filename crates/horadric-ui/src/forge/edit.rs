@@ -343,7 +343,14 @@ pub(super) fn arrange(
         return Err("The file shown is no deck.".into());
     }
     let order = order(count)?;
-    unasked(file, Change::Slides { count, order, blank })
+    unasked(
+        file,
+        Change::Slides {
+            count,
+            order,
+            blank,
+        },
+    )
 }
 
 fn unasked(file: &Path, change: Change) -> Result<(), String> {

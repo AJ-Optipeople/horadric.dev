@@ -650,7 +650,13 @@ mod tests {
     }
 
     fn desk(place: Place) -> Desk {
-        Desk { place, takes: true, hears: true, sent: Vec::new(), told: Vec::new() }
+        Desk {
+            place,
+            takes: true,
+            hears: true,
+            sent: Vec::new(),
+            told: Vec::new(),
+        }
     }
 
     fn held(id: &str, text: &str) -> Held {
@@ -820,7 +826,10 @@ mod tests {
         assert_eq!(quest_args("website", "Fix it", " ").unwrap().len(), 5);
         // Words that hold a flag pass whole, and one that is a flag is
         // quoted, so the command reads neither as one.
-        assert_eq!(quest_args("website", "Fix --below x", "").unwrap()[4], "Fix --below x");
+        assert_eq!(
+            quest_args("website", "Fix --below x", "").unwrap()[4],
+            "Fix --below x"
+        );
         assert_eq!(
             quest_args("website", "--notes", "--cloud").unwrap()[4..],
             ["\"--notes\"", "--notes", "\"--cloud\""]
@@ -835,8 +844,14 @@ mod tests {
             quest_remove_args(" website ", " Fix  the  menu ").unwrap(),
             ["quest", "remove", "--project", "website", "Fix the menu"]
         );
-        assert_eq!(quest_remove_args("website", "Fix --project x").unwrap()[4], "Fix --project x");
-        assert_eq!(quest_remove_args("website", "--project").unwrap()[4], "project");
+        assert_eq!(
+            quest_remove_args("website", "Fix --project x").unwrap()[4],
+            "Fix --project x"
+        );
+        assert_eq!(
+            quest_remove_args("website", "--project").unwrap()[4],
+            "project"
+        );
         assert!(quest_remove_args("", "Fix").is_err());
         assert!(quest_remove_args("website", " ").is_err());
     }
@@ -873,7 +888,10 @@ mod tests {
         assert!(say_learn_args("", "x").is_err());
         assert!(say_learn_args("Horadric", " ").is_err());
         assert!(say_learn_args("Horadric", "Horadric").is_err());
-        assert_eq!(say_learn_args("#a", "[b]").unwrap(), ("a".to_string(), "[b]".to_string()));
+        assert_eq!(
+            say_learn_args("#a", "[b]").unwrap(),
+            ("a".to_string(), "[b]".to_string())
+        );
         assert_eq!(say_forget_args(" Hor  adric ").unwrap(), "Hor adric");
         assert!(say_forget_args(" ").is_err());
         assert_eq!(say_forget_args("# x").unwrap(), "x");

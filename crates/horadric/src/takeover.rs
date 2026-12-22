@@ -3102,11 +3102,7 @@ fn selects(el: &IUIAutomationElement) -> Option<bool> {
 /// when it ends in what was typed so far, `selected` as [`selects`] says.
 /// A field may select all it holds as it gets the keyboard, and the next
 /// character would replace it.
-fn caret_back(
-    left: bool,
-    ends: bool,
-    selected: Option<bool>,
-) -> Option<(&'static [u16], u16)> {
+fn caret_back(left: bool, ends: bool, selected: Option<bool>) -> Option<(&'static [u16], u16)> {
     const VK_END: u16 = 0x23;
     const VK_RIGHT: u16 = 0x27;
     match (left, ends, selected) {
@@ -4718,7 +4714,9 @@ impl Takeover {
         let part = self.part;
         touch::wait_for_hand(false, |waited| match part && waited > HELPER_WAITS {
             // The session would take the silent helper for hung.
-            true => Err(horadric_core::hireling_stops::Refusal::Touched.says().into()),
+            true => Err(horadric_core::hireling_stops::Refusal::Touched
+                .says()
+                .into()),
             false => Ok(()),
         })?;
         bring_forward(w)?;

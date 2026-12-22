@@ -1335,10 +1335,7 @@ impl App {
         trace::mark(&request.trace, "allow.arrived", None, "");
         // The MCP process refuses this too; the app is who decides. The
         // Hireling starts Horadric as the human would (decided 2026-12-20).
-        if request.open
-            && !owned
-            && listed::is_horadric(listed_name(&request.exe, &request.path))
-        {
+        if request.open && !owned && listed::is_horadric(listed_name(&request.exe, &request.path)) {
             return call
                 .reply
                 .send(json!({ "error": "Horadric's own programs are not started by takeover" }));

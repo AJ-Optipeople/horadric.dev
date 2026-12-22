@@ -62,7 +62,12 @@ pub(crate) fn stands(title: &str, prompt: &str, offers: Vec<String>) -> Standing
     }
     let number = LAST.get() + 1;
     LAST.set(number);
-    let asks = Asks { number, title: title.into(), prompt: prompt.into(), offers };
+    let asks = Asks {
+        number,
+        title: title.into(),
+        prompt: prompt.into(),
+        offers,
+    };
     STANDING.with(|s| s.borrow_mut().push(One { asks, given: None }));
     Standing(Some(number))
 }
@@ -84,7 +89,9 @@ impl Drop for Standing {
         };
         let gone = STANDING.with(|s| {
             let mut s = s.borrow_mut();
-            s.iter().position(|o| o.asks.number == n).map(|i| s.remove(i))
+            s.iter()
+                .position(|o| o.asks.number == n)
+                .map(|i| s.remove(i))
         });
         if let Some(given) = gone.and_then(|o| o.given) {
             given.refused("The question closed before the answer reached it.".into());
@@ -117,7 +124,11 @@ pub(crate) fn give(which: &str, text: Option<String>, notes: Option<String>, rep
         }
         _ => Ok(all[i].number),
     });
-    let given = Given { text: text.unwrap_or_default(), notes, reply };
+    let given = Given {
+        text: text.unwrap_or_default(),
+        notes,
+        reply,
+    };
     match found {
         Err(why) => given.refused(why),
         Ok(n) => STANDING.with(|s| {

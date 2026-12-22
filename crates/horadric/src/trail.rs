@@ -221,7 +221,9 @@ mod tests {
             sent = b;
             Ok(json!({ "text": "Outlook" }))
         };
-        assert!(answer(true, "trail_recall", &json!({}), &mut app).unwrap().is_ok());
+        assert!(answer(true, "trail_recall", &json!({}), &mut app)
+            .unwrap()
+            .is_ok());
         assert_eq!(sent, json!({ "op": "trail.recall", "why": HIRELING_WHY }));
     }
 

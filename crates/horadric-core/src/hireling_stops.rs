@@ -169,7 +169,11 @@ impl Buttons {
     /// [`W_HELD`] is from now on.
     pub fn see(&mut self, which: u8, down: bool, now: u64) -> u64 {
         let before = self.down;
-        self.down = if down { before | which } else { before & !which };
+        self.down = if down {
+            before | which
+        } else {
+            before & !which
+        };
         if self.down == 0 {
             self.since = 0;
         } else if before == 0 {
@@ -307,12 +311,7 @@ pub fn hand(flag: Option<&Flag>, since: u64, now: u64) -> Hand {
 /// there. `looked` is when the hand was last found off, before the target
 /// was read: a touch since then may have moved the target, however long
 /// ago it was, so it is read again.
-pub fn may_send(
-    flag: Option<Flag>,
-    go_ahead: u64,
-    looked: u64,
-    now: u64,
-) -> Result<(), Refusal> {
+pub fn may_send(flag: Option<Flag>, go_ahead: u64, looked: u64, now: u64) -> Result<(), Refusal> {
     may_act(flag, go_ahead)?;
     let Some(f) = flag.filter(|f| f.magic == MAGIC) else {
         return Ok(());
@@ -851,7 +850,10 @@ mod tests {
     fn a_stop_ends_the_wait_and_one_from_before_the_action_does_not() {
         let yes = 100 * S;
         let now = yes + S;
-        assert_eq!(hand(flag(0, yes + 1, now).as_ref(), yes, now), Hand::Stopped);
+        assert_eq!(
+            hand(flag(0, yes + 1, now).as_ref(), yes, now),
+            Hand::Stopped
+        );
         // With a hand on as well, as Esc twice is.
         assert_eq!(
             hand(flag(yes + 1, yes + 1, now).as_ref(), yes, now),
@@ -948,7 +950,12 @@ mod tests {
         );
         // Neither side's watch being gone holds it back.
         assert_eq!(send(own(0, 0, 0), None), Ok(()));
-        let on = helper_hand(&own(now - S / 2, 0, now), flag(now, 0, now).as_ref(), yes, now);
+        let on = helper_hand(
+            &own(now - S / 2, 0, now),
+            flag(now, 0, now).as_ref(),
+            yes,
+            now,
+        );
         assert_eq!(on, Hand::On(S));
         let stopped = helper_hand(&own(now, 0, now), flag(0, now, now).as_ref(), yes, now);
         assert_eq!(stopped, Hand::Stopped);

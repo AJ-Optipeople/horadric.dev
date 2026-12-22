@@ -90,10 +90,7 @@ pub(super) fn try_everyday(text: &str, turn: &str) -> Option<Option<Done>> {
     let mut hwnd = h.0 as isize;
     // A window the reflexes may not act in is no window for them: a page
     // or a program still opens, a key is the talker's.
-    if h.is_invalid()
-        || crate::app::takeover::above_me(hwnd)
-        || orb::owns(h)
-    {
+    if h.is_invalid() || crate::app::takeover::above_me(hwnd) || orb::owns(h) {
         hwnd = 0;
     }
     let talker =

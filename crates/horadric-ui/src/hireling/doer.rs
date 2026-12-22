@@ -271,9 +271,11 @@ impl App {
                         named,
                     })
                 });
-                return Ok("Queued: the doer takes it when its task now is done. Tell the user \
+                return Ok(
+                    "Queued: the doer takes it when its task now is done. Tell the user \
                     in a few words that it is next. You will be told what it did."
-                    .to_string());
+                        .to_string(),
+                );
             }
             Err(e) => return Err(e.text().to_string()),
         }

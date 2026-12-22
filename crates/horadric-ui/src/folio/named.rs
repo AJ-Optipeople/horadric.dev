@@ -17,9 +17,13 @@ const NO_EDIT: &str = "It proposes no edit now.";
 /// input.
 fn edit_of(c: &Chat) -> Option<(String, String, serde_json::Value)> {
     c.folio.blocks.iter().find_map(|b| match b {
-        Block::Ask { request_id, tool, input, state: AskState::Waiting, .. }
-            if FileEdit::from_input(tool, input).is_some() =>
-        {
+        Block::Ask {
+            request_id,
+            tool,
+            input,
+            state: AskState::Waiting,
+            ..
+        } if FileEdit::from_input(tool, input).is_some() => {
             Some((request_id.clone(), tool.clone(), input.clone()))
         }
         _ => None,
@@ -29,7 +33,11 @@ fn edit_of(c: &Chat) -> Option<(String, String, serde_json::Value)> {
 fn waits_still(key: &str, req: &str) -> bool {
     with(key, |c| {
         c.folio.blocks.iter().any(|b| match b {
-            Block::Ask { request_id, state: AskState::Waiting, .. } => request_id == req,
+            Block::Ask {
+                request_id,
+                state: AskState::Waiting,
+                ..
+            } => request_id == req,
             Block::Elicitation(e) => e.state == AskState::Waiting && e.request_id == req,
             _ => false,
         })
@@ -63,12 +71,23 @@ pub fn comment_edit(key: &str, said: &[String], also: &str) -> Result<String, St
     .flatten()
     .ok_or(NO_EDIT)?;
     let rows = comments::diff_rows(&edit);
-    let made = comments::read(&rows, said)
-        .map_err(|why| format!("Nothing was sent: {why} Its lines are:\n{}", numbered(&rows)))?;
+    let made = comments::read(&rows, said).map_err(|why| {
+        format!(
+            "Nothing was sent: {why} Its lines are:\n{}",
+            numbered(&rows)
+        )
+    })?;
     let n = made.len();
     select::send_back(key, &req, made, also);
     let s = if n == 1 { "" } else { "s" };
-    went(key, &req, format!("Sent the edit to {} back with {n} comment{s}.", edit.file_name()))
+    went(
+        key,
+        &req,
+        format!(
+            "Sent the edit to {} back with {n} comment{s}.",
+            edit.file_name()
+        ),
+    )
 }
 
 fn numbered(rows: &[DiffRow]) -> String {
@@ -90,7 +109,11 @@ pub fn change_edit(key: &str, text: Option<&str>) -> Result<String, String> {
         ));
     };
     answer_with(key, |f| f.reply(&req, Reply::Change(text)));
-    went(key, &req, format!("Let the edit to {name} through with the text given."))
+    went(
+        key,
+        &req,
+        format!("Let the edit to {name} through with the text given."),
+    )
 }
 
 /// Answers the MCP form `req` of session `key`'s chat with `answers`, or
@@ -100,10 +123,18 @@ pub(super) fn accept_form(key: &str, req: &str, answers: &[String]) -> Result<St
     let e = e.ok_or("That form is gone.")?;
     if e.url.is_some() {
         mcp::act(key, Do::Open(req.to_string()));
-        return went(key, req, format!("Opened the page {} asks for in the browser.", e.server));
+        return went(
+            key,
+            req,
+            format!("Opened the page {} asks for in the browser.", e.server),
+        );
     }
-    let content = e.filled(answers).map_err(|why| format!("{why} {}", e.asks()))?;
-    answer_with(key, |f| f.answer_elicitation(req, ElicitAction::Accept, Some(content)));
+    let content = e
+        .filled(answers)
+        .map_err(|why| format!("{why} {}", e.asks()))?;
+    answer_with(key, |f| {
+        f.answer_elicitation(req, ElicitAction::Accept, Some(content))
+    });
     redraw(key);
     went(key, req, format!("Sent the form of {}.", e.server))
 }

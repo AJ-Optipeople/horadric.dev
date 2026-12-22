@@ -104,8 +104,9 @@ pub fn ended_tasks(prompt: &str) -> Vec<Ended> {
         .skip(1)
         .map(|chunk| chunk.split("</task-notification>").next().unwrap_or(chunk))
         .filter(|chunk| {
-            tag(chunk, "status")
-                .is_some_and(|s| matches!(s.as_str(), "completed" | "failed" | "killed" | "stopped"))
+            tag(chunk, "status").is_some_and(|s| {
+                matches!(s.as_str(), "completed" | "failed" | "killed" | "stopped")
+            })
         })
         .filter(|chunk| {
             !tag(chunk, "summary")
@@ -488,7 +489,8 @@ fn builds(words: &[String]) -> bool {
     if horadric && words.get(1).is_some_and(|w| w == "heavy") {
         let rest = &words[2..];
         let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
-        return cargo(from_program(rest)).is_none_or(|c| !matches!(c.as_str(), "run" | "r" | "watch"));
+        return cargo(from_program(rest))
+            .is_none_or(|c| !matches!(c.as_str(), "run" | "r" | "watch"));
     }
     cargo(words).is_some_and(|c| {
         matches!(
@@ -518,8 +520,23 @@ fn only_tells(words: &[String]) -> bool {
     !follows
         && matches!(
             program(first).as_str(),
-            "echo" | "printf" | "cat" | "head" | "tail" | "grep" | "sed" | "wc" | "ls" | "cd" | "date"
-                | "exit" | "true" | "git" | "get-content" | "select-string" | "write-output"
+            "echo"
+                | "printf"
+                | "cat"
+                | "head"
+                | "tail"
+                | "grep"
+                | "sed"
+                | "wc"
+                | "ls"
+                | "cd"
+                | "date"
+                | "exit"
+                | "true"
+                | "git"
+                | "get-content"
+                | "select-string"
+                | "write-output"
                 | "write-host"
         )
 }
@@ -939,14 +956,21 @@ mod tests {
     fn work_cut_off_with_its_process_is_over() {
         let mut l = Loot::default();
         l.hear(&launched("a1", "toolu_a"));
-        l.hear(&told_of("a1", "stopped", "Background agent \"x\" didn't finish"));
+        l.hear(&told_of(
+            "a1",
+            "stopped",
+            "Background agent \"x\" didn't finish",
+        ));
         assert!(!l.waiting_on_own_work());
     }
 
     fn messaged(response: Value, call: &str) -> HookEvent {
         HookEvent {
             tool_response: Some(response),
-            ..with_id(tool("PostToolUse", "SendMessage", json!({ "to": "a1" })), call)
+            ..with_id(
+                tool("PostToolUse", "SendMessage", json!({ "to": "a1" })),
+                call,
+            )
         }
     }
 
@@ -956,9 +980,15 @@ mod tests {
         l.hear(&launched("a1", "toolu_a"));
         l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
         // Queued for one still at work, or sent to another session.
-        l.hear(&messaged(json!({ "success": true, "queuedForAgent": true }), "toolu_q"));
+        l.hear(&messaged(
+            json!({ "success": true, "queuedForAgent": true }),
+            "toolu_q",
+        ));
         assert!(!l.waiting_on_own_work());
-        l.hear(&messaged(json!({ "success": true, "resumedAgentId": "a1" }), "toolu_m"));
+        l.hear(&messaged(
+            json!({ "success": true, "resumedAgentId": "a1" }),
+            "toolu_m",
+        ));
         assert!(l.waiting_on_own_work());
         // Its first run's word comes late.
         l.hear(&prompt(&ended("toolu_a", "Agent \"x\" finished")));

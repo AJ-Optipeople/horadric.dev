@@ -287,7 +287,9 @@ pub fn new_folder(root: &Path, dir: &Path) -> io::Result<PathBuf> {
 pub fn make_folder(root: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     let dir = folder(root, dir)?;
     if !name_ok(name) {
-        return Err(refuse(format!("\"{name}\" is not a name a folder can have.")));
+        return Err(refuse(format!(
+            "\"{name}\" is not a name a folder can have."
+        )));
     }
     let path = dir.join(name);
     std::fs::create_dir(&path).map_err(|e| match e.kind() {

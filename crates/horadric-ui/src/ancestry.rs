@@ -137,7 +137,11 @@ mod tests {
 
     #[test]
     fn a_parent_younger_than_its_child_is_no_parent() {
-        let all = rows(&[(9, 0, "horadric-host-1-2.exe"), (3, 9, "claude.exe"), (4, 3, "x")]);
+        let all = rows(&[
+            (9, 0, "horadric-host-1-2.exe"),
+            (3, 9, "claude.exe"),
+            (4, 3, "x"),
+        ]);
         let climbed = |born: fn(u32) -> Option<u64>| climb(&all, born, 4);
         assert_eq!(climbed(|p| Some(u64::from(p % 9))).len(), 2);
         // The host's id went to a process begun after claude.exe.

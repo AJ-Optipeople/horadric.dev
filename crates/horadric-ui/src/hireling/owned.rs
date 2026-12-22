@@ -69,7 +69,10 @@ fn with<R>(f: impl FnOnce(&mut Owned) -> R) -> R {
     let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
     f(owned.get_or_insert_with(|| {
         let file = file();
-        FIRST.store(file.as_ref().is_some_and(|f| !f.exists()), Ordering::Release);
+        FIRST.store(
+            file.as_ref().is_some_and(|f| !f.exists()),
+            Ordering::Release,
+        );
         let text = file.and_then(|f| std::fs::read_to_string(f).ok());
         Owned::parse(&text.unwrap_or_default())
     }))

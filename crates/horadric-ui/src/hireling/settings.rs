@@ -195,13 +195,15 @@ fn entries(v: &Values) -> Vec<Entry> {
     for section in Section::ALL {
         if section == Section::Secrets {
             let key = v.project.as_ref().map_or("", |p| p.key.as_str());
-            out.extend((vault::kept_rows(key).into_iter()).map(|(keep, label, value)| Entry {
-                section,
-                label,
-                value,
-                help: "",
-                what: What::Keep(keep),
-            }));
+            out.extend(
+                (vault::kept_rows(key).into_iter()).map(|(keep, label, value)| Entry {
+                    section,
+                    label,
+                    value,
+                    help: "",
+                    what: What::Keep(keep),
+                }),
+            );
             continue;
         }
         // Every town and identity has rows of the same names under its own.
@@ -248,12 +250,18 @@ fn switched(on: bool, said: &str) -> Option<bool> {
 }
 
 fn is_default(said: &str) -> bool {
-    matches!(plain(said).as_str(), "default" | "the default" | "reset" | "standard")
+    matches!(
+        plain(said).as_str(),
+        "default" | "the default" | "reset" | "standard"
+    )
 }
 
 /// The keys a talk key's slot is set to by `said`: Some(None) for none.
 fn talk_key_said(slot: usize, said: &str) -> Option<Option<Combo>> {
-    if matches!(plain(said).as_str(), "none" | "nothing" | "no key" | "clear" | "off" | "ingen") {
+    if matches!(
+        plain(said).as_str(),
+        "none" | "nothing" | "no key" | "clear" | "off" | "ingen"
+    ) {
         return Some(None);
     }
     if is_default(said) {
@@ -473,14 +481,19 @@ fn change(w: &Wanted, reply: &Reply) -> Result<Option<(String, bool)>, String> {
     let name = of.as_deref().map(project_name);
     let refused = |why: &str| {
         let takes = with_app(|a| takes(a, e)).unwrap_or_default();
-        let lead = if why.is_empty() { String::new() } else { format!("{why} ") };
+        let lead = if why.is_empty() {
+            String::new()
+        } else {
+            format!("{why} ")
+        };
         format!("{lead}{}. It takes: {takes}.", told(e, name.as_deref()))
     };
     let mut said = String::new();
     match &e.what {
         What::Keep(keep) => {
-            let given: Vec<String> =
-                std::iter::once(w.value.clone()).chain(w.answers.iter().cloned()).collect();
+            let given: Vec<String> = std::iter::once(w.value.clone())
+                .chain(w.answers.iter().cloned())
+                .collect();
             let mut given = given;
             let answer = vault::kept_set(of.as_deref().unwrap_or_default(), keep, &given);
             given.iter_mut().for_each(crate::field::zero);
@@ -578,7 +591,8 @@ fn press(field: Field, key: Option<&str>, answers: Vec<String>) -> Result<String
         ));
     }
     // A failure is a dialog with nothing to choose.
-    let failed = (steps.iter()).any(|s| matches!(s, Step::Pressed { others, .. } if others.is_empty()));
+    let failed =
+        (steps.iter()).any(|s| matches!(s, Step::Pressed { others, .. } if others.is_empty()));
     match (failed, steps.is_empty()) {
         (true, _) => Err(act::says(&steps)),
         (false, true) => Ok(String::new()),
@@ -652,7 +666,9 @@ fn button(
                 return Ok(None);
             }
             press(field, key, answers)?;
-            return Ok(Some(" Ask hireling_settings in a few seconds what it found.".into()));
+            return Ok(Some(
+                " Ask hireling_settings in a few seconds what it found.".into(),
+            ));
         }
         _ => {}
     }
@@ -663,9 +679,25 @@ fn button(
 fn goes(value: &str) -> bool {
     matches!(
         plain(value).as_str(),
-        "" | "press" | "now" | "go" | "yes" | "ja" | "run" | "run it" | "do it" | "check"
-            | "check now" | "update" | "update now" | "install" | "install it" | "open"
-            | "bring back" | "back up" | "back up now" | "backup now"
+        "" | "press"
+            | "now"
+            | "go"
+            | "yes"
+            | "ja"
+            | "run"
+            | "run it"
+            | "do it"
+            | "check"
+            | "check now"
+            | "update"
+            | "update now"
+            | "install"
+            | "install it"
+            | "open"
+            | "bring back"
+            | "back up"
+            | "back up now"
+            | "backup now"
     )
 }
 
@@ -676,7 +708,10 @@ fn restore(answers: Vec<String>, reply: &Reply) -> Result<(), String> {
     use crate::backup::run::{self, Done};
     let mut answers = answers.into_iter();
     let machine = answers.next().unwrap_or_default();
-    let passphrase = answers.next().map(|p| crate::acting::secret(&p)).transpose()?;
+    let passphrase = answers
+        .next()
+        .map(|p| crate::acting::secret(&p))
+        .transpose()?;
     let reply = reply.clone();
     super::cli::answer_in_time(&reply, "Still restoring. Horadric says when it is ready.");
     app(|a| {
@@ -731,10 +766,10 @@ mod tests {
     /// Rows that can not be set, and why that is right. A new row that is
     /// none of these and has no way to be set fails here.
     const ONLY_SAY: &[&str] = &[
-        "SSH hosts",        // Add an SSH host adds one; config.json holds them.
-        "Lexicon",          // A count.
-        "Saved this week",  // A count.
-        "Stones put away",  // Until one is put away.
+        "SSH hosts",       // Add an SSH host adds one; config.json holds them.
+        "Lexicon",         // A count.
+        "Saved this week", // A count.
+        "Stones put away", // Until one is put away.
         "Version",
         "Last backup",
         "And ships public", // Until Warriv drives.
@@ -746,7 +781,10 @@ mod tests {
     fn sample() -> Values {
         let mut v = values();
         v.backup.to = crate::backup::config::To::Folder;
-        v.towns = vec![town_settings::View::default(), town_settings::View::default()];
+        v.towns = vec![
+            town_settings::View::default(),
+            town_settings::View::default(),
+        ];
         v.towns[0].saved.name = "Work".into();
         v.towns[1].saved.name = "Home".into();
         if let Some(p) = v.project.as_mut() {
@@ -778,7 +816,10 @@ mod tests {
         for control in [
             Control::Fold(true),
             Control::Item(false),
-            Control::Input { secret: true, shown: false },
+            Control::Input {
+                secret: true,
+                shown: false,
+            },
             Control::Buttons,
             Control::Segments(0),
             Control::Removable,
@@ -837,7 +878,9 @@ mod tests {
         let all = ["desk-one".to_string(), "desk-two".to_string()];
         assert_eq!(one_machine(&all[..1], ""), Ok("desk-one".into()));
         assert_eq!(one_machine(&all, "Desk-Two"), Ok("desk-two".into()));
-        assert!(one_machine(&all, "").unwrap_err().contains("desk-one, desk-two"));
+        assert!(one_machine(&all, "")
+            .unwrap_err()
+            .contains("desk-one, desk-two"));
         assert!(one_machine(&[], "").is_err());
     }
 }

@@ -49,7 +49,8 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    GetLastInputInfo, LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, SetCursorPos};
 
@@ -102,8 +103,8 @@ thread_local! {
 /// session that only claims to be it is judged as any other session is.
 pub(crate) fn hireling() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
-    let env = *ENV
-        .get_or_init(|| stops::is_hireling(std::env::var(stops::HIRELING_ENV).ok().as_deref()));
+    let env =
+        *ENV.get_or_init(|| stops::is_hireling(std::env::var(stops::HIRELING_ENV).ok().as_deref()));
     is_it(
         env,
         REFLEX.get(),

@@ -827,7 +827,11 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out[1].ends_with("on far."), "{}", out[1]);
         // Before a clause when there is no comma.
-        let out = whole(&format!("Sure. Go {}far and {}more. Bye.\n", on(68), on(60)));
+        let out = whole(&format!(
+            "Sure. Go {}far and {}more. Bye.\n",
+            on(68),
+            on(60)
+        ));
         assert_eq!(out.len(), 2);
         assert!(out[1].ends_with("on far."));
         // An early comma alone would leave next to nothing: at the limit.

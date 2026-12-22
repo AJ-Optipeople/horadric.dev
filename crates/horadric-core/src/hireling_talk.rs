@@ -684,7 +684,15 @@ mod tests {
         let a = args();
         assert!(a.contains(&"--permission-mode=bypassPermissions".to_string()));
         let tools = a.iter().find_map(|x| x.strip_prefix("--tools=")).unwrap();
-        for t in ["Bash", "PowerShell", "Read", "Write", "Edit", "WebSearch", "WebFetch"] {
+        for t in [
+            "Bash",
+            "PowerShell",
+            "Read",
+            "Write",
+            "Edit",
+            "WebSearch",
+            "WebFetch",
+        ] {
             assert!(tools.split(',').any(|given| given == t), "{t}");
         }
         assert!(!a.iter().any(|x| x.starts_with("--disallowedTools")));
@@ -737,10 +745,17 @@ mod tests {
     #[test]
     fn a_text_read_out_on_request_is_marked_for_the_voice_only() {
         let end = json!({"type": "result", "subtype": "success"});
-        for text in ["Sure. [aloud] Dear Ann. See you.\n", "Sure. [aloud]\nDear Ann. See you.\n"] {
+        for text in [
+            "Sure. [aloud] Dear Ann. See you.\n",
+            "Sure. [aloud]\nDear Ann. See you.\n",
+        ] {
             let mut r = Reply::default();
             let got = r.see(&delta(text));
-            let want = ["Sure.".to_string(), format!("{ALOUD}Dear Ann."), format!("{ALOUD}See you.")];
+            let want = [
+                "Sure.".to_string(),
+                format!("{ALOUD}Dear Ann."),
+                format!("{ALOUD}See you."),
+            ];
             assert_eq!(got, want.map(Heard::Sentence));
             let said = "Sure. Dear Ann. See you.".to_string();
             assert_eq!(r.see(&end), vec![Heard::End { said, ok: true }]);

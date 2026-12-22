@@ -459,7 +459,10 @@ mod tests {
         assert_eq!(waiting.end(t0 + QUIET - soon, Doer::Idle, false), None);
         // At work: a long command is no hang.
         assert_eq!(waiting.end(t0 + QUIET, Doer::Working, false), None);
-        assert_eq!(waiting.end(t0 + HUNG, Doer::Working, false), Some(End::Quiet));
+        assert_eq!(
+            waiting.end(t0 + HUNG, Doer::Working, false),
+            Some(End::Quiet)
+        );
         // Not gone before it was ever started.
         let mut early = handed(vec![]);
         early.doer.clear();

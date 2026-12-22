@@ -474,9 +474,7 @@ unsafe extern "system" fn show_queued(_: HWND, _: u32, id: usize, _: u32) {
             check: None,
         };
         // Another session's: never answered by what the Hireling does.
-        let pressed = crate::asked::theirs(|| {
-            crate::acting::aside(|| crate::app::ask(&question))
-        });
+        let pressed = crate::asked::theirs(|| crate::acting::aside(|| crate::app::ask(&question)));
         *SHOWING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // No answer at once means the app was busy in a loop of its own
         // and showed nothing, so it is asked again shortly.

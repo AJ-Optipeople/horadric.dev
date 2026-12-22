@@ -53,15 +53,25 @@ pub struct Done {
 pub fn place(key: &str, root: &Path) -> Place {
     let tab = web::shown_tab(key);
     let file = tab.and_then(|t| super::file_of(key, t));
-    let folder = tab.and_then(|t| super::folder_of(key, t)).map(|(_, dir)| dir);
+    let folder = tab
+        .and_then(|t| super::folder_of(key, t))
+        .map(|(_, dir)| dir);
     let here = folder.or_else(|| Some(file.as_ref()?.parent()?.to_path_buf()));
-    Place { root: root.to_path_buf(), here: here.filter(|d| home::within(root, d)), file }
+    Place {
+        root: root.to_path_buf(),
+        here: here.filter(|d| home::within(root, d)),
+        file,
+    }
 }
 
 /// On the UI thread: the folder pages of `key` list again.
 pub fn list_again(key: &str) {
     let tabs: Vec<u64> = super::TABS.with(|t| {
-        t.borrow().iter().filter(|f| f.key == key && f.folder).map(|f| f.id).collect()
+        t.borrow()
+            .iter()
+            .filter(|f| f.key == key && f.folder)
+            .map(|f| f.id)
+            .collect()
     });
     for tab in tabs {
         home::on_message(key, tab, &json!({"forge": "home", "op": "list", "seq": 0}));
@@ -74,7 +84,10 @@ pub fn run(at: &Place, what: Do, text: &str, answers: &[String]) -> Result<Done,
     let text = text.trim();
     let next = answers.first().map(|s| s.trim()).unwrap_or_default();
     let done = |said: String| Ok(Done { said, open: None });
-    let made = |p: PathBuf| Done { said: format!("Made {}.", at.told(&p)), open: Some(p) };
+    let made = |p: PathBuf| Done {
+        said: format!("Made {}.", at.told(&p)),
+        open: Some(p),
+    };
     let root = at.root.as_path();
     match what {
         Do::Note => at.make(New::Note, text).map(made),
@@ -126,14 +139,22 @@ pub fn run(at: &Place, what: Do, text: &str, answers: &[String]) -> Result<Done,
                 files::recycle(root, dir, std::slice::from_ref(name)).map_err(said)?;
             }
             let names: Vec<&str> = found.iter().map(|(_, n)| n.as_str()).collect();
-            done(format!("In the Recycle Bin, to be had back from there: {}.", names.join(", ")))
+            done(format!(
+                "In the Recycle Bin, to be had back from there: {}.",
+                names.join(", ")
+            ))
         }
         Do::Bring => {
             let from = PathBuf::from(text.trim_matches('"'));
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned());
-            let size = std::fs::metadata(&from).ok().filter(|m| m.is_file()).map(|m| m.len());
+            let size = std::fs::metadata(&from)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
             let (Some(name), Some(size), true) = (name, size, from.is_absolute()) else {
-                return Err(format!("There is no file {text}. Say its whole path in text."));
+                return Err(format!(
+                    "There is no file {text}. Say its whole path in text."
+                ));
             };
             if size > BROUGHT_MOST {
                 return Err(format!("{name} is over 100 MB, too large to copy in here."));
@@ -148,16 +169,21 @@ pub fn run(at: &Place, what: Do, text: &str, answers: &[String]) -> Result<Done,
         }
         Do::Reword => {
             let file = match text {
-                "" => at.file.clone().ok_or("Say which file in text, by its path.")?,
+                "" => at
+                    .file
+                    .clone()
+                    .ok_or("Say which file in text, by its path.")?,
                 text => {
                     let (dir, name) = at.find(text)?;
                     dir.join(name)
                 }
             };
             let [old, new] = answers else {
-                return Err("Not done: say in answers the words that stand there now, then \
+                return Err(
+                    "Not done: say in answers the words that stand there now, then \
                             the words to stand there instead."
-                    .into());
+                        .into(),
+                );
             };
             edit::reword(&file, old, new)?;
             done(format!("Changed it in {}.", at.told(&file)))
@@ -218,7 +244,9 @@ impl Place {
         let path = PathBuf::from(said.trim_end_matches('\\'));
         match path.is_absolute() {
             true => vec![path],
-            false => (self.here.iter().chain([&self.root])).map(|d| d.join(&path)).collect(),
+            false => (self.here.iter().chain([&self.root]))
+                .map(|d| d.join(&path))
+                .collect(),
         }
     }
 
@@ -231,7 +259,10 @@ impl Place {
         let all = self.may_be(said);
         let hit = all.iter().find(|p| p.exists());
         let parts = |p: &Path| {
-            Some((p.parent()?.to_path_buf(), p.file_name()?.to_string_lossy().into_owned()))
+            Some((
+                p.parent()?.to_path_buf(),
+                p.file_name()?.to_string_lossy().into_owned(),
+            ))
         };
         if let Some((dir, name)) = hit.and_then(|p| parts(p)) {
             if same(&dir.join(&name), &self.root) || !home::within(&self.root, &dir) {
@@ -239,22 +270,33 @@ impl Place {
             }
             return Ok((dir, name));
         }
-        let near = all.iter().filter_map(|p| parts(p)).find(|(dir, _)| dir.is_dir());
+        let near = all
+            .iter()
+            .filter_map(|p| parts(p))
+            .find(|(dir, _)| dir.is_dir());
         let Some((dir, name)) = near.filter(|(dir, _)| home::within(&self.root, dir)) else {
             return Err(format!("There is no {said} in the project."));
         };
         let there: Vec<String> = (std::fs::read_dir(&dir).into_iter().flatten().flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        Err(match pick_title(&titled(there.iter().map(String::as_str)), &name) {
-            Ok(i) => format!("There is no {said}. Is it {}?", self.told(&dir.join(&there[i]))),
-            Err(why) => why,
-        })
+        Err(
+            match pick_title(&titled(there.iter().map(String::as_str)), &name) {
+                Ok(i) => format!(
+                    "There is no {said}. Is it {}?",
+                    self.told(&dir.join(&there[i]))
+                ),
+                Err(why) => why,
+            },
+        )
     }
 
     /// The folder `said` names, the project's own for an empty name.
     fn folder(&self, said: &str) -> Result<PathBuf, String> {
-        if matches!(plain(said).as_str(), "" | "top" | "the top" | "the top folder" | "root") {
+        if matches!(
+            plain(said).as_str(),
+            "" | "top" | "the top" | "the top folder" | "root"
+        ) {
             return Ok(self.root.clone());
         }
         let hit = self.may_be(said).into_iter().find(|p| p.is_dir());
@@ -267,11 +309,16 @@ impl Place {
         let said = said.trim().trim_matches('"').replace('\\', "/");
         let (dir, name) = match said.trim_end_matches('/').rsplit_once('/') {
             Some((dir, name)) => (self.folder(dir)?, name.to_string()),
-            None => (self.here.clone().unwrap_or_else(|| self.root.clone()), said.clone()),
+            None => (
+                self.here.clone().unwrap_or_else(|| self.root.clone()),
+                said.clone(),
+            ),
         };
         match files::name_ok(&name) {
             true => Ok((dir, name)),
-            false => Err(format!("\"{name}\" is not a name to give it. Say one in text.")),
+            false => Err(format!(
+                "\"{name}\" is not a name to give it. Say one in text."
+            )),
         }
     }
 
@@ -309,23 +356,41 @@ mod tests {
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(top.join("other.md"), "x").unwrap();
         std::fs::write(root.join("docs/plan.md"), "Fix it.\nFix all.\n").unwrap();
-        let at = Place { root: root.clone(), here: None, file: None };
+        let at = Place {
+            root: root.clone(),
+            here: None,
+            file: None,
+        };
         let go = |what, text: &str, answers: &[&str]| {
             let answers: Vec<String> = answers.iter().map(|s| s.to_string()).collect();
             run(&at, what, text, &answers).map(|d| d.said)
         };
-        assert!(go(Do::Rename, "../other.md", &["b.md"]).unwrap_err().contains("not in"));
-        assert_eq!(go(Do::Delete, "docs/pla.md", &[]).unwrap_err().contains("plan.md"), true);
+        assert!(go(Do::Rename, "../other.md", &["b.md"])
+            .unwrap_err()
+            .contains("not in"));
+        assert_eq!(
+            go(Do::Delete, "docs/pla.md", &[])
+                .unwrap_err()
+                .contains("plan.md"),
+            true
+        );
         assert!(go(Do::Delete, "", &[]).is_err());
         // Words that stand there twice say nothing about which.
-        assert!(go(Do::Reword, "docs/plan.md", &["Fix", "Mend"]).unwrap_err().contains('2'));
+        assert!(go(Do::Reword, "docs/plan.md", &["Fix", "Mend"])
+            .unwrap_err()
+            .contains('2'));
         go(Do::Reword, "docs/plan.md", &["Fix it", "Mend it"]).unwrap();
         go(Do::Rename, "docs/plan.md", &["The plan"]).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("docs/The plan.md")).unwrap(), "Mend it.\nFix all.\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/The plan.md")).unwrap(),
+            "Mend it.\nFix all.\n"
+        );
         go(Do::Folder, "docs/old", &[]).unwrap();
         go(Do::Move, "docs/The plan.md", &["docs/old"]).unwrap();
         go(Do::Table, "docs/Costs", &[]).unwrap();
-        assert!(root.join("docs/old/The plan.md").is_file() && root.join("docs/Costs.csv").is_file());
+        assert!(
+            root.join("docs/old/The plan.md").is_file() && root.join("docs/Costs.csv").is_file()
+        );
         assert!(go(Do::Bring, "other.md", &[]).is_err());
         go(Do::Bring, &top.join("other.md").to_string_lossy(), &["top"]).unwrap();
         assert!(root.join("other.md").is_file());

@@ -1276,10 +1276,7 @@ mod tests {
             OrbState::Thinking
         );
         // An error is never hidden behind the voice.
-        assert_eq!(
-            shown_state(OrbState::Error, false, true),
-            OrbState::Error
-        );
+        assert_eq!(shown_state(OrbState::Error, false, true), OrbState::Error);
         // The hint says what a click does then.
         assert!(hint_for(Mood::Speaking).contains("hush"));
         assert!(hint_for(Mood::Acting).contains("stops"));

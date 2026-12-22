@@ -1063,7 +1063,10 @@ impl ElicitField {
     /// Its label with what it takes, for one who does not see the form.
     fn takes(&self) -> String {
         let labels = |all: &[(String, String)]| {
-            all.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ")
+            all.iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let mut how = match &self.kind {
             FieldKind::Text { format, .. } if format.is_empty() => "words".to_string(),
@@ -1206,7 +1209,10 @@ impl Elicitation {
             }
         }
         for said in rest {
-            let i = raw.iter().position(Option::is_none).ok_or("That is more than it asks for.")?;
+            let i = raw
+                .iter()
+                .position(Option::is_none)
+                .ok_or("That is more than it asks for.")?;
             raw[i] = Some(self.fields[i].read(said)?);
         }
         self.content(|name| {
@@ -1244,10 +1250,15 @@ mod tests {
         assert!(!got.contains_key("note"));
         // Its own default holds, and words with a colon are words.
         let got = said(&["staging", "2", "yes", "At 10: 30"]).unwrap();
-        assert_eq!((&got["note"], &got["notify"]), (&json!("At 10: 30"), &json!(true)));
+        assert_eq!(
+            (&got["note"], &got["notify"]),
+            (&json!("At 10: 30"), &json!(true))
+        );
         assert!(said(&["moon"]).unwrap_err().starts_with("Environment: "));
         assert!(said(&[]).unwrap_err().contains("Environment"));
-        assert!(e.asks().contains("Environment (one of Staging, Production, needed)"));
+        assert!(e
+            .asks()
+            .contains("Environment (one of Staging, Production, needed)"));
     }
 
     const URL: &str = r#"{"type":"control_request","request_id":"2a10377c","request":{"subtype":"elicitation","mcp_server_name":"elicit","message":"Sign in to Example","mode":"url","url":"https://example.com/signin","elicitation_id":"el-1"}}"#;

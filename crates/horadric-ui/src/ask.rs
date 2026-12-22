@@ -217,7 +217,9 @@ pub fn ask_or_leave(
         if let Some(mut given) = standing.given() {
             let long = |n: &String| n.chars().count() > MAX_NOTES;
             let text = match given.notes.as_ref().is_some_and(long) {
-                true => Err(Some(format!("The notes are longer than {MAX_NOTES} characters."))),
+                true => Err(Some(format!(
+                    "The notes are longer than {MAX_NOTES} characters."
+                ))),
                 false => crate::acting::settle(a, &given.text),
             };
             match text {

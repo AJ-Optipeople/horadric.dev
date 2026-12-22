@@ -508,7 +508,12 @@ pub fn newest_per_family<S: AsRef<str>>(models: &[(S, S)]) -> Vec<(String, Strin
             None => best.push((family, version, id, name)),
         }
     }
-    let rank = |f: &str| FAMILY_ORDER.iter().position(|o| *o == f).unwrap_or(usize::MAX);
+    let rank = |f: &str| {
+        FAMILY_ORDER
+            .iter()
+            .position(|o| *o == f)
+            .unwrap_or(usize::MAX)
+    };
     best.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then(a.0.cmp(b.0)));
     best.into_iter()
         .map(|(_, _, id, name)| (id.to_string(), name.to_string()))
@@ -530,9 +535,11 @@ pub fn newest_filled<S: AsRef<str>>(
         .iter()
         .filter_map(|(id, _)| family_version(id).map(|(f, _)| f.to_string()))
         .collect();
-    all.extend(built_in.iter().copied().filter(|(id, _)| {
-        family_version(id).is_some_and(|(f, _)| !have.iter().any(|h| h == f))
-    }));
+    all.extend(
+        built_in.iter().copied().filter(|(id, _)| {
+            family_version(id).is_some_and(|(f, _)| !have.iter().any(|h| h == f))
+        }),
+    );
     newest_per_family(&all)
 }
 
@@ -982,14 +989,23 @@ mod tests {
             move |n: &str| (n == name).then(|| value.to_string())
         };
         assert!(!claude_updates_off(none, &[]));
-        assert!(!claude_updates_off(set("DISABLE_AUTOUPDATER", "0"), &["{}"]));
+        assert!(!claude_updates_off(
+            set("DISABLE_AUTOUPDATER", "0"),
+            &["{}"]
+        ));
         assert!(claude_updates_off(set("DISABLE_AUTOUPDATER", "1"), &[]));
         assert!(claude_updates_off(
             set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             &[]
         ));
-        assert!(claude_updates_off(none, &[r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#]));
-        assert!(!claude_updates_off(none, &[r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#]));
+        assert!(claude_updates_off(
+            none,
+            &[r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#]
+        ));
+        assert!(!claude_updates_off(
+            none,
+            &[r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#]
+        ));
         assert!(!claude_updates_off(none, &["not json"]));
         // The managed settings speak even when the user's say nothing.
         assert!(claude_updates_off(

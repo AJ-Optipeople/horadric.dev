@@ -114,7 +114,9 @@ fn word<'a>(body: &'a Value, key: &str) -> &'a str {
 /// The list of words `key` of a call holds.
 fn words_of(body: &Value, key: &str) -> Vec<String> {
     let list = body[key].as_array().map(Vec::as_slice).unwrap_or_default();
-    (list.iter().filter_map(Value::as_str)).map(str::to_string).collect()
+    (list.iter().filter_map(Value::as_str))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What a call to find or do an action says.
@@ -161,7 +163,9 @@ impl App {
         }
         let role = reach::role_of(Some(&call.session));
         if !reach::given(role, &op.replace('.', "_")) {
-            return call.reply.send(json!({ "error": "This session does not have that tool." }));
+            return call
+                .reply
+                .send(json!({ "error": "This session does not have that tool." }));
         }
         let b = &call.body;
         let answer = match op {
@@ -395,7 +399,10 @@ impl App {
         let Ok(r) = self.shared.registry.lock() else {
             return Err("Horadric could not read its sessions".into());
         };
-        let s = r.all().find(|s| s.id == c.id).ok_or("that session is gone")?;
+        let s = r
+            .all()
+            .find(|s| s.id == c.id)
+            .ok_or("that session is gone")?;
         let mut out = format!(
             "{} (id {}) in {}: {}",
             c.name,
@@ -445,7 +452,9 @@ impl App {
             return Ok(format!("{name} is on the stage."));
         }
         let resting = (self.shared.registry.lock().ok()).and_then(|r| {
-            (r.all().find(|s| s.brother.is_none() && project_key(s) == key)).map(|s| s.id.clone())
+            (r.all()
+                .find(|s| s.brother.is_none() && project_key(s) == key))
+            .map(|s| s.id.clone())
         });
         if let Some(id) = resting {
             self.reveal(&id, false);
@@ -589,7 +598,9 @@ impl App {
                     .collect();
                 let mut ask = Ask::question(&json!({ "questions": all }), now)?;
                 if ask.options.is_empty() {
-                    let each = asks.iter().map(|a| format!("{} ({})", a.question, a.options.join(", ")));
+                    let each = asks
+                        .iter()
+                        .map(|a| format!("{} ({})", a.question, a.options.join(", ")));
                     ask.detail = each.collect::<Vec<_>>().join("\n");
                 }
                 ask
@@ -746,7 +757,10 @@ impl App {
     fn held_tend(&mut self, stopped: bool) {
         let open: Vec<Prompt> = (self.shared.registry.lock())
             .map(|r| {
-                let mut all: Vec<_> = r.all().filter(|s| self.consoles.contains_key(&s.id)).collect();
+                let mut all: Vec<_> = r
+                    .all()
+                    .filter(|s| self.consoles.contains_key(&s.id))
+                    .collect();
                 all.sort_by(|a, b| a.id.cmp(&b.id));
                 all.into_iter().flat_map(|s| s.prompts.open()).collect()
             })

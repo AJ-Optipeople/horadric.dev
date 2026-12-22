@@ -59,7 +59,9 @@ impl App {
     /// project on the stage.
     pub(super) fn hireling_cli(&mut self, args: Vec<String>, project: &str, reply: Reply) {
         let place = match project.is_empty() {
-            false => self.hireling_project(project).map(|(name, dir, _)| Some((name, dir))),
+            false => self
+                .hireling_project(project)
+                .map(|(name, dir, _)| Some((name, dir))),
             true => Ok((self.hireling_staged()).map(|s| (s.project, PathBuf::from(s.dir)))),
         };
         match place {
@@ -80,7 +82,10 @@ pub(super) fn reload(reply: Reply) {
 
 fn run(mut args: Vec<String>, place: Option<(String, PathBuf)>, notify: isize, reply: Reply) {
     // The command as it is typed holds the program too.
-    if args.first().is_some_and(|a| a.eq_ignore_ascii_case("horadric")) {
+    if args
+        .first()
+        .is_some_and(|a| a.eq_ignore_ascii_case("horadric"))
+    {
         args.remove(0);
     }
     if args.is_empty() {
@@ -158,7 +163,10 @@ fn ended(ok: Option<bool>, said: &str) -> String {
 /// Runs `command` and gives whether it went well and what it said. Past
 /// `within` it is left to go on, with what it said so far.
 fn finish(mut command: Command, within: Duration) -> std::io::Result<(Option<bool>, String)> {
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let said = Arc::new(Mutex::new(Vec::new()));
     // Read to the end whatever is answered: a full pipe would hold it up.
     let readers = [
@@ -180,11 +188,16 @@ fn finish(mut command: Command, within: Duration) -> std::io::Result<(Option<boo
     {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let said = said.lock().map(|s| String::from_utf8_lossy(&s).into_owned());
+    let said = said
+        .lock()
+        .map(|s| String::from_utf8_lossy(&s).into_owned());
     Ok((ok, said.unwrap_or_default()))
 }
 
-fn drain(mut from: impl Read + Send + 'static, to: &Arc<Mutex<Vec<u8>>>) -> std::thread::JoinHandle<()> {
+fn drain(
+    mut from: impl Read + Send + 'static,
+    to: &Arc<Mutex<Vec<u8>>>,
+) -> std::thread::JoinHandle<()> {
     let to = Arc::clone(to);
     std::thread::spawn(move || {
         let mut part = [0u8; 4096];

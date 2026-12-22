@@ -1651,7 +1651,8 @@ fn write_open(l: &mut Ears, pcm: &[f32], kept: &mut Kept) -> Result<String, Stri
     let words = words_file()
         .map(|f| Words::load(&f, None))
         .unwrap_or_default();
-    kept.write(pcm, |p| hear_open(l, p)).map(|t| words.apply(&t))
+    kept.write(pcm, |p| hear_open(l, p))
+        .map(|t| words.apply(&t))
 }
 
 /// One piece of it, as the model hears it.

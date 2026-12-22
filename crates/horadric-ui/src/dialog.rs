@@ -60,10 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use horadric_core::hireling_act as act;
 
 use crate::appear;
+use crate::asked::Standing;
 use crate::backdrop;
 use crate::layout::{self, DialogHit, DialogLayout, Metrics};
 use crate::render::{self, DialogScene, Gpu, Target};
-use crate::asked::Standing;
 use crate::theme::{self, Color};
 
 pub(crate) const CLASS: PCWSTR = w!("HoradricDialog");
