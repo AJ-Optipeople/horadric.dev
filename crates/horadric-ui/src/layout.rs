@@ -3375,9 +3375,11 @@ mod tests {
         assert_eq!(hidden.size.1, fold.bottom() + m.pad);
         assert!(hidden.size.1 < open.size.1);
         // Collapsed, there is nothing to put it under.
-        assert!(cluster_folding(&m, 1, None, 0, true, true, tasks, None, None)
-            .fold
-            .is_none());
+        assert!(
+            cluster_folding(&m, 1, None, 0, true, true, tasks, None, None)
+                .fold
+                .is_none()
+        );
     }
 
     #[test]

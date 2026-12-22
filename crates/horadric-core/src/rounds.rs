@@ -114,9 +114,7 @@ pub fn fold(tiles: Vec<Session>, on_stage: &HashSet<String>, unfolded: bool) -> 
         .map(|(_, id)| id);
     let older: Vec<bool> = tiles
         .iter()
-        .map(|s| {
-            over(s).is_some() && newest.as_ref() != Some(&s.id) && !on_stage.contains(&s.id)
-        })
+        .map(|s| over(s).is_some() && newest.as_ref() != Some(&s.id) && !on_stage.contains(&s.id))
         .collect();
     let count = older.iter().filter(|o| **o).count();
     let first = older.iter().position(|o| *o);

@@ -524,10 +524,9 @@ pub fn environment(triggers: &[Trigger], repo: &str) -> Option<String> {
 /// ([`horadric_core::usage::newest_of`], which falls back on the built in
 /// list for a family the CLI did not offer). Sonnet where it names none.
 pub fn model(name: Option<&str>) -> String {
-    let family = match name {
-        Some(f @ ("haiku" | "opus")) => f,
-        _ => "sonnet",
-    };
+    let family = name
+        .filter(|f| matches!(*f, "haiku" | "opus"))
+        .unwrap_or("sonnet");
     // The built in list has every family named here, so the alias is only
     // a last word that still names a model.
     horadric_core::usage::newest_of(family).unwrap_or_else(|| family.to_string())

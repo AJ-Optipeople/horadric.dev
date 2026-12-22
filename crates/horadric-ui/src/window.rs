@@ -1151,7 +1151,9 @@ impl Cluster {
         }
         // Shared, so the tiles leaving and what holds still keep them
         // without a copy each.
-        let rounds::Folding { shown, folded, row, .. } = self.folding();
+        let rounds::Folding {
+            shown, folded, row, ..
+        } = self.folding();
         let sessions: Vec<Rc<Session>> = shown.into_iter().map(Rc::new).collect();
         let refs: Vec<&Session> = sessions.iter().map(|s| &**s).collect();
         let layout = self.layout.borrow();
