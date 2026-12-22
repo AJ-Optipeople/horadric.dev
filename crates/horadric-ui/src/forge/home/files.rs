@@ -283,6 +283,20 @@ pub fn new_folder(root: &Path, dir: &Path) -> io::Result<PathBuf> {
     first_free(&dir, "New folder", "", |p| std::fs::create_dir(p))
 }
 
+/// A new folder in `dir` called `name`, refused when that is taken.
+pub fn make_folder(root: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = folder(root, dir)?;
+    if !name_ok(name) {
+        return Err(refuse(format!("\"{name}\" is not a name a folder can have.")));
+    }
+    let path = dir.join(name);
+    std::fs::create_dir(&path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => refuse(format!("There is a {name} here already.")),
+        _ => e,
+    })?;
+    Ok(path)
+}
+
 /// Keeps `bytes`, a file dropped on the page, in `dir` under `name` or
 /// the first name free after it.
 pub fn keep(root: &Path, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {

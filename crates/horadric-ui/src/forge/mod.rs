@@ -11,6 +11,7 @@
 //! thread, as the browser does.
 
 pub mod bar;
+pub mod by_name;
 mod edit;
 mod export;
 mod history;

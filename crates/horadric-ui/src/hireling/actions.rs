@@ -24,6 +24,7 @@ use super::super::{
 use crate::acting::{self, Script};
 use crate::folio::{self, Card};
 use crate::forge::bar::{self, Button};
+use crate::forge::by_name;
 use crate::hotkey::Action;
 use crate::keys::FontStep;
 use crate::project::project_key;
@@ -660,8 +661,30 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             }
             folio::answer_question(id, &answers).map(|s| format!("{}: {s}", name(id)))
         }
-        // Given to the question and run apart in `act_now`.
-        Deed::AnswerOpen | Deed::ReloadApp => Err("It can not be done inside another act.".into()),
+        Deed::AskOfFile => {
+            let (key, what) = (t.key()?, said(w, "what to change")?);
+            let file = web::shown_tab(key).and_then(|tab| crate::forge::file_of(key, tab));
+            let file = file.ok_or("The Forge shows no file. Open it first.")?;
+            crate::forge::pins::ask(key, &file, &what);
+            Ok(format!("Asked for that change to {}.", file.display()))
+        }
+        // Run apart in `act_now`, which gives them the reply.
+        Deed::NewNote
+        | Deed::NewDeck
+        | Deed::NewTable
+        | Deed::NewFolder
+        | Deed::RenameFile
+        | Deed::CopyFile
+        | Deed::MoveFile
+        | Deed::DeleteFile
+        | Deed::BringFile
+        | Deed::Reword
+        | Deed::MoveSlide
+        | Deed::CopySlide
+        | Deed::NewSlide
+        | Deed::DeleteSlide
+        | Deed::AnswerOpen
+        | Deed::ReloadApp => Err("It can not be done inside another act.".into()),
         Deed::TrustFolder => match folio::waits(t.session()?) {
             Some(folio::Waits::Trust) => folio::answer_card(t.session()?, Card::Allow, ""),
             _ => Err("It does not wait for its folder to be trusted.".into()),
@@ -1024,7 +1047,11 @@ fn act_now(t: &Target, mut w: Wanted, reply: Reply) {
         Ok(f) => f,
         Err(e) => return answer(Err(e)),
     };
-    match (g == Group::Deeds).then(|| act::ACTS[found.id].deed) {
+    let deed = (g == Group::Deeds).then(|| act::ACTS[found.id].deed);
+    if let Some(what) = deed.and_then(of_files) {
+        return files_now(what, t, w, reply);
+    }
+    match deed {
         Some(Deed::AnswerOpen) => {
             let which = w.text.take().unwrap_or_default();
             let said = (!w.answers.is_empty()).then(|| w.answers.remove(0));
@@ -1060,6 +1087,59 @@ fn act_now(t: &Target, mut w: Wanted, reply: Reply) {
                 if let Err(e) = run_line(g, found, &t, &mut w) {
                     eprintln!("horadric: the Hireling's {}: {e}", w.action);
                 }
+            }
+        });
+    });
+}
+
+/// What `deed` does to the project's files, None for one that is not
+/// about them.
+fn of_files(deed: Deed) -> Option<by_name::Do> {
+    use by_name::Do;
+    Some(match deed {
+        Deed::NewNote => Do::Note,
+        Deed::NewDeck => Do::Deck,
+        Deed::NewTable => Do::Table,
+        Deed::NewFolder => Do::Folder,
+        Deed::RenameFile => Do::Rename,
+        Deed::CopyFile => Do::Duplicate,
+        Deed::MoveFile => Do::Move,
+        Deed::DeleteFile => Do::Delete,
+        Deed::BringFile => Do::Bring,
+        Deed::Reword => Do::Reword,
+        Deed::MoveSlide => Do::MoveSlide,
+        Deed::CopySlide => Do::CopySlide,
+        Deed::NewSlide => Do::NewSlide,
+        Deed::DeleteSlide => Do::DeleteSlide,
+        _ => return None,
+    })
+}
+
+/// Does `what` to the project's files on a thread, as a folder may be big
+/// and a session's write has to be waited out, and then answers.
+fn files_now(what: by_name::Do, t: &Target, mut w: Wanted, reply: Reply) {
+    let (key, root) = match (t.key(), t.dir()) {
+        (Ok(k), Ok(d)) => (k.to_string(), d.to_path_buf()),
+        (Err(e), _) | (_, Err(e)) => return reply.send(json!({ "error": e })),
+    };
+    let Some(notify) = with_app(|a| a.notify.0 as isize) else {
+        return reply.send(json!({ "error": BUSY }));
+    };
+    let at = by_name::place(&key, &root);
+    let (text, answers) = (w.text.take().unwrap_or_default(), std::mem::take(&mut w.answers));
+    std::thread::spawn(move || {
+        let done = by_name::run(&at, what, &text, &answers);
+        outside_from(notify, move || {
+            by_name::list_again(&key);
+            let place = project_name(&key);
+            match done {
+                Ok(done) => {
+                    if let Some(file) = &done.open {
+                        with_app(|a| a.open_forge(&key, file, true));
+                    }
+                    reply.send(json!({ "text": format!("{place}: {}", done.said) }))
+                }
+                Err(e) => reply.send(json!({ "error": format!("{place}: {e}") })),
             }
         });
     });

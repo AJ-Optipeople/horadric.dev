@@ -13,7 +13,7 @@
 //! off the UI thread ([`files`]), never over another file, and sends the
 //! page its listing again, so it never reloads under the human.
 
-mod files;
+pub(super) mod files;
 mod git;
 
 use std::cell::RefCell;
@@ -1417,7 +1417,7 @@ const SCRIPT: &str = r##"
 
 /// What a new file starts as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum New {
+pub(super) enum New {
     Note,
     Deck,
     Table,
@@ -1426,11 +1426,25 @@ enum New {
 /// Makes a new file of `what` in `dir`, named so it takes no other's
 /// place: `Untitled note.md`, then `Untitled note 2.md` and on. A deck
 /// gets the house stylesheet beside it unless one is there already.
-fn create(dir: &Path, what: New) -> io::Result<PathBuf> {
-    let (stem, ext, body) = match what {
-        New::Note => ("Untitled note", "md", NOTE),
-        New::Deck => ("Untitled deck", "html", DECK),
-        New::Table => ("Untitled table", "csv", TABLE),
+pub(super) fn create(dir: &Path, what: New) -> io::Result<PathBuf> {
+    let stem = match what {
+        New::Note => "Untitled note",
+        New::Deck => "Untitled deck",
+        New::Table => "Untitled table",
+    };
+    create_as(dir, what, stem)
+}
+
+/// [`create`] with a name of its own, with or without the ending.
+pub(super) fn create_as(dir: &Path, what: New, name: &str) -> io::Result<PathBuf> {
+    let (ext, body) = match what {
+        New::Note => ("md", NOTE),
+        New::Deck => ("html", DECK),
+        New::Table => ("csv", TABLE),
+    };
+    let stem = match name.rsplit_once('.') {
+        Some((stem, e)) if e.eq_ignore_ascii_case(ext) && !stem.is_empty() => stem,
+        _ => name,
     };
     for n in 1..1000 {
         let name = if n == 1 {
@@ -1457,7 +1471,7 @@ fn create(dir: &Path, what: New) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::other(
-        "there are too many untitled files here already",
+        "there are too many of that name here already",
     ))
 }
 

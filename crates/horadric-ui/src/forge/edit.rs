@@ -301,6 +301,70 @@ fn run(job: &Job) -> Result<Option<String>, Failed> {
     }
 }
 
+/// Changes the words `old`, which must stand in `file` once, to `new`,
+/// with no page asking. Waits out a session's write, so on a thread.
+pub(super) fn reword(file: &Path, old: &str, new: &str) -> Result<(), String> {
+    if !editable(file) {
+        return Err("This kind of file is not edited in the Forge. Ask a session.".into());
+    }
+    let base = text_of(file).ok_or("It could not be read as text, or is too large.")?;
+    // Words come with plain line ends, whatever the file has.
+    let ends = |s: &str| match base.contains("\r\n") {
+        true => s.replace("\r\n", "\n").replace('\n', "\r\n"),
+        false => s.to_string(),
+    };
+    let (old, new) = (ends(old), ends(new));
+    match base.matches(&old).count() {
+        _ if old.is_empty() => return Err("Say the words that stand there now.".into()),
+        0 => return Err("Those words do not stand in the file as given.".into()),
+        1 => {}
+        n => {
+            return Err(format!(
+                "Those words stand in the file {n} times. Give more of what is round them."
+            ))
+        }
+    }
+    let text = base.replacen(&old, &new, 1);
+    unasked(file, Change::Whole { base, text })
+}
+
+/// Puts the slides of the deck `file` in the order `order` gives for how
+/// many there are, a doubled one's copy blank with `blank`.
+pub(super) fn arrange(
+    file: &Path,
+    blank: bool,
+    order: impl FnOnce(usize) -> Result<Vec<usize>, String>,
+) -> Result<(), String> {
+    let count = match super::kind(file) {
+        Some(Kind::Html | Kind::Deck) => text_of(file).map_or(0, |src| html::slides(&src).len()),
+        _ => 0,
+    };
+    if count == 0 {
+        return Err("The file shown is no deck.".into());
+    }
+    let order = order(count)?;
+    unasked(file, Change::Slides { count, order, blank })
+}
+
+fn unasked(file: &Path, change: Change) -> Result<(), String> {
+    // Tab 0 is no tab, so every page that shows the file loads it again.
+    let job = Job {
+        key: String::new(),
+        tab: 0,
+        id: Value::Null,
+        what: "write",
+        file: file.to_path_buf(),
+        change,
+    };
+    match run(&job) {
+        Ok(_) => Ok(()),
+        Err(Failed::NotExact | Failed::Changed(_)) => {
+            Err("The file changed meanwhile, so nothing was written. Try again.".into())
+        }
+        Err(Failed::Why(why)) => Err(format!("Nothing was written: {why}.")),
+    }
+}
+
 /// The editor's whole file over `bytes`, the file as it is, when that is
 /// still the text the edit began from.
 fn run_whole(job: &Job, bytes: &[u8], base: &str, text: &str) -> Result<Option<String>, Failed> {
