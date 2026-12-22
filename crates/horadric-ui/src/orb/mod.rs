@@ -45,8 +45,8 @@
 //! # What the human does on it
 //!
 //! A click on the cube mutes or unmutes the microphone; while it asks for
-//! the talk keys, a click takes the keyboard for them instead. While its voice is
-//! heard a click only hushes it, as the first key typed to it does: the
+//! the talk keys, a click takes the keyboard for them instead. While its
+//! voice is heard a click only hushes it, as the first key typed to it does: the
 //! human wants a word in, not the work undone. While it thinks or acts, a
 //! click stops it. A drag moves it. A
 //! right click opens a small menu with the rest. The chord again while it

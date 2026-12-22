@@ -147,8 +147,8 @@ it the call over two named pipes.
   risk itself and keeps its own log. The next section says why.
 - For such a program the helper also does the watching.
 - For the Hireling, which has no glide, it also hooks the human's mouse
-  and keys itself while it acts, and sends nothing unless its own hooks
-  heard no touch or double Esc since the yes. See
+  and keys itself while it acts: it sends nothing after a double Esc, and
+  waits while the human's hand is on them. See
   [the Hireling's plan](skydive.md), Control and safety.
 - No session sends input while Windows asks for administrator rights or
   the PC is locked: the human answers Windows' question, never a
@@ -223,8 +223,9 @@ What Esc stops, exactly:
   after are not stopped.
 
 The Hireling is the one exception to the glide, the held Esc and Bypass:
-its actions land at once, it is stopped by the human's touch, a double
-Esc or the talk chord, and it has no Bypass. See [its plan](skydive.md).
+its actions land at once, it is asked nothing, it waits while the
+human's hand is on the mouse or keys, and a double Esc or the talk chord
+stops it. See [its plan](skydive.md).
 
 The plate has one switch, Bypass, turned on by holding the mouse on it,
 for a human who trusts the work and watches it. It is on for one

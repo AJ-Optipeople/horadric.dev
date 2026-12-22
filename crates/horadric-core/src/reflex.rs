@@ -1112,8 +1112,8 @@ pub fn decide(cmd: &Command, front: &Front, wins: &[Win]) -> Result<Act, Refused
 }
 
 /// [`decide`], with `risky_goes` letting a risky target through: the
-/// human's own words are the approval (decided 2026-12-21). The one match, an enabled target and never a program run
-/// by opening it hold either way.
+/// human's own words are the approval (decided 2026-12-21). The one match,
+/// an enabled target and never a program run by opening it hold either way.
 pub fn decide_with(
     cmd: &Command,
     front: &Front,

@@ -774,16 +774,13 @@ taken while "Phones can type here" is off.
   control being switched off ends it too.
 - `{"t":"hireling_say","text"}`: a sentence typed rather than said.
 - `{"t":"hireling_event","e":"hush"|"stop"|"mic_on"|"mic_off"}`.
-- `{"t":"hireling_answer","id","yes":true|false}` answers a
-  `hireling_ask`. `id` is as the ask sent it.
 
 What the PC sends the phone holding the session:
 
-- `{"t":"hireling_state","state":"idle"|"listening"|"thinking"|"acting"|"speaking"|"paused"|"asking"|"error","locked":true|false}`
+- `{"t":"hireling_state","state":"idle"|"listening"|"thinking"|"acting"|"speaking"|"error","locked":true|false}`
 - `{"t":"hireling_heard","text","final":true|false}`: what it heard,
   the draft so far until `final`.
 - `{"t":"hireling_line","text"}`: a line it says.
-- `{"t":"hireling_ask","id","text"}`: a yes or no question.
 - `{"t":"hireling_voice","seq":<n>,"rate":24000,"pcm":"<b64url>"}`: its
   speech, s16le mono.
 - `{"t":"hireling_voice_end"}`: a sentence was said whole; a reply of
