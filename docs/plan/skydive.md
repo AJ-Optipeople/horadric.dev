@@ -1899,6 +1899,35 @@ Open after it:
 - **Patterns for a reflex's click and for the elevated helper.** Both
   still send a real click.
 
+## Goals
+
+Asked for 2026-12-21: the human gives the Hireling a goal and it talks
+with the sessions by itself until the goal is done, while they switch to
+other things. Built 2026-12-22, not yet tried with a real session.
+
+- **One hidden session per goal**, its brain. The talker is cut by speech
+  and the doer holds one task, so neither carries a goal.
+- **Woken, never polling.** The app watches each session the brain
+  started or sent to, and wakes it when one finishes, asks, fails or goes.
+- **Only the brain ends a goal**, as done or blocked. A turn that ends is
+  not done. The talker says the end.
+- **It decides what can be undone** and tells what it assumed. What can
+  not be undone, costs money or reaches other people, and was not in the
+  goal, ends it as blocked with the question.
+- **What it sends is marked** as the Hireling's, with the goal quoted,
+  since the human has not seen the words. Its answers to a question or a
+  plan carry no mark. It can not approve a permission prompt. The human
+  has been asked about both and has not answered yet.
+- **The human's stop holds every goal**, also over a reload, until they
+  speak again.
+- **No limit on time or turns**, only rails against a runaway: goals at
+  once, starts an hour, and turns in a row that move nothing. The numbers
+  are the constants in `hireling_goals.rs`.
+
+The rules are in `horadric-core/src/hireling_goals.rs`, the app's part in
+`horadric-ui/src/hireling/goals.rs`. A background agent or shell a brain
+started goes on after a stop, which is open.
+
 ## Not doing
 
 - **No live video to a model.** Skydive's likely shape (inference, it is
@@ -1918,7 +1947,7 @@ Open after it:
 - **Not on the desk by default.** The desk is offered for "work while I
   keep using my PC" and works as today, by screenshot and coordinates.
 - **Not the companion's suggestions.** The Hireling acts when asked. It
-  does not offer unasked; that is the companion's step 4.
+  does not offer unasked; that is the companion's step 4. A goal is asked for: see Goals.
 - **No elevated programs, unless switched on**, see Control and
   safety. No Bypass either,
   and none is needed.
