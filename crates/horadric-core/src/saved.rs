@@ -753,6 +753,10 @@ pub struct SavedCluster {
     /// from before reads as it looked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lower_hidden: bool,
+    /// A bot's earlier finished rounds shown as tiles rather than folded
+    /// into one row, see `rounds::fold`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rounds_open: bool,
 }
 
 impl SavedCluster {
@@ -768,6 +772,7 @@ impl SavedCluster {
             tasks_collapsed: true,
             tome_collapsed: true,
             lower_hidden: false,
+            rounds_open: false,
         }
     }
 }
@@ -1165,6 +1170,7 @@ mod tests {
                 tasks_collapsed: true,
                 tome_collapsed: true,
                 lower_hidden: false,
+                rounds_open: true,
             }],
             columns: vec![vec!["horadric:usage".into()], vec!["c:/app".into()]],
             recent: vec!["C:/app".into()],

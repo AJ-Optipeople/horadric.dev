@@ -103,6 +103,7 @@ pub mod remote;
 pub mod reopen;
 pub mod retitle;
 pub mod rostering;
+pub mod rounds;
 pub mod runeword;
 pub mod said;
 pub mod sanctuary;

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use horadric_core::rounds;
 use horadric_core::tasks::{Mark, Mode};
 use horadric_core::{format_age, Defaults, Registry, Session, Usage};
 use windows::core::{w, Result, PCWSTR};
@@ -152,6 +153,8 @@ pub struct Cluster {
     /// The quests, the Runetome and the files hidden together by the
     /// divider under the New chat row.
     lower_hidden: Cell<bool>,
+    /// A bot's earlier finished rounds shown as tiles, not as one row.
+    rounds_open: Cell<bool>,
     watcher: Option<Watcher>,
     shared: Rc<Shared>,
     target: RefCell<Option<Target>>,
@@ -199,6 +202,7 @@ pub struct Cluster {
 struct Still {
     layout: ClusterLayout,
     sessions: Vec<Rc<Session>>,
+    rounds: Option<rounds::Row>,
     pages: Vec<TabTile>,
     items: Option<Vec<Item>>,
     stones: Option<Vec<TomeStone>>,
@@ -402,6 +406,7 @@ impl Cluster {
             tasks: RefCell::new(Tasks::default()),
             tome: RefCell::new(Tome::default()),
             lower_hidden: Cell::new(false),
+            rounds_open: Cell::new(false),
             watcher: None,
             shared,
             target: RefCell::new(None),
@@ -549,9 +554,30 @@ impl Cluster {
         }
     }
 
-    /// The project's sessions in the order the tiles show them, a tile
-    /// being carried already in the place it would take.
+    /// The sessions that have a tile, in the order the tiles show them.
+    /// What a [`Hit`]'s index counts.
     fn sessions(&self) -> Vec<Session> {
+        self.folding().shown
+    }
+
+    /// The project's sessions as its tiles show them, a bot's earlier
+    /// rounds parted from the rest, and a tile being carried already in
+    /// the place it would take. Layout, drawing and clicks all go by this,
+    /// so a tile's index means the same to each.
+    fn folding(&self) -> rounds::Folding {
+        let open = self.rounds_open.get();
+        let mut f = rounds::fold(self.all_sessions(), &self.shared.staged.borrow(), open);
+        if let Some(l) = self.lift.borrow().as_ref().filter(|l| l.moved) {
+            if let Some(i) = f.shown.iter().position(|s| s.id == l.id) {
+                let s = f.shown.remove(i);
+                f.shown.insert(l.slot.min(f.shown.len()), s);
+            }
+        }
+        f
+    }
+
+    /// Every session of the project in its order, folded away or not.
+    fn all_sessions(&self) -> Vec<Session> {
         let mut v: Vec<Session> = self
             .shared
             .registry
@@ -565,12 +591,6 @@ impl Cluster {
             .unwrap_or_default();
         if let Some(order) = self.shared.orders.borrow().get(&self.key) {
             v.sort_by_key(|s| layout::rank(order, &s.id));
-        }
-        if let Some(l) = self.lift.borrow().as_ref().filter(|l| l.moved) {
-            if let Some(i) = v.iter().position(|s| s.id == l.id) {
-                let s = v.remove(i);
-                v.insert(l.slot.min(v.len()), s);
-            }
         }
         v
     }
@@ -593,7 +613,12 @@ impl Cluster {
             tasks_collapsed: self.tasks_collapsed(),
             tome_collapsed: self.tome_collapsed(),
             lower_hidden: self.lower_hidden(),
+            rounds_open: self.rounds_open.get(),
         }
+    }
+
+    pub fn set_rounds_open(&self, open: bool) {
+        self.rounds_open.set(open);
     }
 
     pub fn lower_hidden(&self) -> bool {
@@ -611,10 +636,15 @@ impl Cluster {
         self.dir.is_some() || self.files.borrow().tree.is_some()
     }
 
-    /// Lays the cluster out with `n` session tiles, the quests showing
-    /// rows for `items` and the files tile `files` tall below its header,
-    /// or none of the three while they are hidden.
-    fn shape(&self, n: usize, items: Option<&[Item]>, files: Option<f32>) -> ClusterLayout {
+    /// Lays the cluster out with the tiles and the row of `folding`, the
+    /// quests showing rows for `items` and the files tile `files` tall
+    /// below its header, or none of the three while they are hidden.
+    fn shape(
+        &self,
+        folding: &rounds::Folding,
+        items: Option<&[Item]>,
+        files: Option<f32>,
+    ) -> ClusterLayout {
         let hidden = self.lower_hidden.get();
         let tasks = self.task_rows(items).filter(|_| !hidden);
         let tome = self
@@ -622,7 +652,8 @@ impl Cluster {
             .filter(|_| !hidden);
         layout::cluster_folding(
             &self.shared.metrics,
-            n,
+            folding.shown.len(),
+            folding.row.map(|r| r.at),
             self.pages().len(),
             self.collapsed,
             self.has_lower(),
@@ -876,7 +907,7 @@ impl Cluster {
     /// what it takes of its column before the files tiles share the rest.
     pub fn fixed_px(&self) -> i32 {
         let folded = self.files.borrow().tree.as_ref().map(|_| 0.0);
-        let h = (self.shape(self.sessions().len(), self.items().as_deref(), folded))
+        let h = (self.shape(&self.folding(), self.items().as_deref(), folded))
             .size
             .1;
         (h * self.scale()).round() as i32
@@ -902,7 +933,7 @@ impl Cluster {
             }
         });
         drop(f);
-        let h = (self.shape(self.sessions().len(), self.items().as_deref(), body))
+        let h = (self.shape(&self.folding(), self.items().as_deref(), body))
             .size
             .1;
         (h * self.scale()).round() as i32
@@ -976,12 +1007,18 @@ impl Cluster {
     }
 
     fn still(&self) -> Still {
-        let sessions = self.sessions().into_iter().map(Rc::new).collect();
-        self.still_of(sessions, self.items())
+        let f = self.folding();
+        let sessions = f.shown.into_iter().map(Rc::new).collect();
+        self.still_of(sessions, f.row, self.items())
     }
 
     /// What a paint drew from `sessions` and `items` holds still.
-    fn still_of(&self, sessions: Vec<Rc<Session>>, items: Option<Vec<Item>>) -> Still {
+    fn still_of(
+        &self,
+        sessions: Vec<Rc<Session>>,
+        rounds: Option<rounds::Row>,
+        items: Option<Vec<Item>>,
+    ) -> Still {
         let staged = {
             let staged = self.shared.staged.borrow();
             let browser = format!("{}{}", app::WEB, self.key);
@@ -1001,6 +1038,7 @@ impl Cluster {
         Still {
             layout: self.layout.borrow().clone(),
             sessions,
+            rounds,
             pages: self.pages(),
             items,
             stones: self.stones(),
@@ -1019,8 +1057,7 @@ impl Cluster {
     }
 
     fn lay_out(&self) -> bool {
-        let sessions = self.sessions();
-        let n = sessions.len();
+        let folding = self.folding();
         let m = &self.shared.metrics;
         let items = self.items();
         {
@@ -1031,7 +1068,8 @@ impl Cluster {
             t.scroll = t.scroll.min(total.saturating_sub(m.task_rows));
         }
         let wanted = self.files.borrow().wanted();
-        let mut l = self.shape(n, items.as_deref(), wanted);
+        let mut l = self.shape(&folding, items.as_deref(), wanted);
+        let sessions = folding.shown;
         let marked: Vec<bool> = {
             let browsing = self.shared.browsing.borrow();
             sessions.iter().map(|s| browsing.contains(&s.id)).collect()
@@ -1100,7 +1138,8 @@ impl Cluster {
         }
         // Shared, so the tiles leaving and what holds still keep them
         // without a copy each.
-        let sessions: Vec<Rc<Session>> = self.sessions().into_iter().map(Rc::new).collect();
+        let rounds::Folding { shown, folded, row } = self.folding();
+        let sessions: Vec<Rc<Session>> = shown.into_iter().map(Rc::new).collect();
         let refs: Vec<&Session> = sessions.iter().map(|s| &**s).collect();
         let layout = self.layout.borrow();
         let pages = self.pages();
@@ -1223,6 +1262,8 @@ impl Cluster {
             .step(now, drawn)
             .into_iter()
             .filter(|_| ambient)
+            // Folded into the row, a tile has not left.
+            .filter(|((_, s), _)| !folded.iter().any(|f| f.id == s.id))
             .map(|((r, s), t)| (r, Session::clone(&s), t))
             .collect();
         // A tile on its way somewhere changes what holds still. An agent's
@@ -1284,7 +1325,7 @@ impl Cluster {
         let rebuild =
             self.dirty.replace(false) || moving || glowing || !ghosts.is_empty() || finishing;
         if rebuild {
-            *self.drawn.borrow_mut() = Some(self.still_of(sessions.clone(), items.clone()));
+            *self.drawn.borrow_mut() = Some(self.still_of(sessions.clone(), row, items.clone()));
         }
         let parked = self.parked(&sessions);
         let brother = horadric_core::afar::split_key(&self.key).map(|(b, _)| b);
@@ -1296,6 +1337,7 @@ impl Cluster {
             brother: brother.zip(brother_name.as_deref()),
             collapsed: self.collapsed,
             sessions: &refs,
+            rounds: row,
             pages: &pages,
             page_selected,
             parked: &parked,
@@ -1887,7 +1929,11 @@ impl Cluster {
             let id = shown.remove(i);
             shown.insert(lift.slot.min(shown.len()), id);
         }
-        app::push(Input::Reorder(self.key.clone(), shown));
+        let all: Vec<String> = self.all_sessions().into_iter().map(|s| s.id).collect();
+        app::push(Input::Reorder(
+            self.key.clone(),
+            rounds::weave(&all, &shown),
+        ));
     }
 
     /// Follows the cursor with a stone held down, once it has gone past
@@ -1992,6 +2038,10 @@ impl Cluster {
             Hit::TomeHeader => {
                 let collapsed = !self.tome_collapsed();
                 self.set_tome_collapsed(collapsed);
+                app::push(Input::Folded);
+            }
+            Hit::Rounds => {
+                self.rounds_open.set(!self.rounds_open.get());
                 app::push(Input::Folded);
             }
             Hit::Fold => {

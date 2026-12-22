@@ -336,6 +336,10 @@ pub struct Session {
     /// and never served on: the brother itself serves it.
     #[serde(skip)]
     pub brother: Option<crate::afar::OnBrother>,
+    /// When it ended, Unix seconds, for a bot's tile that is a finished
+    /// round (`rounds::finished`). The bot tells it again, so not saved.
+    #[serde(skip)]
+    pub round: Option<u64>,
     /// How far its task list has got. Gone with the process.
     #[serde(skip)]
     pub tasks: Tasks,
@@ -439,6 +443,7 @@ impl Session {
             hooked: None,
             program: None,
             brother: None,
+            round: None,
             tasks: Tasks::default(),
             model: None,
             compacting: false,

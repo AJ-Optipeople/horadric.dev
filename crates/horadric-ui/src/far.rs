@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use horadric_core::afar::{self, Client, Fit, Heard, Streams};
 use horadric_core::afar_tiles::{went, Placed};
 use horadric_core::brotherhood::{self, Said as State};
+use horadric_core::rounds;
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -1077,6 +1078,15 @@ impl App {
     fn far_sessions(&mut self, name: &str, list: &[afar::Entry]) -> bool {
         // A bot's tasks are tiles among its sessions.
         let list = &self.bot_tiles(name, list);
+        let rounds: HashMap<String, u64> = (self.far.peers.get(name).filter(|p| p.bot))
+            .map(|p| {
+                let ended = |e: &afar::Entry| {
+                    let task = afar::tile_task(&p.tasks.list, &e.id)?;
+                    Some((e.id.clone(), rounds::finished(task)?))
+                };
+                list.iter().filter_map(ended).collect()
+            })
+            .unwrap_or_default();
         // What the roster says another owns now is shown there alone.
         let (roster, held) = horadric_hooks::state_dir()
             .map(|d| {
@@ -1131,6 +1141,7 @@ impl App {
                 if let Some(at) = created {
                     s.created = at;
                 }
+                s.round = rounds.get(&e.id).copied();
                 if was.as_ref() != Some(&s) {
                     r.add(s);
                     changed = true;

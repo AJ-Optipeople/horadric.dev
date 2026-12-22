@@ -1793,9 +1793,11 @@ pub fn bot_tiles(
     out
 }
 
-/// How long the tile of a task that is over, and has no session left to
+/// How long the tile of a task that is done, and has no session left to
 /// show it, stays: a bot keeps forty of them, and yesterday's are not
-/// what the human looks for among today's work.
+/// what the human looks for among today's work. A failed one stays until
+/// it is closed, here or by the bot: gone after a day, a failure nobody
+/// had seen would never be seen.
 pub const SHOWN_FOR: u64 = 24 * 60 * 60;
 
 /// How much of a reply a tile's line shows, in characters.
@@ -1859,7 +1861,7 @@ pub fn task_phase(t: &Task) -> Option<Phase> {
 /// and going by that would split it from the bot's own tile and from the
 /// tile it has once its session is gone. Never a second tile. Any other gets a
 /// tile of its own ([`task_tile`]) in its project's cluster, [`HOME`] for
-/// a home task, unless it was stopped or has been over for [`SHOWN_FOR`].
+/// a home task, unless it was stopped or has been done for [`SHOWN_FOR`].
 /// `name_of` gives the name of the bot's project at a path.
 pub fn with_tasks(
     list: &[Entry],
@@ -1886,7 +1888,7 @@ pub fn with_tasks(
         let Some(phase) = task_phase(t) else {
             continue;
         };
-        if t.state.ended() && now.saturating_sub(t.at) >= SHOWN_FOR {
+        if t.state == bot::State::Done && now.saturating_sub(t.at) >= SHOWN_FOR {
             continue;
         }
         out.push(Entry {
@@ -3172,6 +3174,9 @@ mod tests {
         assert_eq!(shown[0].id, task_tile("7f3a9c"));
         assert_eq!(shown[0].project, "widgets");
         assert!(with_tasks(&[], &t, &names, at + SHOWN_FOR).is_empty());
+        // A failure waits to be seen for as long as the bot keeps it.
+        t[0].state = bot::State::Failed;
+        assert_eq!(with_tasks(&[], &t, &names, at + SHOWN_FOR * 3).len(), 1);
         // One still at work is shown however long it takes.
         t[0].state = bot::State::Working;
         assert_eq!(with_tasks(&[], &t, &names, at + SHOWN_FOR * 3).len(), 1);

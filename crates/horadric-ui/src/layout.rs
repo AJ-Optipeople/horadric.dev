@@ -145,6 +145,9 @@ pub struct ClusterLayout {
     pub new: Rect,
     /// One rect per tile, in the order given. Empty when collapsed.
     pub tiles: Vec<Rect>,
+    /// The slim row among the tiles that stands for a bot's earlier
+    /// finished rounds, and folds or unfolds them.
+    pub rounds: Option<Rect>,
     /// The browser button on each tile, in the same order, where its
     /// session has a browser open. See [`mark`].
     pub marks: Vec<Option<Rect>>,
@@ -265,7 +268,7 @@ pub fn cluster(
     tome: Option<usize>,
     files: Option<f32>,
 ) -> ClusterLayout {
-    cluster_folding(m, n, pages, collapsed, false, tasks, tome, files)
+    cluster_folding(m, n, None, pages, collapsed, false, tasks, tome, files)
 }
 
 /// How tall the divider that hides the lower tiles is. It reaches up into
@@ -276,11 +279,14 @@ const FOLD_UNDER: f32 = 4.0;
 
 /// As [`cluster`], with the divider that hides the lower tiles under the
 /// New chat row where `fold` says so. Given none of `tasks`, `tome` and
-/// `files`, the divider ends the cluster: the tiles are hidden.
+/// `files`, the divider ends the cluster: the tiles are hidden. `rounds` is
+/// how many tiles stand above the row of a bot's earlier rounds, none for
+/// no row.
 #[allow(clippy::too_many_arguments)]
 pub fn cluster_folding(
     m: &Metrics,
     n: usize,
+    rounds: Option<usize>,
     pages: usize,
     collapsed: bool,
     fold: bool,
@@ -297,6 +303,7 @@ pub fn cluster_folding(
     );
     let full = m.width - 2.0 * m.pad;
     let mut tiles = Vec::new();
+    let mut rounds_rect = None;
     let mut page_rects = Vec::new();
     let mut folio = None;
     let mut web = None;
@@ -307,9 +314,16 @@ pub fn cluster_folding(
     let mut fold_rect = None;
     let mut y = header.bottom() + m.gap;
     if !collapsed {
-        for _ in 0..n {
-            tiles.push(Rect::new(m.pad, y, full, m.tile_h));
-            y += m.tile_h + m.gap;
+        // Past the last tile too: nothing says a tile follows the row.
+        for i in 0..=n {
+            if rounds.map(|at| at.min(n)) == Some(i) {
+                rounds_rect = Some(Rect::new(m.pad, y, full, m.task_row_h));
+                y += m.task_row_h + m.gap;
+            }
+            if i < n {
+                tiles.push(Rect::new(m.pad, y, full, m.tile_h));
+                y += m.tile_h + m.gap;
+            }
         }
         for _ in 0..pages {
             page_rects.push(Rect::new(m.pad, y, full, m.tile_h));
@@ -377,6 +391,7 @@ pub fn cluster_folding(
         marks: vec![None; tiles.len()],
         codes: vec![None; tiles.len()],
         tiles,
+        rounds: rounds_rect,
         pages: page_rects,
         folio,
         web,
@@ -565,6 +580,8 @@ pub enum Hit {
     Web,
     /// The Forge button at the row's right end.
     Forge,
+    /// The row that folds or unfolds a bot's earlier rounds.
+    Rounds,
     /// The chevron past it that hides or shows the lower tiles.
     Fold,
     /// A tile's second line while it counts the session's hirelings,
@@ -607,6 +624,7 @@ impl Hit {
                 | Hit::Folio
                 | Hit::Web
                 | Hit::Forge
+                | Hit::Rounds
                 | Hit::Fold
                 | Hit::Band(_)
                 | Hit::TasksMode
@@ -694,6 +712,9 @@ pub fn hit(layout: &ClusterLayout, x: f32, y: f32) -> Hit {
         if t.contains(x, y) {
             return Hit::Page(i);
         }
+    }
+    if layout.rounds.is_some_and(|a| a.contains(x, y)) {
+        return Hit::Rounds;
     }
     if layout.fold.is_some_and(|a| a.contains(x, y)) {
         return Hit::Fold;
@@ -3326,22 +3347,40 @@ mod tests {
     fn the_divider_sits_under_the_new_chat_row_and_ends_a_hidden_cluster() {
         let m = Metrics::default();
         let tasks: Option<(&[bool], bool)> = Some((&[], false));
-        let open = cluster_folding(&m, 1, 0, false, true, tasks, Some(0), None);
+        let open = cluster_folding(&m, 1, None, 0, false, true, tasks, Some(0), None);
         let (folio, fold) = (open.folio.unwrap(), open.fold.unwrap());
         let t = open.tasks.clone().unwrap();
         assert!(folio.bottom() < fold.y && fold.bottom() < t.header.y);
         assert_eq!(hit(&open, fold.x + 2.0, fold.y + 2.0), Hit::Fold);
         assert_eq!(hit(&open, folio.x + 2.0, folio.bottom() - 1.0), Hit::Folio);
 
-        let hidden = cluster_folding(&m, 1, 0, false, true, None, None, None);
+        let hidden = cluster_folding(&m, 1, None, 0, false, true, None, None, None);
         let fold = hidden.fold.unwrap();
         assert!(hidden.tasks.is_none() && hidden.tome.is_none() && hidden.files.is_none());
         assert_eq!(hidden.size.1, fold.bottom() + m.pad);
         assert!(hidden.size.1 < open.size.1);
         // Collapsed, there is nothing to put it under.
-        assert!(cluster_folding(&m, 1, 0, true, true, tasks, None, None)
+        assert!(cluster_folding(&m, 1, None, 0, true, true, tasks, None, None)
             .fold
             .is_none());
+    }
+
+    #[test]
+    fn the_rounds_row_stands_among_the_tiles_and_shifts_no_index() {
+        let m = Metrics::default();
+        let l = cluster_folding(&m, 3, Some(1), 0, false, false, None, None, None);
+        let row = l.rounds.unwrap();
+        assert_eq!(l.tiles.len(), 3);
+        assert_eq!(row.y - l.tiles[0].bottom(), m.gap);
+        assert_eq!(l.tiles[1].y - row.bottom(), m.gap);
+        assert_eq!(hit(&l, row.x + 2.0, row.y + 2.0), Hit::Rounds);
+        assert_eq!(hit(&l, row.x + 70.0, l.tiles[1].y + 1.0), Hit::Tile(1));
+        // The window grows by the row and its gap, and nothing else.
+        let plain = cluster(&m, 3, 0, false, None, None, None);
+        assert_eq!(l.size.1 - plain.size.1, m.task_row_h + m.gap);
+        assert_eq!(plain.rounds, None);
+        let shut = cluster_folding(&m, 3, Some(1), 0, true, false, None, None, None);
+        assert_eq!((shut.rounds, shut.tiles.len()), (None, 0));
     }
 
     #[test]

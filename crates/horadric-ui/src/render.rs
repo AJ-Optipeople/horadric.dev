@@ -287,6 +287,8 @@ pub struct Scene<'a> {
     pub brother: Option<(&'a str, &'a str)>,
     pub collapsed: bool,
     pub sessions: &'a [&'a Session],
+    /// The row for a bot's earlier rounds, where the layout has one.
+    pub rounds: Option<horadric_core::rounds::Row>,
     /// The browser's tabs, a tile each below the sessions'. Only the
     /// town's cluster has any.
     pub pages: &'a [crate::web::TabTile],
@@ -1499,6 +1501,9 @@ impl Painter<'_> {
             };
             dark.tile(gpu, m, scene, usize::MAX, &at, s, &look);
         }
+        if let (Some(r), Some(row)) = (&scene.layout.rounds, &scene.rounds) {
+            self.rounds(gpu, scene, r, row);
+        }
         for (i, (r, s, look)) in tiles(scene).enumerate() {
             if scene.held != Some(i) {
                 self.tile(gpu, m, scene, i, &r, s, &look);
@@ -1842,6 +1847,30 @@ impl Painter<'_> {
         if scene.quests_call {
             self.quest_mark(gpu, &Rect::new(left + glyph_w, r.y, call_w, r.h));
         }
+    }
+
+    /// The row a bot's earlier rounds fold into: a chevron and how many,
+    /// in the lists' dim ink and lit only under the cursor, so it stands
+    /// back from the tiles around it.
+    unsafe fn rounds(&self, gpu: &Gpu, scene: &Scene, r: &Rect, row: &horadric_core::rounds::Row) {
+        let (fill, ink) = theme::button_look(scene.button(Hit::Rounds));
+        if let Some(fill) = fill {
+            self.fill_rounded(r, 5.0, fill);
+        }
+        let chevron = if row.open { '\u{E70D}' } else { '\u{E76C}' };
+        self.icon(
+            &gpu.icon_small,
+            ink,
+            chevron,
+            Rect::new(r.x + INNER_PAD - 2.0, r.y, 14.0, r.h),
+        );
+        let x = r.x + INNER_PAD + 14.0;
+        self.text(
+            &gpu.small,
+            ink,
+            &row.label(),
+            Rect::new(x, r.y, r.right() - INNER_PAD - x, r.h),
+        );
     }
 
     /// The gold exclamation over a quest giver's head, as the games draw

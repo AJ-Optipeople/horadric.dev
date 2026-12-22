@@ -9790,8 +9790,11 @@ impl App {
             .unwrap_or_default();
         if *self.shared.staged.borrow() != now {
             *self.shared.staged.borrow_mut() = now;
-            for c in &self.clusters {
-                c.refresh();
+            // A bot's round has a tile of its own while it is on the
+            // stage, so what is there can change a cluster's height.
+            let resized = (self.clusters.iter()).fold(false, |any, c| c.update() || any);
+            if resized {
+                push(Input::Arrange);
             }
         }
     }
@@ -10431,6 +10434,7 @@ impl App {
                     c.set_tasks_collapsed(place.tasks_collapsed);
                     c.set_tome_collapsed(place.tome_collapsed);
                     c.set_lower_hidden(place.lower_hidden);
+                    c.set_rounds_open(place.rounds_open);
                     if self.tiles_away {
                         c.set_shown(false);
                     }
