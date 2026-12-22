@@ -37,6 +37,17 @@ pub const BEAT_EVERY_MS: u32 = 100;
 /// A beat older than this means the hooks may be gone: Windows drops a low
 /// level hook that answers slowly, without a word.
 pub const BEAT_STALE_US: u64 = 300_000;
+/// A run with neither an allowed action, a touch nor an action waiting for
+/// this long is over, even unsaid: the turn's end should have said so.
+pub const RUN_IDLE_US: u64 = 90_000_000;
+/// And over this long after its last allowed or waiting action whatever
+/// the hand does: a human at work would otherwise keep a run nobody ended
+/// in flight, and their Esc swallowed, for as long as they work.
+pub const RUN_MOST_US: u64 = 900_000_000;
+/// How long a mouse button held down with the mouse at rest counts as the
+/// human's hand when no hook heard who pressed it. One a program left down
+/// is held for good, and would otherwise be waited for as long.
+pub const HELD_MOST_US: u64 = 10_000_000;
 
 /// What `horadric mcp` carries when its session is the Hireling's.
 pub const HIRELING_ENV: &str = "HORADRIC_HIRELING";
@@ -58,7 +69,9 @@ pub fn flag_name(dev: bool) -> String {
 }
 
 /// The memory is this many little endian u64 words, each written whole.
-pub const WORDS: usize = 5;
+/// An app or engine from before a word was added reads and writes the ones
+/// before it: a new word goes last, and reads 0 where nobody writes it.
+pub const WORDS: usize = 6;
 pub const SIZE: usize = WORDS * 8;
 /// Says the memory is laid out as here, so an older app's is not misread:
 /// one on another clock as well, whose times are not comparable.
@@ -72,6 +85,9 @@ pub const W_BEAT: usize = 3;
 /// The app's last yes to a Hireling action, written before the answer
 /// leaves: a touch during the answer's way or a glide counts too.
 pub const W_YES: usize = 4;
+/// Since when the human holds a mouse button down, 0 while the hooks heard
+/// of none: one pressed before they went in is not here.
+pub const W_HELD: usize = 5;
 pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH02");
 
 /// Microseconds from a count of `ticks` of a counter that runs `per_second`
@@ -94,6 +110,7 @@ pub struct Flag {
     pub stop: u64,
     pub beat: u64,
     pub yes: u64,
+    pub held: u64,
 }
 
 impl Flag {
@@ -104,6 +121,7 @@ impl Flag {
             stop: w[W_STOP],
             beat: w[W_BEAT],
             yes: w[W_YES],
+            held: w[W_HELD],
         }
     }
 }
@@ -124,6 +142,79 @@ pub fn mouse_injected(flags: u32) -> bool {
 /// Whether a low level keyboard event was sent by a program.
 pub fn key_injected(flags: u32) -> bool {
     flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0
+}
+
+/// Whether a run is over at `now` with nobody having said so: `acted` is
+/// its last allowed action, `touched` the human's last touch and `waited`
+/// when an action last said it waits for their hand. A wait has no end of
+/// its own, and with the run over the hooks would no longer hear the hand
+/// it waits for.
+pub fn run_over(now: u64, acted: u64, touched: u64, waited: u64) -> bool {
+    let wanted = acted.max(waited);
+    now.saturating_sub(wanted.max(touched)) > RUN_IDLE_US
+        || now.saturating_sub(wanted) > RUN_MOST_US
+}
+
+/// The mouse buttons the human holds, as a hook hears them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buttons {
+    down: u8,
+    since: u64,
+}
+
+impl Buttons {
+    pub const NONE: Buttons = Buttons { down: 0, since: 0 };
+
+    /// Button `which` (a bit) went `down` or up at `now`. What
+    /// [`W_HELD`] is from now on.
+    pub fn see(&mut self, which: u8, down: bool, now: u64) -> u64 {
+        let before = self.down;
+        self.down = if down { before | which } else { before & !which };
+        if self.down == 0 {
+            self.since = 0;
+        } else if before == 0 {
+            self.since = now;
+        }
+        self.since
+    }
+}
+
+/// The button a low level mouse hook's message is about, as a bit for
+/// [`Buttons::see`], and whether it went down. None for a move or the
+/// wheel. `data` is the event's `mouseData`, which tells the two side
+/// buttons apart.
+pub fn button(message: u32, data: u32) -> Option<(u8, bool)> {
+    let side = if data >> 16 == 2 { 16 } else { 8 };
+    // WM_LBUTTONDOWN to WM_XBUTTONUP, from WinUser.h.
+    match message {
+        0x0201 => Some((1, true)),
+        0x0202 => Some((1, false)),
+        0x0204 => Some((2, true)),
+        0x0205 => Some((2, false)),
+        0x0207 => Some((4, true)),
+        0x0208 => Some((4, false)),
+        0x020B => Some((side, true)),
+        0x020C => Some((side, false)),
+        _ => None,
+    }
+}
+
+/// Whether a mouse button that is `pressed` counts as the human's hand.
+/// `heard` is whether hooks that answer heard the human press it, and then
+/// it counts for as long as it is down, however still. Pressed where no
+/// hook heard it, it may be one a program left down, and counts until the
+/// mouse has been still (`still`) for [`HELD_MOST_US`].
+pub fn held_counts(pressed: bool, heard: bool, still: u64) -> bool {
+    pressed && (heard || still < HELD_MOST_US)
+}
+
+/// Where the hand is when the hooks that heard it have gone silent while
+/// an action waits: silence is no word that it is off, so it goes by
+/// Windows' own last input, `idle` ago. None when Windows does not say.
+pub fn hand_unheard(idle: Option<u64>) -> Hand {
+    idle.and_then(|idle| HAND_RESTS_US.checked_sub(idle))
+        .filter(|left| *left > 0)
+        .map_or(Hand::Off, Hand::On)
 }
 
 /// Why the engine may not send.
@@ -673,7 +764,48 @@ mod tests {
             stop,
             beat,
             yes: 0,
+            held: 0,
         })
+    }
+
+    #[test]
+    fn a_run_is_not_over_while_an_action_waits() {
+        let acted = 1000 * S;
+        // Nobody did anything for a while.
+        assert!(!run_over(acted + RUN_IDLE_US, acted, 0, 0));
+        assert!(run_over(acted + RUN_IDLE_US + 1, acted, 0, 0));
+        // The human works on, and nothing of the Hireling's waits for it.
+        let now = acted + RUN_MOST_US + 1;
+        assert!(run_over(now, acted, now, 0));
+        // An hour in, with an action waiting for their hand all along.
+        let now = acted + 3600 * S;
+        assert!(!run_over(now, acted, now, now - 20 * S));
+        assert!(run_over(now, acted, 0, now - RUN_IDLE_US - 1));
+    }
+
+    #[test]
+    fn a_button_the_human_holds_still_goes_on_counting() {
+        let mut b = Buttons::default();
+        assert_eq!(b.see(1, true, 5 * S), 5 * S);
+        // A second button joins and leaves: held since the first.
+        assert_eq!(b.see(2, true, 6 * S), 5 * S);
+        assert_eq!(b.see(2, false, 7 * S), 5 * S);
+        assert_eq!(b.see(1, false, 8 * S), 0);
+        // The up of one pressed before the hooks went in.
+        assert_eq!(b.see(4, false, 9 * S), 0);
+
+        let long = HELD_MOST_US * 6;
+        assert!(held_counts(true, true, long), "the hook heard the press");
+        assert!(!held_counts(true, false, long), "a program may have");
+        assert!(held_counts(true, false, HELD_MOST_US - 1));
+        assert!(!held_counts(false, true, 0), "its up went unheard");
+    }
+
+    #[test]
+    fn hooks_gone_silent_are_no_word_that_the_hand_is_off() {
+        assert_eq!(hand_unheard(Some(0)), Hand::On(HAND_RESTS_US));
+        assert_eq!(hand_unheard(Some(HAND_RESTS_US)), Hand::Off);
+        assert_eq!(hand_unheard(None), Hand::Off);
     }
 
     #[test]
@@ -993,6 +1125,7 @@ mod tests {
             stop,
             beat,
             yes: 0,
+            held: 0,
         }
     }
 

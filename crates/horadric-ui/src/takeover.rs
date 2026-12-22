@@ -495,6 +495,9 @@ pub(super) struct Request {
     /// the standing grants and the lists answer it: never a question, and
     /// nothing shown on the overlay, since nobody acts.
     pub recheck: bool,
+    /// Such a look, asked by an action that was let do and waits for the
+    /// human's hand to be off.
+    pub waits: bool,
     /// The call is to start the program, `takeover_open`: no window of it
     /// exists yet. An allowed start lets the window it brings be granted
     /// too, see [`opened_covers`].
@@ -717,6 +720,7 @@ pub(super) fn parse(body: &Value) -> Result<Request, String> {
         },
         administrator: body.get("administrator").and_then(Value::as_bool) == Some(true),
         recheck: body.get("recheck").and_then(Value::as_bool) == Some(true),
+        waits: body.get("waits").and_then(Value::as_bool) == Some(true),
         open: body.get("open").and_then(Value::as_bool) == Some(true),
         app_id: text(body.get("app_id")).trim().to_string(),
         trace: text(body.get("trace")),
@@ -1382,9 +1386,14 @@ impl App {
             // session's call behind a question.
             let level = self.takeover.listed(&pending).level;
             let own = self.grant_of(&pending);
-            let yes = yes_answer(self.hireling_owns(&pending.session), None);
+            let hireling = self.hireling_owns(&pending.session);
             return match recheck_holds(own, level, pending.request.action) {
-                true => pending.reply.send(yes),
+                true => {
+                    if hireling && pending.request.waits {
+                        crate::hireling_touch::renew();
+                    }
+                    pending.reply.send(yes_answer(hireling, None))
+                }
                 false => pending.reply.send(json!({ "error": RECHECK_GONE })),
             };
         }
@@ -2564,6 +2573,7 @@ mod tests {
                 act: Act::default(),
                 administrator: false,
                 recheck: false,
+                waits: false,
                 open: false,
                 app_id: String::new(),
                 trace: String::new(),

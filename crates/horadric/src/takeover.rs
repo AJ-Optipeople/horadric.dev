@@ -772,8 +772,24 @@ pub fn recheck<A: FnMut(Value) -> Result<Value, String>>(
     window: &Window,
     what: &str,
 ) -> Result<(), String> {
+    allowed(app(recheck_body(window, what))?, what)
+}
+
+fn recheck_body(window: &Window, what: &str) -> Value {
     let mut body = allow_body(window, "see", what, false, None, "");
     body["recheck"] = json!(true);
+    body
+}
+
+/// [`recheck`] for an action that was let do and waits for the human's
+/// hand: the app keeps its hooks in for it, which hear that hand.
+fn still_waits<A: FnMut(Value) -> Result<Value, String>>(
+    app: &mut A,
+    window: &Window,
+) -> Result<(), String> {
+    let what = "go on once the human's hand is off";
+    let mut body = recheck_body(window, what);
+    body["waits"] = json!(true);
     allowed(app(body)?, what)
 }
 
@@ -3494,9 +3510,8 @@ impl Takeover {
     {
         let mut begun = false;
         loop {
-            let still = |app: &mut A| recheck(app, root, "go on once the human's hand is off");
-            if touch::wait_for_hand(true, |_| still(app))? {
-                still(app)?;
+            if touch::wait_for_hand(true, |_| still_waits(app, root))? {
+                still_waits(app, root)?;
                 before.again(w, begun);
             }
             same_window(w)?;

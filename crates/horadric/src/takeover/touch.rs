@@ -46,9 +46,10 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
     DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    GetLastInputInfo, LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, SetCursorPos};
 
@@ -83,10 +84,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// meanwhile, and a helper that says nothing for longer than
 /// `takeover_helper::SILENCE` is taken for hung.
 const TICK: Duration = Duration::from_secs(20);
-/// How long a mouse button held down with the mouse at rest still counts as
-/// the human's hand. A button a program left down is held for good, and
-/// would otherwise be waited for as long.
-const HELD_MOST_US: u64 = 10_000_000;
+/// How often a wait asks the app for its hooks back once they went silent.
+const ASK_AGAIN_US: u64 = 2_000_000;
 
 thread_local! {
     /// Why the last send of this action was refused, for its result. On
@@ -179,7 +178,7 @@ fn may_do(what: Look) -> Result<(), String> {
 }
 
 /// Takes the app's word on whether this session is the Hireling's, from
-/// any of its answers. The app knows by the folder the session started in,
+/// any of its answers. The app knows by having started the session itself,
 /// so its yes holds even when `HORADRIC_HIRELING` never reached this
 /// process: without it the app would take this for the Hireling (no glide)
 /// while the engine skipped the looks at the human's stops. Its no holds
@@ -284,6 +283,11 @@ pub(super) fn touched() -> bool {
 /// stop since the app's yes when the action is `allowed` already and one
 /// from now on when not, and so does an error of `tick`, called every
 /// [`TICK`] of a long wait. No wait for any session but the Hireling's.
+///
+/// Hooks that are gone from the start hold nothing back. Ones that go
+/// silent during the wait say nothing of the hand they last heard, so then
+/// `tick` is called to have the app put them back, and Windows' own last
+/// input is gone by meanwhile.
 pub(super) fn wait_for_hand(
     allowed: bool,
     mut tick: impl FnMut(Duration) -> Result<(), String>,
@@ -300,9 +304,21 @@ pub(super) fn wait_for_hand(
     REFUSED.set(None);
     let mut touched_last = begun;
     let mut waited = false;
+    let mut heard = false;
+    let mut asked = 0;
     loop {
+        if hooks::is_helper() {
+            hooks::renew();
+        }
         let now = clock();
-        let wait = match hand(since, now) {
+        let watched = watched();
+        heard |= watched;
+        let silent = heard && !watched;
+        let at = match hand(since, now) {
+            Hand::Off if silent => stops::hand_unheard(input_idle()),
+            at => at,
+        };
+        let wait = match at {
             Hand::Stopped => {
                 mark_here("input.refused", None, Refusal::Stopped.word());
                 return Err(Refusal::Stopped.says().to_string());
@@ -311,7 +327,13 @@ pub(super) fn wait_for_hand(
                 touched_last = now;
                 Duration::from_micros(left).min(LOOK_EVERY)
             }
-            Hand::Off if mouse_held() && now.saturating_sub(touched_last) < HELD_MOST_US => {
+            Hand::Off
+                if stops::held_counts(
+                    mouse_held(),
+                    press_heard(now),
+                    now.saturating_sub(touched_last),
+                ) =>
+            {
                 LOOK_EVERY
             }
             Hand::Off => {
@@ -324,12 +346,32 @@ pub(super) fn wait_for_hand(
             }
         };
         waited = true;
-        if now.saturating_sub(ticked) >= TICK.as_micros() as u64 {
-            ticked = now;
+        let ask = silent && now.saturating_sub(asked) >= ASK_AGAIN_US;
+        if ask || now.saturating_sub(ticked) >= TICK.as_micros() as u64 {
+            (ticked, asked) = (now, now);
             tick(Duration::from_micros(now.saturating_sub(begun)))?;
         }
         std::thread::sleep(wait);
     }
+}
+
+/// How long ago Windows had any input, in microseconds, a program's own
+/// included: nothing of ours is sent while an action waits.
+fn input_idle() -> Option<u64> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let said = unsafe { GetLastInputInfo(&mut info) }.as_bool();
+    // Both wrap together, 49 days up.
+    said.then(|| u64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime)) * 1000)
+}
+
+/// Whether hooks that answer heard the human press a mouse button that is
+/// not up yet.
+fn press_heard(now: u64) -> bool {
+    let own = hooks::is_helper() && watched() && hooks::own().held != 0;
+    own || read().is_some_and(|f| f.held != 0 && stops::watched(Some(&f), now))
 }
 
 fn hand(since: u64, now: u64) -> Hand {
@@ -513,7 +555,7 @@ fn read() -> Option<Flag> {
     let at = view.as_ref()?.at as *const AtomicU64;
     let mut w = [0u64; WORDS];
     for (i, word) in w.iter_mut().enumerate() {
-        // The view is at least WORDS words, page aligned, and stays mapped
+        // The view is a page at least, page aligned, and stays mapped
         // while the lock is held; the app writes each word whole.
         *word = unsafe { (*at.add(i)).load(Ordering::Acquire) };
     }
@@ -552,7 +594,9 @@ fn map() -> Option<View> {
     let name = HSTRING::from(stops::flag_name(horadric_hooks::dev() || hooks::dev()));
     unsafe {
         let mapping = OpenFileMappingW(FILE_MAP_READ.0, false, &name).ok()?;
-        let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, stops::SIZE).Value;
+        // All of it, a page at least: an app from before the last word was
+        // added made it shorter, and that word then reads 0.
+        let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0).Value;
         if at.is_null() {
             let _ = CloseHandle(mapping);
             return None;

@@ -25,7 +25,7 @@ static VIEW: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn last_stop() -> Option<u64> {
     let at = view()?;
     let word = |i: usize| {
-        // The view is SIZE long and stays mapped for the app's life.
+        // The view is a page at least and stays mapped for the app's life.
         unsafe { (*(at as *const AtomicU64).add(i)).load(Ordering::Acquire) }
     };
     (word(stops::W_MAGIC) == stops::MAGIC).then(|| word(stops::W_STOP))
@@ -42,7 +42,7 @@ fn view() -> Option<usize> {
     let name = HSTRING::from(stops::flag_name(horadric_hooks::dev()));
     let at = unsafe {
         let mapping = OpenFileMappingW(FILE_MAP_READ.0, false, &name).ok()?;
-        let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, stops::SIZE).Value as usize;
+        let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0).Value as usize;
         // The view keeps the memory, the handle is not needed.
         let _ = CloseHandle(mapping);
         at

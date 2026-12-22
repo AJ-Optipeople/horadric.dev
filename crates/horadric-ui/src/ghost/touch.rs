@@ -47,7 +47,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use horadric_core::hireling_stops::{self as stops, EscTaps, HelperFlag, Input, Movement, Tap};
+use horadric_core::hireling_stops::{self as stops, Buttons, EscTaps, HelperFlag, Input, Movement, Tap};
 use horadric_core::hireling_trace as trace;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
@@ -96,14 +96,9 @@ const HUSHED: u8 = 8;
 static LAST_ACT: AtomicU64 = AtomicU64::new(0);
 /// When the human last touched the mouse or the keys in a run.
 static LAST_TOUCH: AtomicU64 = AtomicU64::new(0);
-/// A run with neither an allowed action nor a touch for this long is over,
-/// even unsaid: the turn's end should have said so with [`rest`]. The
-/// touch counts because an action may be waiting for the hand to be off.
-const RUN_IDLE_US: u64 = 90_000_000;
-/// And over this long after its last allowed action whatever the hand
-/// does: a human at work would otherwise keep a run nobody ended in
-/// flight, and their Esc swallowed, for as long as they work.
-const RUN_MOST_US: u64 = 900_000_000;
+/// When an action of the run last said it still waits for the human's
+/// hand ([`renew`]).
+static LAST_WAIT: AtomicU64 = AtomicU64::new(0);
 
 /// The shared memory's first word, 0 until it was made.
 static MEMORY: AtomicUsize = AtomicUsize::new(0);
@@ -170,6 +165,25 @@ pub(crate) fn act() -> u64 {
     }
     write(stops::W_YES, now);
     now
+}
+
+/// An action allowed before still waits for the human's hand, however long
+/// they work: the run goes on and the hooks stay in, or go back in when
+/// the run was taken for over. No new yes, so a stop since the old one
+/// still ends the action.
+pub(crate) fn renew() {
+    if crate::app::hireling::paused() {
+        return;
+    }
+    LAST_WAIT.store(clock(), Ordering::Release);
+    if ACTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(pump) = pump() {
+        unsafe {
+            let _ = PostThreadMessageW(pump, ACT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Has the hook thread put the hooks in and waits for its word on it.
@@ -436,7 +450,9 @@ fn memory() -> Option<usize> {
             &name,
         )
         .ok()?;
-        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, stops::SIZE).Value as usize
+        // All of it, a page at least: an engine from before the last word
+        // was added may hold it open at the size it was then.
+        MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0).Value as usize
     };
     if at == 0 {
         return None;
@@ -497,6 +513,7 @@ thread_local! {
     // The hook thread's own: the callbacks run on it.
     static HOOKS: Cell<Option<(HHOOK, HHOOK)>> = const { Cell::new(None) };
     static MOVES: RefCell<Movement> = RefCell::new(Movement::default());
+    static BUTTONS: Cell<Buttons> = const { Cell::new(Buttons::NONE) };
     static TAPS: RefCell<EscTaps> = RefCell::new(EscTaps::default());
     /// Esc taps while only [`WATCHING`]: kept apart from [`TAPS`], whose
     /// swallowing would eat the human's Esc in their own program.
@@ -581,6 +598,7 @@ fn hooks_in() -> bool {
     match (keys, mouse) {
         (Ok(k), Ok(m)) => {
             HOOKS.set(Some((k, m)));
+            forget_buttons();
             LAST_BEAT.set(0);
             write(stops::W_BEAT, clock());
             true
@@ -594,9 +612,17 @@ fn hooks_in() -> bool {
     }
 }
 
+/// What is held is not known across a time without hooks: a button may
+/// have gone up unheard.
+fn forget_buttons() {
+    BUTTONS.set(Buttons::NONE);
+    write(stops::W_HELD, 0);
+}
+
 /// Takes both hooks out and stops the beat.
 fn hooks_out() {
     end_timer(&BEAT_TIMER);
+    forget_buttons();
     if let Some((k, m)) = HOOKS.take() {
         unsafe {
             let _ = UnhookWindowsHookEx(k);
@@ -640,10 +666,9 @@ fn beat() {
     from_helper();
     let now = clock();
     let acted = LAST_ACT.load(Ordering::Acquire);
-    let used = acted.max(LAST_TOUCH.load(Ordering::Acquire));
-    if ACTING.load(Ordering::Acquire)
-        && (now.saturating_sub(used) > RUN_IDLE_US || now.saturating_sub(acted) > RUN_MOST_US)
-    {
+    let touched = LAST_TOUCH.load(Ordering::Acquire);
+    let waited = LAST_WAIT.load(Ordering::Acquire);
+    if ACTING.load(Ordering::Acquire) && stops::run_over(now, acted, touched, waited) {
         ACTING.store(false, Ordering::Release);
         maybe_out();
         if BEAT_TIMER.get() == 0 {
@@ -747,6 +772,15 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let injected = stops::mouse_injected(m.flags);
         let acting = ACTING.load(Ordering::Acquire);
+        if let Some((which, down)) = stops::button(wparam.0 as u32, m.mouseData) {
+            // Kept while spared and with no run in flight too, or the up
+            // of one pressed then would be all that is heard of it.
+            if !injected {
+                let mut b = BUTTONS.get();
+                write(stops::W_HELD, b.see(which, down, clock()));
+                BUTTONS.set(b);
+            }
+        }
         match wparam.0 as u32 {
             WM_MOUSEMOVE => {
                 let now = clock();
