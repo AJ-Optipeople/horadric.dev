@@ -231,6 +231,15 @@ impl Clock {
     }
 }
 
+/// A list under a project's sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Files,
+    Quests,
+    Stones,
+    All,
+}
+
 /// The files tile. It only shows once git has answered with a tree.
 #[derive(Default)]
 struct Files {
@@ -664,6 +673,51 @@ impl Cluster {
 
     pub fn set_tome_collapsed(&self, collapsed: bool) {
         self.tome.borrow_mut().collapsed = collapsed;
+    }
+
+    /// Folds or opens a list under the sessions, or with [`List::All`] all
+    /// of them, as a click on its header does. Whether it was so already,
+    /// None when the project has none. The caller lays the tiles out.
+    pub fn fold_list(&self, list: List, fold: bool) -> Option<bool> {
+        let there = match list {
+            List::Files => self.files.borrow().tree.is_some(),
+            List::Quests | List::Stones => self.dir.is_some(),
+            List::All => self.has_lower(),
+        };
+        if !there {
+            return None;
+        }
+        let hidden = self.lower_hidden();
+        let was = match list {
+            List::All => {
+                self.set_lower_hidden(fold);
+                return Some(hidden == fold);
+            }
+            List::Quests => {
+                let was = self.tasks_collapsed();
+                self.set_tasks_collapsed(fold);
+                was
+            }
+            List::Stones => {
+                let was = self.tome_collapsed();
+                self.set_tome_collapsed(fold);
+                was
+            }
+            List::Files => {
+                let mut f = self.files.borrow_mut();
+                let was = f.folded();
+                f.collapsed = fold;
+                if !fold {
+                    f.opened = OPENED.fetch_add(1, Ordering::Relaxed);
+                }
+                was
+            }
+        };
+        // Behind the chevron an open list would not be seen.
+        if !fold && hidden {
+            self.set_lower_hidden(false);
+        }
+        Some(was == fold && (fold || !hidden))
     }
 
     /// The project's stones, none for a project with no folder, which has

@@ -561,11 +561,39 @@ impl TerminalWindow {
             return;
         };
         let at = Self::across(cut.side, self.cursor()) - grab;
-        let px = layout::seam_size(cut.side, cut.from, self.gap(), at);
+        self.size_dock(&cut, layout::seam_size(cut.side, cut.from, self.gap(), at));
+    }
+
+    /// Sizes the pane docked beside the grid, the browser before the
+    /// sanctuary: `to` gives its share of the stage from the one it has,
+    /// both of 1. False when none is docked.
+    pub fn resize_dock(&self, to: impl FnOnce(f32) -> f32) -> bool {
+        let cut = {
+            let (seams, panes) = (self.seams.borrow(), self.panes.borrow());
+            let web = |c: &&layout::Cut| {
+                panes.get(c.index).is_some_and(|p| p.console().web.is_some())
+            };
+            seams.iter().find(web).or(seams.first()).copied()
+        };
+        let Some(cut) = cut else {
+            return false;
+        };
+        let all = match cut.side {
+            Side::Top => cut.from.3 - cut.from.1,
+            _ => cut.from.2 - cut.from.0,
+        };
+        let now = layout::seam_size(cut.side, cut.from, self.gap(), cut.seam.0);
+        let share = to(now as f32 / all.max(1) as f32).clamp(0.1, 0.9);
+        self.size_dock(&cut, (all as f32 * share).round() as i32);
+        true
+    }
+
+    fn size_dock(&self, cut: &layout::Cut, px: i32) {
         let dock = Some(Dock {
             side: cut.side,
             size: Some((px as f32 * 96.0 / self.dpi() as f32).max(DOCK_MIN_DIP)),
         });
+        let index = cut.index;
         let console = self.panes.borrow().get(index).map(|p| p.console().clone());
         let Some(c) = console else {
             return;

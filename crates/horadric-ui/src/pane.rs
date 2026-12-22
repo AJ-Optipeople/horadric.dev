@@ -391,6 +391,17 @@ pub fn register_class() -> Result<()> {
     }
 }
 
+/// How far [`Pane::scroll`] goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Far {
+    Screens(i32),
+    Top,
+    Bottom,
+}
+
+/// The most screens a program that scrolls itself is asked for at once.
+const ENDS: i32 = 40;
+
 impl Pane {
     /// A pane for a console inside `parent`, with no size until the stage
     /// lays it out. A size it was born with would reach the agent as a
@@ -3692,12 +3703,7 @@ impl Pane {
             }
             return;
         }
-        let lines = notches * WHEEL_LINES;
-        let mode = self.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) {
-            // A program that asked for the mouse scrolls itself, by its own
-            // measure: Claude Code's full screen mode does. Arrow keys there
-            // would walk its prompt history instead.
+        self.turn(notches, || {
             let mut p = POINT {
                 x: (lparam.0 & 0xffff) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
@@ -3707,6 +3713,61 @@ impl Pane {
             }
             let at = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
             let (col, row, _) = self.screen_cell(at);
+            (col, row)
+        });
+    }
+
+    /// Scrolls the conversation, the terminal or the file here by screens,
+    /// down for more than nought, or to an end. False for a page, which
+    /// scrolls itself.
+    pub fn scroll(&self, far: Far) -> bool {
+        if let Some(key) = &self.console.folio {
+            folio::scroll(key, match far {
+                Far::Screens(n) => n as f32,
+                Far::Top => f32::MIN,
+                Far::Bottom => f32::MAX,
+            });
+            return true;
+        }
+        if self.console.web.is_some() || self.console.sky.is_some() {
+            return false;
+        }
+        let size = self.console.size();
+        let page = (i32::from(size.rows) / WHEEL_LINES).max(1);
+        let own = (TermMode::MOUSE_MODE | TermMode::ALT_SCREEN).intersects(self.mode());
+        match far {
+            Far::Screens(n) => {
+                let middle = (size.cols as usize / 2, size.rows as usize / 2);
+                self.turn(-n.clamp(-ENDS, ENDS) * page, || middle);
+            }
+            // A program that scrolls itself has no end to go to, only far.
+            Far::Top | Far::Bottom if own => {
+                let n = if far == Far::Top { -ENDS } else { ENDS };
+                return self.scroll(Far::Screens(n));
+            }
+            Far::Top | Far::Bottom => {
+                if let Ok(mut s) = self.console.screen.lock() {
+                    s.term.scroll_display(match far {
+                        Far::Top => Scroll::Top,
+                        _ => Scroll::Bottom,
+                    });
+                }
+                self.invalidate();
+            }
+        }
+        true
+    }
+
+    /// Scrolls the terminal by the wheel's notches, back for more than
+    /// nought, with the wheel over `cell`, its column and row.
+    fn turn(&self, notches: i32, cell: impl FnOnce() -> (usize, usize)) {
+        let lines = notches * WHEEL_LINES;
+        let mode = self.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            // A program that asked for the mouse scrolls itself, by its own
+            // measure: Claude Code's full screen mode does. Arrow keys there
+            // would walk its prompt history instead.
+            let (col, row) = cell();
             let button = if lines > 0 {
                 Button::WheelUp
             } else {

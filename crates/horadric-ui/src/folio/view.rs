@@ -451,6 +451,14 @@ fn slide_table(key: &str, delta: i32) -> bool {
     table.is_some_and(|k| super::table::wheel(&k, delta))
 }
 
+/// Scrolls the conversation by screens, down for more than nought, some
+/// of the last one kept in sight.
+pub fn scroll(key: &str, screens: f32) {
+    let screen = with(key, |c| c.view_h * 0.9).unwrap_or_default();
+    scroll_by(key, (screens.clamp(-1e6, 1e6)) * screen);
+    redraw(key);
+}
+
 pub(super) fn scroll_by(key: &str, by: f32) {
     with(key, |c| {
         c.scroll = look::clamp_scroll(c.scroll + by, c.content_h, c.view_h);

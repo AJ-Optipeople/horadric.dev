@@ -29,7 +29,8 @@ use crate::hotkey::Action;
 use crate::keys::FontStep;
 use crate::project::project_key;
 use crate::quests::{cloud, Menu, Runner as _, Warriv as _};
-use crate::window::project_name;
+use crate::pane::Far;
+use crate::window::{project_name, List};
 use crate::{asked, contextpanel, orb, questlog, web};
 
 /// How many lines a list answers.
@@ -527,6 +528,79 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             app(App::tidy)?;
             done("The tiles are in place.")
         }
+        Deed::ScrollUp | Deed::ScrollDown | Deed::ScrollTop | Deed::ScrollBottom => {
+            let id = t.session()?;
+            let screens = steps(w.text.as_deref())?;
+            let far = match deed {
+                Deed::ScrollUp => Far::Screens(-screens),
+                Deed::ScrollDown => Far::Screens(screens),
+                Deed::ScrollTop => Far::Top,
+                _ => Far::Bottom,
+            };
+            let there =
+                app(|a| a.stage.as_ref().is_some_and(|s| s.with_pane(id, |p| _ = p.scroll(far))))?;
+            match there {
+                true => Ok(format!("Scrolled {}.", name(id))),
+                false => Err(format!("{} is not on the stage. Show it first.", name(id))),
+            }
+        }
+        Deed::ScrollTiles => {
+            let (key, to) = (t.key()?, said(w, "up or down")?);
+            let n = match act::plain(&to).split(' ').next() {
+                Some("up") => steps(Some(&to))?,
+                Some("down") => -steps(Some(&to))?,
+                _ => return Err("Say up or down in text.".into()),
+            };
+            let moved = app(|a| {
+                let moved = a.scroll_column(key, n);
+                if moved {
+                    a.arrange();
+                }
+                moved
+            })?;
+            match moved {
+                true => done("Scrolled the tiles."),
+                false => Err("The tiles do not go further that way.".into()),
+            }
+        }
+        Deed::WidenDock | Deed::NarrowDock => {
+            let key = t.key()?;
+            let given = w.text.as_deref().unwrap_or_default();
+            let step = if deed == Deed::WidenDock { DOCK_STEP } else { -DOCK_STEP };
+            let to = share(given)?;
+            let sized = app(|a| {
+                let s = a.stage.as_ref().filter(|s| s.project() == key)?;
+                Some(s.resize_dock(|now| to.unwrap_or(now + step)))
+            })?;
+            match sized {
+                Some(true) => {
+                    app(|a| a.save())?;
+                    done("Sized the docked pane.")
+                }
+                Some(false) => Err("No pane is docked beside the grid.".into()),
+                None => Err(format!("{} is not on the stage. Show it first.", project_name(key))),
+            }
+        }
+        Deed::FoldList | Deed::UnfoldList => {
+            let (key, fold) = (t.key()?, deed == Deed::FoldList);
+            let words = w.text.clone().unwrap_or_default();
+            let (list, called) = list_of(&words)
+                .or_else(|| list_of(&w.action))
+                .ok_or("Say which in text: files, quests, runestones or all.")?;
+            let was = app(|a| {
+                let c = a.clusters.iter().find(|c| c.key == key)?;
+                c.fold_list(list, fold)
+            })?;
+            let now = if fold { "folded" } else { "unfolded" };
+            match was {
+                None => Err(format!("{} has no {called} in its tiles.", project_name(key))),
+                Some(true) => Ok(format!("The {called} were {now} already.")),
+                Some(false) => {
+                    super::super::push(Input::Folded);
+                    Ok(format!("The {called} are {now}."))
+                }
+            }
+        }
         Deed::FontBigger | Deed::FontSmaller | Deed::FontReset => {
             let step = match deed {
                 Deed::FontBigger => FontStep::Bigger,
@@ -834,6 +908,47 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             done("The away card is closed.")
         }
     }
+}
+
+/// How much of the stage a docked pane takes or gives in one step.
+const DOCK_STEP: f32 = 0.1;
+
+/// The number in `text`, 1 when it is not there.
+fn steps(text: Option<&str>) -> Result<i32, String> {
+    let plain = act::plain(text.unwrap_or_default());
+    let number = plain.split(' ').find(|w| w.bytes().any(|b| b.is_ascii_digit()));
+    match number.map(str::parse::<i32>) {
+        None => Ok(1),
+        Some(Ok(n)) if (1..=1000).contains(&n) => Ok(n),
+        Some(_) => Err("Say how many as a number from 1.".into()),
+    }
+}
+
+/// The share of the stage `text` says, None for none.
+fn share(text: &str) -> Result<Option<f32>, String> {
+    match act::plain(text).as_str() {
+        "" => Ok(None),
+        "half" => Ok(Some(0.5)),
+        words => {
+            let n = words.split(' ').find_map(|w| w.parse::<f32>().ok());
+            n.filter(|n| (10.0..=90.0).contains(n))
+                .map(|n| Some(n / 100.0))
+                .ok_or_else(|| "Say its share as a percentage from 10 to 90.".into())
+        }
+    }
+}
+
+/// The list in a project's tiles `words` names.
+fn list_of(words: &str) -> Option<(List, &'static str)> {
+    act::plain(words).split(' ').find_map(|w| {
+        Some(match w {
+            "file" | "files" => (List::Files, "files"),
+            "quest" | "quests" => (List::Quests, "quests"),
+            "stone" | "stones" | "runestones" | "runetome" => (List::Stones, "runestones"),
+            "all" | "lists" => (List::All, "lists"),
+            _ => return None,
+        })
+    })
 }
 
 fn stone_label(s: &crate::render::TomeStone) -> Option<String> {
@@ -1397,21 +1512,18 @@ enum Reach {
     Tool(&'static str),
     /// Nothing a human does: a window or a thread telling the app.
     Internal,
-    /// Not by name, and why.
-    Not(&'static str),
 }
 
 /// How each gesture is reached by name. No wildcard: a new one is not done
 /// until it says how the Hireling does it too.
 #[allow(dead_code)] // It is here to be complete, not to be called.
 fn reach(input: &Input) -> Reach {
-    const PIXELS: &str = "Tidy and the zoomed pane bring everything into sight";
     match input {
         Input::Toggle(_) => Reach::Act(Deed::Fold),
         Input::Drop(..) => Reach::Act(Deed::MoveProject),
         Input::Carry(..) => Reach::Internal,
         Input::Orb(_) => Reach::Menu(Group::Hireling),
-        Input::Scroll(..) | Input::ScrollAt(..) => Reach::Not(PIXELS),
+        Input::Scroll(..) | Input::ScrollAt(..) => Reach::Act(Deed::ScrollTiles),
         Input::Expand(_) => Reach::Act(Deed::Show),
         Input::Park(_) => Reach::Act(Deed::Park),
         Input::TileMenu(_) => Reach::Menu(Group::Session),
@@ -1453,7 +1565,7 @@ fn reach(input: &Input) -> Reach {
         Input::PaneAsk(..) => Reach::Menu(Group::Session),
         Input::Font(_) => Reach::Act(Deed::FontBigger),
         Input::FilesChanged(_) | Input::Arrange => Reach::Internal,
-        Input::Folded => Reach::Not("folding a list inside a project's tiles is no act yet"),
+        Input::Folded => Reach::Act(Deed::FoldList),
         Input::Spotlight => Reach::Internal,
         Input::SettingMenu(..)
         | Input::Picked(..)
@@ -1574,6 +1686,22 @@ mod tests {
         assert_eq!(headed("The tray > End all sessions"), Some((Group::Tray, "End all sessions")));
         assert_eq!(headed("tray: Quit"), Some((Group::Tray, "Quit")));
         assert_eq!(headed("Cast > Fix the clock"), None);
+    }
+
+    #[test]
+    fn sizes_and_lists_are_read_from_words() {
+        assert_eq!(share("40 percent"), Ok(Some(0.4)));
+        assert_eq!((share(""), share("half")), (Ok(None), Ok(Some(0.5))));
+        assert!(share("400").is_err() && share("wide").is_err());
+        assert_eq!((steps(None), steps(Some("down 3"))), (Ok(1), Ok(3)));
+        assert!(steps(Some("0")).is_err());
+        assert_eq!(list_of("fold the quest log").map(|l| l.0), Some(List::Quests));
+        assert_eq!(list_of("Fold a list in the tiles"), None);
+        let project = Named { project: true, ..Named::default() };
+        let is = |a: &str| found(a, project).unwrap().unwrap().1;
+        assert_eq!(is("fold the files"), "Fold a list in the tiles");
+        assert_eq!(is("fold"), "Fold the tiles");
+        assert_eq!(is("scroll the tiles"), "Scroll the tiles");
     }
 
     #[test]

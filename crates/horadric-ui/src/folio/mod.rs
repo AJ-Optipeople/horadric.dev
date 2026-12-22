@@ -88,8 +88,8 @@ pub use composer::{before_caret, dictated, dictation, handed, holds_pin, open_hi
 pub use named::{change_edit, comment_edit};
 pub use select::{find, find_words, selection};
 pub use view::{
-    attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, summon,
-    wheel,
+    attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, scroll,
+    summon, wheel,
 };
 pub use watch::{is_watch, watch, watch_detail, watch_title};
 /// Posted to the pane a Folio is in when what its header says may have
