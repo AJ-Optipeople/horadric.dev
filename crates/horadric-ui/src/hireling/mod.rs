@@ -44,6 +44,7 @@ mod cli;
 pub(crate) mod doer;
 pub(crate) mod goals;
 mod guard;
+mod halt;
 pub(crate) mod held_key;
 mod owned;
 pub(crate) mod phone;
@@ -61,6 +62,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use horadric_core::folio::Folio;
 use horadric_core::hireling_ahead as ahead_rules;
 use horadric_core::hireling_doer as doers;
 use horadric_core::hireling_said::{self, Said};
@@ -487,7 +489,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
             None => from,
         });
         s.turn = Some(turn.clone());
-        s.paused = false;
+        resume(s);
         s.handed = false;
         s.again = false;
         s.asked = false;
@@ -605,8 +607,12 @@ fn why_failed(v: &serde_json::Value) -> String {
 /// A line of session `id`'s stream, as its Folio reads it: the talker's
 /// is cut into sentences for the orb and the voice. `live` is false for
 /// a reattach's replay, which was said already. Called inside the
-/// Folios' borrow, so it touches no Folio.
-pub(crate) fn tap(id: &str, line: &str, live: bool) {
+/// Folios' borrow, so it asks no Folio but `folio`, that session's, as
+/// it was before the line.
+pub(crate) fn tap(id: &str, line: &str, live: bool, folio: &Folio) {
+    if live {
+        halt::tap(id, line, folio);
+    }
     if !with(|s| s.talker.as_deref() == Some(id)) {
         return;
     }
@@ -792,6 +798,24 @@ pub(super) fn report(told: String, task: &str, said: &str) {
             since: Instant::now(),
         })
     });
+}
+
+/// The human turned takeover off: the Hireling's input under way ends with
+/// it, as at any stop of theirs. The switch alone is only looked at with
+/// the next call, and what the last one was let do would go on. One at rest
+/// has nothing to stop, so its goals go on.
+pub(crate) fn takeover_off() {
+    crate::hireling_touch::stop_now();
+    super::with_app(App::hireling_stop_if_busy);
+}
+
+/// The human's words end their stop. A report held by it has waited for
+/// them and not for a talker, so its wait for one begins now.
+fn resume(s: &mut State) {
+    if std::mem::take(&mut s.paused) {
+        let now = Instant::now();
+        s.reports.iter_mut().for_each(|r| r.since = now);
+    }
 }
 
 /// Has the talker told that `held` never went. False when it is not the
@@ -1149,8 +1173,12 @@ impl App {
     /// talker that handed the task over may be gone (a new topic in the
     /// same turn, a rotation) with the next one still starting: the report
     /// waits for it, and with no talker to come it goes into the carried
-    /// lines, so the next one is told. Never dropped.
+    /// lines, so the next one is told. Never dropped. While the human has
+    /// the Hireling stopped it is held: told, the talker would take a turn.
     pub(super) fn hireling_report(&mut self) {
+        if paused() {
+            return;
+        }
         let Some(since) = with(|s| s.reports.first().map(|r| r.since)) else {
             return;
         };
@@ -1265,6 +1293,7 @@ impl App {
             with(|s| s.held = None);
         }
         self.hireling_ahead_tend();
+        self.hireling_halt_tend();
         let mut barged = false;
         if inbox(|i| !i.heard.is_empty()) {
             // A sentence heard or typed while the Hireling acts is a barge
@@ -1304,6 +1333,7 @@ impl App {
             self.hireling_stop_strays(stop);
             if stop {
                 goals::stopped();
+                self.hireling_halt();
             }
             with(|s| {
                 s.paused = true;
@@ -1558,6 +1588,7 @@ impl App {
     pub(crate) fn hireling_tick(&mut self) {
         self.hireling_talk_tick();
         self.hireling_ahead_tend();
+        self.hireling_halt_tend();
         self.hireling_watch_talker();
         self.hireling_clear_if_asked();
         self.hireling_fresh_if_asked();

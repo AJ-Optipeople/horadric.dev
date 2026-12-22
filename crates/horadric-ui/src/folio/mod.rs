@@ -665,6 +665,18 @@ pub fn stop_task(id: &str, task: &str) {
     answer_with(id, |f| Some(f.stop_task(task)));
 }
 
+/// The background tasks session `id` runs, shells and agents alike, by
+/// id. Not the CLI's own housekeeping.
+pub fn background(id: &str) -> Vec<String> {
+    with(id, |c| {
+        (c.folio.background.iter())
+            .filter(|t| !t.ambient)
+            .map(|t| t.task_id.clone())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// What the band above session `id`'s composer says, redrawn only when
 /// that changes: the app sets it every second.
 pub fn set_band(id: &str, b: band::Band) {
@@ -1053,7 +1065,7 @@ fn drain() {
                 chat.folio.clock = chat.live.then(unix_ms);
                 match event {
                     Event::Out(l) => {
-                        crate::app::hireling::tap(id, &l, chat.live);
+                        crate::app::hireling::tap(id, &l, chat.live, &chat.folio);
                         chat.compaction.feed(&l);
                         moved |= chat.folio.feed(&l);
                     }
@@ -1253,7 +1265,9 @@ pub fn set_quest(id: &str, quest: bool) {
     with(id, |c| c.quest = quest);
 }
 
-fn interrupt(id: &str) {
+/// Has session `id`'s CLI end the turn it is in, one it began by itself
+/// too, which [`stop`] does not know of. With none it does nothing.
+pub(crate) fn interrupt(id: &str) {
     with(id, |c| {
         if let Some(h) = &c.hosted {
             let _ = h.interrupt();

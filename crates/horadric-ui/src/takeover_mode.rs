@@ -61,7 +61,13 @@ pub(crate) fn tray_owns(id: usize) -> bool {
 /// Does what a line of [`tray_item`] says. The app's next save keeps it.
 pub(crate) fn tray_pick(id: usize) {
     match id {
-        TRAY_OFF => set_mode(Mode::Off),
+        TRAY_OFF => {
+            let was = mode();
+            set_mode(Mode::Off);
+            if was != Mode::Off {
+                crate::app::hireling::takeover_off();
+            }
+        }
         TRAY_ASK => set_mode(Mode::Ask),
         _ => {}
     }

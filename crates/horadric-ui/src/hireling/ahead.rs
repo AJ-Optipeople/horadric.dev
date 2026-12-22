@@ -300,7 +300,7 @@ impl App {
             // What `say` sets for a sentence of the human's.
             s.sentence = text.to_string();
             s.said = Some(from);
-            s.paused = false;
+            super::resume(s);
             s.handed = false;
             s.asked = false;
             s.held = None;

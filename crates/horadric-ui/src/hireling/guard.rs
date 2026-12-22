@@ -20,7 +20,7 @@ const ELEVATED: &str = "That program runs as administrator, and Windows lets me 
     done. If the task can be done another way, do that; else tell the user about the setting.";
 
 /// Why a call is refused while the human has the Hireling stopped.
-const PAUSED: &str = "The human stopped the Hireling, with Esc twice, the talk chord or a word. \
+pub(super) const PAUSED: &str = "The human stopped the Hireling, with Esc twice, the talk chord or a word. \
     Nothing was done. Do nothing more until they speak again; say in one sentence where you \
     stopped.";
 

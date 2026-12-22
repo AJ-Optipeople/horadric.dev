@@ -238,6 +238,10 @@ impl App {
     /// up, and lends it the talker's hold on the programs named. What the
     /// talker is told back.
     fn hireling_hand_over(&mut self, asker: &str, body: &Value) -> Result<String, String> {
+        // A call of the turn the human's stop cut may still come.
+        if super::paused() {
+            return Err(super::guard::PAUSED.to_string());
+        }
         let task = body["task"].as_str().unwrap_or_default().trim().to_string();
         let named: Vec<String> = (body["programs"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)
@@ -434,7 +438,7 @@ impl App {
     /// Ends the doer's session, what it said handed to the memory first:
     /// its last turn may have no hook left to come. A loan on it ends as
     /// gone at the next look.
-    fn hireling_doer_drop(&mut self, id: &str) {
+    pub(super) fn hireling_doer_drop(&mut self, id: &str) {
         self.hireling_end(id);
         watch(|w| {
             if w.doer.as_deref() == Some(id) {
@@ -550,7 +554,10 @@ impl App {
         let Some(doer) = self.takeover.loan().map(|h| h.doer.clone()) else {
             return;
         };
-        self.hireling_doer_send();
+        // Stopped, its loan ends below, and nothing goes to it first.
+        if !watch(|w| w.stopped) {
+            self.hireling_doer_send();
+        }
         let seen = (self.shared.registry.lock().ok()).map(|r| {
             let s = r.get(&doer);
             (
@@ -639,7 +646,12 @@ impl App {
         let Some(doer) = self.hireling_doer_acting() else {
             return false;
         };
-        watch(|w| w.stopped = true);
+        watch(|w| {
+            w.stopped = true;
+            // Not gone yet, it never goes, nor what waits behind it.
+            w.pending = None;
+            w.queued.clear();
+        });
         self.interrupt(&doer);
         true
     }
@@ -672,8 +684,12 @@ impl App {
             End::Gone => "The doer's session closed.".to_string(),
         };
         orb::float::set_handed(false);
-        orb::set_state(OrbState::Thinking);
-        orb::set_line(&shown);
+        // Stopped, the orb goes on saying so: nobody thinks of a report
+        // that is held until the human speaks.
+        if !super::paused() {
+            orb::set_state(OrbState::Thinking);
+            orb::set_line(&shown);
+        }
         // A task the human stopped takes what waited behind it along: they
         // stopped the run, not one step of it. One that hung does not. A
         // session that closed may have been closed by them, so no other is
