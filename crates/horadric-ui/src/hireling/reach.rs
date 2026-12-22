@@ -94,6 +94,22 @@ fn words_of(body: &Value, key: &str) -> Vec<String> {
     (list.iter().filter_map(Value::as_str)).map(str::to_string).collect()
 }
 
+/// What a call to find or do an action says.
+fn wanted(b: &Value) -> super::actions::Wanted {
+    let given = |key: &str| b[key].as_str().map(str::to_string);
+    super::actions::Wanted {
+        find: word(b, "find").into(),
+        action: word(b, "action").into(),
+        project: word(b, "project").into(),
+        session: word(b, "session").into(),
+        quest: word(b, "quest").into(),
+        stone: word(b, "stone").into(),
+        text: given("text"),
+        notes: given("notes"),
+        answers: words_of(b, "answers"),
+    }
+}
+
 /// `text` cut to `most` characters, keeping its lines.
 fn cut_lines(text: &str, most: usize) -> String {
     let text = text.trim();
@@ -134,6 +150,7 @@ impl App {
             // any turn: only which project is meant is answered.
             "hireling.lore_read" => self.hireling_lore_folder(word(b, "project")),
             "hireling.settings" => self.hireling_settings(word(b, "find"), word(b, "project")),
+            "hireling.actions" => return self.hireling_actions(wanted(b), call.reply),
             // A stop holds every command until the human speaks again, as
             // it holds the takeover tools.
             _ if super::paused() => Err(STOPPED.to_string()),
@@ -155,6 +172,7 @@ impl App {
                 };
                 return self.hireling_set(wanted, call.reply);
             }
+            "hireling.do" => return self.hireling_do(wanted(b), call.reply),
             "hireling.cli" => {
                 let (args, project) = (words_of(b, "args"), word(b, "project"));
                 return self.hireling_cli(args, project, call.reply);

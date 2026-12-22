@@ -55,6 +55,8 @@ fn op_of(name: &str) -> Option<&'static str> {
         "hireling_settings" => "hireling.settings",
         "hireling_set" => "hireling.set",
         "hireling_cli" => "hireling.cli",
+        "hireling_actions" => "hireling.actions",
+        "hireling_do" => "hireling.do",
         "hireling_clear" => "hireling.clear",
         "hireling_fresh" => "hireling.fresh",
         "hireling_back" => "hireling.back",
@@ -261,6 +263,35 @@ fn every_tool() -> Vec<Value> {
             &["args"],
         ),
         tool(
+            "hireling_actions",
+            "Finds what can be done in Horadric by name: every menu line, button, shortcut and \
+             gesture. Reads only.",
+            json!({
+                "find": s("Words of an action or a section; left out, the sections"),
+                "project": s("Left out, the one on the stage"),
+                "session": s("Left out, the one in front"),
+                "quest": s("A quest's title"),
+                "stone": s("A runestone's name"),
+            }),
+            &[],
+        ),
+        tool(
+            "hireling_do",
+            "Does one of them at once, such as end session, fold project, accept quest or \
+             settings, and says what was done or what it needs.",
+            json!({
+                "action": s("Its name, near enough"),
+                "project": s("Left out, the one on the stage"),
+                "session": s("Left out, the one in front"),
+                "quest": s("A quest's title"),
+                "stone": s("A runestone's name"),
+                "text": s("What it asks for: a new name, an address, a path, words"),
+                "notes": s("A quest's notes"),
+                "answers": list("What it asks after that, in order: a line, a button, words"),
+            }),
+            &["action"],
+        ),
+        tool(
             "hireling_clear",
             "Starts you over with a fresh context, as /clear would: once this turn ends, your \
              next sentence goes to a fresh session with nothing of this conversation in front \
@@ -398,6 +429,7 @@ fn answer(
         for key in [
             "project", "session", "prompt", "name", "text", "title", "notes", "heard", "meant",
             "written", "said", "handoff", "goal", "outcome", "find", "setting",
+            "action", "quest", "stone",
         ] {
             if let Some(v) = args.get(key).and_then(Value::as_str) {
                 body.insert(key.into(), json!(v));

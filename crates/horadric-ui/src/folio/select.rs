@@ -641,6 +641,18 @@ pub fn find(key: &str) {
     redraw(key);
 }
 
+/// Looks for `words` in session `key`'s conversation, as typing them into
+/// the find bar does.
+pub fn find_words(key: &str, words: &str) {
+    find(key);
+    with(key, |chat| {
+        if let Some(f) = &mut chat.tr.state.find {
+            f.field = Field::new(words, false, 500);
+        }
+    });
+    redraw(key);
+}
+
 /// A typed character, before the composer gets it. True when the
 /// transcript took it: Ctrl+F, Ctrl+C on a selection, or typing into the
 /// find bar or a card's field.

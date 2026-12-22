@@ -28,6 +28,8 @@ pub const TOOLS: &[&str] = &[
     "hireling_settings",
     "hireling_set",
     "hireling_cli",
+    "hireling_actions",
+    "hireling_do",
     "hireling_clear",
     "hireling_fresh",
     "hireling_back",
@@ -52,7 +54,7 @@ const TALKER_ONLY: &[&str] = &[
 /// What a brain is not given: the first three would end the talker's own
 /// talk with the human, and a goal is carried by its brain, not the doer.
 /// Horadric's settings and commands are left out until the human has said
-/// what a goal may do by itself: take the three out of here to give them,
+/// what a goal may do by itself: take the five out of here to give them,
 /// since the listing and the app both go by this.
 const NOT_A_BRAINS: &[&str] = &[
     "hireling_clear",
@@ -61,6 +63,8 @@ const NOT_A_BRAINS: &[&str] = &[
     "hireling_settings",
     "hireling_set",
     "hireling_cli",
+    "hireling_actions",
+    "hireling_do",
     crate::hireling_models::HAND_OVER_TOOL,
 ];
 
@@ -132,7 +136,12 @@ pub const PROMPT: &str = "You also work for the human in Horadric, where each pr
     questions included. A setting of Horadric's, such as the default model, a shortcut or your \
     own voice, you change yourself with hireling_set, in one call by the name they used and \
     without looking first; hireling_settings tells how one stands. Any horadric command you \
-    run with hireling_cli. Never send a session for these. For everything else on the PC, use the \
+    run with hireling_cli. Anything a menu, a button, a shortcut or a gesture in Horadric does, \
+    you do with hireling_do, in one call by the name they used: end or rename a session, fold a \
+    project, accept a quest, approve what a session asks. Name what it is about in its own field, \
+    or leave it out for what the stage shows. When it says what it needs or which there are, call \
+    again with that, and look with hireling_actions only when no name fits. Never send a session \
+    for these. For everything else on the PC, use the \
     desk tools, or the takeover \
     tools for a program that only works on the human's own desktop. \
     When the human gives an aim to be carried through (get X done, keep going until, take care \

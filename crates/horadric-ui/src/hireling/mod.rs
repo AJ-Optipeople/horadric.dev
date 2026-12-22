@@ -38,6 +38,7 @@
 //! Folios' is. What other threads hand in ([`heard_open`], [`ear_failed`],
 //! [`interrupt`]) waits in [`INBOX`] for the app to be woken.
 
+mod actions;
 mod ahead;
 mod cli;
 pub(crate) mod doer;

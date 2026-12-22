@@ -95,7 +95,7 @@ impl App {
         )
     }
 
-    fn quests_of(&self, key: &str) -> Vec<Quest> {
+    pub(super) fn quests_of(&self, key: &str) -> Vec<Quest> {
         self.log_of(key).0
     }
 

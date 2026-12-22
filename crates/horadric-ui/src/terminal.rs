@@ -872,6 +872,13 @@ impl TerminalWindow {
         }
     }
 
+    /// Runs `f` on the pane of session `id`. False when none shows it.
+    pub fn with_pane(&self, id: &str, f: impl FnOnce(&Pane)) -> bool {
+        let panes = self.panes.borrow();
+        let pane = panes.iter().find(|p| p.session() == id);
+        pane.map(|p| f(p)).is_some()
+    }
+
     /// The project key of the sessions shown.
     pub fn project(&self) -> String {
         self.project.borrow().clone()
@@ -1318,7 +1325,7 @@ impl TerminalWindow {
 
     /// The window's own menu, drawn like the rest: what a right click on
     /// the caption or Alt+Space opens.
-    fn window_menu(&self) {
+    pub fn window_menu(&self) {
         const RESTORE: usize = 1;
         const MIN: usize = 2;
         const MAX: usize = 3;

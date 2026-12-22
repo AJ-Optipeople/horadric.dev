@@ -121,6 +121,7 @@ impl Toasts {
     }
 
     pub fn show(&self, kind: Kind, title: &str, text: &str) {
+        crate::acting::told(title, text);
         let debug = std::env::var_os("HORADRIC_DEBUG").is_some();
         let state = unsafe { SHQueryUserNotificationState() }.map_or(5, |s| s.0);
         if hold_back(state) {

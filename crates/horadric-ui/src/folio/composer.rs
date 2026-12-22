@@ -58,6 +58,12 @@ use crate::keys::Mods;
 use crate::layout::Rect;
 use crate::render::{self, Gpu};
 
+mod by_name;
+
+pub use by_name::{
+    answer_card, answer_question, command, go_back, lines, pick_named, waits, Card, Waits,
+};
+
 const PAD: f32 = 16.0;
 const BOTTOM: f32 = 16.0;
 const LINES: f32 = 8.0;
@@ -1472,7 +1478,13 @@ fn open_picker(chat: &mut Chat, kind: MenuKind) {
         chat.input.menu = None;
         return;
     }
-    let items: Vec<Item> = match kind {
+    let items = picker_items(chat, kind);
+    chat.input.menu = Some(Menu::new(kind, items, 0));
+}
+
+/// The rows of a picker under the header's button.
+fn picker_items(chat: &Chat, kind: MenuKind) -> Vec<Item> {
+    match kind {
         MenuKind::Mode => {
             let now = chat.folio.permission_mode().to_string();
             controls::modes(chat.input.bypass)
@@ -1529,8 +1541,7 @@ fn open_picker(chat: &mut Chat, kind: MenuKind) {
                 })
                 .collect()
         }
-    };
-    chat.input.menu = Some(Menu::new(kind, items, 0));
+    }
 }
 
 /// A key that makes a character, from the pane.

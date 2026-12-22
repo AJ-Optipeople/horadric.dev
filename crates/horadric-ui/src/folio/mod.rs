@@ -80,8 +80,11 @@ use crate::folio_look as look;
 use crate::folio_session::{catch_up, history_file, start_failure};
 pub use crate::folio_session::{State, Tag};
 
+pub use composer::{
+    answer_card, answer_question, command, go_back, lines, pick_named, waits, Card, Waits,
+};
 pub use composer::{before_caret, dictated, dictation, handed, holds_pin, open_history, pinned};
-pub use select::{find, selection};
+pub use select::{find, find_words, selection};
 pub use view::{
     attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, summon,
     wheel,

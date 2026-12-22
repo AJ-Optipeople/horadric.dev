@@ -471,7 +471,7 @@ fn cloud_menu(key: &str, line: usize, title: &str) {
         // On its way it has nothing to offer yet, and a click that does
         // nothing would read as a row that is broken. Only words: the
         // cloud is not asked.
-        if matches!(row, CloudRow::Sending(_)) {
+        if matches!(row, CloudRow::Sending(_)) && !crate::acting::listing() {
             let (what, said) = board::sending_said(title);
             with_app(|app| app.toast(Toast::Info, &what, &said));
         }

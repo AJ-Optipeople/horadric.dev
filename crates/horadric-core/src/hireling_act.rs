@@ -164,6 +164,75 @@ const LOOSE: [fn(&Choice, &str) -> bool; 2] = [
     |c, w| plain(c.label()).starts_with(&format!("{w} ")),
     |c, w| holds_words(&plain(&format!("{} {}", c.path, c.detail)), w),
 ];
+/// The same words, but for those a voice adds, leaves out or swaps.
+const SAME: [fn(&Choice, &str) -> bool; 1] = [same];
+
+/// Words that say nothing about which line is meant.
+const FILL: [&str; 13] = [
+    "the", "this", "that", "a", "an", "my", "it", "please", "current", "den", "det", "denne",
+    "dette",
+];
+/// What a line is about, as against what it does to it.
+const THINGS: [&str; 9] = [
+    "session", "project", "quest", "stone", "tile", "chat", "terminal", "tab", "turn",
+];
+
+/// The words of `s` that matter: what is done, then what to.
+fn bare(s: &str) -> (Vec<String>, Vec<&'static str>) {
+    let (mut does, mut things) = (Vec::new(), Vec::new());
+    for w in plain(s).split(' ').filter(|w| !w.is_empty() && !FILL.contains(w)) {
+        match THINGS.iter().find(|t| **t == w || w.strip_suffix('s') == Some(t)) {
+            Some(t) => things.push(*t),
+            None => does.push(match w {
+                "close" => "end".to_string(),
+                "remove" => "delete".to_string(),
+                w => w.to_string(),
+            }),
+        }
+    }
+    // To open or show a thing is what picking its line does.
+    let rest: Vec<String> =
+        does.iter().filter(|w| !matches!(w.as_str(), "open" | "show")).cloned().collect();
+    if !rest.is_empty() || !things.is_empty() {
+        does = rest;
+    }
+    does.sort();
+    things.sort_unstable();
+    things.dedup();
+    (does, things)
+}
+
+fn same(c: &Choice, w: &str) -> bool {
+    let (does, to) = bare(c.label());
+    let (said, about) = bare(w);
+    if does.is_empty() && to.is_empty() {
+        return false;
+    }
+    // Named another thing than the line is about, it is not the line:
+    // "end session" closes no project.
+    let fits = match (to.is_empty(), about.is_empty()) {
+        (_, true) => !does.is_empty(),
+        (true, false) => !ends(&c.path),
+        (false, false) => about.iter().all(|t| to.contains(t)),
+    };
+    does == said && fits
+}
+
+/// Whether the line at `path` ends or deletes something, by the word each
+/// step down to it begins with. Such a line is run only when it was named.
+pub fn ends(path: &str) -> bool {
+    path.split(" > ").any(|part| {
+        let part = plain(part);
+        let first = part.split(' ').next().unwrap_or_default();
+        matches!(
+            first,
+            "end" | "close" | "delete" | "remove" | "forget" | "quit" | "exit" | "stop" | "clear"
+                | "discard" | "kill" | "leave" | "disarm"
+        ) || ["cast out", "sign out", "log out", "start over", "switch off", "take it back"]
+            .iter()
+            .any(|w| part.starts_with(w))
+    })
+}
 
 /// The submenu a line stands in, so that "The bot > Join" may leave out
 /// what is above, while the end of a label alone names nothing.
@@ -173,14 +242,53 @@ fn parent_tail(c: &Choice) -> String {
     parts.next().map(plain).unwrap_or_else(|| "\0".into())
 }
 
-/// The line `wanted` names. Err says why none, with the lines there are.
-pub fn pick_line(choices: &[Choice], wanted: &str) -> Result<Found, String> {
+/// `said` without a leading open or show, as "open settings" is said of a
+/// line that reads "Settings".
+fn led(said: &str) -> &str {
+    let (first, rest) = said.trim().split_once(' ').unwrap_or((said, ""));
+    match plain(first).as_str() {
+        "open" | "show" | "vis" if !rest.trim().is_empty() => {
+            let rest = rest.trim_start();
+            rest.strip_prefix("the ").unwrap_or(rest)
+        }
+        _ => said,
+    }
+}
+
+/// The line `wanted` names for sure: whole, or but for words that say
+/// nothing. None when there is no such line here, Err when it is several,
+/// or one that can not be picked now.
+pub fn sure_line(choices: &[Choice], wanted: &str) -> Result<Option<Found>, String> {
+    if let Some(found) = named_line(choices, wanted)? {
+        return Ok(Some(found));
+    }
+    same_line(choices, wanted)
+}
+
+/// The line that reads as `wanted` does but for words that say nothing.
+pub fn same_line(choices: &[Choice], wanted: &str) -> Result<Option<Found>, String> {
+    match plain(wanted) {
+        w if w.is_empty() => Ok(None),
+        w => fit(choices, wanted, &w, &SAME),
+    }
+}
+
+/// The line `wanted` names whole, or with its next one after it.
+pub fn named_line(choices: &[Choice], wanted: &str) -> Result<Option<Found>, String> {
+    let found = named(choices, wanted)?;
+    match (found, led(wanted)) {
+        (None, rest) if rest != wanted => named(choices, rest),
+        (found, _) => Ok(found),
+    }
+}
+
+fn named(choices: &[Choice], wanted: &str) -> Result<Option<Found>, String> {
     let whole = plain(wanted);
     if whole.is_empty() {
-        return Err(format!("Name one of: {}.", names(choices.iter())));
+        return Ok(None);
     }
     if let Some(found) = fit(choices, wanted, &whole, &STRICT)? {
-        return Ok(found);
+        return Ok(Some(found));
     }
     let parts: Vec<&str> = wanted.split('>').map(str::trim).collect();
     for n in (1..parts.len()).rev() {
@@ -190,15 +298,45 @@ pub fn pick_line(choices: &[Choice], wanted: &str) -> Result<Found, String> {
         }
         if let Some(found) = fit(choices, &parts[..n].join(" > "), &head, &STRICT)? {
             let rest = parts[n..].join(" > ");
-            return Ok(Found {
+            return Ok(Some(Found {
                 rest: (!rest.is_empty()).then_some(rest),
                 ..found
-            });
+            }));
         }
     }
-    if let Some(found) = fit(choices, wanted, &whole, &LOOSE)? {
+    Ok(None)
+}
+
+/// The one line `wanted` names by some of its words. One that ends or
+/// deletes something is given back as a choice, not as found.
+pub fn near_line(choices: &[Choice], wanted: &str) -> Result<Option<Found>, String> {
+    let whole = plain(wanted);
+    if whole.is_empty() {
+        return Ok(None);
+    }
+    let found = fit(choices, wanted, &whole, &LOOSE)?;
+    match found {
+        Some(f) if ends(&f.path) => Err(format!(
+            "\"{wanted}\" may mean \"{}\". Nothing was done: if that is what is meant, call \
+             again with its whole name.",
+            f.path
+        )),
+        found => Ok(found),
+    }
+}
+
+/// The line `wanted` names. Err says why none, with the lines there are.
+pub fn pick_line(choices: &[Choice], wanted: &str) -> Result<Found, String> {
+    if plain(wanted).is_empty() {
+        return Err(format!("Name one of: {}.", names(choices.iter())));
+    }
+    if let Some(found) = sure_line(choices, wanted)? {
         return Ok(found);
     }
+    if let Some(found) = near_line(choices, wanted)? {
+        return Ok(found);
+    }
+    let parts: Vec<&str> = wanted.split('>').map(str::trim).collect();
     // A submenu named by itself opens nothing: say what is in it.
     let top = plain(parts[0]);
     let inside: Vec<&Choice> = choices
@@ -348,6 +486,8 @@ pub enum Step {
         /// Why the answer given was not taken.
         why: Option<String>,
     },
+    /// Horadric said this, in a notice.
+    Told { title: String, text: String },
     /// A dialog's button was pressed.
     Pressed {
         title: String,
@@ -400,6 +540,10 @@ pub fn says(steps: &[Step]) -> String {
                 out.push_str(" Call again with it.");
                 out
             }
+            Step::Told { title, text } => match text.is_empty() {
+                true => format!("Horadric says: {title}."),
+                false => format!("Horadric says: {title}. {}", cut(text)),
+            },
             Step::Pressed {
                 title,
                 text,
@@ -436,64 +580,298 @@ fn cut(text: &str) -> String {
 pub enum Deed {
     Show,
     Fold,
+    Unfold,
+    MoveProject,
     Park,
+    BringBack,
     Swap,
     Zoom,
+    Unzoom,
+    WarTable,
+    Tidy,
     FontBigger,
     FontSmaller,
     FontReset,
     Find,
     GoTo,
+    ShowTab,
     OpenFile,
     OpenForge,
     Rewind,
     AddFolder,
-    SlashCommand,
+    ChatCommand,
     StopTurn,
     Approve,
+    ApproveAlways,
     Refuse,
     AnswerQuestion,
+    TrustFolder,
+    WatchSubagent,
+    ShowBrowsers,
     SuggestQuests,
+    NewQuest,
+    AnswerQuest,
+    ReadQuest,
+    CarryOnQuest,
+    MoveStone,
+    CloseFile,
     CloseSanctuary,
+    CloseQuestLog,
+    CloseContext,
+    CloseSettings,
+    CloseAwayCard,
 }
 
-/// The deeds with no menu: each by its name and what it needs beside it.
-pub const ACTS: &[(Deed, &str, &str)] = &[
-    (Deed::Show, "Show on the stage", "session"),
-    (Deed::Fold, "Fold or unfold the tiles", "project"),
-    (Deed::Park, "Park or bring back", "session"),
-    (Deed::Swap, "Swap panes", "session, text: the other session"),
-    (Deed::Zoom, "Zoom the pane", "session"),
-    (Deed::FontBigger, "Bigger text", ""),
-    (Deed::FontSmaller, "Smaller text", ""),
-    (Deed::FontReset, "Normal text size", ""),
-    (Deed::Find, "Find in the session", "session, text"),
-    (Deed::GoTo, "Go to an address", "project, text: the address"),
-    (Deed::OpenFile, "Open a file", "project, text: its path"),
-    (Deed::OpenForge, "Open the Forge", "project"),
-    (Deed::Rewind, "Rewind the chat", "session, text: how many prompts"),
-    (Deed::AddFolder, "Add a folder to the chat", "session, text: the folder"),
-    (Deed::SlashCommand, "Run a chat command", "session, text: the command"),
-    (Deed::StopTurn, "Stop the turn", "session"),
-    (Deed::Approve, "Allow what it asks", "session"),
-    (Deed::Refuse, "Refuse what it asks", "session"),
-    (Deed::AnswerQuestion, "Answer its question", "session, answers"),
-    (Deed::SuggestQuests, "Suggest quests", "project"),
-    (Deed::CloseSanctuary, "Close the Arcane Sanctuary", "project"),
+/// A deed's name, what else it is called, and what it needs beside it.
+pub struct Act {
+    pub deed: Deed,
+    pub name: &'static str,
+    also: &'static [&'static str],
+    pub needs: &'static str,
+}
+
+const fn act(
+    deed: Deed,
+    name: &'static str,
+    also: &'static [&'static str],
+    needs: &'static str,
+) -> Act {
+    Act { deed, name, also, needs }
+}
+
+/// The deeds with no menu.
+pub const ACTS: &[Act] = &[
+    act(
+        Deed::Show,
+        "Show on the stage",
+        &["show", "open", "switch to", "go to session", "show session", "show project", "focus"],
+        "session or project",
+    ),
+    act(Deed::Fold, "Fold the tiles", &["fold", "collapse", "fold project"], "project"),
+    act(Deed::Unfold, "Unfold the tiles", &["unfold", "expand", "unfold project"], "project"),
+    act(
+        Deed::MoveProject,
+        "Move the project",
+        &["move tiles", "move column"],
+        "project, text: left, right, up or down",
+    ),
+    act(Deed::Park, "Park", &["park session"], "session"),
+    act(Deed::BringBack, "Bring back", &["unpark", "bring session back"], "session"),
+    act(
+        Deed::Swap,
+        "Swap panes",
+        &["swap", "swap sessions", "move session", "swap tiles"],
+        "session, text: the other session",
+    ),
+    act(Deed::Zoom, "Zoom the pane", &["zoom", "zoom in", "maximise pane"], "session"),
+    act(Deed::Unzoom, "Show the whole grid", &["unzoom", "zoom out", "stop zooming"], ""),
+    act(
+        Deed::WarTable,
+        "Turn the war table over",
+        &["war table", "open war table", "close war table"],
+        "session",
+    ),
+    act(
+        Deed::Tidy,
+        "Arrange the tiles",
+        &["arrange", "tidy", "tidy the tiles", "put tiles in place", "line up the tiles"],
+        "",
+    ),
+    act(Deed::FontBigger, "Bigger text", &["font bigger", "bigger font", "larger text"], ""),
+    act(Deed::FontSmaller, "Smaller text", &["font smaller", "smaller font"], ""),
+    act(Deed::FontReset, "Normal text size", &["reset font", "normal font"], ""),
+    act(
+        Deed::Find,
+        "Find in the session",
+        &["find", "search", "find in session", "find in chat"],
+        "session, text",
+    ),
+    act(
+        Deed::GoTo,
+        "Go to an address",
+        &["go to", "open page", "open address", "navigate", "go to page"],
+        "project, text: the address",
+    ),
+    act(Deed::ShowTab, "Show a tab", &["switch tab", "select tab"], "project, text: its title"),
+    act(
+        Deed::OpenFile,
+        "Open a file",
+        &["open file", "show file", "view file"],
+        "project, text: its path",
+    ),
+    act(Deed::OpenForge, "Open the Forge", &["forge", "files"], "project"),
+    act(
+        Deed::Rewind,
+        "Rewind the chat",
+        &["rewind", "rewind session"],
+        "session, text: how many prompts back, 1 when left out",
+    ),
+    act(Deed::AddFolder, "Add a folder to the chat", &["add folder"], "session, text: the folder"),
+    act(
+        Deed::ChatCommand,
+        "Run a chat command",
+        &["slash command", "run command"],
+        "session, text: the command with its words, such as /export",
+    ),
+    act(Deed::StopTurn, "Stop the turn", &["stop", "interrupt", "stop session"], "session"),
+    act(
+        Deed::Approve,
+        "Allow what it asks",
+        &[
+            "allow", "approve", "approve permission", "approve permission card", "approve card",
+            "approve plan", "allow it once", "approve session",
+        ],
+        "session",
+    ),
+    act(
+        Deed::ApproveAlways,
+        "Always allow what it asks",
+        &["always allow", "allow always", "approve always"],
+        "session",
+    ),
+    act(
+        Deed::Refuse,
+        "Refuse what it asks",
+        &["refuse", "deny", "reject", "refuse permission", "keep planning"],
+        "session, text: why",
+    ),
+    act(
+        Deed::AnswerQuestion,
+        "Answer its question",
+        &["answer", "answer question"],
+        "session, answers: one for each question",
+    ),
+    act(Deed::TrustFolder, "Trust the folder", &["trust", "trust project"], "session"),
+    act(
+        Deed::WatchSubagent,
+        "Watch a subagent",
+        &["show subagent", "open subagent"],
+        "session, text: its task",
+    ),
+    act(Deed::ShowBrowsers, "Show the browsers it opened", &["show its browsers"], "session"),
+    act(Deed::SuggestQuests, "Suggest quests", &["give quests", "find quests"], "project"),
+    act(
+        Deed::NewQuest,
+        "New quest",
+        &["add quest", "add a quest to the log"],
+        "project, text: its title, notes",
+    ),
+    act(Deed::AnswerQuest, "Answer a quest", &["answer quest"], "quest, text"),
+    act(Deed::ReadQuest, "Read a past quest", &["read quest"], "project, quest"),
+    act(Deed::CarryOnQuest, "Carry on a past quest", &["carry on quest"], "project, quest"),
+    act(
+        Deed::MoveStone,
+        "Move the stone",
+        &["move stone"],
+        "stone, text: its new place, 1 for the first",
+    ),
+    act(Deed::CloseFile, "Close the file", &["close file", "close view"], "project"),
+    act(
+        Deed::CloseSanctuary,
+        "Close the Arcane Sanctuary",
+        &["close sanctuary"],
+        "project",
+    ),
+    act(Deed::CloseQuestLog, "Close the quest log", &["close quest log"], ""),
+    act(Deed::CloseContext, "Close the context panel", &["close context"], ""),
+    act(Deed::CloseSettings, "Close Settings", &[], ""),
+    act(Deed::CloseAwayCard, "Close the away card", &["close welcome back card"], ""),
 ];
 
-/// The deed `said` names, by the same rules as a menu's line.
-pub fn pick_act(said: &str) -> Result<Deed, String> {
-    let lines: Vec<Line> = ACTS
-        .iter()
-        .enumerate()
-        .map(|(id, (_, name, _))| Line::Action {
-            id,
-            label: name.to_string(),
+/// The deeds as lines, each id its place in [`ACTS`].
+pub fn act_lines() -> Vec<Choice> {
+    (ACTS.iter().enumerate())
+        .map(|(id, a)| Choice {
+            id: Some(id),
+            path: a.name.into(),
+            detail: a.needs.into(),
+            checked: false,
+        })
+        .collect()
+}
+
+/// The deed `said` names for sure, by its name or what else it is called.
+pub fn sure_act(said: &str) -> Option<Deed> {
+    let is = |name: &str| {
+        let c = Choice {
+            id: None,
+            path: name.into(),
+            detail: String::new(),
+            checked: false,
+        };
+        // A quest or a stone is what other lines are about.
+        let about = |s: &str, t: &str| bare(s).1.contains(&t);
+        let other = |t: &str| about(said, t) && !about(name, t);
+        same(&c, &plain(said)) && !["quest", "stone", "tab"].iter().any(|t| other(t))
+    };
+    let whole = |name: &str| plain(name) == plain(said);
+    let find = |fits: &dyn Fn(&str) -> bool| {
+        (ACTS.iter()).find(|a| fits(a.name) || a.also.iter().any(|n| fits(n)))
+    };
+    find(&whole).or_else(|| find(&is)).map(|a| a.deed)
+}
+
+/// Titles as lines to pick among by name: quests, stones, tabs.
+pub fn titled<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<Choice> {
+    let mut out: Vec<Choice> = (titles.enumerate())
+        .map(|(id, t)| Choice {
+            id: Some(id),
+            path: t.replace(" > ", " "),
+            detail: String::new(),
             checked: false,
         })
         .collect();
-    pick_line(&flatten(&lines), said).map(|f| ACTS[f.id].0)
+    for i in 0..out.len() {
+        let twins = out[..i].iter().filter(|c| twin_of(&c.path, &out[i].path) || c.path == out[i].path);
+        let n = twins.count();
+        if n > 0 {
+            out[i].path = format!("{} ({})", out[i].path, n + 1);
+        }
+    }
+    out
+}
+
+/// The title `said` names, by its place. A title is no action, so a part
+/// of it is enough when only one has it.
+pub fn pick_title(titles: &[Choice], said: &str) -> Result<usize, String> {
+    let w = plain(said);
+    if w.is_empty() {
+        return Err(format!("Say which: {}.", names(titles.iter())));
+    }
+    for ways in [&STRICT[..], &LOOSE[..]] {
+        if let Some(f) = fit(titles, said, &w, ways)? {
+            return Ok(f.id);
+        }
+    }
+    Err(format!("There is no \"{said}\". There is: {}.", names(titles.iter())))
+}
+
+/// The lines of `all` for `find`, in words for an answer: those that hold
+/// its words, else those that hold any of them.
+pub fn found_lines<'a>(all: &'a [Choice], find: &str) -> Vec<&'a Choice> {
+    let w = plain(find);
+    let text = |c: &Choice| plain(&format!("{} {}", c.path, c.detail));
+    let whole: Vec<&Choice> = all.iter().filter(|c| holds_words(&text(c), &w)).collect();
+    if !whole.is_empty() {
+        return whole;
+    }
+    let telling: Vec<&str> =
+        w.split(' ').filter(|w| w.chars().count() > 2 && !FILL.contains(w)).collect();
+    (all.iter()).filter(|c| telling.iter().any(|w| holds_words(&text(c), w))).collect()
+}
+
+/// A line as an answer lists it.
+pub fn shown(c: &Choice) -> String {
+    let mut out = c.path.clone();
+    if !c.detail.is_empty() {
+        out.push_str(&format!(" ({})", c.detail));
+    }
+    match (c.checked, c.id) {
+        (true, _) => out.push_str(", on"),
+        (_, None) => out.push_str(", can not be picked"),
+        _ => {}
+    }
+    out
 }
 
 #[cfg(test)]
@@ -567,9 +945,11 @@ mod tests {
             ("sign out", 21),
             ("New session > site C:\\play", 11),
             ("reload", 32),
+            ("open the fog", 30),
             ("Reload F5", 32),
             ("end all", 31),
             ("all sessions end", 31),
+            ("close all the sessions", 31),
             ("choose a folder", 12),
         ] {
             assert_eq!(pick_line(&all, said).map(|f| f.id), Ok(id), "{said}");
@@ -704,11 +1084,62 @@ mod tests {
     }
 
     #[test]
-    fn every_deed_is_found_by_its_own_name() {
-        for (deed, name, _) in ACTS {
-            assert_eq!(pick_act(name), Ok(*deed), "{name}");
+    fn every_deed_is_found_by_its_names() {
+        for a in ACTS {
+            assert_eq!(sure_act(a.name), Some(a.deed), "{}", a.name);
+            for n in a.also {
+                assert_eq!(sure_act(n), Some(a.deed), "{n}");
+            }
         }
-        assert_eq!(pick_act("zoom"), Ok(Deed::Zoom));
-        assert_eq!(pick_act("rewind"), Ok(Deed::Rewind));
+        assert_eq!(sure_act("approve the permission card"), Some(Deed::Approve));
+        assert_eq!(sure_act("fold this project"), Some(Deed::Fold));
+        assert_eq!(sure_act("end session"), None);
+        assert_eq!(sure_act("close"), None);
+        assert_eq!(sure_act("approve this quest"), None);
+        assert_eq!(sure_act("arrange tiles"), Some(Deed::Tidy));
+    }
+
+    #[test]
+    fn what_ends_something_is_not_run_by_a_guess() {
+        let all = tray();
+        for said in ["end", "end sessions", "sign"] {
+            assert!(pick_line(&all, said).unwrap_err().contains("whole name"), "{said}");
+        }
+        let project = flatten(&[act(1, "End all sessions"), act(2, "Close project")]);
+        assert_eq!(pick_line(&project, "close the project").unwrap().id, 2);
+        assert!(pick_line(&project, "end session").is_err());
+        assert!(pick_line(&project, "close session").is_err());
+        let pane = flatten(&[act(1, "Close"), act(2, "Back")]);
+        assert!(pick_line(&pane, "end session").is_err());
+        assert_eq!(pick_line(&pane, "close").unwrap().id, 1);
+    }
+
+    #[test]
+    fn a_name_may_have_words_that_say_nothing() {
+        let tile = flatten(&[
+            act(1, "Show terminal"),
+            act(2, "Rename\u{2026}"),
+            act(3, "Undo last turn"),
+            act(4, "End session"),
+        ]);
+        for (said, id) in [
+            ("open terminal", 1),
+            ("rename this session", 2),
+            ("undo the last turn", 3),
+            ("undo", 3),
+            ("end this session", 4),
+            ("close the session", 4),
+            ("end", 4),
+        ] {
+            assert_eq!(pick_line(&tile, said).map(|f| f.id), Ok(id), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_title_is_found_by_a_part_of_it() {
+        let all = titled(["Fix the clock", "Delete old logs", "Fix the bell"].into_iter());
+        assert_eq!(pick_title(&all, "clock"), Ok(0));
+        assert_eq!(pick_title(&all, "old logs"), Ok(1));
+        assert!(pick_title(&all, "fix the").unwrap_err().contains("bell"));
     }
 }

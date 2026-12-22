@@ -84,7 +84,6 @@ fn live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
 /// Runs `click`, a click's own function, with its menus and questions
 /// answered by `script`, and gives what became of each. Call it outside
 /// the app's borrow. [`act::says`] words the answer.
-#[allow(dead_code)] // Until hireling_set and hireling_do call it.
 pub(crate) fn run(script: Script, click: impl FnOnce()) -> Vec<Step> {
     let _before = Before::arm(Some(Live {
         listing: false,
@@ -107,7 +106,6 @@ pub(crate) fn run(script: Script, click: impl FnOnce()) -> Vec<Step> {
 /// The lines of the menu `click` opens, picking none. Only for a function
 /// that does nothing before its menu and nothing when it is dismissed.
 /// Empty when it opened none.
-#[allow(dead_code)] // Until hireling_actions calls it.
 pub(crate) fn list(click: impl FnOnce()) -> Vec<Choice> {
     let _before = Before::arm(Some(Live {
         listing: true,
@@ -134,6 +132,17 @@ pub(crate) fn aside<R>(f: impl FnOnce() -> R) -> R {
 /// Whether a script answers this thread's menus and questions now.
 pub(crate) fn armed() -> bool {
     LIVE.with(|l| l.borrow().is_some())
+}
+
+/// Keeps a notice the act raised, for its answer: a failure is often told
+/// nowhere else.
+pub(crate) fn told(title: &str, text: &str) {
+    live(|l| {
+        l.steps.push(Step::Told {
+            title: title.trim_end_matches('.').into(),
+            text: text.into(),
+        })
+    });
 }
 
 /// Whether only a menu's lines are wanted, so nothing may be done.

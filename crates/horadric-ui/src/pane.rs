@@ -1181,6 +1181,22 @@ impl Pane {
         true
     }
 
+    /// Opens the war table, or lays it down when it is open.
+    pub fn turn_war_table(&self) {
+        self.war_table(None);
+    }
+
+    /// Looks for `words` here, as typing them into the search bar does.
+    pub fn find_words(&self, words: &str) {
+        match &self.console.folio {
+            Some(key) => folio::find_words(key, words),
+            None => {
+                self.open_search();
+                self.search_for(words.to_string());
+            }
+        }
+    }
+
     /// Opens the war table, lays it down, or with None turns it over.
     fn war_table(&self, open: Option<bool>) {
         if let Some(r) = self.retinue.borrow().as_ref() {

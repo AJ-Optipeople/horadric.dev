@@ -1474,6 +1474,10 @@ unsafe extern "system" fn app_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Not of the act a script answers: a question it raises is the human's.
+    if crate::acting::armed() {
+        return crate::acting::aside(|| unsafe { app_proc(hwnd, msg, wparam, lparam) });
+    }
     if msg == TASKBAR_CREATED.with(Cell::get) {
         with_app(|app| app.tray.show());
         return LRESULT(0);
@@ -1711,8 +1715,14 @@ unsafe extern "system" fn app_proc(
                 return LRESULT(0);
             }
             let next = OUTSIDE.with(|o| o.borrow_mut().pop_front());
-            if let Some(f) = next {
-                f();
+            match next {
+                Some(f) => f(),
+                None => {
+                    let next = HANDED.lock().ok().and_then(|mut h| h.pop_front());
+                    if let Some(f) = next {
+                        f();
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -1770,6 +1780,18 @@ fn outside(notify: HWND, f: impl FnOnce() + 'static) {
     post(notify.0 as isize, WM_HORADRIC_ACT, 0);
 }
 
+/// What [`outside_from`] was given and the message loop has not run yet.
+static HANDED: Mutex<VecDeque<Box<dyn FnOnce() + Send>>> = Mutex::new(VecDeque::new());
+
+/// [`outside`] from another thread, once it has read what `f` needs.
+/// `notify` is the app's.
+fn outside_from(notify: isize, f: impl FnOnce() + Send + 'static) {
+    if let Ok(mut h) = HANDED.lock() {
+        h.push_back(Box::new(f));
+    }
+    post(notify, WM_HORADRIC_ACT, 0);
+}
+
 /// Runs `f` on the app unless it is already borrowed.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
@@ -1789,7 +1811,10 @@ pub(crate) fn tiles_hidden() -> bool {
 fn tray_menu(hwnd: HWND) {
     let (recent, sessions, hotkeys, terminal, update, xp) = with_app(|app| {
         let xp = app.experience.lock().ok().and_then(|e| *e);
-        app.count_experience();
+        // Listing its lines for the Hireling does nothing.
+        if !crate::acting::listing() {
+            app.count_experience();
+        }
         let sessions = app
             .shared
             .registry
@@ -2782,7 +2807,7 @@ fn not_found() -> String {
 /// Puts the keyboard in the address bar of the project's browser pane,
 /// or asks in a prompt when the pane is not on the stage.
 fn go_to(key: &str) {
-    if !web::edit(key) {
+    if crate::acting::armed() || !web::edit(key) {
         ask_address(key);
     }
 }
@@ -3080,6 +3105,55 @@ fn web_menu(key: &str, tab: Option<u64>) {
     }
 }
 
+/// What a project's menu needs from its transcripts and git, the slow part
+/// of opening it.
+#[derive(Clone, Default)]
+struct ProjectRead {
+    past: Vec<Past>,
+    merges: Vec<crate::quests::runner::Merge>,
+    /// Whether a session gets a worktree, where one can be added.
+    own_trees: Option<bool>,
+}
+
+/// The last one read ahead on a thread, for the Hireling, which lists the
+/// menu and then picks from it: whose, when, and what.
+static READ_AHEAD: Mutex<Option<(String, Instant, ProjectRead)>> = Mutex::new(None);
+/// How long that is good for.
+const READ_GOOD: Duration = Duration::from_secs(15);
+
+impl ProjectRead {
+    fn of(dir: &Path, held: &[String]) -> ProjectRead {
+        std::thread::scope(|scope| {
+            let past =
+                scope.spawn(|| transcript::history(&dir.to_string_lossy(), held, HISTORY));
+            let merges = scope.spawn(|| crate::quests::runner::merges(dir));
+            // Only a repository's main tree can add worktrees.
+            let own_trees = worktree::main_tree(dir)
+                .is_some()
+                .then(|| horadric_hooks::tasks::worktrees(dir).enabled);
+            ProjectRead {
+                past: past.join().unwrap_or_default(),
+                merges: merges.join().unwrap_or_default(),
+                own_trees,
+            }
+        })
+    }
+
+    /// Reads for the project `key`, off the UI thread, and keeps it.
+    fn ahead(key: &str, dir: &Path, held: &[String]) {
+        let read = ProjectRead::of(dir, held);
+        if let Ok(mut r) = READ_AHEAD.lock() {
+            *r = Some((key.to_string(), Instant::now(), read));
+        }
+    }
+
+    fn ready(key: &str) -> Option<ProjectRead> {
+        let r = READ_AHEAD.lock().ok()?;
+        let (of, at, read) = r.as_ref()?;
+        (of == key && at.elapsed() < READ_GOOD).then(|| read.clone())
+    }
+}
+
 fn project_menu(key: &str) {
     const ADD: usize = 1;
     const ADD_CLI: usize = 10;
@@ -3112,22 +3186,16 @@ fn project_menu(key: &str) {
     let dir = with_app(|app| app.project_dir(key)).flatten();
     // Reading transcripts and asking git are the slow part of opening the
     // menu, so they are done side by side.
-    let held = with_app(|app| app.held_conversations()).unwrap_or_default();
-    let (past, mut merges, own_trees) = match &dir {
-        Some(d) => std::thread::scope(|scope| {
-            let past = scope.spawn(|| past_in(d, &held, HISTORY));
-            let merges = scope.spawn(|| crate::quests::runner::merges(d));
-            // Only a repository's main tree can add worktrees.
-            let own_trees = worktree::main_tree(d)
-                .is_some()
-                .then(|| horadric_hooks::tasks::worktrees(d).enabled);
-            (
-                past.join().unwrap_or_default(),
-                merges.join().unwrap_or_default(),
-                own_trees,
-            )
-        }),
-        None => (Vec::new(), Vec::new(), None),
+    let ready = crate::acting::armed().then(|| ProjectRead::ready(key)).flatten();
+    let ProjectRead { past, mut merges, own_trees } = match (ready, &dir) {
+        (Some(ready), _) => ready,
+        (None, Some(d)) => {
+            let held = with_app(|app| app.held_conversations()).unwrap_or_default();
+            let read = ProjectRead::of(d, &held);
+            crate::titler::want(&read.past, 0);
+            read
+        }
+        (None, None) => ProjectRead::default(),
     };
     let hosts = dir
         .as_deref()
@@ -4670,37 +4738,11 @@ impl App {
                     }
                 }
             }
-            WM_HOTKEY => match Action::from_id(wparam as i32) {
-                Some(Action::Next) => self.next_waiting(),
-                Some(Action::Listen) => self.listen_on_demand(),
-                Some(Action::Stop) => self.stop_warriv(),
-                Some(Action::Account) => post(self.notify.0 as isize, WM_HORADRIC_ACCOUNT_MENU, 0),
-                Some(Action::DictateAnywhere) => crate::dictate::anywhere::press(
-                    &self.shared,
-                    self.keys[Action::DictateAnywhere.index()].key,
-                    crate::dictate::anywhere::Purpose::Type,
-                ),
-                Some(Action::CompanionTakeOver) => crate::dictate::anywhere::press(
-                    &self.shared,
-                    self.keys[Action::CompanionTakeOver.index()].key,
-                    crate::dictate::anywhere::Purpose::HandOver,
-                ),
-                Some(Action::CompanionType) => self.companion_type(),
-                Some(Action::CompanionPause) => self.companion_pause(),
-                Some(Action::Hireling) => {
-                    // While it is seen at work, the chord is a stop before
-                    // anything else, thinking or speaking as much as acting.
-                    let stopped =
-                        crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
-                    self.hireling_chord(stopped);
+            WM_HOTKEY => {
+                if let Some(action) = Action::from_id(wparam as i32) {
+                    self.run_hotkey(action);
                 }
-                Some(Action::HirelingMute) => crate::orb::toggle_mic(),
-                Some(Action::Toggle) => {
-                    self.toggle();
-                }
-                Some(Action::Dictate) => {}
-                None => {}
-            },
+            }
             WM_TIMER if wparam == GLIDE_TIMER => {
                 crate::vsync::took(self.notify, GLIDE_TIMER);
                 self.glide();
@@ -10666,6 +10708,40 @@ impl App {
             for c in &self.clusters {
                 c.refresh();
             }
+        }
+    }
+
+    /// Does what `action`'s chord does, wherever it was called from.
+    fn run_hotkey(&mut self, action: Action) {
+        match action {
+            Action::Next => self.next_waiting(),
+            Action::Listen => self.listen_on_demand(),
+            Action::Stop => self.stop_warriv(),
+            Action::Account => post(self.notify.0 as isize, WM_HORADRIC_ACCOUNT_MENU, 0),
+            Action::DictateAnywhere => crate::dictate::anywhere::press(
+                &self.shared,
+                self.keys[Action::DictateAnywhere.index()].key,
+                crate::dictate::anywhere::Purpose::Type,
+            ),
+            Action::CompanionTakeOver => crate::dictate::anywhere::press(
+                &self.shared,
+                self.keys[Action::CompanionTakeOver.index()].key,
+                crate::dictate::anywhere::Purpose::HandOver,
+            ),
+            Action::CompanionType => self.companion_type(),
+            Action::CompanionPause => self.companion_pause(),
+            Action::Hireling => {
+                // While it is seen at work, the chord is a stop before
+                // anything else, thinking or speaking as much as acting.
+                let stopped =
+                    crate::hireling_touch::chord_down() || self.hireling_stop_if_busy();
+                self.hireling_chord(stopped);
+            }
+            Action::HirelingMute => crate::orb::toggle_mic(),
+            Action::Toggle => {
+                self.toggle();
+            }
+            Action::Dictate => {}
         }
     }
 
