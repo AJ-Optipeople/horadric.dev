@@ -313,6 +313,10 @@ pub struct SavedState {
     /// on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hireling_goals_cut: Vec<String>,
+    /// A stop still holds the running goals, also once the human spoke
+    /// again: what they said was not acted on yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_goals_stopped: bool,
     /// Messages the Hireling holds for sessions that show a prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hireling_held: Vec<crate::hireling_reach::Held>,

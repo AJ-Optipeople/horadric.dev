@@ -75,8 +75,8 @@ const SUMMON_APART: Duration = Duration::from_secs(60);
 /// them.
 const SUMMONS_MOST: u32 = 3;
 
-/// How long after the human's last sentence a stop still holds the goals
-/// at most, for a talker that hangs on it.
+/// How long the talker has for the human's sentence after a stop: past it
+/// the talker hangs, and the sentence counts as one that failed.
 const STOP_HOLDS: Duration = Duration::from_secs(5 * 60);
 
 /// What a brain whose turn the human's stop cut is told once it may go on.
@@ -180,8 +180,14 @@ struct Watch {
     /// The human stopped the Hireling, and what they said since is not
     /// seen to yet ([`App::goals_stopped`]).
     stopped: bool,
-    /// When they last said something.
+    /// When they last said something. None once that came to nothing, so
+    /// the goals wait for their next words.
     spoke: Option<Instant>,
+    /// Whether what they said was acted on: by a talker's turn that ended
+    /// well or a reflex. None while neither is known.
+    heeded: Option<bool>,
+    /// The human is to be told that the goals wait for them.
+    waits: bool,
     /// Why the last start of a goal's brain failed, by goal.
     start_errors: HashMap<String, String>,
     /// When the goals were last seen to, in unix seconds.
@@ -214,9 +220,11 @@ pub(crate) fn load(saved: &SavedState) {
     watch(|w| {
         w.untold = saved.hireling_goals_untold.clone();
         w.cut = saved.hireling_goals_cut.iter().cloned().collect();
-        // A brain still cut means the stop was not seen to yet, whether
-        // the human spoke since or not.
-        w.stopped = saved.hireling_goals_paused || !w.cut.is_empty();
+        w.stopped =
+            saved.hireling_goals_paused || saved.hireling_goals_stopped || !w.cut.is_empty();
+        // They spoke since the stop, and what became of it is lost with
+        // the app that ran before.
+        w.waits = w.stopped && !saved.hireling_goals_paused;
     });
     super::with(|s| s.paused = saved.hireling_goals_paused);
 }
@@ -229,6 +237,7 @@ pub(crate) fn save(saved: &mut SavedState) {
     saved.hireling_goals_cut = watch(|w| w.cut.iter().cloned().collect());
     // A set has no order, and another one would look like a change.
     saved.hireling_goals_cut.sort();
+    saved.hireling_goals_stopped = watch(|w| w.stopped) && goals(|g| g.running().next().is_some());
 }
 
 /// Whether an interrupt asked for `interrupts` times has a stop of the
@@ -245,6 +254,8 @@ pub(super) fn stopped() {
     watch(|w| {
         w.stopped = true;
         w.spoke = None;
+        w.heeded = None;
+        w.waits = false;
     });
 }
 
@@ -252,14 +263,53 @@ pub(super) fn stopped() {
 pub(super) fn human_spoke() {
     watch(|w| {
         w.spoke = Some(Instant::now());
+        w.heeded = None;
+        w.waits = false;
         w.summons = 0;
     });
 }
 
-/// Whether a stop is over for the goals, `since` the human's last sentence:
-/// once nothing of theirs is `open`, or it has been too long.
-fn stop_over(open: bool, since: Duration) -> bool {
-    !open || since >= STOP_HOLDS
+/// A turn of the talker's that had words of the human's ended, `ok` or in
+/// an error. With words still waiting (not `took_all`) it is no word on
+/// those: it may be the turn the stop itself cut.
+pub(super) fn turn_ended(ok: bool, took_all: bool) {
+    if took_all {
+        watch(|w| w.heeded = Some(ok && w.heeded != Some(false)));
+    }
+}
+
+/// A reflex took the human's sentence on. One it gives back is said again,
+/// which takes this back.
+pub(super) fn reflex_took() {
+    watch(|w| w.heeded = Some(true));
+}
+
+/// What a stop is to the goals once the human may speak again.
+#[derive(Debug, PartialEq)]
+enum AfterStop {
+    Holds,
+    /// What they said was acted on: the goals go on.
+    Over,
+    /// It came to nothing: the goals hold until the human's next words,
+    /// since these may have been "drop that goal".
+    Failed,
+}
+
+/// `spoke` is how long ago the human said their last sentence, `busy`
+/// whether it still waits or is worked on, `heeded` how that ended and
+/// `asked` whether the talker asked them something back.
+fn after_stop(spoke: Option<Duration>, busy: bool, heeded: Option<bool>, asked: bool) -> AfterStop {
+    let Some(since) = spoke else {
+        return AfterStop::Holds;
+    };
+    let late = since >= STOP_HOLDS;
+    match heeded {
+        _ if busy && !late => AfterStop::Holds,
+        Some(true) if asked && !late => AfterStop::Holds,
+        Some(true) => AfterStop::Over,
+        // Never taken, died with its talker, ended in an error, or hangs.
+        Some(false) | None => AfterStop::Failed,
+    }
 }
 
 /// What to do about ends nobody was told of, with the cube up and no
@@ -1008,9 +1058,10 @@ impl App {
     }
 
     /// Whether the human's stop holds the goals: until they speak again,
-    /// and then until what they said is seen to. "Drop that goal" ends the
-    /// stop when it is said, but the goal only once the talker has acted
-    /// on it, and nothing may go on for that goal in between.
+    /// and then until what they said is acted on ([`after_stop`]). "Drop
+    /// that goal" ends the stop when it is said, but the goal only once the
+    /// talker has acted on it, and nothing may go on for that goal in
+    /// between, nor when the talker never did.
     fn goals_stopped(&self) -> bool {
         if super::paused() {
             return true;
@@ -1018,17 +1069,34 @@ impl App {
         if !watch(|w| w.stopped) {
             return false;
         }
-        let since = watch(|w| w.spoke.get_or_insert_with(Instant::now).elapsed());
-        let over = stop_over(self.human_unheeded(), since);
-        if over {
-            watch(|w| w.stopped = false);
+        let (spoke, heeded) = watch(|w| (w.spoke.map(|t| t.elapsed()), w.heeded));
+        let asked = super::with(|s| s.asked);
+        match after_stop(spoke, self.human_pending(), heeded, asked) {
+            AfterStop::Holds => {}
+            AfterStop::Over => watch(|w| w.stopped = false),
+            AfterStop::Failed => watch(|w| {
+                w.spoke = None;
+                w.waits = true;
+            }),
         }
-        !over
+        watch(|w| w.stopped)
+    }
+
+    /// Tells the human, once for each time, that the goals wait for them.
+    fn goals_wait_told(&mut self) {
+        if watch(|w| std::mem::take(&mut w.waits)) {
+            self.toasts.show(
+                Kind::Waiting,
+                "Goals on hold",
+                "What you said after the stop was not carried out. Your goals wait until you \
+                 speak to the Hireling again.",
+            );
+        }
     }
 
     /// Whether the human is speaking, or what they said waits or is what
-    /// the talker works on, or it asked them something back.
-    fn human_unheeded(&self) -> bool {
+    /// the talker works on.
+    fn human_pending(&self) -> bool {
         use crate::dictate::{held, open};
         let speaking = open::hearing() || open::phone::hearing() || held::held() || held::hearing();
         let (open, talker) = super::with(|s| {
@@ -1036,8 +1104,7 @@ impl App {
                 || !s.waiting.is_empty()
                 || s.held.is_some()
                 || s.superseded
-                || s.ahead.is_some()
-                || s.asked;
+                || s.ahead.is_some();
             (open, s.talker.clone())
         });
         // One a reload left at the human's sentence is not taken up yet.
@@ -1057,6 +1124,9 @@ impl App {
         let all: Vec<Goal> = goals(|g| g.running().cloned().collect());
         self.goal_lines(&all);
         if self.goals_stopped() {
+            if !all.is_empty() {
+                self.goals_wait_told();
+            }
             return;
         }
         self.goal_tell_ended();
@@ -1117,6 +1187,18 @@ impl App {
     /// Ends the brains that have no goal: once their last turn is over,
     /// or has had its time. One a reload left behind is among them.
     fn goal_let_go(&mut self) {
+        // A brain an older build started was never written down as the
+        // Hireling's, so its calls are refused and its goal would stand
+        // still. Its goal gets a new one, also when a stop holds it: what
+        // is no longer the Hireling's is not cut by a stop either. Only by
+        // the goals' own word for it, since any session can have the name.
+        let unknown: Vec<String> = (self.folios.keys())
+            .filter(|id| !super::owned::owns(id) && goals(|g| g.by_brain(id).is_some()))
+            .cloned()
+            .collect();
+        for id in unknown {
+            self.hireling_end(&id);
+        }
         let left: Vec<String> = (self.folios.keys())
             .filter(|id| is_brain(id) && self.hireling_owns(id) && goal_of(id).is_none())
             .cloned()
@@ -1416,6 +1498,10 @@ impl App {
     /// no prompt until it is up. A goal whose brains keep dying is ended,
     /// since nothing would ever come of it.
     fn goal_brain_start(&mut self, goal: &Goal, now: u64) {
+        // One that went away by itself was ended by nobody.
+        if let Some(old) = &goal.brain {
+            super::owned::disown(old);
+        }
         goals(|g| g.set_brain(&goal.id, None));
         let at = Instant::now();
         if watch(|w| !due(w.tried.get(&goal.id).copied(), TRY_APART, at)) {
@@ -1435,8 +1521,9 @@ impl App {
             );
         };
         let id = self.unique_id(rules::GOAL_ID);
+        super::own(&id);
         let started = self.start_session(SessionSpec {
-            id: Some(id),
+            id: Some(id.clone()),
             name: Some(NAME.into()),
             args: models::brain_args(
                 &super::doer::doer_model(),
@@ -1452,12 +1539,15 @@ impl App {
             Ok(id) => {
                 watch(|w| {
                     w.start_errors.remove(&goal.id);
+                    // Its first prompt has all the human added.
+                    w.added.remove(&goal.id);
                     w.brains.insert(goal.id.clone(), Brain::new(&id, true));
                 });
                 goals(|g| g.set_brain(&goal.id, Some(id)));
             }
             // Tried again at the next look, for as often as it may be.
             Err(e) => {
+                super::owned::disown(&id);
                 eprintln!("horadric: a goal's session did not start: {e}");
                 watch(|w| w.start_errors.insert(goal.id.clone(), e.to_string()));
             }
@@ -1620,13 +1710,59 @@ mod tests {
         assert!(!is_stop(0, false));
     }
 
+    const SOON: Option<Duration> = Some(Duration::from_secs(2));
+
     #[test]
-    fn a_stop_holds_until_the_humans_words_are_seen_to_or_too_long_ago() {
-        let soon = Duration::from_secs(2);
-        assert!(!stop_over(true, soon));
-        assert!(stop_over(false, soon));
-        assert!(!stop_over(true, STOP_HOLDS - soon));
-        assert!(stop_over(true, STOP_HOLDS));
+    fn a_stop_ends_once_the_humans_words_were_acted_on() {
+        assert_eq!(after_stop(None, false, None, false), AfterStop::Holds);
+        assert_eq!(after_stop(SOON, true, None, false), AfterStop::Holds);
+        assert_eq!(after_stop(SOON, false, Some(true), false), AfterStop::Over);
+        // A doer's report being told, or a second sentence being said.
+        assert_eq!(after_stop(SOON, true, Some(true), false), AfterStop::Holds);
+        // "Which goal?" waits for its answer, but not for ever.
+        assert_eq!(after_stop(SOON, false, Some(true), true), AfterStop::Holds);
+        let late = Some(STOP_HOLDS);
+        assert_eq!(after_stop(late, false, Some(true), true), AfterStop::Over);
+    }
+
+    #[test]
+    fn a_stop_is_not_ended_by_words_that_came_to_nothing() {
+        // The talker could not start, never took them, or died: no turn
+        // with them ended.
+        assert_eq!(after_stop(SOON, false, None, false), AfterStop::Failed);
+        // Its turn ended in an error, whatever it asked before that.
+        assert_eq!(
+            after_stop(SOON, false, Some(false), true),
+            AfterStop::Failed
+        );
+        // It hangs on them.
+        assert_eq!(
+            after_stop(Some(STOP_HOLDS), true, None, false),
+            AfterStop::Failed
+        );
+    }
+
+    #[test]
+    fn what_became_of_the_humans_words_is_told_from_the_turns_that_had_them() {
+        let heeded = || watch(|w| w.heeded);
+        stopped();
+        human_spoke();
+        // The turn the stop cut ends while the new words still wait.
+        turn_ended(false, false);
+        assert_eq!(heeded(), None);
+        turn_ended(true, true);
+        assert_eq!(heeded(), Some(true));
+        // One that failed is not made good by a later one.
+        human_spoke();
+        turn_ended(false, true);
+        turn_ended(true, true);
+        assert_eq!(heeded(), Some(false));
+        // A reflex did it, then gave it back.
+        human_spoke();
+        reflex_took();
+        assert_eq!(heeded(), Some(true));
+        human_spoke();
+        assert_eq!(heeded(), None);
     }
 
     #[test]
