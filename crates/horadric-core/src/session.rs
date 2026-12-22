@@ -1089,10 +1089,14 @@ impl Session {
     }
 
     /// Whether its turn's end is only a wait on work it sent to the
-    /// background, heard of by hook or by a Folio's stream.
+    /// background. A Folio's stream tells its agents from the rest, so a
+    /// dev server it started, which never ends, does not count there. The
+    /// hooks can not tell, and count whatever was sent.
     fn waiting_on_own_work(&self) -> bool {
-        self.loot.waiting_on_own_work()
-            || self.stream_agents.as_ref().is_some_and(|a| !a.is_empty())
+        match &self.stream_agents {
+            Some(agents) => !agents.is_empty() || self.loot.waiting,
+            None => self.loot.waiting_on_own_work(),
+        }
     }
 
     /// Takes what a Folio's stream says runs in the background: how many
@@ -1885,17 +1889,40 @@ mod tests {
         s.apply(&ev("UserPromptSubmit"), now());
         s.apply(&launched("a1", "toolu_a"), now());
         s.apply(&launched("a2", "toolu_b"), now());
-        // A dev server beside them, which the count alone cannot tell apart.
+        // A dev server of its own beside them, which outlives them.
+        s.apply(
+            &HookEvent {
+                tool_name: Some("Bash".into()),
+                tool_input: Some(
+                    serde_json::json!({ "command": "npm run dev", "run_in_background": true }),
+                ),
+                tool_response: Some(serde_json::json!({ "backgroundTaskId": "b1" })),
+                tool_use_id: Some("toolu_dev".into()),
+                ..ev("PostToolUse")
+            },
+            now(),
+        );
         s.hear_stream(Some(3), Some(vec![explore("a1"), explore("a2")]));
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Working);
         s.hear_stream(Some(2), Some(vec![explore("a2")]));
-        assert_eq!(s.loot.outstanding, ["toolu_b"]);
+        assert_eq!(s.loot.outstanding, ["toolu_b", "toolu_dev"]);
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Working);
         s.hear_stream(Some(1), Some(vec![]));
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Done);
+        assert_eq!(s.loot.outstanding, ["toolu_dev"]);
+        // Asleep on a wakeup it set is still a wait.
+        s.apply(
+            &HookEvent {
+                tool_name: Some("ScheduleWakeup".into()),
+                ..ev("PostToolUse")
+            },
+            now(),
+        );
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
     }
 
     #[test]

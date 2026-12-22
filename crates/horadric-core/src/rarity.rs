@@ -68,7 +68,8 @@ pub struct Loot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
     pub agent: String,
-    /// The tool use id of the call that sent it, as `outstanding` has it.
+    /// The tool use id of the call that sent it, or that resumed it, as
+    /// `outstanding` has it.
     pub call: String,
     /// It sent work of its own to the background. It then stops to wait on
     /// that and wakes again, so its `SubagentStop` is not its end.
@@ -76,13 +77,24 @@ pub struct Sent {
     pub nests: bool,
 }
 
-/// The tool use ids, empty where none is quoted, of the
-/// `<task-notification>` blocks in a prompt that say their work ended.
+/// What a notification says ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    /// The tool use id of the call that sent it, empty where none is
+    /// quoted: an agent that waited on work of its own names only itself
+    /// when it ends at last.
+    pub call: String,
+    /// Its task id, which for an agent is the agent's own.
+    pub task: String,
+}
+
+/// The work that the `<task-notification>` blocks in a prompt say ended.
 /// Hooks say when background work starts but not when it ends; the
 /// notification that wakes the session is the only word of it. An agent
 /// that stopped while work of its own still runs is reported as completed
-/// with a note that it may resume, so it has not ended.
-pub fn ended_tasks(prompt: &str) -> Vec<String> {
+/// with a note that it may resume, so it has not ended. One "stopped" was
+/// cut off with the process that ran it.
+pub fn ended_tasks(prompt: &str) -> Vec<Ended> {
     let tag = |chunk: &str, name: &str| -> Option<String> {
         let rest = chunk.split(&format!("<{name}>")).nth(1)?;
         Some(rest.split(&format!("</{name}>")).next()?.trim().to_string())
@@ -93,20 +105,24 @@ pub fn ended_tasks(prompt: &str) -> Vec<String> {
         .map(|chunk| chunk.split("</task-notification>").next().unwrap_or(chunk))
         .filter(|chunk| {
             tag(chunk, "status")
-                .is_some_and(|s| matches!(s.as_str(), "completed" | "failed" | "killed"))
+                .is_some_and(|s| matches!(s.as_str(), "completed" | "failed" | "killed" | "stopped"))
         })
         .filter(|chunk| {
             !tag(chunk, "summary")
                 .is_some_and(|s| s.ends_with("waiting on its own background work"))
         })
-        .map(|chunk| tag(chunk, "tool-use-id").unwrap_or_default())
+        .map(|chunk| Ended {
+            call: tag(chunk, "tool-use-id").unwrap_or_default(),
+            task: tag(chunk, "task-id").unwrap_or_default(),
+        })
         .collect()
 }
 
 /// Whether a tool call that returned left work running behind it: sent to
 /// the background, a Monitor, or a command moved there when it ran past
 /// its timeout. An Agent call may go there with nothing in its input to
-/// say so, and then only the response tells.
+/// say so, and then only the response tells. So does a message that woke a
+/// finished agent, which goes to work again there.
 fn backgrounded(tool: &str, input: Option<&Value>, response: Option<&Value>) -> bool {
     tool == "Monitor"
         || input
@@ -117,7 +133,12 @@ fn backgrounded(tool: &str, input: Option<&Value>, response: Option<&Value>) -> 
             r.get("backgroundTaskId").is_some_and(|v| !v.is_null())
                 || r.get("isAsync").and_then(Value::as_bool) == Some(true)
                 || r.get("status").and_then(Value::as_str) == Some("async_launched")
+                || agent_of(r, "resumedAgentId").is_some()
         })
+}
+
+fn agent_of<'a>(response: &'a Value, key: &str) -> Option<&'a str> {
+    (response.get(key).and_then(Value::as_str)).filter(|id| !id.is_empty())
 }
 
 /// The tools that write files. A shell command may too, which the
@@ -131,10 +152,17 @@ impl Loot {
         match event.hook_event_name.as_str() {
             "UserPromptSubmit" if !event.is_subagent() => {
                 self.waiting = false;
-                for id in ended_tasks(event.user_prompt.as_deref().unwrap_or_default()) {
+                for over in ended_tasks(event.user_prompt.as_deref().unwrap_or_default()) {
+                    // By the agent only where no call is quoted: a late
+                    // word on its first run must not end the one it was
+                    // resumed for.
+                    if over.call.is_empty() && self.sent.iter().any(|s| s.agent == over.task) {
+                        self.end_agents(|s| s.agent == over.task);
+                        continue;
+                    }
                     // A notification for work not heard starting ends one
                     // whose hook gave no id, if there is one.
-                    let at = self.outstanding.iter().position(|o| *o == id);
+                    let at = self.outstanding.iter().position(|o| *o == over.call);
                     let at = at.or_else(|| self.outstanding.iter().position(String::is_empty));
                     if let Some(at) = at {
                         let call = self.outstanding.remove(at);
@@ -183,6 +211,15 @@ impl Loot {
             }
             return;
         }
+        // One stopped mid turn may be told of inside that turn, with no
+        // prompt to end it here.
+        if tool == "TaskStop" {
+            let stopped = (event.tool_response.as_ref()).and_then(|r| agent_of(r, "task_id"));
+            if let Some(id) = stopped.filter(|_| ok) {
+                self.end_agents(|s| s.agent == id);
+            }
+            return;
+        }
         // One sent to the background reports back at once, before it ran.
         // A subagent's own is the subagent's to wait on: its notification
         // never reaches the session's prompt, and the agent itself is
@@ -203,9 +240,7 @@ impl Loot {
             }
             let call = event.tool_use_id.clone().unwrap_or_default();
             let agent = (event.tool_response.as_ref())
-                .and_then(|r| r.get("agentId"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty());
+                .and_then(|r| agent_of(r, "agentId").or_else(|| agent_of(r, "resumedAgentId")));
             if let Some(agent) = agent.filter(|_| !call.is_empty()) {
                 self.sent.push(Sent {
                     agent: agent.to_string(),
@@ -615,6 +650,78 @@ mod tests {
         assert_eq!(l.outstanding, ["toolu_dev"]);
     }
 
+    /// A notification that names only the agent, as Claude Code's do once
+    /// the agent has waited on work of its own.
+    fn told_of(agent: &str, status: &str, summary: &str) -> HookEvent {
+        prompt(&format!(
+            "<task-notification>\n<task-id>{agent}</task-id>\n<output-file>x</output-file>\n\
+             <status>{status}</status>\n<summary>{summary}</summary>\n</task-notification>"
+        ))
+    }
+
+    #[test]
+    fn an_agent_that_waited_on_its_own_work_ends_by_its_own_id() {
+        let waits = "Agent \"x\" is waiting on its own background work";
+        let mut l = Loot::default();
+        l.hear(&with_id(background_bash(), "toolu_dev"));
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&by("a1", with_id(background_bash(), "toolu_nested")));
+        l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
+        l.hear(&prompt(&ended("toolu_a", waits)));
+        l.hear(&told_of("a1", "completed", waits));
+        assert_eq!(l.outstanding, ["toolu_dev", "toolu_a"]);
+        l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
+        l.hear(&told_of("a1", "completed", "Agent \"x\" finished"));
+        assert_eq!(l.outstanding, ["toolu_dev"]);
+        assert!(l.sent.is_empty());
+    }
+
+    #[test]
+    fn work_cut_off_with_its_process_is_over() {
+        let mut l = Loot::default();
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&told_of("a1", "stopped", "Background agent \"x\" didn't finish"));
+        assert!(!l.waiting_on_own_work());
+    }
+
+    fn messaged(response: Value, call: &str) -> HookEvent {
+        HookEvent {
+            tool_response: Some(response),
+            ..with_id(tool("PostToolUse", "SendMessage", json!({ "to": "a1" })), call)
+        }
+    }
+
+    #[test]
+    fn a_message_that_wakes_an_agent_sends_it_out_again() {
+        let mut l = Loot::default();
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&by("a1", HookEvent::synthetic("SubagentStop")));
+        // Queued for one still at work, or sent to another session.
+        l.hear(&messaged(json!({ "success": true, "queuedForAgent": true }), "toolu_q"));
+        assert!(!l.waiting_on_own_work());
+        l.hear(&messaged(json!({ "success": true, "resumedAgentId": "a1" }), "toolu_m"));
+        assert!(l.waiting_on_own_work());
+        // Its first run's word comes late.
+        l.hear(&prompt(&ended("toolu_a", "Agent \"x\" finished")));
+        assert!(l.waiting_on_own_work());
+        l.hear(&prompt(&ended("toolu_m", "Agent \"x\" finished")));
+        assert!(!l.waiting_on_own_work());
+    }
+
+    #[test]
+    fn an_agent_stopped_by_its_session_is_over() {
+        let stop = |hook: &str, id: &str| HookEvent {
+            tool_response: Some(json!({ "task_id": id, "task_type": "local_agent" })),
+            ..tool(hook, "TaskStop", json!({ "task_id": id }))
+        };
+        let mut l = Loot::default();
+        l.hear(&launched("a1", "toolu_a"));
+        l.hear(&launched("a2", "toolu_b"));
+        l.hear(&stop("PostToolUse", "a1"));
+        l.hear(&stop("PostToolUseFailure", "a2"));
+        assert_eq!(l.outstanding, ["toolu_b"]);
+    }
+
     #[test]
     fn an_agent_with_work_of_its_own_outlives_its_stop() {
         let mut l = Loot::default();
@@ -670,7 +777,8 @@ mod tests {
     #[test]
     fn only_completed_failed_or_killed_notifications_end_work() {
         let text = "<task-notification><tool-use-id>a</tool-use-id><status>running</status></task-notification>            <task-notification><tool-use-id>b</tool-use-id><status>failed</status></task-notification>            <task-notification><status>completed</status></task-notification>";
-        assert_eq!(ended_tasks(text), vec!["b".to_string(), String::new()]);
+        let calls: Vec<String> = ended_tasks(text).into_iter().map(|e| e.call).collect();
+        assert_eq!(calls, vec!["b".to_string(), String::new()]);
         assert!(ended_tasks("no notice here").is_empty());
     }
 

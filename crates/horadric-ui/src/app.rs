@@ -4912,7 +4912,10 @@ impl App {
             if let Ok(mut r) = self.shared.registry.lock() {
                 let now = SystemTime::now();
                 r.apply(&id, &HookEvent::synthetic(HookEvent::REGISTER), now);
-                if busy {
+                // Between turns with agents out is not idle: an account
+                // switch would end them.
+                let waits = r.get(&id).is_some_and(|s| s.loot.waiting_on_own_work());
+                if busy || waits {
                     r.apply(&id, &HookEvent::synthetic("PreToolUse"), now);
                 }
             }
@@ -5846,6 +5849,10 @@ impl App {
                     r.apply(id, &register, SystemTime::now());
                 }
                 if let Some(s) = r.get_mut(id) {
+                    // What an earlier process sent out ended with it.
+                    if !attach {
+                        s.loot.forget_work();
+                    }
                     if let Some((w, _)) = &fresh {
                         s.worktree = Some(w.clone());
                     }
@@ -9425,6 +9432,9 @@ impl App {
             r.apply(id, &register, SystemTime::now());
             if let Some(s) = r.get_mut(id) {
                 s.shell = false;
+                // A new process has none of the old one's work out, and one
+                // reattached lists its own in its replay.
+                s.loot.forget_work();
                 if let Some(conversation) = resume {
                     s.claude_session_id = Some(conversation.to_string());
                     s.prompted = true;
