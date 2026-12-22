@@ -307,6 +307,10 @@ pub struct Session {
     /// mod's roster says nothing.
     #[serde(skip)]
     pub stream_agents: Option<Vec<(String, String)>>,
+    /// The background shells its stream says run and that end by
+    /// themselves, a build or a test run, by task id.
+    #[serde(skip)]
+    pub stream_builds: Vec<String>,
     /// Its hirelings, each kept whole, and the main loop's tools this
     /// turn: the retinue and the war table.
     #[serde(skip)]
@@ -416,6 +420,7 @@ impl Session {
             heavy: None,
             heard_at: None,
             stream_agents: None,
+            stream_builds: Vec::new(),
             band: Default::default(),
             prompted_at: None,
             last_prompt: None,
@@ -453,10 +458,14 @@ impl Session {
     /// Whether the agent can be stopped and resumed, as switching accounts
     /// does, without losing anything: it is not in the middle of a turn,
     /// and nothing was typed since its last prompt went in. A question it
-    /// waits on comes back with the resume. One a usage limit stopped is
-    /// free whatever was typed: on this account it can do nothing more.
+    /// waits on comes back with the resume. A build or an agent a Folio's
+    /// stream says runs would end with it, whatever the phase; a dev server
+    /// it left running would too, but nothing is lost with that. One a
+    /// usage limit stopped is free whatever was typed or runs: on this
+    /// account it can do nothing more.
     pub fn free_to_restart(&self, typed: Option<SystemTime>) -> bool {
-        !self.shell && (self.limited() || !self.phase.mid_turn() && self.no_draft(typed))
+        !self.shell && (self.limited()
+                || !self.phase.mid_turn() && self.no_draft(typed) && !self.stream_at_work())
     }
 
     /// The cyber safeguard refused this session's last main loop turn, for
@@ -913,6 +922,7 @@ impl Session {
                 self.agent_types.clear();
                 self.roster = None;
                 self.stream_agents = None;
+                self.stream_builds.clear();
                 self.compacting = false;
                 // A `SessionStart` after a compaction is the same
                 // conversation going on, its list and its model with it.
@@ -1089,28 +1099,37 @@ impl Session {
     }
 
     /// Whether its turn's end is only a wait on work it sent to the
-    /// background. A Folio's stream tells its agents from the rest, so a
-    /// dev server it started, which never ends, does not count there. The
+    /// background. A Folio's stream tells its agents and builds from the
+    /// rest, so a dev server, which never ends, does not count there. The
     /// hooks can not tell, and count whatever was sent.
     fn waiting_on_own_work(&self) -> bool {
         match &self.stream_agents {
-            Some(agents) => !agents.is_empty() || self.loot.waiting,
+            Some(_) => self.stream_at_work() || self.loot.waiting,
             None => self.loot.waiting_on_own_work(),
         }
     }
 
+    /// Whether a Folio's stream says something runs that will end.
+    fn stream_at_work(&self) -> bool {
+        self.stream_agents.as_ref().is_some_and(|a| !a.is_empty())
+            || !self.stream_builds.is_empty()
+    }
+
     /// Takes what a Folio's stream says runs in the background: how many
-    /// tasks, and the agents among them, each None until the CLI has said.
+    /// tasks, and the agents among them, each None until the CLI has said,
+    /// and which of the shells among them end by themselves.
     /// Hooks only hear them start, and a headless wake for a finished one
     /// posts no prompt to say so.
     pub fn hear_stream(
         &mut self,
         background: Option<usize>,
         agents: Option<Vec<(String, String)>>,
+        builds: Vec<String>,
     ) {
         if background == Some(0) {
             self.loot.forget_work();
         }
+        self.stream_builds = builds;
         // A dev server left running must not keep a finished agent at work.
         if let Some(running) = &agents {
             self.loot.agents_running(running);
@@ -1902,14 +1921,14 @@ mod tests {
             },
             now(),
         );
-        s.hear_stream(Some(3), Some(vec![explore("a1"), explore("a2")]));
+        s.hear_stream(Some(3), Some(vec![explore("a1"), explore("a2")]), vec![]);
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Working);
-        s.hear_stream(Some(2), Some(vec![explore("a2")]));
+        s.hear_stream(Some(2), Some(vec![explore("a2")]), vec![]);
         assert_eq!(s.loot.outstanding, ["toolu_b", "toolu_dev"]);
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Working);
-        s.hear_stream(Some(1), Some(vec![]));
+        s.hear_stream(Some(1), Some(vec![]), vec![]);
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Done);
         assert_eq!(s.loot.outstanding, ["toolu_dev"]);
@@ -1926,10 +1945,31 @@ mod tests {
     }
 
     #[test]
+    fn a_build_out_holds_a_folio_and_its_restart_and_a_dev_server_does_not() {
+        let mut s = Session::new("t", "t", "C:/repo");
+        s.apply(&ev("UserPromptSubmit"), now());
+        s.hear_stream(Some(2), Some(vec![]), vec!["h1".into()]);
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Working);
+        assert!(!s.free_to_restart(None));
+        // Whatever the tile came to say meanwhile.
+        s.phase = Phase::Done;
+        assert!(!s.free_to_restart(None));
+        s.phase = Phase::Waiting(WaitReason::Error(RATE_LIMIT.into()));
+        assert!(s.free_to_restart(None), "a limit leaves it nothing to do");
+
+        s.phase = Phase::Working;
+        s.hear_stream(Some(1), Some(vec![]), vec![]);
+        s.apply(&ev("Stop"), now());
+        assert_eq!(s.phase, Phase::Done, "only the dev server runs on");
+        assert!(s.free_to_restart(None));
+    }
+
+    #[test]
     fn a_stream_that_has_not_spoken_ends_nothing() {
         let mut s = Session::new("t", "t", "C:/repo");
         s.apply(&launched("a1", "toolu_a"), now());
-        s.hear_stream(None, None);
+        s.hear_stream(None, None, vec![]);
         s.apply(&ev("Stop"), now());
         assert_eq!(s.phase, Phase::Working);
     }

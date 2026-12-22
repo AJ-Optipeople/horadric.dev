@@ -9502,7 +9502,11 @@ impl App {
         if let Some(c) = conversation {
             session.follow(&c, SystemTime::now());
         }
-        session.hear_stream(state.background, state.agents.clone());
+        session.hear_stream(
+            state.background,
+            state.agents.clone(),
+            state.builds.clone(),
+        );
         // A terminal's title comes from the transcript as hooks fire; a
         // Folio's from its stream as soon as the CLI made one up.
         if let (Some(t), None) = (&state.title, &session.title) {

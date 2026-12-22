@@ -56,6 +56,9 @@ pub struct State {
     /// said: the tile's sparks before the mod's roster speaks, or with no
     /// mod at all. The mod runs headless and its roster wins.
     pub agents: Option<Vec<(String, String)>>,
+    /// The shells among them that end by themselves, by task id: a build
+    /// or a test run, which the turn's end is a wait on.
+    pub builds: Vec<String>,
     /// How the last turn failed, as a `StopFailure` names it, with what
     /// Claude said of it: the tile shows the error, and a usage limit
     /// switches account.
@@ -246,6 +249,7 @@ mod tests {
             finished: true,
             background: None,
             agents: None,
+            builds: Vec::new(),
             failed: None,
             ask: None,
             model: None,
@@ -295,12 +299,41 @@ mod tests {
     }
 
     #[test]
+    fn a_reattached_tile_works_until_its_test_run_ends() {
+        let now = std::time::SystemTime::now();
+        let mut s = horadric_core::Session::new("t", "t", "C:/repo");
+        s.apply(&HookEvent::synthetic(HookEvent::REGISTER), now);
+        // A dev server runs on beside it, and after it.
+        for (builds, resync, phase) in [
+            (vec!["h1".to_string()], true, Phase::Working),
+            (vec!["h1".to_string()], false, Phase::Working),
+            (vec![], false, Phase::Done),
+        ] {
+            let state = State {
+                background: Some(builds.len() + 1),
+                agents: Some(vec![]),
+                builds,
+                ..at_rest()
+            };
+            s.hear_stream(state.background, state.agents.clone(), state.builds.clone());
+            if let Some(e) = state.event(&s.phase, None, resync) {
+                s.apply(&e, now);
+            }
+            assert_eq!(s.phase, phase);
+        }
+    }
+
+    #[test]
     fn a_reattached_tile_works_until_its_last_agent_ends() {
         let now = std::time::SystemTime::now();
         let mut s = horadric_core::Session::new("t", "t", "C:/repo");
         s.apply(&HookEvent::synthetic(HookEvent::REGISTER), now);
         let mut hear = |state: State, resync: bool| {
-            s.hear_stream(state.background, state.agents.clone());
+            s.hear_stream(
+                state.background,
+                state.agents.clone(),
+                state.builds.clone(),
+            );
             if let Some(e) = state.event(&s.phase, None, resync) {
                 s.apply(&e, now);
             }

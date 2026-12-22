@@ -294,6 +294,7 @@ impl Chat {
                     .map(|t| (t.task_id.clone(), t.agent_type.clone()))
                     .collect()
             }),
+            builds: self.folio.builds_at_work(),
             failed: (self.folio.failed.clone()).map(|kind| (kind, self.folio.last_reply())),
             ask: self.folio.first_ask(),
             model: self.folio.model.clone(),

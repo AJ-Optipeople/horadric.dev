@@ -2433,6 +2433,41 @@ impl Folio {
         self.settle_turn() || was || rested
     }
 
+    /// The task ids of the background shells the main loop started whose
+    /// command ends by itself, see [`crate::rarity::ends_by_itself`]: its
+    /// turn's end is a wait on them. Only those the CLI lists as running,
+    /// so one gone from the list, or never on it, holds nothing. Read from
+    /// the page rather than from the hooks, so a replay finds them too.
+    pub fn builds_at_work(&self) -> Vec<String> {
+        let mut left: HashSet<&str> = (self.background.iter())
+            .filter(|t| !t.ambient && !t.is_agent())
+            .map(|t| t.task_id.as_str())
+            .collect();
+        let mut out = Vec::new();
+        // A dev server's command is found once near the end or not at all,
+        // so a day of blocks is walked only while something runs.
+        for block in self.blocks.iter().rev() {
+            if left.is_empty() {
+                break;
+            }
+            let Block::Tools(steps) = block else {
+                continue;
+            };
+            for step in steps {
+                let Some(ResultKind::Shell(sh)) = step.result.as_ref().map(|r| &r.kind) else {
+                    continue;
+                };
+                let Some(id) = sh.background.as_deref() else {
+                    continue;
+                };
+                if left.remove(id) && crate::rarity::ends_by_itself(&sh.command) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// How many agents work in the background, such as subagents started
     /// with run_in_background: they go on after the turn's result, until
     /// the CLI wakes Claude with what they found.
@@ -3349,6 +3384,93 @@ mod tests {
         f.feed(&set(shell));
         assert_eq!(f.agents_at_work(), 0, "the set replaces, it does not add");
         assert_eq!(f.background.len(), 1);
+    }
+
+    /// The CLI's list of background shells, by id.
+    fn shells_listed(ids: &[&str]) -> String {
+        let tasks: Vec<Value> = (ids.iter())
+            .map(|id| serde_json::json!({"task_id": id, "task_type": "local_bash", "description": "d"}))
+            .collect();
+        serde_json::json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks})
+            .to_string()
+    }
+
+    /// A Bash call sent to the background as shell `id`, and its answer.
+    fn shell_sent(id: &str, command: &str) -> [String; 2] {
+        let call = format!("toolu_{id}");
+        [
+            serde_json::json!({"type": "assistant", "message": {"id": format!("msg_{id}"), "role": "assistant",
+                "content": [{"type": "tool_use", "id": call, "name": "Bash",
+                    "input": {"command": command, "run_in_background": true}}]}}),
+            serde_json::json!({"type": "user", "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": call, "content": "Running"}]},
+                "tool_use_result": {"stdout": "", "stderr": "", "interrupted": false, "backgroundTaskId": id}}),
+        ]
+        .map(|v| v.to_string())
+    }
+
+    const HEAVY: &str = "cd repo && horadric heavy -- cargo test";
+
+    #[test]
+    fn a_build_in_the_background_is_at_work_until_it_leaves_the_list() {
+        // Its answer and the list that has it come in either order.
+        for listed_first in [false, true] {
+            let mut f = Folio::new();
+            let mut lines = shell_sent("h1", HEAVY).to_vec();
+            lines.insert(if listed_first { 1 } else { 2 }, shells_listed(&["h1"]));
+            for line in &lines[..2] {
+                f.feed(line);
+                assert!(f.builds_at_work().is_empty(), "one of the two is missing");
+            }
+            f.feed(&lines[2]);
+            assert_eq!(f.builds_at_work(), ["h1"]);
+            f.feed(&shells_listed(&[]));
+            assert!(f.builds_at_work().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_list_from_before_a_build_does_not_end_it() {
+        let mut f = Folio::new();
+        for line in shell_sent("d1", "npm run dev") {
+            f.feed(&line);
+        }
+        for line in shell_sent("h1", HEAVY) {
+            f.feed(&line);
+        }
+        f.feed(&shells_listed(&["d1"]));
+        assert!(f.builds_at_work().is_empty(), "a dev server alone is no wait");
+        f.feed(&shells_listed(&["d1", "h1"]));
+        assert_eq!(f.builds_at_work(), ["h1"]);
+        // The build ends first, and the server runs on.
+        f.feed(&shells_listed(&["d1"]));
+        assert!(f.builds_at_work().is_empty());
+    }
+
+    #[test]
+    fn a_build_over_before_its_answer_came_is_not_at_work() {
+        let mut f = Folio::new();
+        let [call, answer] = shell_sent("h1", HEAVY);
+        f.feed(&call);
+        f.feed(&shells_listed(&["h1"]));
+        f.feed(&shells_listed(&[]));
+        f.feed(&answer);
+        assert!(f.builds_at_work().is_empty());
+        // Nor one the list only knows by another id.
+        f.feed(&shells_listed(&["other"]));
+        assert!(f.builds_at_work().is_empty());
+    }
+
+    #[test]
+    fn a_killed_build_is_not_at_work() {
+        let mut f = Folio::new();
+        for line in shell_sent("h1", HEAVY) {
+            f.feed(&line);
+        }
+        f.feed(&shells_listed(&["d1", "h1"]));
+        assert_eq!(f.builds_at_work(), ["h1"]);
+        f.feed(r#"{"type":"system","subtype":"task_notification","task_id":"h1","status":"killed","summary":"s"}"#);
+        assert!(f.builds_at_work().is_empty());
     }
 
     #[test]

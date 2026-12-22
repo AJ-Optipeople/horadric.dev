@@ -340,6 +340,154 @@ fn program(word: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
+/// One simple command of a line, and how the shell comes to it.
+#[derive(Debug, Default)]
+struct Command {
+    /// Its words, with the quotes round them gone.
+    words: Vec<String>,
+    /// It reads what the one before it prints.
+    piped: bool,
+    /// The shell goes on without waiting for it, a single `&` after it.
+    let_go: bool,
+}
+
+/// The commands of a Bash or PowerShell line. Unlike [`simple_commands`]
+/// it knows quotes, since a path or an argument may hold a separator.
+fn commands(line: &str) -> Vec<Command> {
+    let mut out: Vec<Command> = Vec::new();
+    let mut now = Command::default();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars().peekable();
+    let mut last = ' ';
+    while let Some(c) = chars.next() {
+        let before = std::mem::replace(&mut last, c);
+        match c {
+            '\'' | '"' => {
+                let w = word.get_or_insert_with(String::new);
+                while let Some(q) = chars.next() {
+                    match q {
+                        _ if q == c => break,
+                        '\\' if c == '"' && chars.peek() == Some(&'"') => {
+                            w.extend(chars.next());
+                        }
+                        _ => w.push(q),
+                    }
+                }
+            }
+            '#' if word.is_none() => while chars.next_if(|n| *n != '\n').is_some() {},
+            // `2>&1` and `&>file` send output on; they start nothing.
+            '&' if before == '>' || chars.peek() == Some(&'>') => {
+                word.get_or_insert_with(String::new).push(c);
+            }
+            '&' | '|' | ';' | '\n' | '(' | ')' => {
+                now.words.extend(word.take());
+                let twice = matches!(c, '&' | '|') && chars.next_if_eq(&c).is_some();
+                let started = !now.words.is_empty();
+                if started {
+                    // PowerShell's `&` in front of a program has nothing
+                    // before it, so it lets go of nothing.
+                    now.let_go = c == '&' && !twice;
+                    out.push(std::mem::take(&mut now));
+                }
+                if started || !matches!(c, '&' | '\n') {
+                    now.piped = c == '|' && !twice;
+                }
+            }
+            c if c.is_whitespace() => now.words.extend(word.take()),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    now.words.extend(word);
+    if !now.words.is_empty() {
+        out.push(now);
+    }
+    out
+}
+
+/// Whether a command sent to the background ends by itself, so its session
+/// waits on it: one run through `horadric heavy`, which never holds a
+/// server or a watcher, or a plain cargo build, test or check. Anything
+/// not known for certain does not, since a server taken for a build would
+/// leave its session at work for good.
+pub fn ends_by_itself(line: &str) -> bool {
+    let all = commands(line);
+    // What comes before had to end for the build to be reached, and what
+    // the build is piped into ends with it.
+    let Some(at) = all.iter().rposition(|c| builds(&c.words)) else {
+        return false;
+    };
+    let starts_more = all.iter().any(|c| c.let_go);
+    let loops = all.iter().any(|c| c.words[0] == "while");
+    let mut piped = true;
+    let ends = all[at + 1..].iter().all(|c| {
+        piped &= c.piped;
+        piped || only_tells(&c.words)
+    });
+    ends && !starts_more && !loops
+}
+
+/// A command's words from its program on: a shell's keywords, variables
+/// set for it, and a `timeout` round it are not the program.
+fn from_program(words: &[String]) -> &[String] {
+    let mut rest = words;
+    while let Some(w) = rest.first() {
+        let skip = match w.as_str() {
+            "if" | "then" | "else" | "do" | "done" | "fi" | "{" | "}" | "!" | "time" | "env" => 1,
+            "timeout" => 2,
+            w if w.contains('=') && !w.starts_with('-') => 1,
+            _ => break,
+        };
+        rest = rest.get(skip..).unwrap_or_default();
+    }
+    rest
+}
+
+fn builds(words: &[String]) -> bool {
+    let words = from_program(words);
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let cargo = |words: &[String]| -> Option<String> {
+        (words.first().is_some_and(|w| program(w) == "cargo")).then(|| {
+            (words[1..].iter())
+                .find(|w| !w.starts_with(['+', '-']))
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    // Its path is long, so it is often put in a variable first.
+    let horadric = program(first) == "horadric" || first.starts_with('$');
+    if horadric && words.get(1).is_some_and(|w| w == "heavy") {
+        let rest = &words[2..];
+        let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
+        return cargo(from_program(rest)).is_none_or(|c| !matches!(c.as_str(), "run" | "r" | "watch"));
+    }
+    cargo(words).is_some_and(|c| {
+        matches!(
+            c.as_str(),
+            "build" | "b" | "test" | "t" | "check" | "c" | "nextest"
+        )
+    })
+}
+
+/// A command that looks at or says how the build went, and ends.
+fn only_tells(words: &[String]) -> bool {
+    let words = from_program(words);
+    let Some(first) = words.first() else {
+        return true;
+    };
+    let follows = words[1..]
+        .iter()
+        .any(|w| matches!(w.to_lowercase().as_str(), "-f" | "--follow" | "-wait"));
+    !follows
+        && matches!(
+            program(first).as_str(),
+            "echo" | "printf" | "cat" | "head" | "tail" | "grep" | "sed" | "wc" | "ls" | "cd"
+                | "exit" | "true" | "git" | "get-content" | "select-string" | "write-output"
+                | "write-host"
+        )
+}
+
 /// Whether a shell command line runs a test suite.
 pub fn runs_tests(line: &str) -> bool {
     simple_commands(line).iter().any(|words| {
@@ -400,6 +548,59 @@ mod tests {
 
     fn bash(hook: &str, command: &str) -> HookEvent {
         tool(hook, "Bash", json!({ "command": command }))
+    }
+
+    #[test]
+    fn a_command_through_heavy_ends_by_itself_however_it_is_called() {
+        for line in [
+            "horadric heavy -- cargo test -p horadric-core rarity",
+            "C:/Users/me/AppData/Local/Programs/Horadric/horadric.exe heavy -- npm test",
+            r#""C:\Program Files\Horadric\horadric.exe" heavy -- cargo build --release"#,
+            r#"& "C:\Program Files\Horadric\horadric.exe" heavy -- cargo test"#,
+            "cd \"C:/my repo\" && horadric heavy -- cargo test > out.txt 2>&1; echo \"core $?\"; tail -30 out.txt",
+            "Set-Location C:\\repo; & horadric heavy -- cargo test | Select-Object -Last 20",
+            "SHELL_TIMEOUT=180 timeout 600 horadric heavy -- sh -c \"npm run lint && npm test\" 2>&1 | tail -15",
+            "H=/c/x/horadric.exe\n# the tests; run & wait\n\"$H\" heavy -- cargo test",
+            "git status && if horadric heavy -- cargo test; then echo ok; fi",
+        ] {
+            assert!(ends_by_itself(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_plain_cargo_build_test_or_check_ends_by_itself() {
+        for line in [
+            "cargo build --release",
+            "cargo +nightly test -p x 2>&1 | tail -5",
+            "cd x && cargo check",
+        ] {
+            assert!(ends_by_itself(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_server_a_watcher_or_a_stranger_does_not_end_by_itself() {
+        for line in [
+            "",
+            "npm run dev",
+            "cargo run",
+            "cargo watch -x test",
+            "horadric heavy -- cargo run",
+            "horadric app",
+            "tail -f build.log",
+            "sleep 600",
+            "echo \"horadric heavy -- cargo test\"",
+            "grep 'horadric heavy' log; npm run dev",
+            // A build with a server started beside it, or after it.
+            "npm run dev & horadric heavy -- cargo test",
+            "cargo build && ./target/debug/server",
+            "cargo build; npm run dev",
+            "cargo test; tail -f log",
+            "cargo build | tail -3 && npm start",
+            "while true; do cargo test; sleep 5; done",
+        ] {
+            assert!(!ends_by_itself(line), "{line}");
+        }
     }
 
     #[test]
