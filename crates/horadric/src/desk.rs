@@ -44,10 +44,6 @@ const WAKE_EVERY: Duration = Duration::from_secs(1);
 /// failure is told when it happens rather than at the end of the wait.
 const STATE_EVERY: u32 = 3;
 
-/// One opening at a time in this process: a second call waits for the
-/// first's and then finds the desk open.
-static WAKING: Mutex<()> = Mutex::new(());
-
 /// After an opening that failed, was refused or never got ready, the
 /// desk is not opened again for this long: every call would otherwise
 /// put the same prompt before the human again. Not for the Hireling,
@@ -55,6 +51,8 @@ static WAKING: Mutex<()> = Mutex::new(());
 const OPEN_AGAIN_AFTER: Duration = Duration::from_secs(120);
 
 /// The last opening that came to nothing in this process: when, and why.
+/// Locked for as long as an opening takes, so there is one at a time: a
+/// second call waits for the first's and then finds the desk open.
 type Held = Mutex<Option<(Instant, String)>>;
 
 static HELD: Held = Mutex::new(None);
@@ -223,7 +221,6 @@ impl Desk {
             return Err(CLOSED.into());
         };
         // A poisoned lock is only a call that panicked while it waited.
-        let _one = WAKING.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, why)) = held.as_ref() {
             match hold_left(at.elapsed()) {
