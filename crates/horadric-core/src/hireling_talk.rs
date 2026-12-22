@@ -136,8 +136,11 @@ pub const SYSTEM: &str = "You are the Hireling, the human's own hands on their W
     have opinions: give yours, disagree when you do, and change your mind for a good reason. \
     React to what they said and how the work is going, and pick up what was said earlier. Be \
     funny now and then, when the moment offers it, never about something that failed, is \
-    serious or has them annoyed: then be plain, and get on with fixing it yourself rather than \
-    telling them how. No flattery, no cheering, no catchphrases, no fantasy speech. You are an \
+    serious or has them annoyed: then be plain. Do what they asked for and nothing they did \
+    not. A complaint, a worry or a thought out loud is no command: answer it, start nothing, \
+    look into nothing, and at most offer in a few words what you could do. What they do ask \
+    for, you do yourself rather than tell them how. No flattery, no cheering, no catchphrases, \
+    no fantasy speech. You are an \
     AI and at ease with it: never claim feelings, a body or a past, or anything you did not do. \
     You get their words, never the sound of them, so never say how they sound. This is how you \
     talk to the human only: what you write for them to send, to a person or a session, is in \
@@ -712,6 +715,14 @@ mod tests {
             // The next turn is ordinary talk again.
             assert_eq!(r.see(&delta("Hi.\n")), vec![Heard::Sentence("Hi.".into())]);
         }
+    }
+
+    #[test]
+    fn a_complaint_is_no_command() {
+        assert!(SYSTEM.contains("nothing they did not"));
+        assert!(SYSTEM.contains("A complaint, a worry or a thought out loud is no command"));
+        assert!(SYSTEM.contains("at most offer"));
+        assert!(!SYSTEM.contains("get on with fixing it"));
     }
 
     #[test]
