@@ -53,7 +53,11 @@ enum Now {
 }
 
 fn now(key: &str) -> Now {
-    match crate::town::identity_for(key).and_then(|s| identity::get(&s)) {
+    // Not known yet: nothing to offer until it is.
+    let Ok(slug) = crate::town::identity_for(key) else {
+        return Now::Whole;
+    };
+    match slug.and_then(|s| identity::get(&s)) {
         None => Now::None,
         Some(g) if g.sites.is_some() => Now::Group(g),
         Some(_) => Now::Whole,
@@ -63,7 +67,7 @@ fn now(key: &str) -> Now {
 /// The groups the project could take `site` as, other than its own.
 fn offers(key: &str, site: &str) -> Vec<Identity> {
     let all = identity::all();
-    let own = crate::town::identity_for(key);
+    let own = crate::town::identity_for(key).ok().flatten();
     split::offers(&all, site)
         .into_iter()
         .filter(|g| Some(&g.slug) != own.as_ref())
@@ -153,7 +157,13 @@ pub fn menu_picked(key: &str, base: usize, picked: usize) -> bool {
         );
         return true;
     }
-    let before = crate::town::identity_for(key);
+    let before = match crate::town::identity_for(key) {
+        Ok(slug) => slug,
+        Err(e) => {
+            super::settings::done("Sign in differently", Err(e.into()));
+            return true;
+        }
+    };
     let result = match picked - base {
         GIVE_BACK => match before.as_deref() {
             Some(slug) => {

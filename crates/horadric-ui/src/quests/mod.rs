@@ -101,8 +101,20 @@ pub(crate) trait Host: Sized {
     /// refusal. A no-op where the app has no browser pane.
     fn open_article(&mut self, _key: &str, _id: &str, _url: &str) {}
 
-    /// The folder of the project `key`, its main tree.
+    /// Whether session `id` has a host that runs but did not answer.
+    fn host_silent(&self, _id: &str) -> bool {
+        false
+    }
+    /// All such sessions, also those with no tile here.
+    fn silent_hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The folder of the project `key`, its main tree. None while it does
+    /// not answer, so nobody works on files there.
     fn project_dir(&self, key: &str) -> Option<PathBuf>;
+    /// [`Host::project_dir`], whether or not it answers.
+    fn project_place(&self, key: &str) -> Option<PathBuf>;
     /// The project session `id` is shown in, by key.
     fn project_of(&self, id: &str) -> Option<String>;
     /// An id like `base` that no session has.
@@ -255,7 +267,10 @@ pub(crate) fn session_env(
     // A town with a login of its own runs every session there on it.
     set.extend(crate::town::session_env(cwd));
     // A worktree's identity is its main tree's; `of_project` maps it.
-    let identity = crate::vault::identity::session_env(cwd);
+    // A start asks for it first (`App::may_start`), so only a pane attached
+    // to a session that runs already comes here with it not known.
+    let identity = crate::vault::identity::identity_of(cwd).unwrap_or_default();
+    let identity = crate::vault::identity::env_of(identity);
     set.extend(identity.set);
     (set, identity.remove)
 }

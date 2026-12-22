@@ -1264,13 +1264,13 @@ struct Handed {
 /// The first line git printed in `dir`, None when it failed or printed
 /// nothing. Only for questions git answers from the disk at once.
 fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(dir).ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = crate::quick::output(&mut cmd, crate::worktree::ASK_LIMIT).ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().next()?.trim();
     (out.status.success() && !line.is_empty()).then(|| line.to_string())
@@ -1279,6 +1279,8 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
 /// Runs git in `dir` for at most `limit`, never asking for a password:
 /// what it printed, or what it said when it failed.
 fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(dir)?;
     let mut child = Command::new("git")
         .args(args)
         .current_dir(dir)

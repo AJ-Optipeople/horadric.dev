@@ -1056,20 +1056,36 @@ fn parse_chunk(line: &[u8]) -> Option<Chunk> {
 /// a few hundred.
 pub fn home(project: &str) -> Option<String> {
     static HOMES: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    let mut homes = HOMES.get_or_init(Default::default).lock().ok()?;
-    homes
-        .entry(project.to_string())
-        .or_insert_with(|| {
-            // A folder whose memory goes by a name of its own, not its
-            // path: which, and why, is its own rule's to say.
-            let named = horadric_hooks::state_dir()
-                .and_then(|s| horadric_core::hireling_talk::memory_key(project, &s));
-            if let Some(key) = named {
-                return Some(key.to_string());
-            }
-            gone_tree_home(Path::new(project), |p| p.exists()).map(|p| project_key(&p))
-        })
-        .clone()
+    let homes = HOMES.get_or_init(Default::default);
+    if let Some(known) = homes.lock().ok()?.get(project) {
+        return known.clone();
+    }
+    // A folder whose memory goes by a name of its own, not its path: which,
+    // and why, is its own rule's to say.
+    let named = horadric_hooks::state_dir()
+        .and_then(|s| horadric_core::hireling_talk::memory_key(project, &s));
+    let found = match named {
+        Some(key) => Some(key.to_string()),
+        None if !Path::new(project).is_absolute() => None,
+        // Without the lock and not for long: a folder on a dead share once
+        // stopped the memory of every project. Not remembered then, so it
+        // is asked again.
+        None => {
+            let folder = PathBuf::from(project);
+            crate::reach::soon(Path::new(project), move || home_now(&folder))??
+        }
+    };
+    if let Ok(mut h) = homes.lock() {
+        h.insert(project.to_string(), found.clone());
+    }
+    found
+}
+
+/// [`home`] as the disk has it now. None while the folder cannot be
+/// reached, which is not to say it was deleted.
+fn home_now(folder: &Path) -> Option<Option<String>> {
+    (crate::reach::standing(folder) != crate::reach::Standing::Away)
+        .then(|| gone_tree_home(folder, |p| p.exists()).map(|p| project_key(&p)))
 }
 
 /// A path as a project key: forward slashes, lower case, no slash at the

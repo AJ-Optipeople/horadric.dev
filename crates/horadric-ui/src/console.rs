@@ -407,6 +407,13 @@ pub fn running_hosts() -> Vec<String> {
     horadric_pty::pipe::list(&wire::pipe_prefix(&horadric_hooks::instance()))
 }
 
+/// What a thread that attached to a host came to.
+pub fn joined<T>(attaching: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+    attaching
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("attaching to it panicked")))
+}
+
 /// The binary session hosts run from: a copy of this one, named for its
 /// build, in `%LOCALAPPDATA%\Horadric\hosts`. A host outlives the UI, and
 /// the UI's own binary has to stay free: `reload` renames it and a dev
@@ -1468,6 +1475,8 @@ fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
 /// `git diff -U0` of the file against the last commit. None outside a
 /// repository or before its first commit, when there is nothing to mark.
 fn diff(path: &Path) -> Option<String> {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(path.parent()?).ok()?;
     let out = horadric_hooks::no_window(&mut std::process::Command::new("git"))
         .args(["--no-optional-locks", "diff", "--no-color", "--no-ext-diff"])
         .args(["-U0", "HEAD", "--"])

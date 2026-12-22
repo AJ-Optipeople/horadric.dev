@@ -937,7 +937,7 @@ impl Cluster {
             || self
                 .dir
                 .as_deref()
-                .is_some_and(|d| d.ancestors().any(|a| a.join(".git").exists()));
+                .is_some_and(crate::project::in_git);
         let body = git.then(|| {
             if f.collapsed {
                 0.0

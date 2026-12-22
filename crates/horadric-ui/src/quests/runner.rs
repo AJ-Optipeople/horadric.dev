@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::chronicle::{self, Happened};
@@ -43,7 +43,10 @@ use super::cloud::{self, Cloud};
 use super::warriv::{self, Warriv};
 use super::{unix_now, Host, SessionSpec, Toast, Workplace};
 use crate::board::{self, Board, RowState};
-use crate::project::{folder_key, project_key, project_name};
+use crate::folders::{can_start, in_file, reach, reachable, silent, Looks, Standing, FILES_GRACE};
+use crate::project::{
+    folder_key, known_key, normalise, project_key, project_name, unsettled, GIT_LIMIT,
+};
 use crate::store;
 use crate::worktree::Landing;
 
@@ -73,12 +76,25 @@ const HOLDS_LANDINGS_FOR: Duration = Duration::from_secs(60 * 60);
 /// quest for a fresh one takes it over.
 const HAND_BACKS: u32 = 3;
 
+/// How long ago a list may have been read for a session to resume by it:
+/// longer than any look may take, see `folders::Turn::patience`.
+const READ_LATELY: Duration = Duration::from_secs(40);
+
+impl State {
+    /// Whether the list of `key` was read lately, by this Horadric.
+    pub(crate) fn read_lately(&self, key: &str) -> bool {
+        (self.read_at.get(key)).is_some_and(|at| at.elapsed() < READ_LATELY)
+    }
+}
+
 /// What the app keeps for the task lists.
 #[derive(Default)]
 pub(crate) struct State {
     /// When each project's list and config last changed on disk, as last
     /// read, so an unchanged file is not read again.
     stamps: HashMap<String, Stamp>,
+    /// When the look began that each project's list was last read by.
+    read_at: HashMap<String, Instant>,
     /// The first prompt of a session about to start on an item, taken by
     /// the launch.
     pub(crate) prompts: HashMap<String, String>,
@@ -348,11 +364,11 @@ fn run_changes(
     key: &str,
     dir: &Path,
     old: &[Task],
-    new: &[Task],
+    new: &Board,
     now: u64,
     keep_spend: impl Fn(&str, &str),
 ) -> Vec<RunChange> {
-    let changes = escalate::changes(old, new, file::mode(dir).lands());
+    let changes = escalate::changes(old, &new.tasks, new.mode.lands());
     if changes.is_empty() {
         return Vec::new();
     }
@@ -415,13 +431,39 @@ pub(crate) fn write_run(dir: &Path, title: &str, run: Option<&escalate::Run>) {
     }
 }
 
-fn read_board(dir: &Path) -> Board {
+/// A project's list as a thread found it, None when it had not changed.
+struct Read {
+    stamp: Stamp,
+    board: Option<Board>,
+}
+
+/// The looks at the projects' lists, by the folder each is in.
+static READS: LazyLock<Looks<Read>> =
+    LazyLock::new(|| Looks::new(FILES_GRACE, |_, new| new.board.is_some()));
+
+/// The list in `dir`, unless its files are still as `had` says. None when
+/// the folder cannot be reached, which reads like an empty list, or when
+/// git, given `limit`, does not say whether its quests can get worktrees.
+fn look(dir: &Path, had: Option<Stamp>, limit: Duration) -> Option<Read> {
+    if reach(dir) == Standing::Away {
+        return None;
+    }
+    let stamp = stamp(dir);
+    let board = match had == Some(stamp) {
+        true => None,
+        false => Some(read_board(dir, limit).ok()?),
+    };
+    // It may have gone away while it was read.
+    (reach(dir) != Standing::Away).then_some(Read { stamp, board })
+}
+
+fn read_board(dir: &Path, limit: Duration) -> std::io::Result<Board> {
     // Items side by side in one tree would edit the same files, so they
     // get worktrees of their own even in trunk mode, and only a repository
     // can give them.
-    let own_trees = crate::worktree::main_tree(dir).is_some();
+    let own_trees = crate::worktree::main_tree_soon(dir, limit)?.is_some();
     let text = file::read(dir);
-    Board {
+    Ok(Board {
         mode: file::mode(dir),
         tasks: tasks::parse(&text),
         aims: horadric_core::aim::open(&text),
@@ -435,7 +477,7 @@ fn read_board(dir: &Path) -> Board {
             .collect(),
         // The runner's, filled in by whoever reads for it.
         unsent: Vec::new(),
-    }
+    })
 }
 
 /// Whether `{on file: f}` may be looked up: a plain path inside the
@@ -544,6 +586,10 @@ type Look = Box<dyn FnOnce() -> bool + Send>;
 /// `CHECK_LONGEST`. `cmd.exe` takes its one argument as the command to run,
 /// as typed, since its quoting is not a C program's.
 pub(crate) fn exits_zero(program: &str, args: &[String], dir: &Path) -> bool {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    if reachable(dir).is_err() {
+        return false;
+    }
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
     use std::os::windows::process::CommandExt;
@@ -621,20 +667,14 @@ pub fn vault_prompt(cwd: &Path) -> Vec<String> {
     if key.is_empty() {
         return lines;
     }
-    let slug = identity::of_project(cwd).slug().map(str::to_string);
+    let slug = identity::of_project(cwd).ok().and_then(|r| r.slug().map(str::to_string));
     let (secrets, logins) = store::names(&key, slug.as_deref());
     let secrets: Vec<String> = secrets.into_iter().map(|(n, _)| n).collect();
     let logins: Vec<String> = logins.into_iter().map(|(n, _)| n).collect();
     lines.extend(horadric_core::vault::secret::prompt_lines(
         &secrets, &logins,
     ));
-    // The config may be kept out of git, so a worktree reads its
-    // project's from the main tree.
-    let config = [Path::new(&key), cwd]
-        .into_iter()
-        .map(|p| std::fs::read_to_string(file::config_file(p)).unwrap_or_default())
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or_default();
+    let config = identity::config(&key, cwd).unwrap_or_default();
     let missing: Vec<String> = horadric_core::vault::identity::config_secrets(&config)
         .into_iter()
         .filter(|n| !secrets.contains(n))
@@ -690,12 +730,15 @@ pub(crate) trait Runner: Host {
                 .iter()
                 .map(|p| (folder_key(p), PathBuf::from(p))),
         );
+        // The list under a guessed key may be a worktree's old copy, which
+        // the runner would work down. It is read once the folder answers.
+        keys.retain(|(k, _)| !unsettled(k));
         let mut seen = HashSet::new();
         keys.retain(|(k, _)| seen.insert(k.clone()));
         // A session in a worktree of its own has no list there, or an old
         // copy: the list is the project's, in the main tree.
         for (key, dir) in &mut keys {
-            if let Some(d) = self.project_dir(key) {
+            if let Some(d) = self.project_place(key) {
                 *dir = d;
             }
         }
@@ -704,10 +747,10 @@ pub(crate) trait Runner: Host {
         // plus landed in the file and never showed. Its folder is asked
         // once a tick, since on a slow drive every look counts.
         for key in self.tiles() {
-            if seen.contains(&key) {
+            if seen.contains(&key) || unsettled(&key) {
                 continue;
             }
-            if let Some(dir) = self.project_dir(&key) {
+            if let Some(dir) = self.project_place(&key) {
                 seen.insert(key.clone());
                 keys.push((key, dir));
             }
@@ -715,13 +758,32 @@ pub(crate) trait Runner: Host {
         let mut changed = Vec::new();
         let mut ended = Vec::new();
         let mut tiles = false;
-        for (key, dir) in &keys {
-            let now = stamp(dir);
-            if !force && self.tasks().stamps.get(key) == Some(&now) {
+        // Side by side on threads, so a folder that does not answer holds
+        // up neither the others nor the app. Its list stays as last read.
+        let at: Vec<String> = keys
+            .iter()
+            .map(|(_, d)| normalise(&d.to_string_lossy()))
+            .collect();
+        if force {
+            // One still out may have read the files before what this look
+            // is for was written.
+            READS.wait(at.iter().map(String::as_str));
+        }
+        for ((key, dir), at) in keys.iter().zip(&at) {
+            let had = self.tasks().stamps.get(key).copied().filter(|_| !force);
+            let dir = dir.clone();
+            READS.ask_with(at, move |turn| look(&dir, had, turn.patience(GIT_LIMIT)));
+        }
+        READS.wait(at.iter().map(String::as_str));
+        for ((key, dir), at) in keys.iter().zip(&at) {
+            let Some((Read { stamp, board }, began)) = READS.take(at) else {
                 continue;
-            }
-            self.tasks_mut().stamps.insert(key.clone(), now);
-            let mut fresh = read_board(dir);
+            };
+            self.tasks_mut().read_at.insert(key.clone(), began);
+            let Some(mut fresh) = board else {
+                continue;
+            };
+            self.tasks_mut().stamps.insert(key.clone(), stamp);
             fresh.unsent = self.tasks().cloud.reasons(key);
             // The cloud's tiles come from the log, so they follow each read.
             #[cfg(windows)]
@@ -736,7 +798,7 @@ pub(crate) trait Runner: Host {
                     // Before the marks are kept: a quest sent back is taken
                     // again, which would make its run look a moment long.
                     let keep = |holder: &str, title: &str| self.keep_spend(key, holder, title, at);
-                    let runs = run_changes(key, dir, &old.tasks, &fresh.tasks, at, keep);
+                    let runs = run_changes(key, dir, &old.tasks, &fresh, at, keep);
                     ended.extend(runs.into_iter().map(|r| (key.clone(), r)));
                     for r in chronicle::marks(key, &old.tasks, &fresh.tasks, at) {
                         store::chronicle(&r);
@@ -774,6 +836,7 @@ pub(crate) trait Runner: Host {
             boards.keys().cloned().collect()
         };
         self.tasks_mut().stamps.retain(|k, _| listed.contains(k));
+        self.tasks_mut().read_at.retain(|k, _| listed.contains(k));
         // Written after the read, so the next read sees the lines and no
         // mark changed: each run is written once, and by one Horadric.
         if !ended.is_empty() {
@@ -800,7 +863,7 @@ pub(crate) trait Runner: Host {
             .lock()
             .ok()
             .and_then(|r| r.get(session).map(|s| PathBuf::from(&s.cwd)))
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| !p.as_os_str().is_empty() && !silent(p))
             .unwrap_or_else(|| dir.to_path_buf());
         crate::worktree::commits_since(&tree, since)
     }
@@ -845,6 +908,10 @@ pub(crate) trait Runner: Host {
             .flatten()
             .any(|(_, h)| h == id)
         {
+            return Holder::Live;
+        }
+        // Its agent may be at work: the quest is not given to another.
+        if self.host_silent(id) {
             return Holder::Live;
         }
         match self.phase_of(id) {
@@ -1085,7 +1152,8 @@ pub(crate) trait Runner: Host {
         title: &str,
         show: bool,
     ) -> Result<String, String> {
-        let dir = self.project_dir(key).ok_or("the project has no folder")?;
+        let dir = (self.project_dir(key)).ok_or("the project has no folder that answers")?;
+        can_start(&dir)?;
         let task = tasks::parse(&file::read(&dir))
             .into_iter()
             .find(|t| t.line == line && t.title == title && t.mark == Mark::Open)
@@ -1115,12 +1183,16 @@ pub(crate) trait Runner: Host {
         {
             prompt = tasks::with_safeguard_preamble(&prompt);
         }
+        let claimed = Instant::now();
         self.refresh_boards(true);
-        let parallel = self
-            .boards()
-            .borrow()
-            .get(key)
-            .is_some_and(|b| b.parallel > 1);
+        let read = self.tasks().read_at.get(key).is_some_and(|at| *at >= claimed);
+        let parallel = self.boards().borrow().get(key).map(|b| b.parallel > 1);
+        // Without the list as it is now the quest could share a tree with
+        // another, so it waits.
+        let Some(parallel) = parallel.filter(|_| read) else {
+            self.unclaim(dir, line, title);
+            return Err("its quest log could not be read just now".into());
+        };
         // A Folio unless Settings says new sessions open in a terminal:
         // automation follows the human's one switch back.
         let spec = SessionSpec {
@@ -1137,7 +1209,7 @@ pub(crate) trait Runner: Host {
             ..SessionSpec::new(dir.clone(), self.chat_sessions())
         };
         if let Err(e) = self.start_session(spec) {
-            let _ = file::update(&dir, |text| tasks::set_mark(text, line, title, Mark::Open));
+            self.unclaim(dir, line, title);
             self.refresh_boards(true);
             return Err(e);
         }
@@ -1156,6 +1228,21 @@ pub(crate) trait Runner: Host {
             self.show_session(key, &id);
         }
         Ok(id)
+    }
+
+    /// Opens the item on `line` again, taken for a session that did not
+    /// start. Should this fail too, it is opened as one whose session is
+    /// gone.
+    fn unclaim(&self, dir: PathBuf, line: usize, title: &str) {
+        let away = silent(&dir);
+        let title = title.to_string();
+        let open = move || {
+            let _ = file::update(&dir, |text| tasks::set_mark(text, line, &title, Mark::Open));
+        };
+        match away {
+            true => drop(std::thread::spawn(open)),
+            false => open(),
+        }
     }
 
     /// Has memory recall for `task` on its own thread, and says whether it
@@ -1278,8 +1365,21 @@ pub(crate) trait Runner: Host {
         if clouds {
             return Err("it is marked to run in the cloud".into());
         }
+        let holder = self.task_at(key, line, title).and_then(|t| t.holder);
+        if holder.is_some_and(|h| self.host_silent(&h)) {
+            return Err("its session still runs, but does not answer".into());
+        }
+        let dir = (self.project_dir(key)).ok_or("the project has no folder that answers")?;
+        can_start(&dir)?;
         self.set_task(key, line, title, Mark::Open);
         self.take_task(key, line, title, show).map(drop)
+    }
+
+    /// Whether this machine lets the command `c` of a blocked quest of
+    /// `key` run, as the list was last read.
+    fn approved(&self, key: &str, c: &str) -> bool {
+        let boards = self.boards().borrow();
+        boards.get(key).is_some_and(|b| !b.unapproved.iter().any(|u| u == c))
     }
 
     /// Whether what the blocked `t` of project `key` waits on is over. The
@@ -1305,7 +1405,12 @@ pub(crate) trait Runner: Host {
             // The file name came with the quest log, which a clone brings,
             // and this runs on the UI thread every second.
             Wait::File(f) if !wait_file_safe(f) => return false,
-            Wait::File(f) => return crate::links::disk(&dir.join(f)).is_some(),
+            Wait::File(f) => {
+                static THERE: LazyLock<Looks<bool>> =
+                    LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+                let there = |f: &Path| crate::links::disk(f).is_some();
+                return in_file(&THERE, &dir, &dir.join(f), there).unwrap_or(false);
+            }
             Wait::Main(r) => run(
                 "git",
                 vec![
@@ -1316,7 +1421,7 @@ pub(crate) trait Runner: Host {
                 ],
             ),
             // The command came with the quest log, which a clone brings.
-            Wait::Cmd(c) if !file::approved(&dir, c) => return false,
+            Wait::Cmd(c) if !self.approved(key, c) => return false,
             Wait::Cmd(c) => run("cmd.exe", vec![c.clone()]),
             Wait::After | Wait::Quest(_) | Wait::Until(_) | Wait::Outside(_) => return false,
             // Kept is enough: whether it is allowed depends on the program
@@ -1325,7 +1430,9 @@ pub(crate) trait Runner: Host {
             Wait::Secret(name) => {
                 let (key, dir, name) = (key.to_string(), dir.clone(), name.clone());
                 Box::new(move || {
-                    let identity = crate::vault::identity::of_project(&dir);
+                    let Ok(identity) = crate::vault::identity::of_project(&dir) else {
+                        return false;
+                    };
                     let slug = identity.slug().map(str::to_string);
                     crate::vault::store::kept(&key, slug.as_deref(), &name)
                 })
@@ -1435,6 +1542,14 @@ pub(crate) trait Runner: Host {
     fn put_back(&mut self, key: &str, line: usize, title: &str) {
         let holder = self.task_at(key, line, title).and_then(|t| t.holder);
         if let Some(h) = holder {
+            // It would go on working on a quest given to another.
+            if self.host_silent(&h) {
+                return self.toast(
+                    Toast::Failed,
+                    "Not put back",
+                    "Its session still runs, but does not answer.",
+                );
+            }
             self.end(&h);
         }
         self.set_task(key, line, title, Mark::Open);
@@ -1689,6 +1804,8 @@ pub(crate) trait Runner: Host {
             .borrow()
             .iter()
             .filter(|(k, _)| !self.closed().contains(*k) && !leave.contains(*k))
+            // Starting a session looks into the folder, and would hang.
+            .filter(|(k, _)| !self.project_place(k).is_some_and(|d| silent(&d)))
             .map(|(k, b)| {
                 let mut b = b.clone();
                 if let Some(l) = self.tasks().landing.get(k) {
@@ -2299,9 +2416,11 @@ pub(crate) trait Runner: Host {
             .map(|mut k| std::mem::take(&mut *k))
             .unwrap_or_default();
         for (key, w) in kept {
-            let dir = self
-                .project_dir(&key)
-                .unwrap_or_else(|| PathBuf::from(&key));
+            let dir = (self.project_place(&key)).unwrap_or_else(|| PathBuf::from(&key));
+            // The branch is in the project's menu once the folder is back.
+            if crate::folders::stands(&dir) == Standing::Away {
+                continue;
+            }
             let list = tasks::parse(&file::read(&dir));
             let Some((branch, title)) = worktree::finished(&list, &[w.branch]).pop() else {
                 continue;
@@ -2499,6 +2618,13 @@ pub(crate) trait Runner: Host {
             .map(|mut l| std::mem::take(&mut *l))
             .unwrap_or_default();
         for l in landed {
+            // What follows writes to its list. Kept for the next look.
+            if crate::folders::stands(&l.dir) == Standing::Away {
+                if let Ok(mut all) = self.tasks().landed.lock() {
+                    all.push(l);
+                }
+                continue;
+            }
             let mut holder = String::new();
             if let Some(titles) = self.tasks_mut().landing.get_mut(&l.key) {
                 if let Some((_, h)) = titles.iter().find(|(t, _)| *t == l.title) {
@@ -2637,7 +2763,7 @@ pub(crate) trait Runner: Host {
                 .all()
                 .filter_map(|s| {
                     let w = s.worktree.as_ref()?;
-                    (w.branch != branch && folder_key(&w.main) == project)
+                    (w.branch != branch && known_key(&w.main) == project)
                         .then(|| (s.id.clone(), w.branch.clone()))
                 })
                 .collect(),
@@ -2801,6 +2927,9 @@ pub(crate) trait Runner: Host {
     /// any more, such as when it said done and its landing is still to
     /// come, so its end goes the usual way.
     fn resolver_gone(&mut self, r: Resolving) -> bool {
+        if crate::folders::stands(&r.dir) == Standing::Away {
+            return false;
+        }
         let done = file::update(&r.dir, |text| {
             let t = tasks::parse(text).into_iter().find(|t| {
                 t.title == r.title
@@ -2830,16 +2959,16 @@ pub(crate) trait Runner: Host {
     /// Gilds every session that worked on `branch` of the repository at
     /// `main`, now that it is merged.
     fn landed(&mut self, main: &Path, branch: &str) {
+        let project = folder_key(&main.to_string_lossy());
         let Ok(mut r) = self.registry().lock() else {
             return;
         };
-        let project = folder_key(&main.to_string_lossy());
         let ids: Vec<String> = r
             .all()
             .filter(|s| {
                 s.worktree
                     .as_ref()
-                    .is_some_and(|w| w.branch == branch && folder_key(&w.main) == project)
+                    .is_some_and(|w| w.branch == branch && known_key(&w.main) == project)
             })
             .map(|s| s.id.clone())
             .collect();
@@ -2959,6 +3088,23 @@ pub(crate) fn record_pack(key: &str, id: &str, title: &str, files: Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_is_read_again_only_once_its_files_changed() {
+        let dir = std::env::temp_dir().join(format!("horadric-look-{}", std::process::id()));
+        let list = file::file(&dir);
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, "- [ ] One\n").unwrap();
+        let limit = Duration::from_secs(20);
+        let first = look(&dir, None, limit).unwrap();
+        assert_eq!(first.board.map(|b| b.tasks.len()), Some(1));
+        let same = look(&dir, Some(first.stamp), limit).unwrap();
+        assert!(same.board.is_none());
+        std::fs::write(&list, "- [ ] One\n- [ ] Two\n").unwrap();
+        let next = look(&dir, Some(first.stamp), limit).unwrap();
+        assert_eq!(next.board.map(|b| b.tasks.len()), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_wait_file_must_be_a_plain_path_inside_the_project() {

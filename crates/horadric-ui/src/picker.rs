@@ -36,7 +36,7 @@ pub fn pick_folder_for(
             .ok()?;
         let _ = dialog.SetTitle(&HSTRING::from(title));
         let _ = dialog.SetOkButtonLabel(&HSTRING::from(button));
-        if let Some(dir) = start.filter(|d| d.is_dir()) {
+        if let Some(dir) = start.filter(|d| crate::folders::can_start(d).is_ok()) {
             let item: windows::core::Result<IShellItem> =
                 SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None);
             if let Ok(item) = item {

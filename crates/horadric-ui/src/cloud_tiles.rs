@@ -11,7 +11,7 @@ use horadric_core::tasks::{self, Task};
 use horadric_core::{Phase, Registry, Session, WaitReason};
 
 use crate::board::{self, CloudRow};
-use crate::project::folder_key;
+use crate::project::project_key;
 
 const PREFIX: &str = "cloud-";
 
@@ -85,7 +85,7 @@ pub fn quest_of<'a>(id: &str, list: &'a [Task], now: u64) -> Option<&'a Task> {
 /// the same id in another project is left as it is.
 pub fn sync(r: &mut Registry, key: &str, dir: &str, list: &[Task], now: u64) -> bool {
     let wanted = tiles(list, now);
-    let ours = |s: &Session| is_tile(&s.id) && folder_key(&s.cwd) == key;
+    let ours = |s: &Session| is_tile(&s.id) && project_key(s) == key;
     let gone: Vec<String> = r
         .all()
         .filter(|s| ours(s) && !wanted.iter().any(|w| w.id == s.id))

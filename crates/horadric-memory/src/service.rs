@@ -157,7 +157,8 @@ fn look_later(place: &Place) {
         }
     }
     thread::spawn(move || {
-        let done = Place::of(&top).and_then(|place| {
+        let here = crate::reach::open(&top).and_then(|()| Place::of(&top));
+        let done = here.and_then(|place| {
             let found = parts::look(&place.top, &place.read()?, source);
             place.change(|l| {
                 for (id, p) in found {
@@ -199,6 +200,7 @@ fn fired(project: &str, a: &Answer) {
 /// recalls are told by. Reads the whole store, so not on a window's
 /// thread.
 pub fn mind(dir: &Path) -> Result<(String, horadric_core::sanctuary::Graph), String> {
+    crate::reach::open(dir)?;
     let place = Place::of(dir)?;
     let state = horadric_hooks::state_dir().ok_or("no state folder")?;
     let store = crate::store::Store::open(&state.join("memory")).map_err(|e| e.to_string())?;
@@ -460,19 +462,22 @@ fn backlog() -> Vec<PathBuf> {
 }
 
 /// The project a folder belongs to, asked of git once per folder: the
-/// transcripts of a day name a handful.
+/// transcripts of a day name a handful. An error while the folder cannot
+/// be reached, when git would name the wrong one.
 #[derive(Default)]
 struct Projects(HashMap<String, Option<String>>);
 
 impl Projects {
-    fn of(&mut self, cwd: &str) -> Option<String> {
-        self.0
-            .entry(cwd.to_lowercase())
-            .or_insert_with(|| {
-                crate::store::home(cwd)
-                    .or_else(|| Place::of(Path::new(cwd)).ok().map(|p| p.key().to_string()))
-            })
-            .clone()
+    fn of(&mut self, cwd: &str) -> Result<Option<String>, String> {
+        let folder = cwd.to_lowercase();
+        if let Some(known) = self.0.get(&folder) {
+            return Ok(known.clone());
+        }
+        crate::reach::open(Path::new(cwd))?;
+        let project = crate::store::home(cwd)
+            .or_else(|| Place::of(Path::new(cwd)).ok().map(|p| p.key().to_string()));
+        self.0.insert(folder, project.clone());
+        Ok(project)
     }
 }
 
@@ -677,6 +682,7 @@ fn run(state: &Path, rx: Receiver<Msg>, loaded: Sender<Msg>) {
 
 fn sync_code(keeper: &mut Keeper<Embedder>, dir: &str) -> Result<(), String> {
     let source = CODE.get().ok_or("no code source")?;
+    crate::reach::open(Path::new(dir))?;
     let place = Place::of(Path::new(dir))?;
     let files = source(Path::new(dir))?;
     keeper
@@ -718,6 +724,7 @@ fn answer(
     wanted: impl Fn() -> bool,
 ) -> Result<Answer, String> {
     let dir = body["dir"].as_str().ok_or("say which folder: dir")?;
+    crate::reach::open(Path::new(dir))?;
     let place = Place::of(Path::new(dir))?;
     let lore = place.read()?;
     if parts::owed(&lore) {

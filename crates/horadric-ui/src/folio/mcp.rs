@@ -141,6 +141,8 @@ fn deny_connector(server: &str) -> Result<(), String> {
 }
 
 fn run_removal(args: &[&str], dir: &std::path::Path) -> Result<(), String> {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(dir)?;
     let out = super::sign_in::command(args)?
         .current_dir(dir)
         .stdin(Stdio::null())

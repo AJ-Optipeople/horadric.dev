@@ -275,6 +275,8 @@ fn blobs(raw: &str) -> Vec<String> {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    // See [`crate::reach::standing`] for why this comes first.
+    std::fs::metadata(dir).ok()?;
     let out = no_window(&mut horadric_core::apart::git(dir))
         .arg("--no-optional-locks")
         .args(args)

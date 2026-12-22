@@ -705,7 +705,7 @@ pub(crate) fn team_share(dir: &std::path::Path, id: usize) -> Option<(Item, Stri
     if team.mates.is_empty() {
         return None;
     }
-    let key = horadric_hooks::lore::Place::of(dir).ok()?.key().to_string();
+    let key = crate::project::lore_key(dir)?;
     let item = Item::Action {
         id,
         label: "Teammates get its notes".into(),

@@ -199,13 +199,6 @@ fn project_dir(key: &str) -> PathBuf {
     PathBuf::from(key)
 }
 
-fn read_text(path: &Path) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.strip_prefix('\u{feff}')
-        .map(String::from)
-        .unwrap_or(text)
-}
-
 /// The identities kept on this machine. None under test, so a test does
 /// not draw whatever this machine's identities file holds.
 fn identities() -> Vec<Identity> {
@@ -241,12 +234,20 @@ fn build(key: &str) -> View {
         return v;
     }
     let dir = project_dir(key);
-    let config = read_text(&horadric_hooks::tasks::config_file(&dir));
-    let resolved = identity::of_project(&dir);
-    v.pick = identity::pick(key);
-    v.file = core::config_identity(&config);
-    let slug = resolved.slug().map(String::from);
-    v.resolved = Some(resolved);
+    let said = identity::of_project(&dir)
+        .and_then(|r| Ok((r, identity::pick(key)?, identity::config(key, &dir)?)));
+    let (mut slug, mut config) = (None, String::new());
+    match said {
+        Ok((resolved, pick, text)) => {
+            v.pick = pick;
+            v.file = core::config_identity(&text);
+            slug = resolved.slug().map(String::from);
+            v.resolved = Some(resolved);
+            config = text;
+        }
+        // Read again at the next paint, so it shows once the folder answers.
+        Err(_) => v.built = false,
+    }
     v.problem = store::problem();
     // The listing, not the store itself: a view kept between paints holds
     // no value, password or seed.
@@ -432,6 +433,7 @@ fn pick_value(v: &View) -> String {
             "{slug} in config.json is not a slug: fix its identity to one like {}",
             core::slug(slug)
         ),
+        None if !v.built => "Not known, its folder does not answer".into(),
         _ if v.pick.as_deref() == Some("") => "None, picked".into(),
         _ => "None, the machine's logins".into(),
     }
@@ -1580,15 +1582,9 @@ fn restart_left_behind(key: &str) {
 
 /// The identity the project or town `key` has now. A town goes only by a
 /// pick made for it, as its browser does (see `town::profile_for`).
-fn current(key: &str, ids: &[Identity]) -> Option<String> {
-    let slug = if crate::town::is(key) {
-        identity::pick(key).filter(|s| !s.is_empty())
-    } else {
-        identity::of_project(Path::new(key))
-            .slug()
-            .map(String::from)
-    }?;
-    ids.iter().any(|i| i.slug == slug).then_some(slug)
+fn current(key: &str, ids: &[Identity]) -> Result<Option<String>, identity::Unsaid> {
+    let slug = crate::town::identity_for(key)?;
+    Ok(slug.filter(|slug| ids.iter().any(|i| i.slug == *slug)))
 }
 
 const MENU_NONE: usize = 0;
@@ -1608,7 +1604,10 @@ pub fn menu_item(key: &str, base: usize) -> Option<crate::menu::Item> {
         return None;
     }
     let ids = identity::all();
-    let now = current(key, &ids);
+    let (now, known) = match current(key, &ids) {
+        Ok(now) => (now, true),
+        Err(_) => (None, false),
+    };
     let tick = |id: usize, label: String, checked: bool| Item::Action {
         id: base + id,
         label,
@@ -1630,7 +1629,7 @@ pub fn menu_item(key: &str, base: usize) -> Option<crate::menu::Item> {
     lines.push(tick(
         MENU_NONE,
         "None, this PC's own logins".into(),
-        now.is_none(),
+        known && now.is_none(),
     ));
     lines.push(Item::Separator);
     lines.push(Item::action(base + MENU_NEW, "New identity\u{2026}"));
@@ -1640,7 +1639,7 @@ pub fn menu_item(key: &str, base: usize) -> Option<crate::menu::Item> {
     ));
     let name = now
         .and_then(|s| ids.iter().find(|i| i.slug == s))
-        .map_or("none", |i| i.name.as_str());
+        .map_or(if known { "none" } else { "not known yet" }, |i| i.name.as_str());
     Some(Item::Submenu(format!("Identity: {name}"), lines))
 }
 

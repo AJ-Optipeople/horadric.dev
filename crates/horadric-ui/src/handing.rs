@@ -188,8 +188,11 @@ pub(crate) const HANDOFF_FAR: usize = 2200;
 /// nothing to save.
 fn keep_unhanded(w: &Worktree, id: &str, session: Option<&str>) -> Result<Option<String>, String> {
     let dir = Path::new(&w.path);
-    if !dir.is_dir() {
-        return Ok(None);
+    match crate::folders::reach(dir) {
+        crate::folders::Standing::Up => {}
+        crate::folders::Standing::Gone => return Ok(None),
+        // What it holds cannot be told now.
+        crate::folders::Standing::Away => return Err(format!("{} does not answer", w.path)),
     }
     let safe: String = id
         .chars()
@@ -387,6 +390,9 @@ impl App {
     /// Why session `id` cannot be handed off, if it cannot: only a Claude
     /// Code session of this PC that has a conversation to resume can.
     fn handable(&self, id: &str) -> Result<(), String> {
+        if self.still_silent(id) {
+            return Err("it still runs, but does not answer".into());
+        }
         let r = self.shared.registry.lock().map_err(|_| "busy")?;
         let s = r.get(id).ok_or("no such session")?;
         if s.brother.is_some() {
@@ -702,7 +708,7 @@ impl App {
         // checkout, or a folder without git: what it changed stays there.
         let dir = Path::new(&cwd);
         let stays = (tree.is_none()
-            && dir.is_dir()
+            && crate::folders::can_start(dir).is_ok()
             && (handoff::repo_id(dir).is_none() || handoff::has_changes(dir)))
         .then_some(cwd.as_str());
         let mut text = let_go_text(&crate::project::brother_name(to), stays);
@@ -1032,9 +1038,9 @@ pub(super) fn place_ask(hwnd: HWND) {
 
 fn ask_place(hwnd: HWND, q: &Question) -> Said {
     let recent = with_app(|app| app.recent.clone()).unwrap_or_default();
-    let recent: Vec<String> = recent
+    let recent: Vec<String> = crate::folders::there(&recent)
         .into_iter()
-        .filter(|r| Path::new(r).is_dir())
+        .map(|(dir, _)| dir)
         .collect();
     let home = std::env::var("USERPROFILE").ok();
     let parent = placing::checkouts_parent(&recent, home.as_deref(), |p| Path::new(p).is_dir());

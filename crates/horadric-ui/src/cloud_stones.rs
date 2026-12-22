@@ -1261,7 +1261,7 @@ impl App {
     /// from: any project's folder, since the triggers are the account's.
     fn cloud_dir(&self, wanted: &str) -> PathBuf {
         Some(PathBuf::from(wanted))
-            .filter(|d| !wanted.is_empty() && d.is_dir())
+            .filter(|d| !wanted.is_empty() && crate::folders::can_start(d).is_ok())
             .or_else(|| self.clusters.iter().find_map(|c| self.project_dir(&c.key)))
             .unwrap_or_else(std::env::temp_dir)
     }

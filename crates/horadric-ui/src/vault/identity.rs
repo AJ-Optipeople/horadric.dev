@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
@@ -20,6 +20,8 @@ pub use horadric_core::vault::identity::{Git, Identity, Resolved, Tool};
 use horadric_core::vault::split;
 
 use crate::console;
+use crate::folders::{self, in_file, reach, Looks, Standing, FILES_GRACE};
+use crate::project::{is_drawing, normalise};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -207,7 +209,10 @@ fn started_list() -> Vec<(String, String)> {
 /// Notes the identity session `id` in `project_dir` starts with, so the
 /// Projects row can count those a change of pick left behind.
 pub fn note_started(id: &str, project_dir: &Path) {
-    let list = core::noted(started_list(), id, &stamp(project_dir), 512);
+    let Ok(stamp) = stamp(project_dir) else {
+        return;
+    };
+    let list = core::noted(started_list(), id, &stamp, 512);
     let Some(path) = started_file() else {
         return;
     };
@@ -236,18 +241,18 @@ fn started_stamp(id: &str) -> Option<String> {
 /// What a session in `project_dir` starts as: the identity's slug, and
 /// for a split group its sites after a `#`, since a site split or given
 /// back changes which tools point where as much as another identity does.
-fn stamp(project_dir: &Path) -> String {
-    let slug = of_project(project_dir).slug().unwrap_or("").to_string();
-    match get(&slug).and_then(|i| i.sites) {
+fn stamp(project_dir: &Path) -> Result<String, Unsaid> {
+    let slug = of_project(project_dir)?.slug().unwrap_or("").to_string();
+    Ok(match get(&slug).and_then(|i| i.sites) {
         Some(sites) => format!("{slug}#{}", sites.join(",")),
         None => slug,
-    }
+    })
 }
 
 /// Whether session `id` in `cwd` runs on another identity than its
-/// project gets now.
+/// project gets now. Not so while its folder does not say.
 pub fn left_behind(id: &str, cwd: &Path) -> bool {
-    core::started_otherwise(started_stamp(id).as_deref(), Some(&stamp(cwd)))
+    stamp(cwd).is_ok_and(|now| core::started_otherwise(started_stamp(id).as_deref(), Some(&now)))
 }
 
 /// The identity's folder of the tools' config.
@@ -258,44 +263,116 @@ pub fn dir(slug: &str) -> PathBuf {
         .join(slug)
 }
 
+/// The project's folder has not said yet which identity it gets. Never
+/// taken for none: its browser would open and its sessions start on the
+/// wrong logins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsaid(PathBuf);
+
+impl std::fmt::Display for Unsaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} has not answered yet, so it is not known whose logins it gets. Try again in a \
+             moment.",
+            self.0.display()
+        )
+    }
+}
+
+impl From<Unsaid> for String {
+    fn from(u: Unsaid) -> String {
+        u.to_string()
+    }
+}
+
+/// Every pick heard, by project key.
+static PICKS: LazyLock<Looks<Option<String>>> =
+    LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+
+/// What `look` finds of the project in `dir`, off the thread that draws.
+fn reached<T>(dir: &Path, look: impl FnOnce() -> T) -> Option<T> {
+    if reach(dir) == Standing::Away {
+        return None;
+    }
+    let got = look();
+    // It may have gone away meanwhile, which reads like nothing there.
+    (reach(dir) != Standing::Away).then_some(got)
+}
+
 /// The human's pick for the project `project_key` on this machine: a
-/// slug, "" for a pick of none, None for no pick.
-pub fn pick(project_key: &str) -> Option<String> {
-    horadric_hooks::tasks::identity(Path::new(project_key))
+/// slug, "" for a pick of none, None for no pick. The thread that draws
+/// gets it as last known while the folder does not answer.
+pub fn pick(project_key: &str) -> Result<Option<String>, Unsaid> {
+    let dir = PathBuf::from(project_key);
+    // The key is the folder as Windows spells it, so the folder is asked.
+    let look = |dir: &Path| reached(dir, || horadric_hooks::tasks::identity(dir));
+    if !is_drawing() {
+        return look(&dir).ok_or(Unsaid(dir));
+    }
+    let key = normalise(project_key);
+    let asked = dir.clone();
+    PICKS.ask(&key, move || look(&asked));
+    PICKS.wait([key.as_str()]);
+    PICKS.last(&key).map(|(p, _)| p).ok_or(Unsaid(dir))
+}
+
+/// The text of the project config in `dir`, empty for none.
+fn config_in(dir: &Path) -> Result<String, Unsaid> {
+    static CONFIGS: LazyLock<Looks<String>> =
+        LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+    let file = horadric_hooks::tasks::config_file(dir);
+    let text = match is_drawing() {
+        true => in_file(&CONFIGS, dir, &file, read_text),
+        false => reached(dir, || read_text(&file)),
+    };
+    text.ok_or_else(|| Unsaid(dir.to_path_buf()))
+}
+
+/// The config of the project `key` for a session in `project_dir`. It may
+/// be kept out of git, so a worktree reads its project's from the main
+/// tree.
+pub fn config(key: &str, project_dir: &Path) -> Result<String, Unsaid> {
+    let main = config_in(Path::new(key))?;
+    match main.trim().is_empty() && normalise(&project_dir.to_string_lossy()) != key {
+        true => config_in(project_dir),
+        false => Ok(main),
+    }
 }
 
 /// Sets the pick: Some(slug), Some("") for none whatever the config file
 /// and claims say, None to let them decide.
 pub fn set_pick(project_key: &str, slug: Option<&str>) -> Result<(), String> {
-    horadric_hooks::tasks::set_identity(Path::new(project_key), slug).map_err(|e| e.to_string())
+    let dir = Path::new(project_key);
+    if folders::look_now(dir) == Standing::Away {
+        return Err(Unsaid(dir.to_path_buf()).into());
+    }
+    horadric_hooks::tasks::set_identity(dir, slug).map_err(|e| e.to_string())?;
+    PICKS.put(&normalise(project_key), slug.map(String::from));
+    Ok(())
 }
 
 /// Which identity the project in `project_dir` gets, a worktree's being
-/// its main tree's.
-pub fn of_project(project_dir: &Path) -> Resolved {
-    let key = crate::project::folder_key(&project_dir.to_string_lossy());
-    if key.is_empty() {
-        return Resolved::None;
+/// its main tree's. As last known while the folder does not answer.
+pub fn of_project(project_dir: &Path) -> Result<Resolved, Unsaid> {
+    let dir = project_dir.to_string_lossy();
+    // A linked machine's project has its identity there.
+    if dir.is_empty() || horadric_core::afar::split_key(&dir).is_some() {
+        return Ok(Resolved::None);
     }
-    // The config may be kept out of git, so a worktree reads its
-    // project's from the main tree.
-    let config = [Path::new(&key), project_dir]
-        .into_iter()
-        .map(|p| read_text(&horadric_hooks::tasks::config_file(p)))
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or_default();
-    core::resolve(
-        pick(&key).as_deref(),
+    let key = crate::project::settled_key(&dir).ok_or_else(|| Unsaid(project_dir.to_path_buf()))?;
+    let config = config(&key, project_dir)?;
+    Ok(core::resolve(
+        pick(&key)?.as_deref(),
         core::config_identity(&config).as_deref(),
         &key,
         &all(),
-    )
+    ))
 }
 
 /// The project's identity itself, None for none or an unknown slug.
-pub fn identity_of(project_dir: &Path) -> Option<Identity> {
-    let slug = of_project(project_dir).slug()?.to_string();
-    get(&slug)
+pub fn identity_of(project_dir: &Path) -> Result<Option<Identity>, Unsaid> {
+    Ok(of_project(project_dir)?.slug().and_then(get))
 }
 
 /// The project keys whose pick on this machine is the group `slug`.
@@ -312,7 +389,7 @@ pub fn split_site(key: &str, site: &str, join: Option<&str>) -> Result<String, S
         set_pick(key, Some(slug))?;
         return Ok(slug.to_string());
     }
-    let own = of_project(Path::new(key)).slug().map(String::from);
+    let own = of_project(Path::new(key))?.slug().map(String::from);
     if let Some(slug) = own.filter(|s| get(s).is_some_and(|i| i.sites.is_some())) {
         change_one(&slug, |i| {
             i.sites = Some(split::with_site(i.sites.as_deref().unwrap_or(&[]), site));
@@ -362,13 +439,36 @@ pub struct SessionEnv {
 /// each comes back unless the identity sets its own, so one left over from
 /// a session Horadric was started from never applies. Fixed at the
 /// session's start.
+///
+/// For a command line, which waits for as long as the folder does not
+/// answer. The app must not: see [`session_env_now`].
 pub fn session_env(project_dir: &Path) -> SessionEnv {
+    let mut told = false;
+    loop {
+        match session_env_now(project_dir) {
+            Ok(env) => return env,
+            Err(_) if told => {}
+            Err(_) => {
+                eprintln!("horadric: waiting for {} to answer", project_dir.display());
+                told = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// [`session_env`] as far as it is known now.
+pub fn session_env_now(project_dir: &Path) -> Result<SessionEnv, Unsaid> {
+    Ok(env_of(identity_of(project_dir)?))
+}
+
+/// The environment of a session that works as `id`, see [`session_env`].
+pub fn env_of(id: Option<Identity>) -> SessionEnv {
     let mut remove: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .filter(|k| core::identity_var(k))
         .collect();
     remove.push(horadric_hooks::SECRET_KEY_ENV.into());
-    let id = identity_of(project_dir);
     let mut set = Vec::new();
     if let Some(id) = &id {
         let gh_user = who(&id.slug, Tool::Gh);
@@ -540,7 +640,7 @@ pub fn user_env_for(command: &mut Command) {
 /// The lines a Claude session in `project_dir` gets in its
 /// `--append-system-prompt`, none without an identity.
 pub fn prompt_lines(project_dir: &Path) -> Vec<String> {
-    let Some(id) = identity_of(project_dir) else {
+    let Ok(Some(id)) = identity_of(project_dir) else {
         return Vec::new();
     };
     let who: Vec<(Tool, Option<String>)> = Tool::ALL
@@ -648,8 +748,9 @@ pub fn project_has_login(project_dir: &Path, tool_name: &str) -> bool {
         return false;
     };
     match identity_of(project_dir) {
-        Some(id) if id.tools.contains(&tool) => who(&id.slug, tool).is_some(),
-        _ => global_login(tool),
+        Ok(Some(id)) if id.tools.contains(&tool) => who(&id.slug, tool).is_some(),
+        Ok(_) => global_login(tool),
+        Err(_) => false,
     }
 }
 

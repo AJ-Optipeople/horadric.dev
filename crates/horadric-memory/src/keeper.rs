@@ -556,7 +556,7 @@ impl<E: Embed> Keeper<E> {
         &mut self,
         path: &Path,
         cwd: Option<&str>,
-        project_of: impl FnOnce(&str) -> Option<String>,
+        project_of: impl FnOnce(&str) -> Result<Option<String>, String>,
         now: u64,
     ) -> Result<usize, String> {
         let key = path.to_string_lossy().to_lowercase();
@@ -579,7 +579,8 @@ impl<E: Embed> Keeper<E> {
             .as_deref()
             .or(cwd)
             .filter(|_| !scan.turns.is_empty())
-            .and_then(project_of);
+            // An error leaves the cursor, so what was said is kept later.
+            .map_or(Ok(None), project_of)?;
         if let Some(project) = project {
             let session = scan.session.clone().unwrap_or_else(|| {
                 path.file_stem()
@@ -1355,7 +1356,10 @@ mod tests {
         )
         .unwrap();
         let mut k: Keeper<Topics> = Keeper::open(&dir).unwrap();
-        let project = |cwd: &str| Some(cwd.to_lowercase());
+        let project = |cwd: &str| Ok(Some(cwd.to_lowercase()));
+        // A project that cannot be told now loses nothing.
+        let away = |_: &str| Err("it does not answer".to_string());
+        assert!(k.ingest(&file, None, away, NOW).is_err());
         assert_eq!(k.ingest(&file, None, project, NOW).unwrap(), 1);
         assert_eq!(k.ingest(&file, None, project, NOW).unwrap(), 0);
         let mut text = fs::read_to_string(&file).unwrap();
@@ -1379,7 +1383,7 @@ mod tests {
         // A transcript no project claims is passed over, and not read again.
         let other = dir.with_extension("other.jsonl");
         fs::write(&other, line("user", "hello")).unwrap();
-        assert_eq!(k.ingest(&other, None, |_| None, NOW).unwrap(), 0);
+        assert_eq!(k.ingest(&other, None, |_| Ok(None), NOW).unwrap(), 0);
         assert_eq!(k.ingest(&other, None, project, NOW).unwrap(), 0);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_file(&file).unwrap();
@@ -1400,7 +1404,7 @@ mod tests {
         let a = dir.with_extension("a.jsonl");
         fs::write(&a, &old).unwrap();
         let mut k: Keeper<Topics> = Keeper::open(&dir).unwrap();
-        let project = |cwd: &str| Some(cwd.to_lowercase());
+        let project = |cwd: &str| Ok(Some(cwd.to_lowercase()));
         assert_eq!(k.ingest(&a, None, project, NOW).unwrap(), 1);
         // Filed under a new folder with its cwd moved, then a turn there.
         let b = dir.with_extension("b.jsonl");

@@ -8,11 +8,16 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::Duration;
 
 use horadric_core::tasks::{self, Task, Waits};
 use horadric_core::towns::{self as core, SavedTown};
 use horadric_core::usage::{Limit, Limits, Usage};
+
+use crate::folders::{in_file, Looks, Standing, FILES_GRACE};
+use crate::project::{is_drawing, normalise};
+use crate::vault::identity::Unsaid;
 
 /// A town as the app knows it: what the state keeps, and where it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,8 +33,28 @@ impl Town {
     /// Its own Claude home, when it has one: the folder being there is
     /// what says so (see `horadric_core::towns::HOME_DIR`).
     pub fn home(&self) -> Option<PathBuf> {
-        Some(core::home_in(&self.dir)).filter(|h| h.is_dir())
+        let home = core::home_in(&self.dir);
+        let last = HOMES.last(&home.to_string_lossy());
+        let there = match last.filter(|(_, at)| is_drawing() && at.elapsed() < HOME_FOR) {
+            Some((there, _)) => there,
+            None if is_drawing() => {
+                in_file(&HOMES, &self.dir, &home, Path::is_dir).unwrap_or(false)
+            }
+            None => home.is_dir(),
+        };
+        there.then_some(home)
     }
+}
+
+/// Whether each town's own Claude home is there. The towns' limits are
+/// drawn from it, and a town's folder can be a link to a dead share.
+static HOMES: LazyLock<Looks<bool>> =
+    LazyLock::new(|| Looks::new(FILES_GRACE, |old, new| old.is_some_and(|o| o != new)));
+const HOME_FOR: Duration = Duration::from_secs(1);
+
+/// Notes that Settings made the Claude home `home`, or took it away.
+pub fn home_changed(home: &Path) {
+    HOMES.put(&home.to_string_lossy(), home.is_dir());
 }
 
 /// The towns, Tristram first. None until set or first asked for, when they
@@ -138,21 +163,49 @@ pub fn dir_of(key: &str) -> Option<PathBuf> {
     with(|t| t.iter().find(|t| t.key == key).map(|t| t.dir.clone()))
 }
 
-/// Makes every town's folder that is not there yet.
-pub fn make() -> Option<PathBuf> {
-    for t in all() {
-        if let Err(e) = std::fs::create_dir_all(&t.dir) {
-            eprintln!("horadric: cannot make the town at {}: {e}", t.dir.display());
+/// Makes every town's folder that is not there yet. They are there when
+/// this returns, but for one the thread that draws would wait long for.
+pub fn make() {
+    static MADE: LazyLock<Looks<()>> = LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| true));
+    let dirs: Vec<PathBuf> = all().into_iter().map(|t| t.dir).collect();
+    if !is_drawing() {
+        for dir in &dirs {
+            make_dir(dir);
         }
+        return;
     }
-    dir().filter(|d| d.is_dir())
+    let keys: Vec<String> = dirs.iter().map(|d| normalise(&d.to_string_lossy())).collect();
+    for (key, dir) in keys.iter().zip(dirs) {
+        MADE.ask(key, move || make_dir(&dir));
+    }
+    MADE.wait(keys.iter().map(String::as_str));
+}
+
+fn make_dir(dir: &Path) -> Option<()> {
+    std::fs::create_dir_all(dir)
+        .inspect_err(|e| eprintln!("horadric: cannot make the town at {}: {e}", dir.display()))
+        .ok()
+}
+
+/// The Claude home a session in `cwd` runs on when it is a town's own. No
+/// town but its own is asked, since another's may not answer.
+pub fn home_for(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.to_string_lossy();
+    let homes: Vec<PathBuf> = all().iter().map(|t| core::home_in(&t.dir)).collect();
+    if let Some(home) = core::home_for(&cwd, &homes) {
+        return home.is_dir().then(|| home.clone());
+    }
+    // One taken off the list may still have a session.
+    let base = normalise(&horadric_hooks::towns::base()?.to_string_lossy());
+    let within = normalise(&cwd).strip_prefix(&base).is_some_and(|r| r.starts_with('/'));
+    within.then(|| horadric_hooks::towns::home_for(&cwd)).flatten()
 }
 
 /// What a session in `cwd` gets when it runs in a town with its own Claude
 /// home: `CLAUDE_CONFIG_DIR` pointing at it. Nothing anywhere else, so a
 /// project keeps the machine's login and Accounts.
 pub fn session_env(cwd: &Path) -> Vec<(String, String)> {
-    let home = horadric_hooks::towns::home_for(&cwd.to_string_lossy());
+    let home = home_for(cwd);
     core::env(home.as_deref())
 }
 
@@ -165,36 +218,36 @@ pub fn session_env(cwd: &Path) -> Vec<(String, String)> {
 /// opens that identity's; otherwise its own when it asks for one. A town
 /// goes only by a pick made for it, never by a folder an identity claims,
 /// since a claim on the home folder would take them all.
-pub fn profile_for(key: &str) -> Option<String> {
-    if let Some(slug) = identity_for(key) {
+pub fn profile_for(key: &str) -> Result<Option<String>, Unsaid> {
+    if let Some(slug) = identity_for(key)? {
         // A split group with every site given back is the shared browser
         // again.
         let emptied = crate::vault::identity::get(&slug)
             .is_some_and(|i| i.sites.as_ref().is_some_and(Vec::is_empty));
         if !emptied {
-            return Some(identity_profile(&slug));
+            return Ok(Some(identity_profile(&slug)));
         }
     }
-    of(key)?.saved.profile()
+    Ok(of(key).and_then(|t| t.saved.profile()))
 }
 
 /// The identity the browser of the project `key` goes by. A town goes
 /// only by a pick made for it, never by a folder an identity claims,
 /// since a claim on the home folder would take them all.
-pub fn identity_for(key: &str) -> Option<String> {
-    match of(key) {
-        Some(_) => crate::vault::identity::pick(key).filter(|s| !s.is_empty()),
-        None => crate::vault::identity::of_project(Path::new(key))
+pub fn identity_for(key: &str) -> Result<Option<String>, Unsaid> {
+    Ok(match of(key) {
+        Some(_) => crate::vault::identity::pick(key)?.filter(|s| !s.is_empty()),
+        None => crate::vault::identity::of_project(Path::new(key))?
             .slug()
             .map(String::from),
-    }
+    })
 }
 
 /// The sites the project `key`'s browser keeps out of what it copies from
 /// the shared one, None when it copies nothing: no profile of its own, or
 /// one made whole by hand (an identity from Settings, a town's own).
 pub fn split_for(key: &str) -> Option<Vec<String>> {
-    crate::vault::identity::get(&identity_for(key)?)?
+    crate::vault::identity::get(&identity_for(key).ok()??)?
         .sites
         .filter(|s| !s.is_empty())
 }
@@ -224,10 +277,14 @@ pub fn write_all(projects: &[Project]) {
     if last.as_ref() == Some(&now) {
         return;
     }
-    for t in towns.iter().filter(|t| t.dir.is_dir()) {
+    let stands: Vec<_> = towns.iter().map(|t| crate::folders::stands(&t.dir)).collect();
+    for (t, _) in (towns.iter().zip(&stands)).filter(|(_, s)| **s == Standing::Up) {
         write(t, projects);
     }
-    *last = Some(now);
+    // One that is away, or not made yet, is written once it is there.
+    if stands.iter().all(|s| *s == Standing::Up) {
+        *last = Some(now);
+    }
 }
 
 /// The usage limits of each town's own Claude login, by its home's folder.
@@ -247,9 +304,16 @@ pub fn start(saved: &BTreeMap<String, Usage>) {
     if let Ok(mut u) = HOME_USAGE.lock() {
         *u = saved.clone();
     }
-    for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
-        eprintln!("horadric: town hooks not written: {e}");
-    }
+    // Before any session starts, but not at the price of the start.
+    const HOOKS: &str = "\0town hooks";
+    static WRITTEN: LazyLock<Looks<()>> = LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+    WRITTEN.ask(HOOKS, || {
+        for e in horadric_hooks::install::install_towns(horadric_hooks::port()) {
+            eprintln!("horadric: town hooks not written: {e}");
+        }
+        Some(())
+    });
+    WRITTEN.wait([HOOKS]);
 }
 
 /// The town logins' limits, for the state file.
@@ -261,7 +325,7 @@ pub fn usage_saved() -> BTreeMap<String, Usage> {
 /// login's, kept here, so the machine's limits do not take them: the work
 /// town's limit must never read as the private one's.
 pub fn hear_limits(cwd: &str, limits: &Limits, now: u64) -> bool {
-    let Some(home) = horadric_hooks::towns::home_for(cwd) else {
+    let Some(home) = home_for(Path::new(cwd)) else {
         return false;
     };
     if let Ok(mut all) = HOME_USAGE.lock() {

@@ -261,6 +261,8 @@ fn poll(sky: &mut Sky, hwnd: HWND) {
             std::thread::spawn(move || {
                 let read = if town {
                     read_town()
+                } else if let Err(e) = crate::folders::reachable(&dir) {
+                    Err(e)
                 } else if mind {
                     read_mind(&dir)
                 } else {
@@ -558,7 +560,10 @@ pub fn step(key: &str) {
                         p.keep_positions(&kept)
                     }
                 };
-                if let Err(e) = Place::of(&dir).and_then(keep) {
+                if let Err(e) = crate::folders::reachable(&dir)
+                    .and_then(|()| Place::of(&dir))
+                    .and_then(keep)
+                 {
                     eprintln!("horadric: cannot keep the sanctuary's layout: {e}");
                 }
             });

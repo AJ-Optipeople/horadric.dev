@@ -550,7 +550,7 @@ impl App {
     /// repository.
     fn far_lore_find(&mut self) {
         self.far.lore_dirs = self.tile_dirs();
-        self.far.lore = Lores::of(self.far.lore_dirs.clone());
+        self.far.lore = crate::project::lores(&self.far.lore_dirs);
     }
 
     /// The folders of the tiles' projects, as the Town Portal shares the

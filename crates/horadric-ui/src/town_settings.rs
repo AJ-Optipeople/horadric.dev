@@ -55,7 +55,7 @@ pub fn views() -> Vec<View> {
         .map(|t| View {
             folder: t.dir.to_string_lossy().into_owned(),
             login: t.home().map(|h| crate::accounts::email_in(&h)),
-            identity: crate::vault::identity::pick(&t.key).filter(|s| !s.is_empty()),
+            identity: crate::vault::identity::pick(&t.key).ok().flatten().filter(|s| !s.is_empty()),
             saved: t.saved,
         })
         .collect()
@@ -407,6 +407,7 @@ fn login(t: &town::Town) {
         if let Err(e) = made {
             return fail("No login of its own", &format!("{}: {e}", home.display()));
         }
+        town::home_changed(&home);
         hooks_into(&home);
         log_in(&home);
         return;
@@ -428,6 +429,7 @@ fn login(t: &town::Town) {
                     &format!("{e}. End the town's sessions and try again."),
                 );
             }
+            town::home_changed(&home);
         }
         _ => {}
     }

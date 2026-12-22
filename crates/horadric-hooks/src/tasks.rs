@@ -351,9 +351,13 @@ pub fn set_orchestrator(project: &Path, on: bool) -> io::Result<()> {
 
 /// The identity the human picked for the project on this machine: a slug,
 /// "" for a pick of none, None for no pick. See
-/// `horadric_core::vault::identity::resolve`.
+/// `horadric_core::vault::identity::resolve`. A project with no entry yet
+/// gets none here: what one starts with never names an identity, and making
+/// it runs git, which may not answer.
 pub fn identity(project: &Path) -> Option<String> {
-    horadric_core::vault::identity::local_pick(&local(project))
+    let store = read_text(&local_file()?);
+    let entry = tasks::local_entry(&store, &local_key(project))?;
+    horadric_core::vault::identity::local_pick(&entry)
 }
 
 /// Sets the project's identity on this machine, as [`identity`] reads it.

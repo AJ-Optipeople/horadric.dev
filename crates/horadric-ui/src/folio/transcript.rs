@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use horadric_core::folio::{
@@ -309,10 +310,20 @@ struct Built {
     code_open: u64,
     /// Built while a Copy button in it said Copied.
     copy: bool,
+    /// The folders that did not answer for a picture in it. It is built
+    /// again once one does, and not before: a dead one would have it built
+    /// on every paint.
+    late: Vec<PathBuf>,
     /// Its runes that turn while what they stand for runs, taken out of
     /// the scene: the view turns them on its clock, where the scene would
     /// only move on when content arrived.
     live: Vec<view::LiveRune>,
+}
+
+impl Built {
+    fn picture_came(&self) -> bool {
+        self.late.iter().any(|dir| crate::folders::answers(dir))
+    }
 }
 
 /// Marks a rune for [`live_runes`] to take out of its scene: its number
@@ -356,6 +367,16 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    /// The folders its pictures still wait for.
+    pub(super) fn late(&self) -> impl Iterator<Item = &PathBuf> {
+        self.blocks.iter().flatten().flat_map(|b| &b.late)
+    }
+
+    /// Whether a picture that was missing can be shown now.
+    pub(super) fn picture_came(&self) -> bool {
+        self.blocks.iter().flatten().any(Built::picture_came)
+    }
+
     /// How tall block `block` was last built, None when it is not built.
     pub(super) fn height(&self, block: usize) -> Option<f32> {
         Some(self.blocks.get(block)?.as_ref()?.scene.h)
@@ -1614,6 +1635,7 @@ impl View {
         let Some(fonts) = fonts.as_ref() else {
             return;
         };
+        let late = RefCell::default();
         let ctx = Ctx {
             gfx,
             gpu: &self.shared.gpu,
@@ -1622,6 +1644,7 @@ impl View {
             brushes,
             dir: &chat.dir,
             thumbs: step_thumbs,
+            late: &late,
             room,
         };
 
@@ -1671,13 +1694,14 @@ impl View {
             let live = folio.busy && i + 1 == len;
             let copy = copy_block == Some(i);
             let stamp = stamp(i, b, open, live, copy, st);
-            if blocks[i].as_ref().is_some_and(|x| x.stamp == stamp) {
+            if (blocks[i].as_ref()).is_some_and(|x| x.stamp == stamp && !x.picture_came()) {
                 continue;
             }
             // A paragraph holding the Copy button that changed is built
-            // again, so none are kept across a copy's start or end.
+            // again, so none are kept across a copy's start or end, nor one
+            // without its picture.
             let old = (blocks[i].take())
-                .filter(|b| b.code_open == code_open && !b.copy && !copy)
+                .filter(|b| b.code_open == code_open && !b.copy && !copy && b.late.is_empty())
                 .map(|b| b.paras)
                 .unwrap_or_default();
             let mut paras = Vec::new();
@@ -1715,6 +1739,7 @@ impl View {
                 paras,
                 code_open,
                 copy,
+                late: late.take(),
                 live,
             });
         }

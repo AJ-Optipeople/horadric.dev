@@ -75,7 +75,27 @@ pub fn start(dir: PathBuf, hwnd: HWND, msg: u32, slot: Slot) -> Option<Watcher> 
     Some(Watcher { stop })
 }
 
+/// The longest a folder or a git that does not answer is left alone, and
+/// then given.
+const RETRY: Duration = Duration::from_secs(30);
+
 fn run(dir: &Path, hwnd: isize, msg: u32, slot: &Slot, stop: &Event) {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    // Asked with a limit, which the questions after it have not: a git that
+    // hangs is found out here, and one that is slow gets more time.
+    let mut limit = crate::project::GIT_LIMIT;
+    loop {
+        match crate::worktree::main_tree_soon(dir, limit) {
+            Ok(_) => break,
+            Err(_) => limit = (limit * 2).min(RETRY),
+        }
+        if matches!(next(&mut [], stop, Some(limit)), Next::Stop) {
+            return;
+        }
+    }
+    if std::fs::metadata(dir).is_err() {
+        return;
+    }
     let Some(prefix) = gitfiles::prefix(dir) else {
         return;
     };
@@ -140,6 +160,7 @@ fn run(dir: &Path, hwnd: isize, msg: u32, slot: &Slot, stop: &Event) {
 
 /// The tree, and what git ignores, which the watcher skips.
 fn scan(dir: &Path, prefix: &str) -> Option<(Tree, HashSet<String>)> {
+    std::fs::metadata(dir).ok()?;
     let listed = gitfiles::listed(dir)?;
     let status = gitfiles::status(dir, prefix)?;
     let tree = Tree::build(&listed, &status);

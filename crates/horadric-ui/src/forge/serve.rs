@@ -439,6 +439,14 @@ fn plan(root: &Path, url: &str, document: bool, flat: bool, accent: Color) -> Op
     let Some(file) = file_in(root, url) else {
         return Some(Plan::Now(not_found()));
     };
+    // What follows asks for the file on the thread that draws.
+    if crate::folders::stands(root) == crate::folders::Standing::Away {
+        let text = "Its folder does not answer. Load it again once it does.";
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        return Some(Plan::Now(
+            Reply::html(message(&name, text, Mood::Trouble, &look(accent))).status(404),
+        ));
+    }
     // A folder's page is the Forge's home. Its address ends in a slash so
     // the names it lists are links relative to it.
     if document && (path.ends_with('/') || file.is_dir()) {

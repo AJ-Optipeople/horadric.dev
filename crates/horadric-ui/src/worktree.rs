@@ -3,10 +3,11 @@
 //! the part that runs `git`.
 
 use std::collections::HashMap;
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, Output, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use horadric_core::diff::{self, Diff};
@@ -15,6 +16,8 @@ use horadric_core::journal::{self, Commit};
 use horadric_core::merge;
 use horadric_core::worktree::{self, Place, Ports, Worktree};
 use horadric_hooks::tasks as file;
+
+use crate::folders::{look_now, reachable, Standing};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How often ending a session tries to remove its worktree. The agent was
@@ -38,44 +41,71 @@ pub struct Fresh {
 /// place in its repository hardly ever changes. A folder in no repository
 /// may get one, so that answer is asked again after [`NO_PLACE_FOR`].
 pub fn main_tree(dir: &Path) -> Option<Place> {
-    type Known = HashMap<PathBuf, (Option<Place>, Instant)>;
-    static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
-    let known = KNOWN.get_or_init(Default::default);
-    let now = Instant::now();
-    let kept = known.lock().ok().and_then(|k| {
-        k.get(dir)
-            .filter(|(place, at)| place.is_some() || now.duration_since(*at) < NO_PLACE_FOR)
-            .map(|(place, _)| place.clone())
-    });
-    if let Some(place) = kept {
+    if let Some(place) = kept_place(dir) {
         return place;
     }
-    let place = ask_main_tree(dir);
-    if let Ok(mut k) = known.lock() {
-        k.insert(dir.to_path_buf(), (place.clone(), now));
+    // Not kept when git did not say in time.
+    main_tree_soon(dir, ASK_LIMIT).ok().flatten()
+}
+
+/// [`main_tree`] for a look that is made again anyway: an error when git
+/// did not say in time, which is not the same as no repository. Taken for
+/// that, a quest would run in the main tree instead of its own. The same
+/// for a folder that cannot be reached.
+pub fn main_tree_soon(dir: &Path, limit: Duration) -> io::Result<Option<Place>> {
+    if let Some(place) = kept_place(dir) {
+        return Ok(place);
     }
-    place
+    let away = || io::Error::other("the folder does not answer");
+    match look_now(dir) {
+        Standing::Up => {}
+        Standing::Gone => return Ok(None),
+        Standing::Away => return Err(away()),
+    }
+    reachable(dir).map_err(io::Error::other)?;
+    let mut cmd = Command::new("git");
+    cmd.args(MAIN_TREE).current_dir(dir);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let place = match crate::quick::output(&mut cmd, limit) {
+        Ok(out) if out.status.success() => {
+            worktree::main_tree(&String::from_utf8_lossy(&out.stdout))
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
+        // It said nothing because the folder went away meanwhile.
+        _ if look_now(dir) == Standing::Away => return Err(away()),
+        _ => None,
+    };
+    keep_place(dir, &place);
+    Ok(place)
 }
 
 /// How long a folder is taken to be in no repository before git is asked
 /// again.
 const NO_PLACE_FOR: Duration = Duration::from_secs(30);
 
-fn ask_main_tree(dir: &Path) -> Option<Place> {
-    let out = git(
-        dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-            "--show-toplevel",
-            "--show-prefix",
-        ],
-    )
-    .ok()?;
-    worktree::main_tree(&out)
+static PLACES: LazyLock<Mutex<HashMap<PathBuf, (Option<Place>, Instant)>>> =
+    LazyLock::new(Default::default);
+
+fn kept_place(dir: &Path) -> Option<Option<Place>> {
+    let known = PLACES.lock().ok()?;
+    let (place, at) = known.get(dir)?;
+    (place.is_some() || at.elapsed() < NO_PLACE_FOR).then(|| place.clone())
 }
+
+fn keep_place(dir: &Path, place: &Option<Place>) {
+    if let Ok(mut k) = PLACES.lock() {
+        k.insert(dir.to_path_buf(), (place.clone(), Instant::now()));
+    }
+}
+
+const MAIN_TREE: [&str; 6] = [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-dir",
+    "--git-common-dir",
+    "--show-toplevel",
+    "--show-prefix",
+];
 
 /// Adds a worktree for a new session named `name` in `dir`, on a new
 /// branch from the project's main branch (see [`main_branch`]), with a range of ports
@@ -93,7 +123,7 @@ pub fn add(dir: &Path, name: &str, taken: &[Ports], asked: bool) -> Result<Optio
     let top = Path::new(&place.top);
     let branch = worktree::branch(name, |b| {
         Path::new(&worktree::folder(&place.top, b)).exists()
-            || git(
+            || ask(
                 top,
                 &[
                     "show-ref",
@@ -133,7 +163,7 @@ pub fn add(dir: &Path, name: &str, taken: &[Ports], asked: bool) -> Result<Optio
 
 /// The worktree's own git folder, where git keeps what is per worktree.
 fn admin_dir(tree: &Path) -> Option<PathBuf> {
-    git(tree, &["rev-parse", "--path-format=absolute", "--git-dir"])
+    ask(tree, &["rev-parse", "--path-format=absolute", "--git-dir"])
         .ok()
         .map(|d| PathBuf::from(d.trim()))
 }
@@ -205,7 +235,7 @@ fn remove_with(w: Worktree, force: bool, kept: impl FnOnce(Worktree) + Send + 's
 /// The branches with commits that what the main tree has checked out
 /// lacks.
 pub fn unmerged(main: &Path) -> Vec<String> {
-    git(
+    ask(
         main,
         &["branch", "--no-merged", "HEAD", "--format=%(refname:short)"],
     )
@@ -216,13 +246,13 @@ pub fn unmerged(main: &Path) -> Vec<String> {
 /// What `branch` changed since it left `into`, as `git diff` says it. Empty
 /// when git can not say.
 pub fn diff(main: &Path, into: &str, branch: &str) -> String {
-    git(main, &["diff", &format!("{into}...{branch}")]).unwrap_or_default()
+    read(main, &["diff", &format!("{into}...{branch}")]).unwrap_or_default()
 }
 
 /// The files `branch` changed since it left `into`. Empty when git can not
 /// say.
 pub fn changed_since(main: &Path, into: &str, branch: &str) -> Vec<String> {
-    git(
+    read(
         main,
         &["diff", "--name-only", &format!("{into}...{branch}")],
     )
@@ -234,12 +264,12 @@ pub fn changed_since(main: &Path, into: &str, branch: &str) -> Vec<String> {
 /// object store without touching any tree. True when git can not say (an
 /// old git has no `--write-tree`), so a session is told rather than left.
 pub fn would_conflict(main: &Path, into: &str, branch: &str) -> bool {
-    git(main, &["merge-tree", "--write-tree", into, branch]).is_err()
+    read(main, &["merge-tree", "--write-tree", into, branch]).is_err()
 }
 
 /// What the main tree has checked out, for saying where a merge goes.
 pub fn checked_out(main: &Path) -> Option<String> {
-    git(main, &["rev-parse", "--abbrev-ref", "HEAD"])
+    ask(main, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty() && b != "HEAD")
@@ -251,13 +281,13 @@ pub fn checked_out(main: &Path) -> Option<String> {
 /// is some other commit, so then the remote's default branch, or `main`
 /// or `master`. None when there is none of those either.
 pub fn main_branch(main: &Path) -> Option<String> {
-    let remote = git(
+    let remote = ask(
         main,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     )
     .ok();
     let has = |b: &str| {
-        git(
+        ask(
             main,
             &[
                 "show-ref",
@@ -294,7 +324,7 @@ fn pick_main_branch(
 /// The file `rel` as the last commit in `dir` has it, None where it has
 /// none.
 pub fn committed(dir: &Path, rel: &str) -> Option<String> {
-    git(dir, &["show", &format!("HEAD:{rel}")]).ok()
+    read(dir, &["show", &format!("HEAD:{rel}")]).ok()
 }
 
 /// Commits the file `rel` in the main tree `main` by itself, leaving
@@ -336,7 +366,7 @@ pub fn merge(main: &Path, branch: &str) -> Result<(), String> {
 /// no repository, a bare one, or the main tree on no branch. The main tree
 /// is where the shared `.git` is, which a linked worktree also knows.
 pub fn landed(dir: &Path) -> Option<bool> {
-    let common = git(
+    let common = ask(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
@@ -344,12 +374,12 @@ pub fn landed(dir: &Path) -> Option<bool> {
     let main = Path::new(common.trim()).parent()?;
     let branch = checked_out(main)?;
     let head = format!("refs/heads/{branch}");
-    Some(git(dir, &["merge-base", "--is-ancestor", "HEAD", &head]).is_ok())
+    Some(read(dir, &["merge-base", "--is-ancestor", "HEAD", &head]).is_ok())
 }
 
 /// The commit checked out in `dir`.
 pub fn head(dir: &Path) -> Option<String> {
-    git(dir, &["rev-parse", "HEAD"])
+    ask(dir, &["rev-parse", "HEAD"])
         .ok()
         .map(|h| h.trim().to_string())
 }
@@ -360,7 +390,7 @@ pub fn head(dir: &Path) -> Option<String> {
 pub fn commits_since(dir: &Path, since: u64) -> Vec<Commit> {
     let since = format!("--since=@{since}");
     let format = format!("--format={}", journal::LOG_FORMAT);
-    git(
+    read(
         dir,
         &[
             "log",
@@ -379,11 +409,11 @@ pub fn commits_since(dir: &Path, since: u64) -> Vec<Commit> {
 /// out whose author is the one git would name for a commit made there now.
 /// Merges are left out: they add nothing a commit of their own did not.
 pub fn mine(dir: &Path) -> Vec<String> {
-    let Ok(email) = git(dir, &["config", "user.email"]) else {
+    let Ok(email) = ask(dir, &["config", "user.email"]) else {
         return Vec::new();
     };
     let format = format!("--format={}", experience::LOG_FORMAT);
-    git(dir, &["log", "--no-merges", &format, "HEAD"])
+    read(dir, &["log", "--no-merges", &format, "HEAD"])
         .map(|log| {
             experience::mine(&log, email.trim())
                 .map(str::to_string)
@@ -406,7 +436,7 @@ pub fn sweep(dir: &Path, busy: &[String]) -> Vec<String> {
         return Vec::new();
     };
     let main = Path::new(&place.top);
-    let Ok(list) = git(main, &["worktree", "list", "--porcelain"]) else {
+    let Ok(list) = ask(main, &["worktree", "list", "--porcelain"]) else {
         return Vec::new();
     };
     let dev = horadric_hooks::dev();
@@ -419,10 +449,10 @@ pub fn sweep(dir: &Path, busy: &[String]) -> Vec<String> {
             continue;
         }
         let branch = format!("refs/heads/{}", w.branch);
-        let merged = git(main, &["merge-base", "--is-ancestor", &branch, "HEAD"]).is_ok();
-        let worked_in = git(main, &["reflog", "show", "--format=%H", &branch])
+        let merged = read(main, &["merge-base", "--is-ancestor", &branch, "HEAD"]).is_ok();
+        let worked_in = read(main, &["reflog", "show", "--format=%H", &branch])
             .is_ok_and(|log| log.lines().count() > 1);
-        let clean = git(
+        let clean = read(
             Path::new(&w.path),
             &["--no-optional-locks", "status", "--porcelain"],
         )
@@ -452,7 +482,7 @@ pub fn count(w: &Worktree) -> Option<Diff> {
         return None;
     }
     let numstat = |range: &str| {
-        git(
+        read(
             top,
             &[
                 "--no-optional-locks",
@@ -469,7 +499,7 @@ pub fn count(w: &Worktree) -> Option<Diff> {
     uncommitted.extend(horadric_core::changes::untracked(top));
     // The main tree may have moved on since; `...` counts from where the
     // branch left it.
-    let committed = git(Path::new(&w.main), &["rev-parse", "HEAD"])
+    let committed = ask(Path::new(&w.main), &["rev-parse", "HEAD"])
         .and_then(|main| numstat(&format!("{}...HEAD", main.trim())))
         .unwrap_or_default();
     Some(Diff {
@@ -478,12 +508,40 @@ pub fn count(w: &Worktree) -> Option<Diff> {
     })
 }
 
+/// How long git may take to answer a small question.
+pub(crate) const ASK_LIMIT: Duration = Duration::from_secs(5);
+/// How long it may take to read a long history or a big tree.
+const READ_LIMIT: Duration = Duration::from_secs(60);
+
+/// [`git`] for a small question that changes nothing, ended when it does
+/// not answer: a git that hangs would stay for good, and outlive the app.
+fn ask(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(dir, args, |cmd| crate::quick::output(cmd, ASK_LIMIT))
+}
+
+/// [`ask`] for what may take a while.
+fn read(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(dir, args, |cmd| crate::quick::output(cmd, READ_LIMIT))
+}
+
 /// Runs git in `dir`: what it printed, or what it said when it failed.
+/// Without a limit, since ending one that writes could leave half a change.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(dir, args, |cmd| cmd.stdin(Stdio::null()).output())
+}
+
+fn run(
+    dir: &Path,
+    args: &[&str],
+    output: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> Result<String, String> {
+    // Asked first, or a dead folder holds up every program Horadric
+    // starts: see `horadric_memory::reach::standing`.
+    reachable(dir)?;
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(dir).stdin(Stdio::null());
+    cmd.args(args).current_dir(dir);
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+    let out = output(&mut cmd).map_err(|e| format!("cannot run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -637,6 +695,8 @@ fn conflict_side(tree: &Path, branch: &str, into: &str, all: Vec<String>) -> mer
 /// window: what it printed when it exits 0, else what it printed, stdout
 /// and stderr as they came.
 fn shell(dir: &Path, command: &str) -> Result<String, String> {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    reachable(dir)?;
     let (mut read, write) = std::io::pipe().map_err(|e| format!("cannot run {command}: {e}"))?;
     let err = write
         .try_clone()

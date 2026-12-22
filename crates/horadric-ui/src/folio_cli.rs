@@ -159,6 +159,15 @@ fn reader(
     })
 }
 
+/// What `command` printed, asked only once its folder answers: see
+/// `horadric_memory::reach::standing`.
+fn output_there(command: &mut Command) -> std::io::Result<std::process::Output> {
+    if let Some(dir) = command.get_current_dir() {
+        crate::folders::reachable(dir).map_err(std::io::Error::other)?;
+    }
+    command.output()
+}
+
 /// Runs `command` to its end on a thread, and gives `done` what it
 /// printed, or why it failed: stdout when it succeeded, else whatever it
 /// said on either stream.
@@ -167,7 +176,7 @@ pub fn run_hidden(
     done: impl FnOnce(Result<String, String>) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let said = match command.stdin(Stdio::null()).output() {
+        let said = match output_there(command.stdin(Stdio::null())) {
             Ok(o) => {
                 let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -217,7 +226,7 @@ pub fn run_shell(
         .stdin(Stdio::null());
     no_window(&mut c);
     std::thread::spawn(move || {
-        let (output, code) = match c.output() {
+        let (output, code) = match output_there(&mut c) {
             Ok(o) => {
                 let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
                 let err = String::from_utf8_lossy(&o.stderr);

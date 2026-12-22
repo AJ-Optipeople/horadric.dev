@@ -232,7 +232,11 @@ pub mod portal_link;
 pub mod portal_pair;
 #[cfg(windows)]
 pub mod portal_push;
+#[cfg(windows)]
+mod folders;
 mod project;
+#[cfg(windows)]
+mod quick;
 #[cfg(windows)]
 mod questlog;
 #[cfg(windows)]

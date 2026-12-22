@@ -1374,7 +1374,7 @@ impl Serve for Here<'_> {
     /// The tiles' projects in git, found by repository. Asked at a
     /// brother's hello, so a project opened since is shared from the next.
     fn lore_projects(&mut self) -> Vec<(Value, Value)> {
-        let lores = sharing::Lores::of(self.0.tile_dirs());
+        let lores = crate::project::lores(&self.0.tile_dirs());
         let told = lores.told();
         if let Some(p) = self.0.portal.as_mut() {
             p.lore = lores;

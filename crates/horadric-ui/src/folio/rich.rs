@@ -296,6 +296,9 @@ pub(super) struct Ctx<'a> {
     pub(super) dir: &'a std::path::Path,
     /// Step result images, decoded once.
     pub(super) thumbs: &'a StepThumbs,
+    /// The folders whose pictures the block being built went without, as
+    /// they did not answer.
+    pub(super) late: &'a RefCell<Vec<std::path::PathBuf>>,
     /// The room free either side of the column, which a table too wide
     /// for the column may run out into.
     pub(super) room: f32,
@@ -575,6 +578,12 @@ impl Ctx<'_> {
         let key = format!("file:{}", p.display());
         if let Some(got) = self.thumbs.borrow().get(&key) {
             return got.clone();
+        }
+        // Drawn without it until the folder answers.
+        let folder = p.parent().unwrap_or(&p);
+        if crate::folders::stands(folder) == crate::folders::Standing::Away {
+            self.late.borrow_mut().push(folder.to_path_buf());
+            return None;
         }
         let got = std::fs::metadata(&p)
             .ok()

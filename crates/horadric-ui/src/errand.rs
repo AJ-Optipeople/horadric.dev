@@ -222,6 +222,11 @@ impl App {
             // stone missing from a file that is not there, or is half
             // written, is not a stone taken away.
             let (stones, files) = self.stones_read(&key);
+            // Nor is one of a folder that does not answer, asked after the
+            // read, which may have found that out.
+            if (self.project_place(&key)).is_some_and(|d| crate::folders::silent(&d)) {
+                continue;
+            }
             changed |= self.cloud_watch(&key, &stones, files, now);
             let casting = self.project_runewords(&key);
             let mut clock = Vec::new();

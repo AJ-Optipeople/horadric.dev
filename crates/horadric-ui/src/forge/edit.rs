@@ -868,6 +868,10 @@ fn marked(view: &ICoreWebView2, args: &ICoreWebView2WebResourceRequestedEventArg
     let Some((_, file)) = super::serve::parse_url(&url, |_| Some(root.to_path_buf())) else {
         return;
     };
+    // The Forge's own answer, which runs next, says that it is away.
+    if crate::folders::stands(root) == crate::folders::Standing::Away {
+        return;
+    }
     // Asked before reading, so a huge page is never read only to be
     // served as is.
     let small = std::fs::metadata(&file).is_ok_and(|m| m.len() <= MARK_MAX as u64);

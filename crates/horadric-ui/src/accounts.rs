@@ -51,7 +51,7 @@ fn config_path() -> Option<PathBuf> {
 /// The `.claude.json` a session in `dir` reads: its town's own home's, or
 /// the machine's.
 fn config_path_for(dir: &Path) -> Option<PathBuf> {
-    match horadric_hooks::towns::home_for(&dir.to_string_lossy()) {
+    match crate::town::home_for(dir) {
         Some(h) => Some(h.join(".claude.json")),
         None => config_path(),
     }

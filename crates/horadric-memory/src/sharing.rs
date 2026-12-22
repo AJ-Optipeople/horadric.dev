@@ -202,22 +202,26 @@ impl Project {
 /// `Serve` hooks `lore_projects`, `lore_export` and `lore_import` answer
 /// from.
 #[derive(Default)]
-pub struct Lores(Vec<(RepoId, Arc<Project>)>);
+pub struct Lores(Vec<Found>);
+
+/// A project and the repository it is.
+pub type Found = (RepoId, Arc<Project>);
 
 impl Lores {
     /// The projects of `dirs` that are in git, one per repository: two
     /// checkouts of one repository share one lore.
     pub fn of(dirs: impl IntoIterator<Item = PathBuf>) -> Lores {
-        let found = dirs.into_iter().filter_map(|dir| {
-            let repo = handoff::repo_id(&dir)?;
-            Some((repo, dir))
-        });
-        Lores(
-            one_each(found)
-                .into_iter()
-                .filter_map(|(repo, dir)| Some((repo, Arc::new(Project::of(&dir)?))))
-                .collect(),
-        )
+        Lores::from_found(dirs.into_iter().filter_map(|dir| Lores::look(&dir)))
+    }
+
+    /// The project of `dir` as [`Lores::from_found`] takes it. Asks git.
+    pub fn look(dir: &Path) -> Option<Found> {
+        crate::reach::open(dir).ok()?;
+        Some((handoff::repo_id(dir)?, Arc::new(Project::of(dir)?)))
+    }
+
+    pub fn from_found(found: impl IntoIterator<Item = Found>) -> Lores {
+        Lores(one_each(found))
     }
 
     pub fn projects(&self) -> impl Iterator<Item = &Arc<Project>> {

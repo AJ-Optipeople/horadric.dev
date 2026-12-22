@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -122,6 +122,7 @@ use crate::menu::{self, Item};
 use crate::pick;
 use crate::portal_key;
 use crate::questlog::{self, QuestLog};
+use crate::folders::{Looks, FILES_GRACE};
 use crate::quests::{Runner as _, Warriv as _};
 use crate::render::Gpu;
 use crate::sanctuary;
@@ -204,6 +205,11 @@ mod steering;
 
 #[path = "reopening.rs"]
 mod reopening;
+
+#[path = "silence.rs"]
+mod silence;
+#[path = "waiting_pages.rs"]
+mod waiting_pages;
 pub(crate) use handing::{leaving_menu, leaving_pick};
 pub(crate) use keeping::{set_auto as set_auto_takeover, set_keeper, tray_state as keeping_tray};
 
@@ -259,6 +265,8 @@ const WM_HORADRIC_UPDATE: u32 = WM_APP + 16;
 const WM_HORADRIC_DOWNLOADED: u32 = WM_APP + 17;
 /// A worktree went but its branch stayed, into the runner's `kept`.
 const WM_HORADRIC_KEPT: u32 = WM_APP + 18;
+/// The message loop runs, so the sessions that ran before are carried on.
+const WM_HORADRIC_CARRY: u32 = WM_APP + 62;
 /// Show the list of Claude's accounts, from the usage window's Account
 /// row.
 const WM_HORADRIC_ACCOUNT_MENU: u32 = WM_APP + 24;
@@ -749,6 +757,22 @@ fn recalled(project: &str, ids: &[String]) {
     post(EVENT_WINDOW.load(Ordering::Acquire), WM_HORADRIC_EVENT, 0);
 }
 
+/// Says in the log which step of the start comes next, so one that hangs
+/// shows where.
+fn starting(step: &str) {
+    eprintln!("horadric: starting: {step}");
+}
+
+/// A project folder answered after nobody waited for it: the clusters are
+/// matched to what is known now. Before the window is there nothing is
+/// shown yet that could be wrong.
+pub(crate) fn folder_answered() {
+    let window = EVENT_WINDOW.load(Ordering::Acquire);
+    if window != 0 {
+        post_event(window, true);
+    }
+}
+
 /// Wakes the app to look at what a thread left for it, from any thread.
 /// [`push`] is for the thread that draws alone: its queue is that
 /// thread's own.
@@ -794,6 +818,7 @@ pub fn run(port: u16, reload: bool) -> Result<(), String> {
 }
 
 fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
+    crate::project::draws_here();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The folder picker is a COM object.
@@ -834,6 +859,15 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     let mut saved = store::load();
     // The Hireling is no project: what an older build kept of it as one
     // would come back as tiles.
+    // All folders are asked about at once first, so those that do not
+    // answer cost the start one wait and not one each.
+    crate::project::meet(
+        saved
+            .sessions
+            .iter()
+            .map(|s| s.cwd.as_str())
+            .chain(saved.recent.iter().map(String::as_str)),
+    );
     hireling::forget_saved(&mut saved);
     let keys = chords(&saved.hotkeys);
     // Before the keys: the companion's are registered only while it is on.
@@ -977,6 +1011,14 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
                     "mod {} for {target}: {:?} {:?} {:?}",
                     t.event.hook_event_name, t.event.agent_id, t.event.agent_type, t.event.agents
                 );
+            }
+            // A new tile comes up in the project its folder belongs to, so
+            // the folder is asked first, without the lock.
+            let homeless = feed_registry
+                .lock()
+                .is_ok_and(|r| r.get(&target).is_none_or(|s| s.cwd.is_empty()));
+            if homeless {
+                crate::project::meet([t.event.cwd.as_str()]);
             }
             let changed = feed_registry
                 .lock()
@@ -1160,6 +1202,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             None
         }
     };
+    starting("tray icon");
     APP.with(|a| {
         let mut app = App {
             shared,
@@ -1238,6 +1281,14 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             arranged: false,
             carried: None,
             carry_at: None,
+            silent: HashSet::new(),
+            silence: silence::Silence::new(how.resumes()),
+            waiting_pages: pages,
+            carry_later: HashSet::new(),
+            carry_first: None,
+            placed: (saved.folds.iter().map(|c| c.key.clone()))
+                .chain(saved.columns.iter().flatten().cloned())
+                .collect(),
             paused: saved
                 .sessions
                 .iter()
@@ -1302,17 +1353,24 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             experience: Arc::new(Mutex::new(None)),
             counting_xp: Arc::new(AtomicBool::new(false)),
         };
+        starting("login");
         app.read_login();
+        starting("clusters");
         app.reconcile(false);
         app.count_experience();
+        starting("terminal hosts");
         app.attach_hosts();
+        starting("chat hosts");
         app.reattach_folios();
+        starting("lost wakes");
         let lost = app.drop_lost_wakes();
         let carry: Vec<String> = carry.into_iter().filter(|id| !lost.contains(id)).collect();
-        app.restore_webs(&pages);
-        app.carry_on(&carry, on_stage.as_deref());
+        // Kept as running until they are, see `App::carry_first`.
+        app.carry_later = carry.iter().cloned().collect();
+        app.carry_first = Some((carry, on_stage));
         // Written before anything resumed can crash it, so that crash is
         // known for what it is.
+        starting("saving");
         app.save();
         if let Some(crash) = crate::crashlog::take_last_crash() {
             let log = crate::crashlog::log_path()
@@ -1329,8 +1387,11 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     unsafe {
         SetTimer(Some(notify), TICK_TIMER, 1000, None);
     }
+    starting("desk");
     crate::desk::window::startup();
+    post(notify.0 as isize, WM_HORADRIC_CARRY, 0);
 
+    starting("message loop");
     let mut msg = MSG::default();
     loop {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -1751,6 +1812,7 @@ unsafe extern "system" fn app_proc(
             | WM_HORADRIC_CONTEXT
             | WM_HORADRIC_DOWNLOADED
             | WM_HORADRIC_KEPT
+            | WM_HORADRIC_CARRY
             | WM_HORADRIC_PORTAL
             | WM_HORADRIC_FAR
             | WM_HOTKEY
@@ -1832,9 +1894,9 @@ fn tray_menu(hwnd: HWND) {
         )
     })
     .unwrap_or_default();
-    let projects: Vec<String> = recent
+    let projects: Vec<String> = crate::folders::there(&recent)
         .into_iter()
-        .filter(|p| Path::new(p).is_dir())
+        .map(|(dir, _)| dir)
         .collect();
     let driven = with_app(|app| app.driven()).unwrap_or_default();
     let logins = with_app(App::logins).unwrap_or_default();
@@ -4188,10 +4250,8 @@ fn pick_folder(hwnd: HWND, start: Option<PathBuf>) -> Option<PathBuf> {
         let dir = paths::expand(text.trim(), home.as_deref());
         if dir.is_empty() {
             Some("Type a folder, or pick one from the list".to_string())
-        } else if !Path::new(&dir).is_dir() {
-            Some(format!("There is no folder {dir}"))
         } else {
-            None
+            crate::folders::can_start(Path::new(&dir)).err()
         }
     };
     let pick = ask::Pick {
@@ -4214,7 +4274,9 @@ fn pick_folder(hwnd: HWND, start: Option<PathBuf>) -> Option<PathBuf> {
     let a = ask::ask(shared, None, &question)?;
     let typed = PathBuf::from(paths::expand(a.text.trim(), home.as_deref()));
     if a.browse {
-        let from = Some(typed).filter(|p| p.is_dir()).or(start);
+        let from = Some(typed)
+            .filter(|p| crate::folders::can_start(p).is_ok())
+            .or(start);
         return picker::pick_folder(hwnd, from.as_deref());
     }
     Some(typed)
@@ -4426,6 +4488,23 @@ struct App {
     /// Sessions with no process that a click resumes: restored from disk,
     /// or left behind by a crash.
     paused: HashMap<String, SavedSession>,
+    /// Sessions whose host runs but did not answer at the start. Its agent
+    /// may be at work, so none is resumed beside it, see `silence.rs`.
+    silent: HashSet<String>,
+    silence: silence::Silence,
+    /// The pages open before the start whose folder has not answered yet,
+    /// by project. Saved as open, and opened once it has.
+    waiting_pages: BTreeMap<String, horadric_core::saved::SavedPages>,
+    /// Sessions that ran before the start and wait for their folder to
+    /// answer. Saved as running, and carried on once it does.
+    carry_later: HashSet<String>,
+    /// The sessions to carry on after the start and the one that was on
+    /// stage, until the message loop runs: starting them can take long,
+    /// and the windows must answer whatever becomes of it.
+    carry_first: Option<(Vec<String>, Option<String>)>,
+    /// The projects an earlier run kept a place for, by key, which it knew
+    /// for projects.
+    placed: HashSet<String>,
     /// How each project's cluster was folded, applied when it appears.
     cluster_places: HashMap<String, SavedCluster>,
     /// Projects whose cluster stays up with no session left, until closed
@@ -4654,6 +4733,8 @@ impl App {
                 if events & EVENTS_DUE == 0 {
                     return;
                 }
+                self.restore_webs();
+                crate::folio::show_late_pictures();
                 self.reconcile(events & EVENTS_PHASE != 0);
                 self.name_panes();
                 self.switch_free();
@@ -4674,6 +4755,17 @@ impl App {
             WM_HORADRIC_CONTEXT => self.take_context(),
             WM_HORADRIC_DOWNLOADED => self.take_download(),
             WM_HORADRIC_KEPT => self.offer_merges(),
+            WM_HORADRIC_CARRY => {
+                if let Some((ids, on_stage)) = self.carry_first.take() {
+                    starting("browsers");
+                    self.restore_first_webs();
+                    starting("carrying on");
+                    self.carry_later.retain(|id| !ids.contains(id));
+                    self.carry_on(&ids, on_stage.as_deref());
+                    self.save();
+                    starting("done");
+                }
+            }
             WM_HORADRIC_INPUT => self.apply_input(),
             WM_HORADRIC_OUTPUT => self.output(wparam),
             WM_HORADRIC_WINDOW_SHOWN => self.window_shown(wparam as isize),
@@ -4924,59 +5016,6 @@ impl App {
         }
     }
 
-    /// Connects to every session host still running for this instance,
-    /// after a crash, a reload or a Quit that kept them. Each session
-    /// carries on where it was, its screen replayed, and its phase read
-    /// from its transcript, since its hooks went nowhere while no app ran.
-    fn attach_hosts(&mut self) {
-        for id in console::running_hosts() {
-            let Some(saved) = self.paused.get(&id).cloned() else {
-                eprintln!("horadric: a session host runs for {id}, which is not a saved session");
-                continue;
-            };
-            let serial = self.next_serial;
-            let console = match Console::attach(
-                &id,
-                serial,
-                saved.args.clone(),
-                saved.shell,
-                PathBuf::from(&saved.cwd),
-                self.notify,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("horadric: cannot attach to {id}: {e}");
-                    continue;
-                }
-            };
-            self.next_serial += 1;
-            self.paused.remove(&id);
-            let busy = saved
-                .claude_session_id
-                .as_deref()
-                .filter(|_| !saved.shell)
-                .and_then(|claude| transcript::mid_turn(&saved.cwd, claude));
-            if let Ok(mut r) = self.shared.registry.lock() {
-                let now = SystemTime::now();
-                r.apply(&id, &HookEvent::synthetic(HookEvent::REGISTER), now);
-                // Between turns with agents out is not idle: an account
-                // switch would end them.
-                let waits = r.get(&id).is_some_and(|s| s.loot.waiting_on_own_work());
-                if busy == Some(true) || waits {
-                    r.apply(&id, &HookEvent::synthetic("PreToolUse"), now);
-                }
-                // A prompt it shows is told by no hook again, so what is
-                // sent there waits until something sure says there is none.
-                if let Some(s) = r.get_mut(&id).filter(|_| !saved.shell) {
-                    let rests = horadric_core::prompts::at_rest(busy, waits, saved.rested);
-                    s.attached(saved.prompts.clone(), rests, now);
-                }
-            }
-            self.consoles.insert(id, console);
-        }
-        self.reconcile(true);
-    }
-
     /// Ends every session and waits a moment for their hosts to say so,
     /// since the kills go out on threads that end with this process.
     fn stop_all(&self) {
@@ -5002,6 +5041,7 @@ impl App {
     fn drop_lost_wakes(&mut self) -> Vec<String> {
         let lost: Vec<String> = (self.paused.keys())
             .filter(|id| !horadric_core::warriv::comes_back(id, false))
+            .filter(|id| !self.silent.contains(*id))
             .cloned()
             .collect();
         for id in &lost {
@@ -5017,6 +5057,10 @@ impl App {
     /// and have no host any more, without opening a window for each, and
     /// puts back the one that was on stage.
     fn carry_on(&mut self, ids: &[String], on_stage: Option<&str>) {
+        let dirs: Vec<PathBuf> = (ids.iter())
+            .filter_map(|id| Some(PathBuf::from(&self.paused.get(id)?.cwd)))
+            .collect();
+        crate::folders::look_at(&dirs);
         for id in ids {
             // A hook heard already means its agent outlived the last
             // Horadric, and a second on the same conversation would fight it.
@@ -5029,6 +5073,15 @@ impl App {
             if heard {
                 continue;
             }
+            if self.silent.contains(id) {
+                eprintln!("horadric: not resuming {id}, its host runs but does not answer");
+                continue;
+            }
+            // Resuming looks into the folder, and would hang.
+            if self.carries_later(id) {
+                eprintln!("horadric: not resuming {id} yet, its folder does not answer");
+                continue;
+            }
             // Its keeper may have taken it over meanwhile: it waits to
             // hear.
             if self.keeping_holds(id) {
@@ -5036,6 +5089,8 @@ impl App {
             }
             if let Err(e) = self.resume(id, false) {
                 eprintln!("horadric: cannot resume {id}: {e}");
+                // What held it up may only just have begun.
+                self.carries_later(id);
             }
         }
         let back = |id: &&str| self.consoles.contains_key(*id) || self.folios.contains_key(*id);
@@ -5212,8 +5267,9 @@ impl App {
         agent: Agent,
         own_tree: bool,
     ) -> Result<String, String> {
-        if !cwd.is_dir() {
-            return Err(format!("{} is not a directory", cwd.display()));
+        crate::folders::can_start(&cwd)?;
+        if agent.carries_on(&args) {
+            self.held_by_silent(&args, &cwd)?;
         }
         let folder = folder_name(&cwd);
         let base = name.clone().unwrap_or_else(|| folder.clone());
@@ -5620,6 +5676,10 @@ impl App {
         if kept.is_some() {
             return Some((w, kept));
         }
+        // Counting would hang the menu.
+        if crate::folders::can_start(Path::new(&w.path)).is_err() {
+            return Some((w, None));
+        }
         let diff = worktree::count(&w);
         if let Ok(mut r) = self.shared.registry.lock() {
             if let Some(s) = r.get_mut(id) {
@@ -5711,20 +5771,30 @@ impl App {
         if let Some(why) = self.handing_holds_resume(id) {
             return Err(why.to_string());
         }
+        if let Some(why) = self.attach_instead(id, show) {
+            return Err(why);
+        }
+        let Some(cwd) = self.paused.get(id).map(|p| PathBuf::from(&p.cwd)) else {
+            return Ok(());
+        };
+        if !self.list_read(id) {
+            self.carry_later.insert(id.to_string());
+            return Err("Its project's quest log is not read yet. It carries on once it is.".into());
+        }
+        self.may_start(id, &cwd)?;
         let Some(saved) = self.paused.remove(id) else {
             return Ok(());
         };
+        self.carry_later.remove(id);
         // A console that crashed may still show its last screen. The resumed
         // one takes its pane's place.
         self.consoles.remove(id);
-        let cwd = PathBuf::from(&saved.cwd);
         // A chat resumes as one; a terminal does when new sessions open as
         // chats and it has a conversation to carry on. Its role, a quest's,
         // Warriv's, an errand's, comes back with it either way: the flags
         // are rebuilt from its id and the list as it starts.
         let as_chat = !saved.shell
             && saved.ssh.is_none()
-            && cwd.is_dir()
             && (saved.chat
                 || (self.chat_sessions
                     && saved.claude_session_id.is_some()
@@ -5742,17 +5812,13 @@ impl App {
             }
             return started.map(|_| ());
         }
-        let result = if cwd.is_dir() {
-            let args = saved.launch_args();
-            let run = match (&saved.ssh, saved.shell) {
-                (Some(host), _) => Run::Ssh(host.clone()),
-                (None, true) => Run::Shell,
-                (None, false) => Run::Agent(Agent::Claude),
-            };
-            self.launch(id, &saved.name, cwd, args, run, show)
-        } else {
-            Err(format!("{} no longer exists", cwd.display()))
+        let args = saved.launch_args();
+        let run = match (&saved.ssh, saved.shell) {
+            (Some(host), _) => Run::Ssh(host.clone()),
+            (None, true) => Run::Shell,
+            (None, false) => Run::Agent(Agent::Claude),
         };
+        let result = self.launch(id, &saved.name, cwd, args, run, show);
         if result.is_err() {
             self.paused.insert(id.to_string(), saved);
         }
@@ -5868,6 +5934,10 @@ impl App {
         // hooks come from the daemon, not from this console.
         let shell = !matches!(run, Run::Agent(_));
         let attach = matches!(run, Run::Attach(_));
+        // One attached to runs already, wherever its folder is.
+        if !attach {
+            self.may_start(id, &cwd)?;
+        }
         let host = match &run {
             Run::Ssh(h) => Some(h.clone()),
             _ => None,
@@ -6656,15 +6726,20 @@ impl App {
     /// login to put in. A plain terminal is left: what the human has in
     /// it would be lost.
     fn restart_left_behind(&mut self, key: &str) {
-        let behind: Vec<String> = match self.shared.registry.lock() {
+        let all: Vec<(String, String)> = match self.shared.registry.lock() {
             Ok(r) => r
                 .all()
                 .filter(|s| project_key(s) == key)
-                .filter(|s| crate::vault::identity::left_behind(&s.id, Path::new(&s.cwd)))
-                .map(|s| s.id.clone())
+                .map(|s| (s.id.clone(), s.cwd.clone()))
                 .collect(),
             Err(_) => return,
         };
+        // Out of the lock, since each asks its folder.
+        let behind: Vec<String> = all
+            .into_iter()
+            .filter(|(id, cwd)| crate::vault::identity::left_behind(id, Path::new(cwd)))
+            .map(|(id, _)| id)
+            .collect();
         let running: Vec<String> = behind.into_iter().filter(|id| self.runs(id)).collect();
         if running.is_empty() {
             return;
@@ -6871,12 +6946,12 @@ impl App {
         scroll.project = project_name(&key);
         let lexicon = self
             .project_dir(&key)
-            .and_then(|d| horadric_hooks::lore::Place::of(Path::new(&d)).ok())
-            .and_then(|place| {
+            .and_then(|d| crate::project::lore_key(&d))
+            .and_then(|key| {
                 horadric_memory::horadrim::Tongue::load(&dir)
                     .ok()?
                     .projects
-                    .remove(place.key())
+                    .remove(&key)
             });
         if let Some(lex) = lexicon {
             let mut live: Vec<_> = lex.sigils.iter().filter(|s| !s.retired).collect();
@@ -6894,10 +6969,9 @@ impl App {
     /// Every project the Projects section offers, by key and name: the
     /// recent ones, the ones on screen and the ones with a quest log.
     fn settings_projects(&self) -> Vec<(String, String)> {
-        let mut keys: Vec<String> = self
-            .recent
+        let mut keys: Vec<String> = crate::folders::there(&self.recent)
             .iter()
-            .filter(|p| Path::new(p).is_dir())
+            .map(|(dir, _)| dir)
             .map(|p| folder_key(p))
             .collect();
         keys.extend(self.clusters.iter().map(|c| c.key.clone()));
@@ -6933,21 +7007,14 @@ impl App {
     /// The settings of the project with key `key`, at `index` in the list.
     fn project_values(&self, key: &str, index: usize) -> settings::Project {
         let dir = self.project_dir(key);
-        let branches = dir.as_deref().and_then(|d| {
-            worktree::main_tree(d)
-                .is_some()
-                .then(|| horadric_hooks::tasks::worktrees(d).enabled)
-        });
+        let (branches, hosts) = dir.as_deref().map(in_repository).unwrap_or_default();
         let drive = self.drive_of(key);
         settings::Project {
             index,
             key: key.to_string(),
             colour: theme::ACCENTS[theme::accent_index(key)].1.to_string(),
             branches,
-            hosts: dir
-                .as_deref()
-                .map(horadric_hooks::tasks::hosts)
-                .unwrap_or_default(),
+            hosts,
             log: self.shared.boards.borrow().contains_key(key),
             drive: drive.as_ref().map(|d| d.ships_public),
             held: drive.is_some_and(|d| d.held.is_some()),
@@ -7931,6 +7998,9 @@ impl App {
     /// Only the human's closing: a session ended by a runner or an errand
     /// is meant to go.
     fn close_by_hand(&mut self, id: &str) {
+        if self.refused_silent(id) {
+            return;
+        }
         self.remember_closed(id);
         self.end(id);
     }
@@ -7948,7 +8018,12 @@ impl App {
             return;
         };
         let id = id.to_string();
-        thread::spawn(move || horadric_hooks::checkpoint::forget(&id, &cwd));
+        thread::spawn(move || {
+            // See `horadric_memory::reach::standing`: it runs git there.
+            if crate::folders::reachable(Path::new(&cwd)).is_ok() {
+                horadric_hooks::checkpoint::forget(&id, &cwd);
+            }
+        });
     }
 
     /// Whether the tile menu offers to undo the session's last turn: a
@@ -7984,7 +8059,10 @@ impl App {
         let undone = Arc::clone(&self.undone);
         let notify = self.notify.0 as isize;
         thread::spawn(move || {
-            let outcome = horadric_hooks::checkpoint::undo(&id, &cwd);
+            let outcome = match crate::folders::reachable(Path::new(&cwd)) {
+                Ok(_) => horadric_hooks::checkpoint::undo(&id, &cwd),
+                Err(e) => checkpoint::Outcome::Failed(e),
+            };
             if let Ok(mut u) = undone.lock() {
                 u.push((label, outcome));
             }
@@ -8027,6 +8105,9 @@ impl App {
             ),
             Err(_) => return,
         };
+        if let Some(id) = ids.iter().find(|id| self.still_silent(id)) {
+            self.refused_silent(id);
+        }
         for id in &ids {
             self.remember_closed(id);
             self.forget(id);
@@ -8183,7 +8264,15 @@ impl App {
     /// Kills a session's process and drops every trace of it, without
     /// updating the windows.
     fn forget(&mut self, id: &str) {
-        // Every way a session goes for good comes through here.
+        // Every way a session goes for good comes through here. One whose
+        // host is silent cannot be ended, and forgotten it would run on
+        // unseen, its worktree removed under it.
+        if self.still_silent(id) {
+            eprintln!("horadric: not closing {id}, its host runs but does not answer");
+            return;
+        }
+        self.silent.remove(id);
+        self.carry_later.remove(id);
         self.keeping_ended(id);
         self.drop_turns(id);
         crate::vault::run::drop_key(id);
@@ -8233,6 +8322,7 @@ impl App {
             self.consoles.contains_key(candidate)
                 || self.folios.contains_key(candidate)
                 || self.paused.contains_key(candidate)
+                || self.silent.contains(candidate)
                 || self
                     .shared
                     .registry
@@ -8510,7 +8600,7 @@ impl App {
         self.stage_follows(self.tiles_edge);
         if let Some(stage) = &self.stage {
             stage.show(key, &project_name(key), sessions);
-            stage.set_dir(self.project_dir(key));
+            stage.set_dir(self.project_place(key));
         }
         self.badge();
         self.portal_show();
@@ -8646,6 +8736,13 @@ impl App {
         let Some(key) = self.stage.as_ref().map(|s| s.project()) else {
             return;
         };
+        // Opened under a guess, it follows its session to the project the
+        // folder turned out to be in.
+        let key = Some(&key)
+            .filter(|k| crate::project::unsettled(k))
+            .and_then(|_| self.stage.as_ref()?.active())
+            .and_then(|id| self.project_of(&id))
+            .unwrap_or(key);
         if !self.fill_stage(&key) {
             self.close_stage();
         }
@@ -8999,6 +9096,9 @@ impl App {
     /// with the keyboard, at `url` when given. A new one with no address
     /// asks for one.
     fn open_web(&mut self, key: &str, url: Option<&str>) {
+        if !self.may_browse(key, true) {
+            return;
+        }
         let id = format!("{WEB}{key}");
         let new = !self.webs.contains_key(key);
         if new {
@@ -9027,6 +9127,9 @@ impl App {
     /// only where the stage already shows the project, and takes neither
     /// the stage nor the keyboard.
     fn open_forge(&mut self, key: &str, file: &Path, asked: bool) {
+        if !self.may_browse(key, asked) {
+            return;
+        }
         let root = self.project_dir(key);
         let id = format!("{WEB}{key}");
         let new = !self.webs.contains_key(key);
@@ -9061,6 +9164,9 @@ impl App {
     /// a tab of its browser pane on the stage with the keyboard: the one it
     /// has, never a second.
     fn open_forge_home(&mut self, key: &str) {
+        if !self.may_browse(key, true) {
+            return;
+        }
         let root = self.project_dir(key);
         let id = format!("{WEB}{key}");
         let new = !self.webs.contains_key(key);
@@ -9088,33 +9194,15 @@ impl App {
     /// Opens `url` in a new tab of the project's browser pane, shown on
     /// the stage with the keyboard.
     fn open_web_tab(&mut self, key: &str, url: &str) {
+        if !self.may_browse(key, true) {
+            return;
+        }
         web::open_tab(key, Some(url));
         self.open_web(key, None);
     }
 
-    /// Opens the browsers left open before a reload or a crash, each in
-    /// its project's grid, as an agent's would be: no stage, no keyboard.
-    /// One that stood in a window of its own does again.
-    fn restore_webs(&mut self, pages: &BTreeMap<String, horadric_core::saved::SavedPages>) {
-        for (key, saved) in pages {
-            let serial = self.next_serial;
-            self.next_serial += 1;
-            let page = Console::web(format!("{WEB}{key}"), serial, key.clone());
-            self.webs.insert(key.clone(), page);
-            web::restore(key, saved);
-        }
-        let popped: Vec<String> = self
-            .web_rects
-            .keys()
-            .filter(|k| self.webs.contains_key(*k))
-            .cloned()
-            .collect();
-        for key in popped {
-            self.pop_web(&key, true);
-        }
-    }
-
     fn close_web(&mut self, key: &str) {
+        self.waiting_pages.remove(key);
         self.drop_web_window(key);
         self.webs.remove(key);
         self.sync_stage();
@@ -9283,9 +9371,7 @@ impl App {
             quiet,
             trace,
         } = spec;
-        if !dir.is_dir() {
-            return Err(format!("{} is not a directory", dir.display()));
-        }
+        crate::folders::can_start(&dir)?;
         let folder = folder_name(&dir);
         let id = id.unwrap_or_else(|| self.unique_id(name.as_deref().unwrap_or(&folder)));
         if let Some(why) = hireling::no_start(&dir, &id) {
@@ -9294,6 +9380,10 @@ impl App {
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
+        // A tile's own conversation is its to go on with.
+        if let (Some(conversation), false) = (&resume, existed) {
+            self.held_by_silent(std::slice::from_ref(conversation), &dir)?;
+        }
         let branch = branch.or_else(|| name.clone()).unwrap_or("session".into());
         let name = known.or(name).unwrap_or(folder);
         let own = match chat {
@@ -9312,7 +9402,13 @@ impl App {
         if let Some(prompt) = prompt {
             self.tasks.prompts.insert(id.clone(), prompt);
         }
+        let may = self.may_start(&id, &dir);
+        if let (Err(e), true, false) = (&may, chat, quiet) {
+            self.start_failed = Some(e.clone());
+            post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
+        }
         let started = match chat {
+            _ if may.is_err() => may,
             true => self.open_chat(&id, &name, dir, resume, own, existed, quiet, trace),
             false => self.launch(&id, &name, dir, own, Run::Agent(Agent::Claude), false),
         };
@@ -9500,6 +9596,7 @@ impl App {
     /// Gives a Folio its tile, as `launch` does a terminal session's. The
     /// Hireling's get none: they belong to the orb, found by id only.
     fn register_folio(&mut self, id: &str, dir: &Path, name: &str, resume: Option<&str>) {
+        crate::project::meet([&*dir.to_string_lossy()]);
         let register = HookEvent {
             cwd: dir.to_string_lossy().to_string(),
             name: Some(name.to_string()),
@@ -9527,28 +9624,34 @@ impl App {
     /// reload, a crash or a Quit that kept them, and gives each its tile
     /// and pane again. Their phase follows as their replay comes in.
     fn reattach_folios(&mut self) {
-        for found in crate::folio::reattach() {
-            let crate::folio::Found { id, dir, tag } = found;
-            hireling::met(&id, &dir);
-            // A brain nobody wrote down would be refused its calls for good:
-            // its goal starts another instead.
-            if hireling::goals::is_brain(&id) && hireling::no_start(&dir, &id).is_some() {
-                crate::folio::close(&id);
-                continue;
-            }
-            // Saved as a paused chat too: the host it still has wins.
-            if let Some(saved) = self.paused.remove(&id) {
-                self.folio_args.insert(id.clone(), saved.args);
-            }
-            self.register_folio(&id, &dir, &tag.name, tag.resume.as_deref());
-            self.resync.insert(id.clone());
-            let serial = self.next_serial;
-            self.next_serial += 1;
-            self.folios
-                .insert(id.clone(), Console::folio(id.clone(), serial, id));
+        let (found, silent) = crate::folio::reattach();
+        self.silent.extend(silent);
+        for found in found {
+            self.folio_found(found);
         }
         hireling::all_met();
         self.reconcile(true);
+    }
+
+    fn folio_found(&mut self, found: crate::folio::Found) {
+        let crate::folio::Found { id, dir, tag } = found;
+        hireling::met(&id, &dir);
+        // A brain nobody wrote down would be refused its calls for good:
+        // its goal starts another instead.
+        if hireling::goals::is_brain(&id) && hireling::no_start(&dir, &id).is_some() {
+            crate::folio::close(&id);
+            return;
+        }
+        // Saved as a paused chat too: the host it still has wins.
+        if let Some(saved) = self.paused.remove(&id) {
+            self.folio_args.insert(id.clone(), saved.args);
+        }
+        self.register_folio(&id, &dir, &tag.name, tag.resume.as_deref());
+        self.resync.insert(id.clone());
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.folios
+            .insert(id.clone(), Console::folio(id.clone(), serial, id));
     }
 
     /// A Folio's tile follows what its stream says, where its hooks say
@@ -9674,6 +9777,7 @@ impl App {
         let args = Agent::Claude.carry_on(conversation.as_deref(), &own);
         if let Err(e) = self.launch(id, &name, dir, args, Run::Agent(Agent::Claude), true) {
             eprintln!("horadric: cannot open {id} in a terminal: {e}");
+            self.keep_paused(id, own);
             return;
         }
         if unreadable {
@@ -9707,6 +9811,7 @@ impl App {
         let own = self.folio_args.remove(id).unwrap_or_default();
         if let Err(e) = self.start_folio(Some(id.to_string()), dir, conversation, &own, show) {
             eprintln!("horadric: cannot start {id} again: {e}");
+            self.keep_paused(id, own);
         }
     }
 
@@ -10001,6 +10106,7 @@ impl App {
     /// Once a second: drop long ended sessions and their consoles, redraw
     /// ages, save what changed.
     fn tick(&mut self) {
+        self.tend_silent();
         self.hireling_doer_tend();
         self.hireling_goals_tend();
         self.takeover_orb_tend();
@@ -10104,9 +10210,14 @@ impl App {
             // the next start, never resumed into a second copy.
             for s in r.all().filter(|s| s.background.is_none()) {
                 if let Some(p) = self.paused.get(&s.id) {
+                    // One whose host is silent is still as it was saved: if
+                    // the host is gone by the next start, it is resumed. So
+                    // is one that still waits for its folder.
+                    let running = p.running
+                        && (self.silent.contains(&s.id) || self.carry_later.contains(&s.id));
                     sessions.push(SavedSession {
                         chat: p.chat,
-                        ..SavedSession::from_session(s, p.args.clone(), false)
+                        ..SavedSession::from_session(s, p.args.clone(), running)
                     });
                 } else if let Some(c) = self.consoles.get(&s.id) {
                     if c.exit_code().is_none() && s.phase != Phase::Ended {
@@ -10124,16 +10235,23 @@ impl App {
                 }
             }
         }
-        let clusters: Vec<SavedCluster> = self.clusters.iter().map(|c| c.place()).collect();
+        let clusters: Vec<SavedCluster> = self
+            .clusters
+            .iter()
+            .filter(|c| !self.passing(&c.key))
+            .map(|c| c.place())
+            .collect();
         // A project closed for good does not keep a place forever: only
         // one still in the recent list does.
         let mut columns = self.columns.clone();
         let recent: HashSet<String> = self.recent.iter().map(|p| folder_key(p)).collect();
         let folds = horadric_core::folds_kept(&clusters, self.cluster_places.values(), |k| {
-            recent.contains(k)
+            recent.contains(k) && !self.passing(k)
         });
         columns.forget(|k| {
-            k == columns::USAGE || recent.contains(k) || self.clusters.iter().any(|c| c.key == k)
+            k == columns::USAGE
+                || (!self.passing(k)
+                    && (recent.contains(k) || self.clusters.iter().any(|c| c.key == k)))
         });
         let mut state = SavedState {
             clusters,
@@ -10172,7 +10290,7 @@ impl App {
                         .collect();
                     (key.clone(), kept)
                 })
-                .filter(|(_, order)| !order.is_empty())
+                .filter(|(key, order)| !order.is_empty() && !self.passing(key))
                 .collect(),
             sessions,
             defaults: horadric_core::Defaults {
@@ -10226,9 +10344,15 @@ impl App {
                 .filter_map(|(k, w)| {
                     Some((k.clone(), w.rect().or(self.web_rects.get(k).copied())?))
                 })
+                // Its window comes back with its pages.
+                .chain(
+                    (self.waiting_pages.keys())
+                        .filter(|k| !self.webs.contains_key(*k))
+                        .filter_map(|k| Some((k.clone(), *self.web_rects.get(k)?))),
+                )
                 .collect(),
             sky_docks: sanctuary::docks(),
-            pages: web::pages(),
+            pages: waiting_pages::with_waiting(web::pages(), &self.waiting_pages),
             runewords: self.tome.projects.clone(),
             stones_cast: self.tome.cast.clone(),
             cast_without_asking: !self.tome.ask,
@@ -10319,6 +10443,14 @@ impl App {
         }
     }
 
+    /// Whether the project `key` is only a guess for a folder that has not
+    /// answered, so nothing is kept under it. One shown in an earlier run
+    /// was no guess then.
+    fn passing(&self, key: &str) -> bool {
+        let kept = |k: &str| self.open.contains(k) || self.placed.contains(k);
+        silence::passing(key, kept, crate::project::unsettled)
+    }
+
     /// Every project the town agent is told about: the recent folders that
     /// still exist, with when a session last ran in each.
     fn town_projects(&self) -> Vec<town::Project> {
@@ -10338,22 +10470,16 @@ impl App {
             })
             .unwrap_or_default();
         let mut seen = HashSet::new();
-        self.recent
-            .iter()
-            .filter(|p| Path::new(p).is_dir())
-            .filter_map(|p| {
-                let key = folder_key(p);
+        crate::folders::there(&self.recent)
+            .into_iter()
+            .filter_map(|(dir, intro)| {
+                let key = folder_key(&dir);
                 if town::is(&key) || !seen.insert(key.clone()) {
                     return None;
                 }
-                let intro = ["README.md", "CLAUDE.md"]
-                    .iter()
-                    .find_map(|f| std::fs::read_to_string(Path::new(p).join(f)).ok())
-                    .map(|t| town::intro_of(&t, 3))
-                    .unwrap_or_default();
                 Some(town::Project {
                     name: project_name(&key),
-                    dir: p.clone(),
+                    dir,
                     intro,
                     last_ran: last.get(&key).copied(),
                 })
@@ -10377,9 +10503,15 @@ impl App {
             .lock()
             .map(|r| r.all().map(project_key).collect())
             .unwrap_or_default();
-        self.closed.retain(|k| !projects.contains(k));
-        self.open
-            .extend(projects.iter().filter(|k| !k.is_empty()).cloned());
+        // A guessed key opens and reopens nothing: once the folder answers
+        // its sessions may be another project's, and this cluster goes.
+        let sure: Vec<String> = projects
+            .iter()
+            .filter(|k| !k.is_empty() && !self.passing(k))
+            .cloned()
+            .collect();
+        self.closed.retain(|k| !sure.contains(k));
+        self.open.extend(sure);
         // A brother's project has no folder here to stay open by: its
         // cluster goes with its last session.
         self.open
@@ -10404,7 +10536,9 @@ impl App {
             } else {
                 let c = self.clusters.remove(i);
                 // Opened again later, it comes back folded as it was left.
-                self.cluster_places.insert(c.key.clone(), c.place());
+                if !self.passing(&c.key) {
+                    self.cluster_places.insert(c.key.clone(), c.place());
+                }
                 self.glides.borrow_mut().forget(c.hwnd.0 as isize);
                 c.destroy();
             }
@@ -10418,12 +10552,14 @@ impl App {
                 continue;
             }
             let open: Vec<&str> = self.clusters.iter().map(|c| c.key.as_str()).collect();
-            theme::give_accent(key, &open);
+            if !self.passing(key) {
+                theme::give_accent(key, &open);
+            }
             match Cluster::create(
                 Rc::clone(&self.shared),
                 key.clone(),
                 project_name(key),
-                self.project_dir(key),
+                self.project_place(key),
                 -10_000,
                 -10_000,
             ) {
@@ -11091,7 +11227,7 @@ impl App {
                         .recent
                         .iter()
                         .map(PathBuf::from)
-                        .find(|p| p.is_dir())
+                        .find(|p| crate::folders::can_start(p).is_ok())
                         .map(|d| d.parent().map(Path::to_path_buf).unwrap_or(d));
                     post(self.notify.0 as isize, WM_HORADRIC_PICK, 0);
                 }
@@ -11169,8 +11305,8 @@ impl App {
     /// project's own folder is the main working tree, so a session there
     /// comes first and the key itself stands in when none is. With no
     /// session, as the recent list spells it, for a project up for its
-    /// task list alone.
-    fn project_dir(&self, key: &str) -> Option<PathBuf> {
+    /// task list alone. Whether or not it answers, see [`App::project_dir`].
+    fn project_place(&self, key: &str) -> Option<PathBuf> {
         if let Some(dir) = town::dir_of(key) {
             return Some(dir);
         }
@@ -11196,12 +11332,19 @@ impl App {
             .or_else(|| {
                 self.recent
                     .iter()
-                    .find(|p| folder_key(p) == key)
+                    .find(|p| crate::project::known_key(p) == key)
                     .map(PathBuf::from)
             })
             // A project kept open after it left the recent list: the key is
             // its folder, spelled in lower case.
             .or_else(|| on_disk(key))
+    }
+
+    /// The project's folder to work on files in, none while it does not
+    /// answer: a file call there would hang the app.
+    fn project_dir(&self, key: &str) -> Option<PathBuf> {
+        self.project_place(key)
+            .filter(|dir| !crate::folders::silent(dir))
     }
 
     /// Brings every tile window above the other windows.
@@ -12003,6 +12146,24 @@ fn known(shared: &[(String, Vec<String>)]) -> serde_json::Value {
     out.into()
 }
 
+/// Whether the project in `dir` gives each session a worktree, None
+/// outside a repository, and its SSH hosts, both as last known while the
+/// folder or git does not answer.
+fn in_repository(dir: &Path) -> (Option<bool>, Vec<String>) {
+    type Says = (Option<bool>, Vec<String>);
+    static SAYS: LazyLock<Looks<Says>> = LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+    let key = crate::project::normalise(&dir.to_string_lossy());
+    let dir = dir.to_path_buf();
+    SAYS.ask_with(&key, move |turn| {
+        let limit = turn.patience(crate::project::GIT_LIMIT);
+        let place = worktree::main_tree_soon(&dir, limit).ok()?;
+        let branches = place.map(|_| horadric_hooks::tasks::worktrees(&dir).enabled);
+        Some((branches, horadric_hooks::tasks::hosts(&dir)))
+    });
+    SAYS.wait([key.as_str()]);
+    SAYS.last(&key).map(|(says, _)| says).unwrap_or_default()
+}
+
 /// How long a folder's spelling on disk is trusted before it is looked at
 /// again: a folder can be deleted or come back.
 const ON_DISK_FOR: Duration = Duration::from_secs(30);
@@ -12017,23 +12178,37 @@ fn on_disk(key: &str) -> Option<PathBuf> {
     if key.is_empty() {
         return None;
     }
-    type Spellings = HashMap<String, (Option<PathBuf>, Instant)>;
-    static KNOWN: std::sync::OnceLock<Mutex<Spellings>> = std::sync::OnceLock::new();
-    let known = KNOWN.get_or_init(Default::default);
-    let now = Instant::now();
-    let kept = known.lock().ok().and_then(|k| k.get(key).cloned());
-    let found = match kept {
-        Some((dir, at)) if now.saturating_duration_since(at) < ON_DISK_FOR => return dir,
-        // Looked at in its own case, so cheap, unlike asking the spelling.
-        Some((Some(dir), _)) if dir.is_dir() => Some(dir),
-        _ => std::fs::canonicalize(key)
-            .ok()
-            .map(|p| spelled_as(key, &p.to_string_lossy()).unwrap_or_else(|| PathBuf::from(key))),
-    };
-    if let Ok(mut k) = known.lock() {
-        k.insert(key.to_string(), (found.clone(), now));
+    static SPELLINGS: LazyLock<Looks<Option<PathBuf>>> =
+        LazyLock::new(|| Looks::new(FILES_GRACE, |old, new| old != Some(new)));
+    let kept = SPELLINGS.last(key);
+    if let Some((dir, _)) = kept.as_ref().filter(|(_, at)| at.elapsed() < ON_DISK_FOR) {
+        return dir.clone();
     }
-    found
+    let (kept, folder) = (kept.and_then(|(dir, _)| dir), key.to_string());
+    SPELLINGS.ask(key, move || {
+        // Not there and not reached are told apart here alone.
+        let at = kept.as_deref().unwrap_or(Path::new(&folder));
+        if crate::folders::reach(at) == crate::folders::Standing::Away {
+            return None;
+        }
+        // Looked at in its own case, so cheap, unlike asking the spelling.
+        Some(kept.filter(|dir| dir.is_dir()).or_else(|| {
+            let real = std::fs::canonicalize(&folder).ok()?;
+            Some(
+                spelled_as(&folder, &real.to_string_lossy())
+                    .unwrap_or_else(|| PathBuf::from(&folder)),
+            )
+        }))
+    });
+    SPELLINGS.wait([key]);
+    match SPELLINGS.last(key) {
+        Some((dir, _)) => dir,
+        // It never answered, which is not to say it is gone. A cluster
+        // keeps the folder it is made with, so it gets the key's spelling.
+        None => horadric_core::afar::split_key(key)
+            .is_none()
+            .then(|| PathBuf::from(key)),
+    }
 }
 
 /// The folder `canonical` names, a path as `canonicalize` gives it, when it

@@ -300,9 +300,13 @@ enum Sync {
     Done,
 }
 
-fn new_web(key: &str) -> Web {
-    let profile = crate::town::profile_for(key);
-    Web {
+/// None while it is not known whose browser the project gets: in the
+/// shared one its pages would open on another's logins.
+fn new_web(key: &str) -> Option<Web> {
+    let profile = crate::town::profile_for(key)
+        .inspect_err(|e| eprintln!("horadric: no browser opened: {e}"))
+        .ok()?;
+    Some(Web {
         tabs: Vec::new(),
         active: 0,
         pane: None,
@@ -313,7 +317,15 @@ fn new_web(key: &str) -> Web {
         profile,
         sync: Sync::Before,
         queued: None,
+    })
+}
+
+/// The project's browser, made when it has none.
+fn web_of<'a>(webs: &'a mut HashMap<String, Web>, key: &str) -> Option<&'a mut Web> {
+    if !webs.contains_key(key) {
+        webs.insert(key.to_string(), new_web(key)?);
     }
+    webs.get_mut(key)
 }
 
 impl Web {
@@ -661,14 +673,18 @@ pub fn reload_fresh(key: &str, id: u64) {
 /// WebView2 for its page.
 fn add_tab(key: &str, tab: Tab, front: bool) {
     let id = tab.id;
-    WEBS.with(|w| {
+    let added = WEBS.with(|w| {
         let mut w = w.borrow_mut();
-        let web = w.entry(key.to_string()).or_insert_with(|| new_web(key));
+        let web = web_of(&mut w, key)?;
         web.tabs.push(tab);
         if front || web.tabs.len() == 1 {
             web.active = web.tabs.len() - 1;
         }
+        Some(())
     });
+    if added.is_none() {
+        return;
+    }
     show(key);
     make(key, id);
 }
@@ -1431,7 +1447,9 @@ pub fn pages() -> std::collections::BTreeMap<String, SavedPages> {
 /// addresses, in the pane they were in. A page's own state (a form half
 /// filled) is lost, which is the price of not being on the wrong account.
 pub fn reprofile(key: &str) {
-    let now = crate::town::profile_for(key);
+    let Ok(now) = crate::town::profile_for(key) else {
+        return;
+    };
     let left = WEBS.with(|w| {
         let mut w = w.borrow_mut();
         let web = w.get_mut(key).filter(|web| web.profile != now)?;
@@ -1575,11 +1593,14 @@ fn saved_of(web: &Web) -> Option<SavedPages> {
 }
 
 /// Opens the project's tabs as they were saved, the shown one shown, each
-/// at its address. Off the stage until a pane attaches it.
+/// at its address. Off the stage until a pane attaches it. In a browser
+/// that has tabs already they come after those, and none is shown.
 pub fn restore(key: &str, saved: &SavedPages) {
     let ids: Vec<u64> = WEBS.with(|w| {
         let mut w = w.borrow_mut();
-        let web = w.entry(key.to_string()).or_insert_with(|| new_web(key));
+        let Some(web) = web_of(&mut w, key) else {
+            return Vec::new();
+        };
         let start = web.tabs.len();
         for t in &saved.tabs {
             let mut tab = Tab::new(Some(t.url.clone()));
@@ -1589,7 +1610,9 @@ pub fn restore(key: &str, saved: &SavedPages) {
             tab.driver = t.driver.clone();
             web.tabs.push(tab);
         }
-        web.active = start + saved.active.min(saved.tabs.len().saturating_sub(1));
+        if start == 0 {
+            web.active = saved.active.min(saved.tabs.len().saturating_sub(1));
+        }
         web.tabs[start..].iter().map(|t| t.id).collect()
     });
     // Before they are made, so a file's tab is served its folder again.
@@ -3330,7 +3353,9 @@ fn queue(key: &str, more: Queued) {
 pub fn resplit() {
     let keys: Vec<String> = WEBS.with(|w| w.borrow().keys().cloned().collect());
     for key in keys {
-        let profile = crate::town::profile_for(&key);
+        let Ok(profile) = crate::town::profile_for(&key) else {
+            continue;
+        };
         let same = WEBS.with(|w| {
             w.borrow()
                 .get(&key)

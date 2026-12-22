@@ -1160,6 +1160,8 @@ fn list_files(chat: &Chat) {
 fn git_files(dir: &Path) -> Option<Vec<String>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(dir).ok()?;
     let out = Command::new("git")
         .args([
             "--no-optional-locks",

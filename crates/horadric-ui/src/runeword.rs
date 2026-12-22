@@ -10,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::chronicle::{self, Happened};
@@ -25,6 +26,7 @@ use windows::Win32::Foundation::POINT;
 use crate::app::{self, unix_now, App, Input, Run, SessionSpec};
 use crate::console;
 use crate::dialog::{Dialog, Tone};
+use crate::folders::{in_file, Looks, FILES_GRACE};
 use crate::menu::{self, Item};
 use crate::quests::{Merge, Runner as _};
 use crate::render::{ErrandRing, TomeStone};
@@ -86,9 +88,35 @@ pub(in crate::app) struct Tome {
 /// A file of stones as last read: when it changed, its text, and how that
 /// text read.
 struct Read {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Stamp,
     text: Rc<String>,
     file: cloud_stones::File,
+}
+
+/// When a file changed and its size, None for one that is not there.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .map(|t| t.trim_start_matches('\u{feff}').to_string())
+        .unwrap_or_default()
+}
+
+impl Read {
+    /// Gone between the look and the read, it reads as there and not
+    /// whole, which decides nothing.
+    fn of(stamp: Stamp, text: String) -> Read {
+        Read {
+            stamp,
+            file: cloud_stones::File::of(stamp.is_some(), &text),
+            text: Rc::new(text),
+        }
+    }
 }
 
 impl Tome {
@@ -110,31 +138,44 @@ impl Tome {
     /// missing, not JSON, or whole. Both are of the one read, so what is
     /// concluded from a stone missing in the text is concluded from the
     /// file the text came from, not from a second look at the disk.
+    ///
+    /// Read often and on the thread that draws, so one in the project
+    /// folder `dir` is looked at from another. Until that answers it reads
+    /// as there and not whole, which decides nothing.
+    fn read_in(&self, dir: &Path, path: &Path) -> (Rc<String>, cloud_stones::File) {
+        type Text = (Stamp, Option<Arc<str>>);
+        static TEXTS: LazyLock<Looks<Text>> =
+            LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+        let had = self.files.borrow().get(path).map(|r| r.stamp);
+        let got = in_file(&TEXTS, dir, path, move |path| {
+            let stamp = stamp(path);
+            let same = had == Some(stamp);
+            (stamp, (!same).then(|| text(path).into()))
+        });
+        let mut files = self.files.borrow_mut();
+        if let Some((stamp, Some(text))) = got {
+            // Kept by the looks until the next one, so met more than once.
+            if files.get(path).is_none_or(|r| r.stamp != stamp) {
+                files.insert(path.to_path_buf(), Read::of(stamp, text.to_string()));
+            }
+        }
+        match files.get(path) {
+            Some(r) => (Rc::clone(&r.text), r.file),
+            None => (Rc::default(), cloud_stones::File::Broken),
+        }
+    }
+
+    /// [`Tome::read_in`] for a file of Horadric's own.
     fn read(&self, path: &Path) -> (Rc<String>, cloud_stones::File) {
-        let meta = std::fs::metadata(path).ok();
-        let stamp = meta.and_then(|m| Some((m.modified().ok()?, m.len())));
+        let stamp = stamp(path);
         let mut files = self.files.borrow_mut();
         if let Some(r) = files.get(path).filter(|r| r.stamp == stamp) {
             return (Rc::clone(&r.text), r.file);
         }
-        let text = Rc::new(
-            stamp
-                .and_then(|_| std::fs::read_to_string(path).ok())
-                .map(|t| t.trim_start_matches('\u{feff}').to_string())
-                .unwrap_or_default(),
-        );
-        // Gone between the look and the read, it reads as there and not
-        // whole, which decides nothing.
-        let file = cloud_stones::File::of(stamp.is_some(), &text);
-        files.insert(
-            path.to_path_buf(),
-            Read {
-                stamp,
-                text: Rc::clone(&text),
-                file,
-            },
-        );
-        (text, file)
+        let r = Read::of(stamp, text(path));
+        let read = (Rc::clone(&r.text), r.file);
+        files.insert(path.to_path_buf(), r);
+        read
     }
 
     /// Every stone a project in `dir` has, as the Runetome lays them out,
@@ -144,7 +185,7 @@ impl Tome {
         dir: Option<&Path>,
     ) -> (Vec<Stone>, cloud_stones::Files) {
         let (project, in_project) = dir
-            .map(|d| self.read(&horadric_hooks::tasks::config_file(d)))
+            .map(|d| self.read_in(d, &horadric_hooks::tasks::config_file(d)))
             .unwrap_or_default();
         let (global, in_global) = horadric_hooks::tasks::runewords_file()
             .map(|f| self.read(&f))
@@ -586,10 +627,10 @@ impl App {
         let dir = s
             .and_then(|s| s.worktree.as_ref())
             .map(|w| PathBuf::from(&w.path))
-            .filter(|d| d.is_dir())
+            .filter(|d| crate::folders::can_start(d).is_ok())
             .or_else(|| self.project_dir(&key))
-            .filter(|d| d.is_dir())
-            .ok_or("the project's folder is gone")?;
+            .filter(|d| crate::folders::can_start(d).is_ok())
+            .ok_or("the project's folder is gone or does not answer")?;
         let runes = store::dir()
             .ok_or("no folder for the app's files")?
             .join("runes");
@@ -708,6 +749,10 @@ impl App {
             let Some(dir) = self.project_dir(&c.key) else {
                 continue;
             };
+            // Its stones stay as last read until the folder answers.
+            if crate::folders::silent(&dir) {
+                continue;
+            }
             let stones = self.tome_of(&c.key, &dir);
             let same = self.shared.tomes.borrow().get(&c.key) == Some(&stones);
             if !same {

@@ -18,6 +18,7 @@ pub mod parakeet;
 pub mod parts;
 pub mod phonon;
 pub mod pieces;
+pub mod reach;
 pub mod recall;
 pub mod service;
 pub mod share;

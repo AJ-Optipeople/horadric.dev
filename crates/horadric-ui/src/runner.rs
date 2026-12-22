@@ -72,7 +72,8 @@ impl Host for App {
         &self.shared.warriv_line
     }
     fn holding_still(&self) -> bool {
-        self.frozen || self.reload.is_some()
+        // Before the sessions that ran are back their quests look given up.
+        self.frozen || self.reload.is_some() || self.carry_first.is_some()
     }
     fn quiet(&self) -> bool {
         self.quiet
@@ -93,8 +94,18 @@ impl Host for App {
             )
         })
     }
+    fn host_silent(&self, id: &str) -> bool {
+        self.still_silent(id)
+    }
+    fn silent_hosts(&self) -> Vec<String> {
+        let still = self.silent.iter().filter(|id| self.still_silent(id));
+        still.cloned().collect()
+    }
     fn project_dir(&self, key: &str) -> Option<PathBuf> {
         App::project_dir(self, key)
+    }
+    fn project_place(&self, key: &str) -> Option<PathBuf> {
+        App::project_place(self, key)
     }
     fn project_of(&self, id: &str) -> Option<String> {
         App::project_of(self, id)

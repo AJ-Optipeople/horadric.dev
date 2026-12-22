@@ -68,6 +68,10 @@ impl App {
     }
 
     fn closed_entry(&self, id: &str) -> Option<Closed> {
+        // It cannot be closed, and reopened it would run twice.
+        if self.still_silent(id) {
+            return None;
+        }
         let r = self.shared.registry.lock().ok()?;
         let s = r.get(id)?;
         // Not this PC's to start: a brother's session, or the daemon's. Nor
@@ -125,7 +129,8 @@ impl App {
         }
         // Its own worktree goes when it closes, so it comes back in the
         // checkout the worktree was made from.
-        if !Path::new(&saved.cwd).is_dir() {
+        let gone = crate::folders::stands(Path::new(&saved.cwd)) == crate::folders::Standing::Gone;
+        if gone {
             if let Some(w) = saved.worktree.take() {
                 saved.cwd = w.main;
             }

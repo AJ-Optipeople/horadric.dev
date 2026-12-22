@@ -434,11 +434,10 @@ impl StartWindow {
 /// The recent projects worth a row: ones still on disk, at most
 /// [`MAX_RECENT`].
 fn shown(recent: &[String]) -> Vec<String> {
-    recent
-        .iter()
-        .filter(|p| Path::new(p).is_dir())
+    crate::folders::there(recent)
+        .into_iter()
+        .map(|(dir, _)| dir)
         .take(MAX_RECENT)
-        .cloned()
         .collect()
 }
 

@@ -515,27 +515,79 @@ pub struct Found {
 }
 
 /// Attaches to every Folio's host still running for this Horadric that
-/// has no Folio here yet. Each replays all it said since it started.
-pub fn reattach() -> Vec<Found> {
+/// has no Folio here yet. Each replays all it said since it started. Also
+/// says which hosts are there but did not answer. All at once, so silent
+/// ones cost the wait for one.
+pub fn reattach() -> (Vec<Found>, Vec<String>) {
     let mut found = Vec::new();
+    let mut silent = Vec::new();
+    let mut asked = Vec::new();
     for id in Hosted::list(&horadric_hooks::instance()) {
         if CHATS.with(|c| c.borrow().contains_key(&id)) {
             continue;
         }
-        let inbox: Arc<Mutex<VecDeque<Event>>> = Arc::default();
-        let posted: Arc<AtomicBool> = Arc::default();
-        let events = on_event(Arc::clone(&inbox), Arc::clone(&posted));
-        let slot: Arc<Mutex<Option<Folio>>> = Arc::default();
-        let read_into = Arc::clone(&slot);
-        let hosted = match Hosted::attach_with(&horadric_hooks::instance(), &id, |info| {
-            catch_up(info, read_into, events)
-        }) {
-            Ok(h) => h,
+        asked.push((id.clone(), attach_to(id)));
+    }
+    for (id, attaching) in asked {
+        match attaching.finish() {
+            Ok(f) => found.push(f),
             Err(e) => {
                 eprintln!("horadric: cannot attach to the Folio {id}: {e}");
-                continue;
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    silent.push(id);
+                }
             }
-        };
+        }
+    }
+    (found, silent)
+}
+
+/// A thread attaching to a Folio's host.
+pub struct Attaching {
+    id: String,
+    inbox: Arc<Mutex<VecDeque<Event>>>,
+    posted: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<Folio>>>,
+    thread: std::thread::JoinHandle<std::io::Result<Hosted>>,
+}
+
+/// Starts attaching to the host of the Folio `id`.
+pub fn attach_to(id: String) -> Attaching {
+    let inbox: Arc<Mutex<VecDeque<Event>>> = Arc::default();
+    let posted: Arc<AtomicBool> = Arc::default();
+    let events = on_event(Arc::clone(&inbox), Arc::clone(&posted));
+    let slot: Arc<Mutex<Option<Folio>>> = Arc::default();
+    let read_into = Arc::clone(&slot);
+    let host = id.clone();
+    let thread = std::thread::spawn(move || {
+        Hosted::attach_with(&horadric_hooks::instance(), &host, |info| {
+            catch_up(info, read_into, events)
+        })
+    });
+    Attaching {
+        id,
+        inbox,
+        posted,
+        slot,
+        thread,
+    }
+}
+
+impl Attaching {
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// The Folio once its host answered, waiting for that.
+    pub fn finish(self) -> std::io::Result<Found> {
+        let Attaching {
+            id,
+            inbox,
+            posted,
+            slot,
+            thread,
+        } = self;
+        let hosted = crate::console::joined(thread)?;
         let info = hosted.info().clone();
         let tag: Tag = serde_json::from_str(&info.tag).unwrap_or_default();
         let mut chat = Chat::new(&tag.key, &info.cwd);
@@ -545,13 +597,17 @@ pub fn reattach() -> Vec<Found> {
         chat.loading = Some(slot);
         chat.hosted = Some(hosted);
         CHATS.with(|c| c.borrow_mut().insert(id.clone(), chat));
-        found.push(Found {
+        Ok(Found {
             id,
             dir: info.cwd,
             tag,
-        });
+        })
     }
-    found
+}
+
+/// The sessions whose host runs, attached to or not.
+pub fn hosts() -> Vec<String> {
+    Hosted::list(&horadric_hooks::instance())
 }
 
 /// Ends session `id` for good: its claude.exe gets its stdin closed and
@@ -1227,6 +1283,38 @@ fn refresh(view: HWND, header: bool) {
                 let _ = PostMessageW(Some(pane), WM_FOLIO_REFRESH, WPARAM(0), LPARAM(0));
             }
         }
+    }
+}
+
+/// The folders the chats' pictures still wait for.
+pub fn late_pictures() -> Vec<PathBuf> {
+    CHATS.with(|c| {
+        let Ok(chats) = c.try_borrow() else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> =
+            (chats.values()).flat_map(|c| c.tr.cache.late().cloned()).collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    })
+}
+
+/// Draws the chats again whose missing pictures can be shown now.
+pub fn show_late_pictures() {
+    let came: Vec<String> = CHATS.with(|c| {
+        c.try_borrow().map_or_else(
+            |_| Vec::new(),
+            |chats| {
+                (chats.iter())
+                    .filter(|(_, c)| c.tr.cache.picture_came())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            },
+        )
+    });
+    for id in came {
+        redraw(&id);
     }
 }
 

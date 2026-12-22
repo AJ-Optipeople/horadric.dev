@@ -55,7 +55,8 @@ pub fn ready(config: &Config) -> bool {
         && match config.to {
             To::Off => false,
             To::Drive => google::account().is_some(),
-            To::Folder => config.folder.as_ref().is_some_and(|f| f.is_dir()),
+            // Often a network drive, and the app asks from its window.
+            To::Folder => (config.folder.as_ref()).is_some_and(|f| crate::folders::is_folder(f, f)),
         }
 }
 

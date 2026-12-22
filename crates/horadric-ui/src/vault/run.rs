@@ -550,8 +550,8 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn identity_slug(dir: &Path) -> Option<String> {
-    super::identity::of_project(dir).slug().map(str::to_string)
+fn identity_slug(dir: &Path) -> Result<Option<String>, String> {
+    Ok(super::identity::of_project(dir)?.slug().map(str::to_string))
 }
 
 /// A secret as the human reads it, with whose it is: "Acme's
@@ -1612,7 +1612,10 @@ fn prepare(place: Place, req: SecretRun, left: Arc<AtomicBool>) {
         return;
     }
     let program_lower = pinned.path.to_string_lossy().to_ascii_lowercase();
-    let identity = identity_slug(&place.dir);
+    let identity = match identity_slug(&place.dir) {
+        Ok(i) => i,
+        Err(e) => return out.fail(&e),
+    };
     let at = now();
     let log = |name: &str, outcome: &str| {
         store::log(&log_line(
@@ -1635,7 +1638,10 @@ fn prepare(place: Place, req: SecretRun, left: Arc<AtomicBool>) {
             }
         }
     }
-    let env = super::identity::session_env(&place.dir);
+    let env = match super::identity::session_env_now(&place.dir) {
+        Ok(env) => env,
+        Err(e) => return out.fail(&e.to_string()),
+    };
     let runs = Runs::of(&pinned, &env, &args);
     let bound = runs.bound(&program_lower, &stdin);
     // A pin that could not be read matches no Always, and gets none.
@@ -2230,13 +2236,20 @@ impl Tree {
 /// Run in a subfolder, `secret set` would otherwise key the secret to the
 /// subfolder, where no session of the project looks.
 fn project_top(cwd: &str) -> String {
-    let asked = horadric_hooks::no_window(&mut Command::new("git"))
-        .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
+    // See `horadric_memory::reach::standing` for why this comes first.
+    let there = crate::folders::reachable(Path::new(cwd)).is_ok();
+    let ask = || {
+        horadric_hooks::no_window(&mut Command::new("git"))
+            .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    };
+    let asked = there
+        .then(ask)
+        .flatten()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|t| !t.is_empty());
@@ -2479,7 +2492,10 @@ pub fn names(place: Option<Place>, req: SecretNames) {
         req.reply.send(json!({ "error": why }));
         return;
     }
-    let identity = identity_slug(&place.dir);
+    let identity = match identity_slug(&place.dir) {
+        Ok(i) => i,
+        Err(e) => return req.reply.send(json!({ "error": e })),
+    };
     let (secrets, logins) = store::names(&place.key, identity.as_deref());
     let mut all: Vec<String> = secrets.into_iter().map(|(n, _)| n).collect();
     all.extend(logins.into_iter().map(|(n, _)| n));

@@ -276,7 +276,7 @@ impl App {
             return;
         };
         let dir = Some(PathBuf::from(&cwd))
-            .filter(|d| d.is_dir())
+            .filter(|d| crate::folders::stands(d) != crate::folders::Standing::Gone)
             .or_else(|| self.project_dir(key));
         let Some(dir) = dir else {
             return;
@@ -320,6 +320,10 @@ impl App {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("horadric: cannot carry on the conversation: {e}");
+                // Unless a dialog says so already.
+                if self.start_failed.is_none() {
+                    self.toasts.show(crate::toast::Kind::Failed, "Not carried on", &e);
+                }
                 return;
             }
         };

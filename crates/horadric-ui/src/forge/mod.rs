@@ -360,6 +360,11 @@ pub fn post(key: &str, id: u64, msg: &Value) {
     });
 }
 
+/// The folder a tab saved at `url` is served from, None for a web page.
+pub fn root_of(url: &str) -> Option<PathBuf> {
+    serve::parse_url(url, settings::root_of).map(|(root, _)| root)
+}
+
 /// A browser tab was restored after a restart. A file's tab is a file's
 /// again: served its folder and watched.
 pub fn restored(key: &str, id: u64, url: &str) {
@@ -371,7 +376,7 @@ pub fn restored(key: &str, id: u64, url: &str) {
     if broad(&root) {
         return;
     }
-    let folder = file.is_dir();
+    let folder = crate::folders::is_folder(&root, &file);
     if !folder {
         history::seen(&file);
     }
@@ -444,7 +449,7 @@ fn moved(key: &str, id: u64, url: &str) {
         if same(&file, &f.file) {
             return None;
         }
-        f.folder = file.is_dir();
+        f.folder = crate::folders::is_folder(&root, &file);
         f.file = file.clone();
         f.scroll = None;
         Some((file, f.folder))

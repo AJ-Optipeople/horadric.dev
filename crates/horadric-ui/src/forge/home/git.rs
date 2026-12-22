@@ -163,6 +163,8 @@ pub struct Repo {
 /// Runs git in `dir` and gives what it printed, None when it is missing,
 /// fails, or is still at it after `wait` (then it is stopped).
 fn git(dir: &Path, args: &[&str], wait: Duration) -> Option<Vec<u8>> {
+    // See `horadric_memory::reach::standing` for why this comes first.
+    crate::folders::reachable(dir).ok()?;
     let mut cmd = Command::new("git");
     horadric_hooks::no_window(&mut cmd)
         .arg("--no-optional-locks")

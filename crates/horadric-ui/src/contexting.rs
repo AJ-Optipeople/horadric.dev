@@ -2,7 +2,7 @@
 //! switches write, which projects the overview lists, and handing the
 //! window each project's reading as its thread finishes it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::{App, WM_HORADRIC_CONTEXT};
@@ -29,11 +29,9 @@ impl App {
                 contextpanel::gather(job, self.notify.0 as isize, WM_HORADRIC_CONTEXT);
             }
             Ask::Overview => {
-                let mut keys: Vec<String> = self
-                    .recent
+                let mut keys: Vec<String> = crate::folders::there(&self.recent)
                     .iter()
-                    .filter(|p| Path::new(p).is_dir())
-                    .map(|p| folder_key(p))
+                    .map(|(dir, _)| folder_key(dir))
                     .collect();
                 keys.dedup();
                 let projects: Vec<Project> = keys.iter().map(|k| self.context_project(k)).collect();

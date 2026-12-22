@@ -12,13 +12,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use horadric_core::forge::Kind;
 use windows::core::{w, PCWSTR};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::folders::{in_file, Looks, FILES_GRACE};
 use crate::web;
 
 /// A button of the Forge's bar.
@@ -178,18 +180,29 @@ fn can_pin(file: &Path) -> bool {
     !matches!(super::kind(file), Some(Kind::Pdf) | None)
 }
 
-thread_local! {
-    /// Whether a file is a deck, by when it was last written: the bar is
-    /// laid out on every paint, and telling means reading the file.
-    static DECKS: RefCell<Vec<(PathBuf, Option<SystemTime>, bool)>> =
-        const { RefCell::new(Vec::new()) };
-}
+/// Whether each file is a deck, by when it was last written: telling
+/// means reading the file.
+static DECKS: Mutex<Vec<(PathBuf, Option<SystemTime>, bool)>> = Mutex::new(Vec::new());
+
+/// How long whether a file is a deck is trusted: the bar is laid out on
+/// every paint.
+const DECK_FOR: Duration = Duration::from_secs(1);
 
 pub fn is_deck(file: &Path) -> bool {
+    static LOOKS: LazyLock<Looks<bool>> =
+        LazyLock::new(|| Looks::new(FILES_GRACE, |old, new| old.is_some_and(|o| o != new)));
+    let last = LOOKS.last(&file.to_string_lossy());
+    if let Some((deck, _)) = last.filter(|(_, at)| at.elapsed() < DECK_FOR) {
+        return deck;
+    }
+    let dir = file.parent().unwrap_or(file);
+    in_file(&LOOKS, dir, file, look_whether_deck).unwrap_or(false)
+}
+
+fn look_whether_deck(file: &Path) -> bool {
     let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-    let known = DECKS.with(|d| {
-        d.borrow()
-            .iter()
+    let known = DECKS.lock().ok().and_then(|d| {
+        d.iter()
             .find(|(f, m, _)| f == file && *m == modified)
             .map(|(_, _, deck)| *deck)
     });
@@ -197,14 +210,13 @@ pub fn is_deck(file: &Path) -> bool {
         return deck;
     }
     let deck = horadric_core::forge::kind_of(file) == Some(Kind::Deck);
-    DECKS.with(|d| {
-        let mut d = d.borrow_mut();
+    if let Ok(mut d) = DECKS.lock() {
         d.retain(|(f, _, _)| f != file);
         if d.len() > 32 {
             d.remove(0);
         }
         d.push((file.to_path_buf(), modified, deck));
-    });
+    }
     deck
 }
 

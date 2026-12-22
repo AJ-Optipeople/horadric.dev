@@ -14,7 +14,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use horadric_core::vault::identity::Resolved;
 use horadric_core::Phase;
 use horadric_hooks::listener::{BrowserCall, Reply};
 use horadric_hooks::open_url;
@@ -242,7 +241,10 @@ impl App {
                 let id = own.then(|| tab(false)).flatten();
                 let closed = id.is_some_and(|id| web::close_tab(&key, id));
                 if !web::is_open(&key) && self.webs.contains_key(&key) {
+                    // The user's own that still wait are not its to close.
+                    let waiting = self.waiting_pages.remove(&key);
                     self.close_web(&key);
+                    self.waiting_pages.extend(waiting.map(|w| (key.clone(), w)));
                 }
                 reply.send(json!({ "closed": closed }));
             }
@@ -252,9 +254,13 @@ impl App {
                 };
                 // A tab still being made holds the call until it is, which
                 // may be after its agent gave up on it.
+                let identity = match self.identity_of(&key) {
+                    Ok(identity) => identity,
+                    Err(e) => return reply.send(error(&e.to_string())),
+                };
                 let who = fill::Caller {
                     project: key.clone(),
-                    identity: self.identity_of(&key),
+                    identity,
                 };
                 let (aim, session) = (browse::aim(&method, &params), session.to_string());
                 web::with_view(&key, id, move |_| {
@@ -279,9 +285,13 @@ impl App {
                 let Some(id) = tab(false) else {
                     return reply.send(closed());
                 };
+                let identity = match self.identity_of(&key) {
+                    Ok(identity) => identity,
+                    Err(e) => return reply.send(error(&e.to_string())),
+                };
                 let req = fill::Request {
                     project: key.clone(),
-                    identity: self.identity_of(&key),
+                    identity,
                     session: session.to_string(),
                     key: secret_key,
                     name,
@@ -463,12 +473,14 @@ impl App {
         reply.send(json!({ "opened": true }));
     }
 
-    /// The identity the project's sessions work as, if it has one.
-    fn identity_of(&self, key: &str) -> Option<String> {
-        match self.project_dir(key).map(|d| identity::of_project(&d)) {
-            Some(Resolved::Identity(slug)) => Some(slug),
-            _ => None,
-        }
+    /// The identity the project's sessions work as, if it has one. An
+    /// error while its folder has not said: without it a call would be
+    /// answered with that identity's secrets unmasked.
+    fn identity_of(&self, key: &str) -> Result<Option<String>, identity::Unsaid> {
+        let Some(dir) = self.project_place(key) else {
+            return Ok(None);
+        };
+        Ok(identity::of_project(&dir)?.slug().map(String::from))
     }
 
     /// The sessions whose agents can still drive a page: a tab whose agent
@@ -492,6 +504,9 @@ impl App {
         session: &str,
         url: Option<&str>,
     ) -> Option<u64> {
+        if !self.may_browse(key, false) {
+            return None;
+        }
         if !self.webs.contains_key(key) {
             let serial = self.next_serial;
             self.next_serial += 1;

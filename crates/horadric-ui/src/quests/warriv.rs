@@ -670,6 +670,14 @@ pub(crate) trait Warriv: Host {
         given: Vec<Event>,
     ) -> Option<Awake> {
         let dir = self.project_dir(key)?;
+        // One whose host does not answer may be at work, and two Warrivs
+        // would drive the same quests. One with no tile may be anyone's.
+        let still = self.silent_hosts().into_iter().any(|id| {
+            warriv::is_warriv(&id) && self.project_of(&id).is_none_or(|of| of == key)
+        });
+        if still {
+            return None;
+        }
         // A wake is never carried on, so one left paused would only stand
         // beside this one. A live one, as after a reload, is left alone.
         let left: Vec<String> = (self.registry().lock().ok())
@@ -987,7 +995,12 @@ pub(crate) trait Warriv: Host {
     /// on the desk of the project's Warriv.
     fn unlogged_event(&mut self, dir: &Path, kind: Kind, title: &str, detail: String) {
         let key = folder_key(&dir.to_string_lossy());
-        if !warriv::orchestrates(file::orchestrator(dir), self.drives().contains_key(&key)) {
+        let read = self.boards().borrow().get(&key).map(|b| b.orchestrator);
+        let on = read.unwrap_or_else(|| {
+            crate::folders::look_now(dir) != crate::folders::Standing::Away
+                && file::orchestrator(dir)
+        });
+        if !warriv::orchestrates(on, self.drives().contains_key(&key)) {
             return;
         }
         self.tasks_mut()
