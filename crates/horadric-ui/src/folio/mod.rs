@@ -884,6 +884,22 @@ pub fn approve(id: &str) -> bool {
     went
 }
 
+/// The permission the oldest request of session `id` asks for: the
+/// request's id, the tool and its input. None when that is a question or a
+/// plan, and while a reattach replays, when it may be answered already.
+pub fn permission(id: &str) -> Option<(String, String, serde_json::Value)> {
+    with(id, |c| {
+        let first = c.folio.pending_asks().first().filter(|_| c.live)?.to_string();
+        c.folio.blocks.iter().find_map(|b| match b {
+            Block::Ask { request_id, tool, input, .. } if *request_id == first => {
+                Some((first.clone(), tool.clone(), input.clone()))
+            }
+            _ => None,
+        })
+    })
+    .flatten()
+}
+
 /// The Claude Code conversation session `id` holds, once its init said.
 pub fn conversation(id: &str) -> Option<String> {
     with(id, |c| c.folio.session_id.clone()).flatten()

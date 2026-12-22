@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ask::{Ask, Kind};
+use crate::ask::{whole, Ask, Kind};
 use crate::event::HookEvent;
 use crate::session::{waiting_on, Phase, WaitReason};
 
@@ -20,6 +20,9 @@ const CALLS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Prompt {
     pub ask: Ask,
+    /// All it is about ([`crate::ask::whole`]), empty where no hook told.
+    #[serde(default)]
+    pub whole: String,
     /// What the tile says meanwhile.
     pub line: String,
     pub tool: Option<String>,
@@ -48,6 +51,21 @@ impl Prompt {
 
     pub fn of_main(&self) -> bool {
         self.agent.is_none()
+    }
+
+    /// What tells a permission prompt from every other, for an answer to
+    /// name the one it was made for: its tool call's id, else when it came
+    /// up. None for one nobody may answer unseen: a question, a plan, a
+    /// form, one whose call no hook told, and one the human has a field
+    /// open on, where the key for yes would only be typed.
+    pub fn id(&self) -> Option<String> {
+        if self.dialog || self.answered || self.amended || self.vague() || !self.plain() {
+            return None;
+        }
+        Some(self.call.clone().unwrap_or_else(|| {
+            let at = self.ask.since.duration_since(SystemTime::UNIX_EPOCH);
+            format!("at-{}", at.map_or(0, |d| d.as_millis()))
+        }))
     }
 
     /// Only a notification told of it, so nothing says which call it is.
@@ -258,6 +276,7 @@ impl Prompts {
         };
         let new = Prompt {
             ask: Ask::permission(name, e.tool_input.as_ref(), always, now),
+            whole: (e.tool_input.as_ref()).map_or_else(String::new, |i| whole(name, i)),
             line,
             tool,
             agent: who,
@@ -300,6 +319,7 @@ impl Prompts {
         }
         self.list.push(Prompt {
             ask,
+            whole: String::new(),
             line,
             tool: tool.map(str::to_string),
             agent: None,
@@ -405,6 +425,34 @@ mod tests {
         let mut p = may();
         p.typed(b"\t");
         assert!(!p.typed(b"1") && p.typed(b"\r"));
+    }
+
+    #[test]
+    fn a_permission_is_known_by_its_call_and_told_whole() {
+        let id = |p: &Prompts| p.showing().and_then(Prompt::id);
+        let mut p = heard(&[
+            e("PreToolUse", "", "Bash", "a", "rm"),
+            e("PermissionRequest", "", "Bash", "", "rm"),
+            e("PreToolUse", "s1", "Bash", "b", "rm"),
+            e("PermissionRequest", "s1", "Bash", "", "rm"),
+        ]);
+        assert_eq!(id(&p).as_deref(), Some("a"));
+        assert_eq!(p.showing().unwrap().whole, "Bash\ncommand: rm");
+        p.answered();
+        // The subagent's, the same command and yet another prompt.
+        assert_eq!(id(&p).as_deref(), Some("b"));
+        // The human opened its field for words, so it is theirs.
+        p.typed(b"\t");
+        assert_eq!(id(&p), None);
+
+        let p = heard(&[e("PermissionRequest", "", "Bash", "", "rm")]);
+        assert!(id(&p).unwrap().starts_with("at-"));
+        assert_eq!(id(&heard(&[e("PermissionRequest", "", "ExitPlanMode", "", "x")])), None);
+        // Only a notification told of it: nobody knows the command.
+        let mut p = Prompts::default();
+        let ask = Ask::permission("Bash", None, false, SystemTime::now());
+        p.notified(Some("Bash"), "x".into(), ask, false);
+        assert_eq!(id(&p), None);
     }
 
     #[test]

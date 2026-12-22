@@ -310,6 +310,38 @@ pub fn detail(tool: &str, input: &Value) -> String {
     cut(&text)
 }
 
+/// The most of a tool's input [`whole`] gives, in characters: what one
+/// answer of a tool may hold.
+const WHOLE_MAX: usize = 40_000;
+
+/// All of what a permission prompt is about: the tool and every field of
+/// its input, where [`detail`] names only the one a human knows it by.
+pub fn whole(tool: &str, input: &Value) -> String {
+    let mut out = tool.to_string();
+    let plain = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    match input.as_object() {
+        Some(fields) => {
+            for (name, v) in fields {
+                out.push_str(&format!("\n{name}: {}", plain(v)));
+            }
+        }
+        None if input.is_null() => {}
+        None => out.push_str(&format!("\n{}", plain(input))),
+    }
+    let count = out.chars().count();
+    if count <= WHOLE_MAX {
+        return out;
+    }
+    let half = WHOLE_MAX / 2;
+    let head: String = out.chars().take(half).collect();
+    let tail: String = out.chars().skip(count - half).collect();
+    format!(
+        "{head}\n[{} characters are left out here and can not be read: say no and ask for smaller \
+         steps if they matter]\n{tail}",
+        count - 2 * half
+    )
+}
+
 /// At most [`DETAIL_MAX`] characters, with an ellipsis when cut.
 fn cut(text: &str) -> String {
     let text = text.trim();

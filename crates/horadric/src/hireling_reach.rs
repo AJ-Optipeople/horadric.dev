@@ -131,7 +131,8 @@ fn every_tool() -> Vec<Value> {
             "hireling_sessions",
             "The sessions Horadric runs, or one project's: each one's name, id, project, whether \
              it works, waits or is done, and the start of the last thing it said. Name one \
-             session to read all of its last reply. Reads only.",
+             session to read all of its last reply, and all of the permission prompt it waits \
+             on. Reads only.",
             json!({
                 "project": s("A project's name or folder; left out, every project"),
                 "session": s("A session's name or id, for all of its last reply"),
@@ -354,8 +355,11 @@ fn every_tool() -> Vec<Value> {
         tool(
             "hireling_goals",
             "The goals: each one's id, words, how it goes and its sessions, and those that \
-             ended lately. Reads only.",
-            json!({}),
+             ended lately. Name one to read every permission prompt it approved or turned down, \
+             with the commands. Reads only.",
+            json!({
+                "goal": s("A goal's id or words of it, for its answers to permission prompts"),
+            }),
             &[],
         ),
         tool(
@@ -374,11 +378,16 @@ fn every_tool() -> Vec<Value> {
         ),
         tool(
             "hireling_answer",
-            "Answers the question a session waits on, or the plan it wants a word on. Refused \
-             for a permission prompt, which is the human's to answer.",
+            "Answers what a session of your goal waits on: a question, a plan or a permission \
+             prompt. A permission prompt you answer yourself, by the id you were told it with, \
+             after judging the command itself against the goal; when another prompt shows by \
+             then, nothing is answered and you are told that one.",
             json!({
                 "session": s("The session's name or id"),
-                "text": s("The answer: one of the choices it gave, or your own words"),
+                "text": s("The answer. To a question: one of the choices it gave, or your own words. \
+                 To a permission prompt: yes, which allows it this once, or no with your reason, \
+                 as in no: use the build folder"),
+                "prompt": s("For a permission prompt: its id, as you were told it"),
                 "project": s("The project, when the name alone could mean two sessions"),
             }),
             &["session", "text"],
@@ -636,7 +645,9 @@ mod tests {
         };
         let tell = json!({ "goal": "footer", "text": "and in Danish" });
         let end = json!({ "outcome": "done", "said": "It is live." });
-        for (name, args) in [("hireling_goal_tell", &tell), ("hireling_goal_end", &end)] {
+        let yes = json!({ "session": "fix-1", "prompt": "toolu_1", "text": "yes" });
+        let all = [("hireling_goal_tell", &tell), ("hireling_goal_end", &end), ("hireling_answer", &yes)];
+        for (name, args) in all {
             answer(true, name, args, &mut app).unwrap().unwrap();
         }
         assert_eq!(
@@ -644,6 +655,7 @@ mod tests {
             [
                 json!({ "op": "hireling.goal_tell", "goal": "footer", "text": "and in Danish" }),
                 json!({ "op": "hireling.goal_end", "outcome": "done", "said": "It is live." }),
+                json!({ "op": "hireling.answer", "session": "fix-1", "prompt": "toolu_1", "text": "yes" }),
             ]
         );
     }

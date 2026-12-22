@@ -492,3 +492,29 @@ shows the stages named.
     every sentence as before and the key is not watched. Back to Push
     to talk.
 11. Section Z.
+
+## L. A goal that approves permission prompts
+
+Built 2026-12-22 ([the plan](plan/skydive.md), Goals), not yet tried with
+a real session. Section A without `HORADRIC_AGENT`, a scratch project
+whose sessions ask before they run commands (permission mode default),
+and nothing in it you mind losing.
+
+1. **It runs on alone.** Say "make it a goal: in the scratch project, have
+   a session create hello.txt with a shell command, then delete it with
+   another". Touch nothing. Pass: the session shows a permission prompt,
+   it is allowed with no word from you, and the goal ends as done.
+2. **It can be read afterwards.** Ask "what did that goal approve?". Pass:
+   it names the commands. The project's `.claude/settings.local.json` has
+   no new allow rule: each yes was for once.
+3. **You were first.** Start a goal like it and answer the prompt yourself
+   the moment it shows. Pass: your answer stands, nothing is typed after
+   it, and the goal goes on.
+4. **Stop.** Start one more and say "stop" as the prompt shows. Pass: the
+   prompt stays unanswered until you have spoken again.
+5. **Not its own.** With a goal running, have a session you started
+   yourself ask for a permission. Pass: it waits for you.
+6. **A terminal.** Steps 1 and 3 with the project's sessions in terminals.
+   Then a goal that must turn a command down. Pass: the prompt closes and
+   the reason is typed as the session's next message.
+7. Section Z.

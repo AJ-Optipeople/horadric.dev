@@ -1839,8 +1839,19 @@ other things. Built 2026-12-22, not yet tried with a real session.
   goal, ends it as blocked with the question.
 - **What it sends is marked** as the Hireling's, with the goal quoted,
   since the human has not seen the words. Its answers to a question or a
-  plan carry no mark. It can not approve a permission prompt. The human
-  has been asked about both and has not answered yet.
+  plan carry no mark. The human has been asked and has not answered yet.
+- **It answers permission prompts itself** (decided by the human
+  2026-12-22), so it runs on with nobody there. It is woken with the tool,
+  all of its input and the prompt's id, judges the command against the
+  goal, and says yes or no with a reason. A yes holds once, never always:
+  that would write a lasting rule into the human's settings. Right before
+  the answer goes, the id is held against the prompt that shows, in a
+  Folio and a terminal alike, a subagent's too. Only in sessions the goal
+  works with, never while the human's stop holds it, and never in a
+  terminal that may show a prompt nobody heard of. `hireling_goals` keeps
+  what each goal approved and turned down, and its end says how many.
+- **What it can not answer:** a question, a plan or a form in a terminal,
+  and the app's own approvals (takeover, the login vault).
 - **The human's stop holds every goal**, also over a reload, until they
   speak again.
 - **No limit on time or turns**, only rails against a runaway: goals at
