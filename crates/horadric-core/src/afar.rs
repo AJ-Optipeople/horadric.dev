@@ -8,7 +8,7 @@
 //! pairing ticket now, the key two joined brothers share later. Either
 //! way the link is sealed the same and speaks the same messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -1971,6 +1971,19 @@ pub const ANSWER: &str = ".answer.json";
 /// The file the app keeps every bot and its tasks in, as last heard.
 pub const BOARD: &str = "bot-tasks.json";
 
+/// The tiles, by their ids here, of the failed tasks a board written by an
+/// earlier run of the app shows: the human was told of those then. Only
+/// one whose session was over had a tile saying it failed.
+pub fn failures_told(board: &[BoardBot]) -> HashSet<String> {
+    let told = |b: &BoardBot| {
+        (b.tasks.list.iter())
+            .filter(|t| t.state == bot::State::Failed && t.ended)
+            .map(|t| local_id(&b.key, &task_tile(&t.intent)))
+            .collect::<Vec<_>>()
+    };
+    board.iter().flat_map(told).collect()
+}
+
 /// How long a wish waits for the app before it is too old to act on, in
 /// seconds: one left while no app ran must not fire hours later.
 pub const WISH_FOR: u64 = 60;
@@ -3184,6 +3197,25 @@ mod tests {
         assert_eq!(task_project("/srv/shop/", &names), "shop");
         assert_eq!(task_project("C:\\work\\app", &names), "app");
         assert_eq!(task_project("", &names), HOME);
+    }
+
+    #[test]
+    fn only_a_failure_the_board_had_was_told_before() {
+        let mut t = tasks();
+        t.list[0].state = bot::State::Failed;
+        t.list[0].ended = true;
+        let mut b = BoardBot {
+            key: "node-vps".into(),
+            name: "vps".into(),
+            linked: true,
+            control: true,
+            tasks: t,
+        };
+        let id = local_id("node-vps", &task_tile("7f3a9c"));
+        assert_eq!(failures_told(&[b.clone()]), HashSet::from([id]));
+        // Its session still up, its tile never said that it failed.
+        b.tasks.list[0].ended = false;
+        assert!(failures_told(&[b]).is_empty());
     }
 
     #[test]

@@ -8724,6 +8724,7 @@ impl App {
             .waiting()
             .into_iter()
             .filter(|s| !self.waiting.contains(&s.id))
+            .filter(|s| !self.bot_failure_told(&s.id))
             .filter(|s| {
                 let serial = (self.consoles.get(&s.id))
                     .or_else(|| self.folios.get(&s.id))

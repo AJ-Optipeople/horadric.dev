@@ -210,7 +210,7 @@ impl Far {
             relay_dirs: Vec::new(),
             standby: HashMap::new(),
             files: Default::default(),
-            bot: Default::default(),
+            bot: bot_view::Bots::load(),
         }
     }
 }

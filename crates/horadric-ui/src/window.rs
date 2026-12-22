@@ -565,15 +565,28 @@ impl Cluster {
     /// the place it would take. Layout, drawing and clicks all go by this,
     /// so a tile's index means the same to each.
     fn folding(&self) -> rounds::Folding {
-        let open = self.rounds_open.get();
-        let mut f = rounds::fold(self.all_sessions(), &self.shared.staged.borrow(), open);
-        if let Some(l) = self.lift.borrow().as_ref().filter(|l| l.moved) {
-            if let Some(i) = f.shown.iter().position(|s| s.id == l.id) {
-                let s = f.shown.remove(i);
-                f.shown.insert(l.slot.min(f.shown.len()), s);
-            }
+        let f = self.folding_at_rest();
+        match self.lift.borrow().as_ref().filter(|l| l.moved) {
+            Some(l) => f.carried(&l.id, l.slot),
+            None => f,
         }
-        f
+    }
+
+    /// As [`Cluster::folding`], a carried tile still where it was.
+    fn folding_at_rest(&self) -> rounds::Folding {
+        rounds::fold(
+            self.all_sessions(),
+            &self.shared.staged.borrow(),
+            self.rounds_open.get(),
+        )
+    }
+
+    /// The top the shown tile `id` has in each place it can be carried to.
+    fn carry_tops(&self, id: &str) -> Option<Vec<f32>> {
+        let f = self.folding_at_rest();
+        let i = f.shown.iter().position(|s| s.id == id)?;
+        let rows: Vec<Option<usize>> = (0..f.shown.len()).map(|to| f.row_at(i, to)).collect();
+        Some(layout::carry_tops(&self.shared.metrics, &rows))
     }
 
     /// Every session of the project in its order, folded away or not.
@@ -1138,7 +1151,7 @@ impl Cluster {
         }
         // Shared, so the tiles leaving and what holds still keep them
         // without a copy each.
-        let rounds::Folding { shown, folded, row } = self.folding();
+        let rounds::Folding { shown, folded, row, .. } = self.folding();
         let sessions: Vec<Rc<Session>> = shown.into_iter().map(Rc::new).collect();
         let refs: Vec<&Session> = sessions.iter().map(|s| &**s).collect();
         let layout = self.layout.borrow();
@@ -1887,8 +1900,10 @@ impl Cluster {
     fn carry(&self, lparam: LPARAM) {
         let y = self.client_y(lparam);
         let scale = self.scale();
+        let Some(tops) = (self.lift.borrow().as_ref()).and_then(|l| self.carry_tops(&l.id)) else {
+            return;
+        };
         let refit = {
-            let layout = self.layout.borrow();
             let mut lift = self.lift.borrow_mut();
             let Some(l) = lift.as_mut() else {
                 return;
@@ -1897,13 +1912,13 @@ impl Cluster {
             if !l.moved && (dy * scale).abs() <= DRAG_THRESHOLD as f32 {
                 return;
             }
-            let (Some(first), Some(last)) = (layout.tiles.first(), layout.tiles.last()) else {
+            let (Some(first), Some(last)) = (tops.first(), tops.last()) else {
                 return;
             };
             let was = l.moved;
             l.moved = true;
-            l.top = (l.start_top + dy).clamp(first.y, last.y);
-            let slot = layout::tile_slot(&layout.tiles, l.top);
+            l.top = (l.start_top + dy).clamp(*first, *last);
+            let slot = layout::tile_slot(&tops, l.top);
             let refit = !was || slot != l.slot;
             l.slot = slot;
             refit

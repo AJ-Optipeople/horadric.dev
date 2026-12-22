@@ -15,9 +15,16 @@ use crate::session::{Phase, Session};
 /// When `task` ended, if it is a finished round: started by a schedule,
 /// done, and with no branch to review. A sensor's run and one a task
 /// queued are not, since something other than the clock called for them.
+///
+/// Nor is one with a second turn: the bot keeps `by` when its human
+/// answers a run, so its turns are all that tells a conversation from a
+/// round. A session can also wake by itself, and its tile then stays
+/// though nobody answered it. That is the safe way to be wrong, and rare:
+/// a round runs in one turn.
 pub fn finished(task: &Task) -> Option<u64> {
     let reviewed = task.kind == Kind::Branch || !task.branch_url.is_empty();
-    (task.by.starts_with("schedule:") && task.state == State::Done && !reviewed).then_some(task.at)
+    let round = task.by.starts_with("schedule:") && task.state == State::Done && task.turn <= 1;
+    (round && !reviewed).then_some(task.at)
 }
 
 /// The row older rounds fold into.
@@ -46,6 +53,46 @@ pub struct Folding {
     /// The tiles the row stands for while it is folded, in their order.
     pub folded: Vec<Session>,
     pub row: Option<Row>,
+    /// Which of the shown are the older rounds of an unfolded row.
+    older: Vec<bool>,
+}
+
+impl Folding {
+    /// With the shown tile `id` moved to the place `slot`, as a drag has
+    /// it, the row where it stands once the tile is let go there.
+    pub fn carried(mut self, id: &str, slot: usize) -> Folding {
+        let Some(i) = self.shown.iter().position(|s| s.id == id) else {
+            return self;
+        };
+        let at = self.row_at(i, slot);
+        if let (Some(row), Some(at)) = (&mut self.row, at) {
+            row.at = at;
+        }
+        move_to(&mut self.shown, i, slot);
+        move_to(&mut self.older, i, slot);
+        self
+    }
+
+    /// How many tiles stand above the row with the shown tile `i` moved
+    /// to `slot`. Folded, the rounds keep their own places ([`weave`]),
+    /// so the row does too. Unfolded, it stands over the first of them,
+    /// which moving a tile past it changes.
+    pub fn row_at(&self, i: usize, slot: usize) -> Option<usize> {
+        let row = self.row?;
+        if !row.open {
+            return Some(row.at);
+        }
+        let mut older = self.older.clone();
+        move_to(&mut older, i, slot);
+        older.iter().position(|o| *o)
+    }
+}
+
+fn move_to<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from < v.len() {
+        let t = v.remove(from);
+        v.insert(to.min(v.len()), t);
+    }
 }
 
 /// Folds the older finished rounds of `tiles`. The newest keeps its tile,
@@ -75,6 +122,7 @@ pub fn fold(tiles: Vec<Session>, on_stage: &HashSet<String>, unfolded: bool) -> 
     let first = older.iter().position(|o| *o);
     let Some(at) = first.filter(|_| count > 1) else {
         return Folding {
+            older: vec![false; tiles.len()],
             shown: tiles,
             ..Folding::default()
         };
@@ -93,6 +141,7 @@ pub fn fold(tiles: Vec<Session>, on_stage: &HashSet<String>, unfolded: bool) -> 
             out.folded.push(s);
         } else {
             out.shown.push(s);
+            out.older.push(older);
         }
     }
     out
@@ -188,6 +237,49 @@ mod tests {
             ..task("schedule:a", State::Done)
         };
         assert_eq!(finished(&pushed), None);
+    }
+
+    #[test]
+    fn a_run_its_human_answered_is_no_round() {
+        // The bot leaves `by` as the schedule and counts one more turn.
+        let answered = Task {
+            turn: 2,
+            ..task("schedule:a", State::Done)
+        };
+        assert_eq!(finished(&answered), None);
+    }
+
+    #[test]
+    fn a_carried_tile_has_the_row_where_it_stands_once_let_go() {
+        let tiles = vec![
+            tile("bot", None),
+            tile("r1", Some(10)),
+            tile("r2", Some(20)),
+            tile("mine", None),
+            tile("r3", Some(30)),
+        ];
+        let none = HashSet::new();
+        for unfolded in [true, false] {
+            let f = fold(tiles.clone(), &none, unfolded);
+            for id in ids(&f.shown) {
+                for slot in 0..f.shown.len() {
+                    let held = f.clone().carried(id, slot);
+                    let order: Vec<String> = held.shown.iter().map(|s| s.id.clone()).collect();
+                    let all: Vec<String> = tiles.iter().map(|s| s.id.clone()).collect();
+                    let dropped = weave(&all, &order)
+                        .iter()
+                        .filter_map(|id| tiles.iter().find(|s| s.id == *id).cloned())
+                        .collect();
+                    let dropped = fold(dropped, &none, unfolded);
+                    assert_eq!(held.row, dropped.row, "{id} to {slot}, {unfolded}");
+                    assert_eq!(ids(&held.shown), ids(&dropped.shown));
+                }
+            }
+        }
+        // An ordinary tile lifted over the first round lands above the row.
+        let f = fold(tiles, &none, true).carried("mine", 1);
+        assert_eq!(ids(&f.shown), ["bot", "mine", "r1", "r2", "r3"]);
+        assert_eq!(f.row.map(|r| r.at), Some(2));
     }
 
     #[test]

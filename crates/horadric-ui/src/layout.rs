@@ -2504,13 +2504,28 @@ pub fn reordered(order: &[String], shown: &[String]) -> Vec<String> {
     v
 }
 
-/// The place a dragged tile takes with its top at `top`: that of the tile
-/// whose top is nearest.
-pub fn tile_slot(tiles: &[Rect], top: f32) -> usize {
-    tiles
-        .iter()
+/// The top a carried tile has in each place it can take. `rows` is, for
+/// each place, how many tiles then stand above the rounds' row, none for
+/// no row.
+pub fn carry_tops(m: &Metrics, rows: &[Option<usize>]) -> Vec<f32> {
+    let first = m.pad + m.header_h + m.gap;
+    (rows.iter().enumerate())
+        .map(|(slot, row)| {
+            let under = row.is_some_and(|at| at <= slot);
+            let row_h = if under { m.task_row_h + m.gap } else { 0.0 };
+            first + slot as f32 * (m.tile_h + m.gap) + row_h
+        })
+        .collect()
+}
+
+/// The place a dragged tile takes with its top at `top`, given the top it
+/// has in each ([`carry_tops`]): the nearest. Measured against where the
+/// tile would land rather than where the others stand now, since the
+/// rounds' row moves as it passes and would make it flicker between two.
+pub fn tile_slot(tops: &[f32], top: f32) -> usize {
+    tops.iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| (a.y - top).abs().total_cmp(&(b.y - top).abs()))
+        .min_by(|(_, a), (_, b)| (*a - top).abs().total_cmp(&(*b - top).abs()))
         .map_or(0, |(i, _)| i)
 }
 
@@ -4106,14 +4121,23 @@ mod tests {
 
     #[test]
     fn tile_slot_takes_the_nearest_place() {
-        let tiles: Vec<Rect> = (0..3)
-            .map(|i| Rect::new(0.0, 40.0 + 60.0 * i as f32, 280.0, 54.0))
-            .collect();
+        let tiles = [40.0, 100.0, 160.0];
         assert_eq!(tile_slot(&tiles, 40.0), 0);
         assert_eq!(tile_slot(&tiles, 75.0), 1);
         assert_eq!(tile_slot(&tiles, 400.0), 2);
         assert_eq!(tile_slot(&tiles, -50.0), 0);
         assert_eq!(tile_slot(&[], 10.0), 0);
+    }
+
+    #[test]
+    fn carry_tops_are_where_the_tile_is_laid_out() {
+        let m = Metrics::default();
+        let rows = [Some(2), Some(2), Some(1), None];
+        let tops = carry_tops(&m, &rows);
+        for (slot, at) in rows.into_iter().enumerate() {
+            let l = cluster_folding(&m, 4, at, 0, false, false, None, None, None);
+            assert_eq!(tops[slot], l.tiles[slot].y, "{slot}");
+        }
     }
 
     #[test]

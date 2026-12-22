@@ -10,7 +10,7 @@
 //! and the board of tasks this keeps there.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -110,6 +110,23 @@ pub(super) struct Bots {
     waiting: HashMap<(String, String), Vec<Waiting>>,
     /// Schedule wishes of `horadric bot` waiting for the bot's answer.
     scheduled: Vec<SchedWish>,
+    /// Failed tasks' tiles an earlier run told of. A failure stays until
+    /// it is closed, and would otherwise be news again at every start.
+    failures_told: HashSet<String>,
+}
+
+impl Bots {
+    /// Nothing asked yet, and what the last run's board says was told.
+    pub(super) fn load() -> Bots {
+        let board: Vec<afar::BoardBot> = horadric_hooks::state_dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(afar::BOARD)).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Bots {
+            failures_told: afar::failures_told(&board),
+            ..Bots::default()
+        }
+    }
 }
 
 /// A task held back until the bot has a copy of its project.
@@ -1562,6 +1579,11 @@ impl App {
             Some(p) if !p.control => Some(format!("{name} lets this PC watch, not act.")),
             Some(_) => None,
         }
+    }
+
+    /// Whether tile `id` is a failed task's that an earlier run told of.
+    pub(in crate::app) fn bot_failure_told(&self, id: &str) -> bool {
+        self.far.bot.failures_told.contains(id)
     }
 
     /// A bot's own tile, then its sessions with its tasks worked in, as
