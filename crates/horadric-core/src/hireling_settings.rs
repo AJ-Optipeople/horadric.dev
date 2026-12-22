@@ -298,7 +298,8 @@ pub fn pick_value<S: AsRef<str>>(choices: &[(S, S)], said: &str) -> Result<usize
         }
     }
     if !named.is_empty() {
-        let ways: [&dyn Fn(&str, &str) -> bool; 3] = [
+        type Way<'a> = &'a dyn Fn(&str, &str) -> bool;
+        let ways: [Way<'_>; 3] = [
             &|id, label| id == named || label == named,
             &|_, label| label.starts_with(&format!("{named} ")),
             &|_, label| holds_words(label, &named),

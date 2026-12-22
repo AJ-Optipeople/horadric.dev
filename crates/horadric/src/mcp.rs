@@ -28,7 +28,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::glow::{self, Touch};
-#[cfg(windows)]
 use horadric_core::hireling_trace as trace;
 use horadric_core::takeover_programs::{Mode, OFF};
 use horadric_core::vault::web::page::{self, FIND, FOCUS, INTO_VIEW, POINT, RECT, SELECT};
