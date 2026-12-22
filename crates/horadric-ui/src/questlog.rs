@@ -770,6 +770,26 @@ fn cast_detail(w: &WarrivWake, now: u64, offset: i64) -> QuestDetail {
     }
 }
 
+/// A wake or a cast on one line, to be told apart by: when, what it was
+/// about and how it ended.
+pub fn wake_line(w: &WarrivWake, now: u64, offset: i64) -> String {
+    let mut out = when(w.woke, now, offset);
+    if !w.errand.is_empty() {
+        out.push_str(&format!(", errand {}", w.errand));
+    }
+    let mut quests: Vec<String> = Vec::new();
+    let of = (w.events.iter().map(|e| &e.quest)).chain(w.commands.iter().map(|(_, _, t, _)| t));
+    for quest in of.map(|q| one_line(q)).filter(|q| !q.is_empty()) {
+        if !quests.contains(&quest) {
+            quests.push(quest);
+        }
+    }
+    if !quests.is_empty() {
+        out.push_str(&format!(", {}", quests.join(", ")));
+    }
+    format!("{out} ({})", end_word(w.end))
+}
+
 /// The page "Read the session" opens for a wake: its story, then the
 /// conversation.
 pub fn wake_doc(w: &WarrivWake, quests: &[Quest], transcript: &str) -> String {

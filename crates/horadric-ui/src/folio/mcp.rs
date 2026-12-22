@@ -479,7 +479,7 @@ pub(super) fn act(key: &str, d: Do) {
     redraw(key);
 }
 
-fn elicitation_of<'a>(c: &'a Chat, id: &str) -> Option<&'a Elicitation> {
+pub(super) fn elicitation_of<'a>(c: &'a Chat, id: &str) -> Option<&'a Elicitation> {
     c.folio.blocks.iter().rev().find_map(|b| match b {
         Block::Elicitation(e) if e.request_id == id => Some(e),
         _ => None,

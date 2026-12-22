@@ -99,6 +99,22 @@ impl App {
         self.log_of(key).0
     }
 
+    /// The wakes of Warriv in `key` that can be read, newest first, each
+    /// with a line that tells it from the others.
+    pub(super) fn wakes_of(&self, key: &str) -> Vec<(WarrivWake, String)> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let offset = questlog::utc_offset(now);
+        let mut wakes = self.log_of(key).1;
+        wakes.retain(|w| !w.conversation.is_empty());
+        wakes.sort_by_key(|w| std::cmp::Reverse(w.woke));
+        (wakes.into_iter())
+            .map(|w| {
+                let line = questlog::wake_line(&w, now, offset);
+                (w, line)
+            })
+            .collect()
+    }
+
     /// The newest conversations held in the project's folder, leaving out
     /// the quests' own, which have their own way back.
     fn talks_of(&self, key: &str, quests: &[Quest]) -> Vec<Talk> {

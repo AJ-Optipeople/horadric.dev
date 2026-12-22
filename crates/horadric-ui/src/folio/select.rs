@@ -831,6 +831,22 @@ pub(super) fn release_lapsed(chat: &mut Chat) {
 /// The denial for an edit ask's line comments, with `extra` typed as the
 /// reason, or None when it has none. Reads the file once, to say where in
 /// it each comment is.
+/// Sends the edit ask `id` back with `made` beside what the human left on
+/// its lines, and `also` as the reason.
+pub(super) fn send_back(key: &str, id: &str, made: Vec<comments::Comment>, also: &str) {
+    let reason = with(key, |c| {
+        let review = c.tr.state.reviews.entry(id.to_string()).or_default();
+        review.comments.extend(made);
+        review.comments.sort_by_key(|c| c.from);
+        let reason = notes_reason(c, id, also);
+        c.tr.state.reviews.remove(id);
+        reason
+    });
+    if let Some(reason) = reason.flatten() {
+        answer_with(key, |f| f.reply(id, Reply::Deny(&reason)));
+    }
+}
+
 fn notes_reason(c: &Chat, id: &str, extra: &str) -> Option<String> {
     let review = c.tr.state.reviews.get(id)?;
     comments::edit_reason(&c.folio.blocks, id, review, extra, |p| {

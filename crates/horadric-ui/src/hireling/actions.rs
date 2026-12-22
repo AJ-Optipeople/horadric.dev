@@ -634,6 +634,18 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             };
             terminal_answer(id, say, &name(id))
         }
+        Deed::CommentEdit => {
+            let id = t.session()?;
+            let mut said = std::mem::take(&mut w.answers);
+            said.splice(0..0, w.text.take());
+            let also = w.notes.take().unwrap_or_default();
+            folio::comment_edit(id, &said, &also).map(|s| format!("{}: {s}", name(id)))
+        }
+        Deed::ChangeEdit => {
+            let id = t.session()?;
+            let to = w.text.as_deref().or(w.answers.first().map(String::as_str));
+            folio::change_edit(id, to).map(|s| format!("{}: {s}", name(id)))
+        }
         Deed::AnswerQuestion => {
             let id = t.session()?;
             let mut answers = std::mem::take(&mut w.answers);
@@ -669,6 +681,29 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let i = act::pick_title(&titles, &which)?;
             app(|a| a.open_hireling(id, &all[i].0))?;
             Ok(format!("Shows what \"{}\" does.", all[i].1))
+        }
+        Deed::CloseWatch => {
+            let key = t.key()?;
+            let id = app(|a| a.watches.get(key).map(|w| w.id.clone()))?
+                .ok_or(format!("{} watches no subagent.", project_name(key)))?;
+            app(|a| a.close_watch(&id))?;
+            done("Its pane is closed; the subagent goes on.")
+        }
+        Deed::ReadWake => {
+            let key = t.key()?;
+            let mut wakes = app(|a| a.wakes_of(key))?;
+            if wakes.is_empty() {
+                return Err(format!("Warriv has not been awake in {}.", project_name(key)));
+            }
+            let which = w.text.as_deref().or(w.answers.first().map(String::as_str));
+            let which = which.or(Some(w.quest.as_str())).unwrap_or_default().trim();
+            let i = match act::plain(which).as_str() {
+                "" | "last" | "latest" | "newest" => 0,
+                _ => act::pick_title(&act::titled(wakes.iter().map(|(_, l)| l.as_str())), which)?,
+            };
+            let (wake, line) = wakes.swap_remove(i);
+            app(|a| a.quest_log_asks(questlog::Ask::ReadWake(key.into(), wake.id, wake.woke)))?;
+            Ok(format!("Open to read: {line}."))
         }
         Deed::ShowBrowsers => {
             let id = t.session()?;
@@ -914,7 +949,7 @@ fn find(action: &str, t: &Target) -> Result<(Group, act::Found), String> {
     if let (true, None, Some(why)) = (t.named.quest, &t.quest, &t.no_quest) {
         // One that left the list may still be read or carried on.
         let past = act::sure_act(action)
-            .is_some_and(|d| matches!(d, Deed::ReadQuest | Deed::CarryOnQuest));
+            .is_some_and(|d| matches!(d, Deed::ReadQuest | Deed::CarryOnQuest | Deed::ReadWake));
         if !past {
             return Err(format!("Nothing was done: {why}"));
         }
@@ -1313,7 +1348,7 @@ fn reach(input: &Input) -> Reach {
         Input::Reopen => Reach::Menu(Group::Project),
         Input::CloseSky(_) => Reach::Act(Deed::CloseSanctuary),
         Input::OpenHireling(..) => Reach::Act(Deed::WatchSubagent),
-        Input::CloseWatch(_) => Reach::Not("the watched subagent's pane closes by its cross"),
+        Input::CloseWatch(_) => Reach::Act(Deed::CloseWatch),
         Input::CloseFolio(_) => Reach::Menu(Group::Session),
         Input::Limits(_) | Input::FolioState(..) => Reach::Internal,
         Input::FolioAll(..) => Reach::Act(Deed::ChatCommand),
@@ -1364,7 +1399,7 @@ fn reach(input: &Input) -> Reach {
             questlog::Ask::Open(_) | questlog::Ask::All(_) => Reach::Menu(Group::Project),
             questlog::Ask::Close => Reach::Act(Deed::CloseQuestLog),
             questlog::Ask::Read(..) => Reach::Act(Deed::ReadQuest),
-            questlog::Ask::ReadWake(..) => Reach::Not("a wake of Warriv has no name to ask by"),
+            questlog::Ask::ReadWake(..) => Reach::Act(Deed::ReadWake),
             questlog::Ask::Carry(..) => Reach::Act(Deed::CarryOnQuest),
         },
         Input::Context(contextpanel::Ask::Close) => Reach::Act(Deed::CloseContext),

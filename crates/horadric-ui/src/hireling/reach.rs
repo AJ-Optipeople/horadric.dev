@@ -565,6 +565,7 @@ impl App {
         Some(match crate::folio::waits(id)? {
             Waits::Permission { what, .. } => may(&what, true),
             Waits::Plan { .. } => may("Approve its plan?", true),
+            Waits::Form { asks, .. } => may(&asks, false),
             Waits::Trust => may("May it trust its folder and start?", false),
             Waits::Question { asks, .. } => {
                 let all: Vec<_> = (asks.iter())

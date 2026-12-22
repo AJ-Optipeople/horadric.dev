@@ -19,9 +19,16 @@ const LISTS: [(MenuKind, &str); 5] = [
     (MenuKind::Settings, ""),
 ];
 
-/// Every line a chat offers under its header and in its `/` list, and
-/// what each is.
-fn entries(chat: &Chat) -> Vec<(Choice, MenuKind, Item)> {
+/// What picking a line does.
+enum Does {
+    Pick(MenuKind, Item),
+    /// A button beside an MCP server.
+    Server(super::super::mcp::Do),
+}
+
+/// Every line a chat offers under its header, in its `/` list and beside
+/// its MCP servers, and what each is.
+fn entries(chat: &Chat) -> Vec<(Choice, Does)> {
     let mut out: Vec<(String, MenuKind, Item)> = Vec::new();
     // A list a command opened comes first: it waits for its pick.
     if let Some(m) = chat.input.menu.as_ref().filter(|m| m.kind == MenuKind::Choice) {
@@ -51,15 +58,13 @@ fn entries(chat: &Chat) -> Vec<(Choice, MenuKind, Item)> {
         };
         out.push((item.label.clone(), MenuKind::Slash, item));
     }
-    (out.into_iter().enumerate())
-        .map(|(id, (path, kind, item))| {
-            let choice = Choice {
-                id: Some(id),
-                path,
-                detail: item.detail.clone(),
-                checked: item.current,
-            };
-            (choice, kind, item)
+    let picks = out.into_iter().map(|(path, kind, item)| {
+        (path, item.detail.clone(), item.current, Does::Pick(kind, item))
+    });
+    let servers = super::super::named::servers(chat).into_iter();
+    (picks.chain(servers.map(|(path, how, d)| (path, how, false, Does::Server(d)))).enumerate())
+        .map(|(id, (path, detail, checked, does))| {
+            (Choice { id: Some(id), path, detail, checked }, does)
         })
         .collect()
 }
@@ -80,18 +85,31 @@ pub fn pick_named(id: &str, found: &Found) -> Result<String, String> {
         let all = entries(chat);
         let choices: Vec<Choice> = all.iter().map(|(c, ..)| c.clone()).collect();
         let found = again(&choices, found)?;
-        let (_, kind, item) = &all[found.id];
-        if *kind == MenuKind::Slash {
+        let (kind, item) = match all.into_iter().nth(found.id) {
+            Some((_, Does::Pick(kind, item))) => (kind, item),
+            Some((_, Does::Server(d))) => return Ok(Picked::Server(d)),
+            None => return Err("It is gone.".to_string()),
+        };
+        if kind == MenuKind::Slash {
             let name = item.value.clone();
-            return run_command(chat, &format!("/{name}"));
+            return run_command(chat, &format!("/{name}")).map(Picked::Said);
         }
         chat.input.notice = None;
-        chat.input.menu = Some(Menu::new(*kind, vec![item.clone()], 0));
+        chat.input.menu = Some(Menu::new(kind, vec![item], 0));
         pick(chat, How::Click);
-        Ok(came_of(chat, &format!("Picked \"{}\".", found.path)))
+        Ok(Picked::Said(came_of(chat, &format!("Picked \"{}\".", found.path))))
     });
     redraw(id);
-    done.unwrap_or_else(|| Err("That session is no chat.".into()))
+    match done.unwrap_or_else(|| Err("That session is no chat.".into()))? {
+        Picked::Said(s) => Ok(s),
+        // It takes the chat itself, so it waits for this hold to be over.
+        Picked::Server(d) => Ok(super::super::named::press(id, &found.path, d)),
+    }
+}
+
+enum Picked {
+    Said(String),
+    Server(super::super::mcp::Do),
 }
 
 /// Runs `text` in session `id`'s chat: a `/` command, or with `!` a shell
@@ -201,6 +219,8 @@ pub enum Waits {
     Permission { req: String, what: String },
     Plan { req: String },
     Question { req: String, asks: Vec<Asked> },
+    /// An MCP server's form, or a page it wants opened, in words.
+    Form { req: String, asks: String },
     /// The folder to be trusted before it starts.
     Trust,
 }
@@ -218,7 +238,11 @@ pub fn waits(id: &str) -> Option<Waits> {
         if chat.pending.is_some() {
             return Some(Waits::Trust);
         }
-        let first = chat.folio.pending_asks().first()?.to_string();
+        let Some(first) = chat.folio.pending_asks().first().map(|r| r.to_string()) else {
+            let req = chat.folio.pending_elicitations().first()?.to_string();
+            let asks = super::super::mcp::elicitation_of(chat, &req)?.asks();
+            return Some(Waits::Form { req, asks });
+        };
         chat.folio.blocks.iter().find_map(|b| match b {
             Block::Ask { request_id, tool, summary, state: AskState::Waiting, .. }
                 if *request_id == first =>
@@ -282,6 +306,12 @@ pub fn answer_card(id: &str, reply: Card, text: &str) -> Result<String, String> 
             (act, "Declined its question.".to_string())
         }
         (Some(Waits::Question { asks, .. }), _) => return Err(asked(&asks)),
+        (Some(Waits::Form { req, .. }), Card::Refuse) => {
+            return super::super::named::decline_form(id, &req)
+        }
+        (Some(Waits::Form { req, .. }), _) => {
+            return super::super::named::accept_form(id, &req, &[])
+        }
     };
     super::super::afar::act(id, &act).map(|()| said)
 }
@@ -311,6 +341,9 @@ fn asked(asks: &[Asked]) -> String {
 pub fn answer_question(id: &str, answers: &[String]) -> Result<String, String> {
     let (req, asks) = match waits(id) {
         Some(Waits::Question { req, asks }) => (req, asks),
+        Some(Waits::Form { req, .. }) => {
+            return super::super::named::accept_form(id, &req, answers)
+        }
         Some(_) => return Err("It waits on a yes or no, not on a question.".into()),
         None => return Err("It asks nothing now.".into()),
     };

@@ -148,6 +148,105 @@ pub fn shown_place(rows: &[DiffRow], from: usize, to: usize) -> String {
     place(rows, from, to, &vec![Some(0); changes])
 }
 
+/// `rows` in text, each with its mark and the number the card gives it.
+pub fn numbered(rows: &[DiffRow]) -> String {
+    let mut change = 1;
+    let lines: Vec<String> = (rows.iter())
+        .map(|r| match (r.mark, r.new.or(r.old)) {
+            ('~', _) | (_, None) => {
+                change += 1;
+                format!("change {change}:")
+            }
+            (mark, Some(n)) => format!("{mark} {n} {}", r.text),
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// Comments from words: each line "42: why?", "42 to 44: why?", "removed
+/// 42: why?" or "change 2 line 5: why?", by the numbers [`numbered`]
+/// gives. A line that names no place goes on with the comment above it.
+pub fn read(rows: &[DiffRow], said: &[String]) -> Result<Vec<Comment>, String> {
+    let mut out: Vec<Comment> = Vec::new();
+    for line in said.iter().flat_map(|s| s.lines()).filter(|l| !l.trim().is_empty()) {
+        let at = line.split_once(':').and_then(|(head, text)| Some((spot(head)?, head, text)));
+        match (at, out.last_mut()) {
+            (Some((spot, head, text)), _) => {
+                let (from, to) = spot.rows(rows).map_err(|why| format!("\"{head}\" {why}."))?;
+                out.push(Comment { from, to, text: text.trim().to_string() });
+            }
+            (None, Some(last)) => {
+                last.text.push('\n');
+                last.text.push_str(line);
+            }
+            (None, None) => return Err("say in text which line, then what, as 42: words.".into()),
+        }
+    }
+    match out.iter().any(|c| c.text.trim().is_empty()) || out.is_empty() {
+        true => Err("say in text which line, then what, as 42: words.".into()),
+        false => Ok(out),
+    }
+}
+
+/// Lines of an edit as named in words.
+struct Spot {
+    change: Option<usize>,
+    removed: bool,
+    from: u32,
+    to: u32,
+}
+
+fn spot(head: &str) -> Option<Spot> {
+    let head = head.to_lowercase();
+    let (mut change, mut removed, mut numbers) = (None, false, Vec::new());
+    let mut words = head.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    while let Some(w) = words.next() {
+        match w {
+            "change" => change = Some(words.next()?.parse().ok()?),
+            "removed" => removed = true,
+            "line" | "lines" | "to" | "and" => {}
+            n => numbers.push(n.parse().ok()?),
+        }
+    }
+    let (from, to) = match numbers.as_slice() {
+        [one] => (*one, *one),
+        [a, b] if a <= b => (*a, *b),
+        _ => return None,
+    };
+    Some(Spot { change, removed, from, to })
+}
+
+impl Spot {
+    fn rows(&self, rows: &[DiffRow]) -> Result<(usize, usize), &'static str> {
+        let mut change = 1;
+        let mut at: Vec<(usize, usize, u32)> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let n = match (r.mark, self.removed) {
+                ('~', _) => {
+                    change += 1;
+                    continue;
+                }
+                ('-', true) => r.old,
+                (_, true) => None,
+                (_, false) => r.new,
+            };
+            if let Some(n) = n.filter(|_| self.change.is_none_or(|c| c == change)) {
+                at.push((change, i, n));
+            }
+        }
+        let is = |n: u32| at.iter().filter(move |(.., m)| *m == n);
+        match (is(self.from).count(), is(self.to).count()) {
+            (0, _) | (_, 0) => Err("is no line of it"),
+            (1, 1) => {
+                let row = |n: u32| is(n).next().map_or(0, |(_, i, _)| *i);
+                let (from, to) = (row(self.from), row(self.to));
+                Ok((from.min(to), from.max(to)))
+            }
+            _ => Err("is in several of its changes, so say which, as change 2 line 5"),
+        }
+    }
+}
+
 /// The denial Claude gets: what happened, then each comment with where
 /// it is, the rows it is on quoted, and what the human said, then
 /// anything the human typed as the reason. `path` is as the human sees it.
@@ -361,6 +460,25 @@ mod tests {
         assert_eq!(froms, vec![0, 1]);
         r.remove(0);
         assert_eq!(r.comments[0].text, "Why 2?");
+    }
+
+    #[test]
+    fn comments_are_read_from_words() {
+        let rows = rows();
+        let read = |s: &str| read(&rows, &[s.to_string()]);
+        let one = |from, to, text: &str| Ok(vec![Comment { from, to, text: text.into() }]);
+        assert_eq!(read("2: Why: 2?"), one(2, 2, "Why: 2?"));
+        assert_eq!(read("Lines 1 to 3: Drop it\nall"), one(0, 3, "Drop it\nall"));
+        assert_eq!(read("change 1 removed 2: Keep"), one(1, 1, "Keep"));
+        assert_eq!(read("change 2, removed 1: Keep"), one(5, 5, "Keep"));
+        assert_eq!(read("2: a\n3: b").unwrap().len(), 2);
+        assert!(read("9: a").unwrap_err().contains("is no line"));
+        assert!(read("Looks wrong").is_err() && read("2:").is_err());
+        let mut twice = rows.clone();
+        twice.push(row(None, Some(1), '+', "new"));
+        let why = super::read(&twice, &["1: a".into()]).unwrap_err();
+        assert!(why.contains("change 2"), "{why}");
+        assert!(numbered(&rows).ends_with("}\nchange 2:\n- 1 old"));
     }
 
     #[test]

@@ -29,6 +29,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use crate::hireling_act::{pick_title, plain, titled};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -1057,6 +1059,63 @@ impl ElicitField {
     }
 }
 
+impl ElicitField {
+    /// Its label with what it takes, for one who does not see the form.
+    fn takes(&self) -> String {
+        let labels = |all: &[(String, String)]| {
+            all.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ")
+        };
+        let mut how = match &self.kind {
+            FieldKind::Text { format, .. } if format.is_empty() => "words".to_string(),
+            FieldKind::Text { format, .. } => format.clone(),
+            FieldKind::Number { .. } => "a number".into(),
+            FieldKind::Boolean => "yes or no".into(),
+            FieldKind::Choice(all) => format!("one of {}", labels(all)),
+            FieldKind::Choices { options, .. } => format!("any of {}", labels(options)),
+        };
+        if !self.default.is_empty() {
+            let is = match &self.kind {
+                FieldKind::Boolean if self.default == "true" => "yes".to_string(),
+                FieldKind::Boolean => "no".into(),
+                _ => self.default.replace(ELICIT_SEP, ", "),
+            };
+            how.push_str(&format!(", now {is}"));
+        } else if self.required {
+            how.push_str(", needed");
+        }
+        format!("{} ({how})", self.label)
+    }
+
+    /// `said` as the text the form keeps for this field: an option by its
+    /// label, a yes as a tick.
+    fn read(&self, said: &str) -> Result<String, String> {
+        let said = said.trim();
+        let one = |all: &[(String, String)], said: &str| {
+            if let Some((v, _)) = all.iter().find(|(v, _)| v == said) {
+                return Ok(v.clone());
+            }
+            let labels = titled(all.iter().map(|(_, l)| l.as_str()));
+            pick_title(&labels, said).map(|i| all[i].0.clone())
+        };
+        let read = match &self.kind {
+            FieldKind::Choice(all) => one(all, said),
+            FieldKind::Choices { options, .. } => match one(options, said) {
+                Ok(v) => Ok(v),
+                Err(_) => (said.split(',').map(|p| one(options, p.trim())))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|all| all.join(&ELICIT_SEP.to_string())),
+            },
+            FieldKind::Boolean => match (crate::ask::sense(said), plain(said).as_str()) {
+                (Some(crate::ask::Sense::Yes), _) | (_, "true" | "on") => Ok("true".into()),
+                (Some(crate::ask::Sense::No), _) | (_, "false" | "off") => Ok("false".into()),
+                _ => Err("Say yes or no.".into()),
+            },
+            _ => Ok(said.to_string()),
+        };
+        read.map_err(|why| format!("{}: {why}", self.label))
+    }
+}
+
 impl Elicitation {
     /// From an `elicitation` control request's `request`.
     pub fn from_request(request_id: String, r: &Value) -> Elicitation {
@@ -1115,6 +1174,47 @@ impl Elicitation {
         Ok(out)
     }
 
+    /// What it asks, in words, with each field and what it takes.
+    pub fn asks(&self) -> String {
+        let mut out = format!("{} asks: {}", self.server, self.message.trim());
+        if self.url.is_some() {
+            out.push_str(" It wants a page opened in the browser: allow it or refuse it.");
+            return out;
+        }
+        let fields: Vec<String> = self.fields.iter().map(ElicitField::takes).collect();
+        if !fields.is_empty() {
+            out.push_str(&format!(" The form has {}.", fields.join("; ")));
+        }
+        out
+    }
+
+    /// [`Elicitation::content`] from answers by name ("Environment:
+    /// staging") or, for those with none, in the order of the fields.
+    /// What is not answered keeps its default.
+    pub fn filled(&self, answers: &[String]) -> Result<Map<String, Value>, String> {
+        let mut raw: Vec<Option<String>> = vec![None; self.fields.len()];
+        let mut rest = Vec::new();
+        for said in answers {
+            let named = said.split_once(':').and_then(|(head, value)| {
+                let head = plain(head);
+                let is = |f: &ElicitField| plain(&f.label) == head || plain(&f.name) == head;
+                Some((self.fields.iter().position(is)?, value))
+            });
+            match named {
+                Some((i, value)) => raw[i] = Some(self.fields[i].read(value)?),
+                None => rest.push(said),
+            }
+        }
+        for said in rest {
+            let i = raw.iter().position(Option::is_none).ok_or("That is more than it asks for.")?;
+            raw[i] = Some(self.fields[i].read(said)?);
+        }
+        self.content(|name| {
+            let i = self.fields.iter().position(|f| f.name == name)?;
+            raw[i].clone()
+        })
+    }
+
     fn settle(&mut self, action: ElicitAction) {
         self.said = Some(action);
         self.state = match action {
@@ -1132,6 +1232,24 @@ mod tests {
 
     /// Recorded from 2.1.314 against a stdio server of our own.
     const FORM: &str = r#"{"type":"control_request","request_id":"88c6acaf","request":{"subtype":"elicitation","mcp_server_name":"elicit","message":"Tell me about the deploy","mode":"form","requested_schema":{"type":"object","properties":{"env":{"type":"string","title":"Environment","enum":["staging","production"],"enumNames":["Staging","Production"]},"replicas":{"type":"integer","title":"Replicas","minimum":1,"maximum":9,"default":2},"notify":{"type":"boolean","title":"Notify team","default":true},"note":{"type":"string","title":"Note","description":"Anything else"}},"required":["env","replicas"]},"property_order":["env","replicas","notify","note"]}}"#;
+    #[test]
+    fn a_form_is_filled_from_words() {
+        let v: Value = serde_json::from_str(FORM).unwrap();
+        let e = Elicitation::from_request("r".into(), &v["request"]);
+        let said = |all: &[&str]| e.filled(&all.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let got = said(&["notify team: no", "production", "3"]).unwrap();
+        assert_eq!(got["env"], "production");
+        assert_eq!(got["replicas"], 3);
+        assert_eq!(got["notify"], false);
+        assert!(!got.contains_key("note"));
+        // Its own default holds, and words with a colon are words.
+        let got = said(&["staging", "2", "yes", "At 10: 30"]).unwrap();
+        assert_eq!((&got["note"], &got["notify"]), (&json!("At 10: 30"), &json!(true)));
+        assert!(said(&["moon"]).unwrap_err().starts_with("Environment: "));
+        assert!(said(&[]).unwrap_err().contains("Environment"));
+        assert!(e.asks().contains("Environment (one of Staging, Production, needed)"));
+    }
+
     const URL: &str = r#"{"type":"control_request","request_id":"2a10377c","request":{"subtype":"elicitation","mcp_server_name":"elicit","message":"Sign in to Example","mode":"url","url":"https://example.com/signin","elicitation_id":"el-1"}}"#;
     const STATUS: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"ID","response":{"mcpServers":[{"name":"elicit","status":"connected","serverInfo":{"name":"elicit","version":"0.1"},"config":{"type":"stdio","command":"python","args":[]},"transport":"stdio","scope":"dynamic","source":"dynamic","tools":[{"name":"ask_form","annotations":{}},{"name":"ask_url","annotations":{}}]},{"name":"broken","status":"failed","error":"Connection closed","config":{"type":"stdio","command":"nope","args":[]},"transport":"stdio","scope":"dynamic","source":"dynamic"},{"name":"remote","status":"needs-auth","config":{"type":"http","url":"https://mcp.example.com/mcp"},"transport":"http","scope":"dynamic","source":"dynamic"}]}}}"#;
 

@@ -41,6 +41,7 @@ mod editor;
 mod flow;
 mod lightbox;
 mod mcp;
+mod named;
 mod picker;
 mod rich;
 mod select;
@@ -84,6 +85,7 @@ pub use composer::{
     answer_card, answer_question, command, go_back, lines, pick_named, waits, Card, Waits,
 };
 pub use composer::{before_caret, dictated, dictation, handed, holds_pin, open_history, pinned};
+pub use named::{change_edit, comment_edit};
 pub use select::{find, find_words, selection};
 pub use view::{
     attach, char, hwheel, key, keyboard_moved, place, place_bar, refont, register_class, summon,
