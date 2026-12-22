@@ -311,7 +311,7 @@ impl App {
         match op {
             "trail.recall" => {
                 // Only a session the human sits at. Warriv, a reviewer, an
-                // errand and a quest's session work unwatched, where a page
+                // errand, a quest's and a goal's session work unwatched, where a page
                 // they read could talk them into fetching the trail. So
                 // does the companion's own session, which has the minutes
                 // it needs in its prompt.
@@ -319,6 +319,7 @@ impl App {
                     Asker::Companion
                 } else if horadric_core::warriv::is_warriv(id)
                     || horadric_core::runeword::is_errand(id)
+                    || super::hireling::goals::is_brain(id)
                     || self.holds_quest(id)
                 {
                     Asker::Unwatched

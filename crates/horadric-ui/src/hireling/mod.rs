@@ -1907,18 +1907,19 @@ impl App {
     /// Cuts the turn of every Hireling session at work that is neither the
     /// talker taken up nor the doer on a task: after a reload neither is
     /// known until the orb comes up again, and a task the old app handed
-    /// over may still be running. A goal's brain is known all along: a stop
-    /// holds its calls and its wakes, and its goal goes on after.
+    /// over may still be running. A goal's brain is cut too, since it has
+    /// hands of its own: its session and its goal stay, and go on once the
+    /// human speaks again.
     fn hireling_stop_strays(&mut self) {
         let talker = with(|s| s.talker.clone());
         let doer = self.hireling_doer_acting();
         let strays: Vec<String> = (self.folios.keys())
             .filter(|id| Some(*id) != talker.as_ref() && Some(*id) != doer.as_ref())
             .filter(|id| self.hireling_owns(id) && crate::folio::busy(id))
-            .filter(|id| !goals::is_brain(id))
             .cloned()
             .collect();
         for id in strays {
+            goals::cut(&id);
             crate::folio::stop(&id);
         }
     }

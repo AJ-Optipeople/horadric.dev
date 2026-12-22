@@ -305,6 +305,10 @@ pub struct SavedState {
     /// first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hireling_goals_untold: Vec<crate::hireling_goals::Goal>,
+    /// The human had the Hireling stopped, so its goals stay held after a
+    /// reload until they speak again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hireling_goals_paused: bool,
     /// Whether the Hireling's cube floats in fog (orb/float.rs). None is
     /// on, the default, so a state file that never said is on too; only
     /// turning it off in Settings writes it.
