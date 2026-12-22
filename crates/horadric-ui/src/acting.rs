@@ -212,13 +212,17 @@ fn line(item: &Item) -> Line {
     }
 }
 
+/// The lines of a menu, as they are named.
+pub(crate) fn choices(items: &[Item]) -> Vec<Choice> {
+    act::flatten(&items.iter().map(line).collect::<Vec<_>>())
+}
+
 /// The script's pick from a menu, None with no script armed.
 pub(crate) fn menu(items: &[Item]) -> Option<Option<usize>> {
     if !armed() {
         return None;
     }
-    let lines: Vec<Line> = items.iter().map(line).collect();
-    let choices = act::flatten(&lines);
+    let choices = choices(items);
     if listing() {
         live(|l| {
             l.lines.get_or_insert(choices);
@@ -363,7 +367,7 @@ pub(crate) fn ask(a: &Ask, notes: &str) -> Option<Reply> {
 
 /// `text` as the question's field would hold it and Enter would take it.
 /// Err says why not, and for a secret never with any of it.
-fn settle(a: &Ask, text: &str) -> Result<String, Option<String>> {
+pub(crate) fn settle(a: &Ask, text: &str) -> Result<String, Option<String>> {
     if a.secret {
         return ask::secret_paste(text, ask::MAX_SECRET).map_err(Some);
     }

@@ -194,6 +194,11 @@ pub fn ask_or_leave(
     else {
         return Reply::Cancelled;
     };
+    let offers = match a.pick {
+        Some(p) => (p.suggest)("").into_iter().map(|s| s.label).collect(),
+        None => Vec::new(),
+    };
+    let standing = crate::asked::stands(a.title, a.prompt, offers);
     let mut msg = MSG::default();
     while popup.outcome.get().is_none() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -208,6 +213,27 @@ pub fn ask_or_leave(
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if let Some(mut given) = standing.given() {
+            let long = |n: &String| n.chars().count() > MAX_NOTES;
+            let text = match given.notes.as_ref().is_some_and(long) {
+                true => Err(Some(format!("The notes are longer than {MAX_NOTES} characters."))),
+                false => crate::acting::settle(a, &given.text),
+            };
+            match text {
+                Ok(text) => {
+                    if let (true, Some(n)) = (a.notes, given.notes.take()) {
+                        popup.fields.borrow_mut()[1] = Field::new(&n, true, MAX_NOTES);
+                    }
+                    popup.chosen.replace(Some(text));
+                    popup.close(true);
+                    given.taken(format!("Answered \"{}\".", a.title));
+                }
+                Err(why) => given.refused(format!(
+                    "Not answered: {}",
+                    why.unwrap_or_else(|| "it takes other words.".into())
+                )),
+            }
         }
     }
     popup.close(false);

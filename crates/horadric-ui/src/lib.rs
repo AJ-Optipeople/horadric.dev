@@ -104,6 +104,8 @@ pub mod autostart;
 #[cfg(windows)]
 mod away;
 #[cfg(windows)]
+mod asked;
+#[cfg(windows)]
 mod backdrop;
 #[cfg(windows)]
 mod browsers;

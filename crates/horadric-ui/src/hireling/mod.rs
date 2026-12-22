@@ -1075,6 +1075,10 @@ impl App {
         // and "this session" mean those.
         let staged = horadric_core::hireling_reach::stage_line(self.hireling_staged().as_ref());
         prompt = format!("{staged}\n\n{prompt}");
+        let asked = horadric_core::hireling_act::open_told(&crate::asked::all());
+        if !asked.is_empty() {
+            prompt = format!("{asked}\n\n{prompt}");
+        }
         let told = reflex::take_told();
         if !told.is_empty() {
             prompt = format!("{}\n\n{prompt}", told.join("\n"));

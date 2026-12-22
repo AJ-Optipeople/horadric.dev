@@ -57,10 +57,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use horadric_core::hireling_act as act;
+
 use crate::appear;
 use crate::backdrop;
 use crate::layout::{self, DialogHit, DialogLayout, Metrics};
 use crate::render::{self, DialogScene, Gpu, Target};
+use crate::asked::Standing;
 use crate::theme::{self, Color};
 
 pub(crate) const CLASS: PCWSTR = w!("HoradricDialog");
@@ -193,7 +196,9 @@ pub fn show(gpu: &Gpu, metrics: &Metrics, d: &Dialog) -> Option<usize> {
     let popup = Popup::open(gpu, metrics, d, None, layout::dialog_text_w(), false)
         .map_err(|e| eprintln!("horadric: cannot ask \"{}\": {e}", d.title))
         .ok()?;
-    run(&popup, d)
+    let offers = d.buttons.iter().map(|b| b.to_string()).collect();
+    let standing = crate::asked::stands(d.title, d.text, offers);
+    crate::acting::aside(|| run_loop(&popup, d, Some(&standing)))
 }
 
 /// Asks about another program, aside: see the module's notes.
@@ -277,10 +282,10 @@ pub fn release_aside() -> bool {
 /// Runs the popup's loop until it is answered, and takes it down. What
 /// its messages lead to is no part of what the Hireling does.
 fn run(popup: &Popup, d: &Dialog) -> Option<usize> {
-    crate::acting::aside(|| run_loop(popup, d))
+    crate::acting::aside(|| run_loop(popup, d, None))
 }
 
-fn run_loop(popup: &Popup, d: &Dialog) -> Option<usize> {
+fn run_loop(popup: &Popup, d: &Dialog, standing: Option<&Standing>) -> Option<usize> {
     let mut msg = MSG::default();
     while popup.outcome.get().is_none() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -295,6 +300,19 @@ fn run_loop(popup: &Popup, d: &Dialog) -> Option<usize> {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if let Some(given) = standing.and_then(Standing::given) {
+            match act::find_button(d.buttons, &given.text) {
+                Some(i) => {
+                    popup.close(Some(i));
+                    given.taken(format!("Pressed \"{}\" on \"{}\".", d.buttons[i], d.title));
+                }
+                None => given.refused(format!(
+                    "Not answered: \"{}\" has the buttons {}.",
+                    d.title,
+                    d.buttons.join(", ")
+                )),
+            }
         }
     }
     popup.close(None);

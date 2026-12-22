@@ -29,7 +29,7 @@ use crate::keys::FontStep;
 use crate::project::project_key;
 use crate::quests::{cloud, Menu, Runner as _, Warriv as _};
 use crate::window::project_name;
-use crate::{contextpanel, orb, questlog, web};
+use crate::{asked, contextpanel, orb, questlog, web};
 
 /// How many lines a list answers.
 const LISTED: usize = 60;
@@ -595,6 +595,8 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             }
             folio::answer_question(id, &answers).map(|s| format!("{}: {s}", name(id)))
         }
+        // Given to the question and run apart in `act_now`.
+        Deed::AnswerOpen | Deed::ReloadApp => Err("It can not be done inside another act.".into()),
         Deed::TrustFolder => match folio::waits(t.session()?) {
             Some(folio::Waits::Trust) => folio::answer_card(t.session()?, Card::Allow, ""),
             _ => Err("It does not wait for its folder to be trusted.".into()),
@@ -827,6 +829,14 @@ fn place(g: Group, t: &Target) -> String {
     }
 }
 
+/// What Horadric asks on the screen now, behind `lead`. Empty for nothing.
+fn open_now(lead: &str) -> String {
+    match act::open_told(&asked::all()) {
+        s if s.is_empty() => s,
+        s => format!("{lead}{s}"),
+    }
+}
+
 /// `hireling_do`, outside the app's borrow.
 fn act_now(t: &Target, mut w: Wanted, reply: Reply) {
     let answer = |r: Result<String, String>| match r {
@@ -837,12 +847,23 @@ fn act_now(t: &Target, mut w: Wanted, reply: Reply) {
         Ok(f) => f,
         Err(e) => return answer(Err(e)),
     };
+    match (g == Group::Deeds).then(|| act::ACTS[found.id].deed) {
+        Some(Deed::AnswerOpen) => {
+            let which = w.text.take().unwrap_or_default();
+            let said = (!w.answers.is_empty()).then(|| w.answers.remove(0));
+            return asked::give(&which, said, w.notes.take(), reply);
+        }
+        Some(Deed::ReloadApp) => return super::cli::reload(reply),
+        _ => {}
+    }
     let place = place(g, t);
     let Some(what) = ends_us(g, &found.path) else {
         let done = run_line(g, found, t, &mut w);
+        // What it raised and could not answer, or what stood there before.
+        let open = open_now(" ");
         return answer(match done {
-            Ok(s) => Ok(format!("{place}{s}")),
-            Err(s) => Err(format!("{place}{s}")),
+            Ok(s) => Ok(format!("{place}{s}{open}")),
+            Err(s) => Err(format!("{place}{s}{open}")),
         });
     };
     answer(Ok(format!(
@@ -917,9 +938,9 @@ impl App {
     pub(super) fn hireling_actions(&mut self, w: Wanted, reply: Reply) {
         match self.hireling_target(&w) {
             Err(e) => reply.send(json!({ "error": e })),
-            Ok(t) if w.find.is_empty() => reply.send(json!({ "text": sections(&t) })),
+            Ok(t) if w.find.is_empty() => reply.send(json!({ "text": format!("{}{}", sections(&t), open_now("\n")) })),
             Ok(t) => self.hireling_with(t, reply, move |t, reply| {
-                reply.send(json!({ "text": told(t, &w.find) }))
+                reply.send(json!({ "text": format!("{}{}", told(t, &w.find), open_now("\n")) }))
             }),
         }
     }

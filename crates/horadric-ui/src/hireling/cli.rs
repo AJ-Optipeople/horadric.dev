@@ -69,6 +69,12 @@ impl App {
     }
 }
 
+/// `horadric reload`, answered before it runs as any command that ends
+/// the Hireling is.
+pub(super) fn reload(reply: Reply) {
+    run(vec!["reload".into()], None, reply);
+}
+
 fn run(mut args: Vec<String>, place: Option<(String, PathBuf)>, reply: Reply) {
     // The command as it is typed holds the program too.
     if args.first().is_some_and(|a| a.eq_ignore_ascii_case("horadric")) {

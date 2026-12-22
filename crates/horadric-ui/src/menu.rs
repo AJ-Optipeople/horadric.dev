@@ -159,6 +159,13 @@ pub fn popup(items: &[Item]) -> Option<usize> {
         eprintln!("horadric: cannot show a menu: {e}");
         return None;
     }
+    let choices = crate::acting::choices(items);
+    let title = match items.first() {
+        Some(Item::Disabled(said)) => said.as_str(),
+        _ => "Menu",
+    };
+    let offers = (choices.iter()).filter(|c| c.id.is_some()).map(|c| c.path.clone()).collect();
+    let standing = crate::asked::stands(title, "", offers);
     let mut msg = MSG::default();
     while menu.outcome.get().is_none() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -173,6 +180,15 @@ pub fn popup(items: &[Item]) -> Option<usize> {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if let Some(given) = standing.given() {
+            match horadric_core::hireling_act::pick_line(&choices, &given.text) {
+                Ok(found) => {
+                    menu.close(Some(found.id));
+                    given.taken(format!("Picked \"{}\" in \"{title}\".", found.path));
+                }
+                Err(why) => given.refused(why),
+            }
         }
     }
     menu.close(None);

@@ -467,6 +467,77 @@ pub fn find_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
     }
 }
 
+/// A menu or question on the screen that waits on the human, after or
+/// apart from what the Hireling did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asks {
+    /// Its own, never used again.
+    pub number: u32,
+    pub title: String,
+    pub prompt: String,
+    /// Its lines or buttons. Empty for one answered in words.
+    pub offers: Vec<String>,
+}
+
+impl Asks {
+    pub fn told(&self) -> String {
+        let prompt = match cut(&self.prompt) {
+            p if p.is_empty() => String::new(),
+            p => format!(": {p}"),
+        };
+        let mut offers = self.offers.iter().take(OFFERED).cloned().collect::<Vec<_>>().join("; ");
+        match self.offers.len() {
+            0 => offers = "answered in words".into(),
+            n if n > OFFERED => offers.push_str(&format!("; and {} more", n - OFFERED)),
+            _ => {}
+        }
+        format!("Question {} \"{}\"{prompt} ({offers}).", self.number, self.title)
+    }
+}
+
+/// How many choices of an open question are told.
+const OFFERED: usize = 12;
+
+/// What the Hireling is told of what stands on the screen. Empty for
+/// nothing.
+pub fn open_told(all: &[Asks]) -> String {
+    match all {
+        [] => String::new(),
+        all => format!(
+            "Horadric asks on the screen now, which hireling_do answers with the action \"answer \
+             open question\", its number in text and the answer in answers: {}",
+            all.iter().map(Asks::told).collect::<Vec<_>>().join(" ")
+        ),
+    }
+}
+
+/// The question `said` names, by its number or its whole title and by
+/// nothing less: an answer must not land on another.
+pub fn pick_open(all: &[Asks], said: &str) -> Result<usize, String> {
+    let w = plain(said);
+    let number = w.rsplit(' ').next().and_then(|n| n.parse::<u32>().ok());
+    let bare = number.is_some_and(|n| w == n.to_string() || w == format!("question {n}"));
+    let hits: Vec<usize> = (all.iter().enumerate())
+        .filter(|(_, a)| match (bare, number) {
+            (true, Some(n)) => a.number == n,
+            _ => !w.is_empty() && plain(&a.title) == w,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match (hits.as_slice(), all) {
+        ([one], _) => Ok(*one),
+        (_, []) => Err("Horadric asks nothing on the screen now.".into()),
+        ([], _) => Err(format!(
+            "Nothing was answered: no question of that name is open. {}",
+            open_told(all)
+        )),
+        _ => Err(format!(
+            "Nothing was answered: several are called that, so say the number. {}",
+            open_told(all)
+        )),
+    }
+}
+
 /// What became of one menu or question on the way, for the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -605,6 +676,8 @@ pub enum Deed {
     ApproveAlways,
     Refuse,
     AnswerQuestion,
+    AnswerOpen,
+    ReloadApp,
     TrustFolder,
     WatchSubagent,
     ShowBrowsers,
@@ -740,6 +813,18 @@ pub const ACTS: &[Act] = &[
         "Answer its question",
         &["answer", "answer question"],
         "session, answers: one for each question",
+    ),
+    act(
+        Deed::AnswerOpen,
+        "Answer what Horadric asks",
+        &["answer open question", "answer the dialog", "answer the menu", "press the button"],
+        "text: the question's number or title, answers: the answer",
+    ),
+    act(
+        Deed::ReloadApp,
+        "Reload Horadric",
+        &["restart horadric", "reload the app", "restart the app"],
+        "",
     ),
     act(Deed::TrustFolder, "Trust the folder", &["trust", "trust project"], "session"),
     act(
@@ -877,6 +962,28 @@ pub fn shown(c: &Choice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_question_is_answered_only_by_its_name() {
+        let q = |number, title: &str| Asks {
+            number,
+            title: title.into(),
+            prompt: String::new(),
+            offers: vec!["Merge".into(), "Not now".into()],
+        };
+        let all = [q(3, "Merge completed quest"), q(4, "Quest"), q(7, "Quest")];
+        assert_eq!(pick_open(&all, "merge completed quest"), Ok(0));
+        assert_eq!(pick_open(&all, "question 7"), Ok(2));
+        assert_eq!(pick_open(&all, "4"), Ok(1));
+        for no in ["merge", "yes", "Quest", "5", "", "question"] {
+            assert!(pick_open(&all, no).is_err(), "{no}");
+        }
+        assert!(pick_open(&all, "quest").unwrap_err().contains("Question 7"));
+        assert_eq!(sure_act("answer open question"), Some(Deed::AnswerOpen));
+        assert_eq!(sure_act("answer the question"), Some(Deed::AnswerQuestion));
+        assert_eq!(sure_act("reload horadric"), Some(Deed::ReloadApp));
+        assert_ne!(sure_act("reload"), Some(Deed::ReloadApp));
+    }
 
     fn act(id: usize, label: &str) -> Line {
         Line::Action {

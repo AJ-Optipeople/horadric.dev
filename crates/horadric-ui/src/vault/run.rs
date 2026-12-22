@@ -474,7 +474,9 @@ unsafe extern "system" fn show_queued(_: HWND, _: u32, id: usize, _: u32) {
             check: None,
         };
         // Another session's: never answered by what the Hireling does.
-        let pressed = crate::acting::aside(|| crate::app::ask(&question));
+        let pressed = crate::asked::theirs(|| {
+            crate::acting::aside(|| crate::app::ask(&question))
+        });
         *SHOWING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // No answer at once means the app was busy in a loop of its own
         // and showed nothing, so it is asked again shortly.
@@ -493,7 +495,7 @@ unsafe extern "system" fn show_queued(_: HWND, _: u32, id: usize, _: u32) {
         }
         if let (Some(0), Some((prompt, typed))) = (pressed, &q.masked) {
             let secret = || crate::app::ask_secret(&q.title, prompt, "keep it");
-            let _ = typed.send(crate::acting::aside(secret));
+            let _ = typed.send(crate::asked::theirs(|| crate::acting::aside(secret)));
         }
         // A question that was never shown has no answer, not a No: its
         // asker hears the line hang up and logs it as unanswered.
