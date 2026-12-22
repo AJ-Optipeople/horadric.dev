@@ -1340,11 +1340,7 @@ pub fn remove(text: &str, line: usize, title: &str) -> Option<String> {
 /// quest names in `After:` either, which would then wait on a name that
 /// matches nothing; that line goes first.
 pub fn removable(tasks: &[Task], name: &str) -> Result<usize, String> {
-    let i = match find(tasks, name) {
-        Ok(i) => i,
-        Err(0) => return Err(format!("no quest is called \"{name}\"")),
-        Err(_) => return Err(format!("\"{name}\" matches more than one quest")),
-    };
+    let i = named(tasks, name)?;
     let t = &tasks[i];
     if t.mark.held() {
         return Err(format!(
@@ -1367,6 +1363,31 @@ pub fn removable(tasks: &[Task], name: &str) -> Result<usize, String> {
         ));
     }
     Ok(i)
+}
+
+/// [`removable`] for the human and for the Hireling, which is their hand:
+/// what the quest's own menu lets them delete. Only a quest a session holds
+/// is kept, until it is put back in the log; one that others wait for goes.
+pub fn removable_by_hand(tasks: &[Task], name: &str) -> Result<usize, String> {
+    let i = named(tasks, name)?;
+    let t = &tasks[i];
+    if t.holder.is_some() && t.mark != Mark::Done {
+        return Err(format!(
+            "a session holds \"{}\"; pick \"Put back in the log\" in the quest's own menu \
+             first, then remove it",
+            t.title
+        ));
+    }
+    Ok(i)
+}
+
+/// Which quest `name` means.
+fn named(tasks: &[Task], name: &str) -> Result<usize, String> {
+    match find(tasks, name) {
+        Ok(i) => Ok(i),
+        Err(0) => Err(format!("no quest is called \"{name}\"")),
+        Err(_) => Err(format!("\"{name}\" matches more than one quest")),
+    }
 }
 
 /// The item on `line` titled `title` swapped with the item above it, or
@@ -3346,6 +3367,13 @@ mod tests {
         assert_eq!(removable(&log, "Old"), Ok(4));
         assert!(removable(&log, "Nothing").is_err());
         assert!(removable(&log, "L").is_err());
+        // By the human's hand, or the Hireling's, only a held one is kept.
+        assert_eq!(removable_by_hand(&log, "Base"), Ok(0));
+        assert!(removable_by_hand(&log, "Busy")
+            .unwrap_err()
+            .contains("Put back in the log"));
+        assert_eq!(removable_by_hand(&log, "Old"), Ok(4));
+        assert!(removable_by_hand(&log, "Nothing").is_err());
     }
 
     #[test]

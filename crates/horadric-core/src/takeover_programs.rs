@@ -277,7 +277,8 @@ pub struct Act {
 /// The most characters one call types. Every one of them is shown in the
 /// question the human answers, and a question longer than about a page is
 /// not read before the yes, so a text past this is refused, not cut: the
-/// agent types it in parts, each asked on its own.
+/// agent types it in parts, each asked on its own. The Hireling's longer
+/// text is asked about by the helper in parts itself ([`typed_parts`]).
 pub const TYPED_MOST: usize = 2000;
 
 /// Why `text` is not typed in one call, none when it may be.
@@ -302,6 +303,37 @@ pub fn typed_block(typed: &str) -> String {
          a tab and \u{B7} for a space that would not show:\n\n{}",
         typed.chars().count(),
         shown_typed(typed)
+    )
+}
+
+/// `text` in parts of at most [`TYPED_MOST`] characters, as ranges of its
+/// characters: each is asked about in a question of its own where the text
+/// is too long for one. One empty part for no text.
+pub fn typed_parts(text: &str) -> Vec<std::ops::Range<usize>> {
+    let n = text.chars().count();
+    let parts = (0..n).step_by(TYPED_MOST);
+    match n {
+        0 => std::iter::once(0..0).collect(),
+        _ => parts.map(|at| at..n.min(at + TYPED_MOST)).collect(),
+    }
+}
+
+/// [`typed_block`] for the characters `part` of `typed`, saying which part
+/// it is and that nothing is typed before every part has its yes.
+pub fn typed_part_block(typed: &str, part: &std::ops::Range<usize>) -> String {
+    let n = typed.chars().count();
+    if part.len() >= n {
+        return typed_block(typed);
+    }
+    let shown: String = typed.chars().skip(part.start).take(part.len()).collect();
+    format!(
+        "\n\nThe text it types is {n} characters, too long for one question, so it is asked \
+         about in parts, and nothing is typed unless you say yes to every part. This part is \
+         characters {} to {}, with \u{21B5} for a line break, \u{2192} for a tab and \u{B7} for a \
+         space that would not show:\n\n{}",
+        part.start + 1,
+        part.end,
+        shown_typed(&shown)
     )
 }
 
@@ -1708,6 +1740,15 @@ mod tests {
         assert!(why.contains("nothing was typed"), "{why}");
         // Characters, not bytes.
         assert_eq!(typed_too_long(&"\u{E6}".repeat(TYPED_MOST)), None);
+        // In parts, every character is in one and only one of them.
+        assert_eq!(typed_parts(""), [0..0]);
+        assert_eq!(typed_parts("ab"), [0..2]);
+        assert_eq!(typed_part_block("ab", &(0..2)), typed_block("ab"));
+        let long = format!("{}yz", "\u{E6}".repeat(TYPED_MOST));
+        let n = TYPED_MOST;
+        assert_eq!(typed_parts(&long), [0..n, n..n + 2]);
+        let last = typed_part_block(&long, &(n..n + 2));
+        assert!(last.contains("characters 2001 to 2002") && last.ends_with("\n\nyz"));
     }
 
     #[test]

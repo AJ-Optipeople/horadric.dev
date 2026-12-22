@@ -19,7 +19,8 @@
 //! the orb has been away long and nothing was asked of it. A task handed over after
 //! the human spoke again stops the one on and takes its place; one more
 //! for the same sentence is queued and goes when the one on is done. The
-//! turn that tells a report may hand over the next step. Never two doers:
+//! turn that tells a report may hand over the next step, for so many tasks
+//! since the human's last word ([`doers::Chain`]). Never two doers:
 //! one left by a reload is taken up, any second one ended.
 //!
 //! The models of both sessions are settings, kept with the app's state
@@ -102,6 +103,8 @@ struct Watch {
     /// with it.
     cut: bool,
     starts: Starts,
+    /// The tasks handed over since the human's last word.
+    chain: doers::Chain,
     /// Tasks waiting for the one on to be done, the oldest first.
     queued: Vec<Queued>,
 }
@@ -198,6 +201,12 @@ pub(crate) fn doer_model() -> String {
     MODELS.with(|m| models::model_or(m.borrow().doer.as_deref(), models::DOER_MODEL))
 }
 
+/// The human said or typed something to the Hireling: a new chain of tasks
+/// may begin ([`doers::Chain`]).
+pub(super) fn human_spoke() {
+    watch(|w| w.chain.human_spoke());
+}
+
 /// Whether session `id` is a doer, not the talker.
 pub(crate) fn is_doer(id: &str) -> bool {
     horadric_core::session::made_from(id, DOER_ID)
@@ -238,7 +247,11 @@ impl App {
         let talker = is_talker.then_some(asker);
         let spoke = !super::with(|s| s.handed);
         let mut superseded = None;
-        match loans::may_hand_over(self.takeover.loan(), asker, talker, &task) {
+        let may = loans::may_hand_over(self.takeover.loan(), asker, talker, &task);
+        if matches!(may, Ok(()) | Err(NotHanded::Busy)) {
+            watch(|w| w.chain.take())?;
+        }
+        match may {
             Ok(()) => {}
             Err(NotHanded::Busy) if doers::arrives(true, spoke) == Arrives::Supersedes => {
                 superseded = self.hireling_doer_supersede();

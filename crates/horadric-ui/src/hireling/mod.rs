@@ -569,6 +569,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
         with(|s| s.chord_turn = None);
         return;
     }
+    doer::human_spoke();
     // The human has the word now: whatever the voice was still saying is
     // over, and its reply's rest is not said after their sentence.
     hush_now();

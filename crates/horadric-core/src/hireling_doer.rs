@@ -117,6 +117,40 @@ impl Starts {
     }
 }
 
+/// The most tasks handed over since the human last said or typed
+/// something. A report may bring the next task, and that task's report the
+/// next, so a talker and a doer that keep each other busy would go on for
+/// ever with nobody in it. Far more than one sentence's work needs.
+pub const MOST_TASKS: u32 = 25;
+
+/// What the talker is told past [`MOST_TASKS`].
+pub const CHAIN_FULL: &str = "The doer has had 25 tasks since the user last said anything, so \
+    this one was not handed over. Tell the user in a line what is done and what is left, ask \
+    whether to go on, and wait: any word from them and it goes on. Do not do the rest yourself \
+    meanwhile.";
+
+/// The tasks handed over since the human's last word.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Chain {
+    tasks: u32,
+}
+
+impl Chain {
+    /// Counts one more task, or says why it waits for the human.
+    pub fn take(&mut self) -> Result<(), &'static str> {
+        if self.tasks >= MOST_TASKS {
+            return Err(CHAIN_FULL);
+        }
+        self.tasks += 1;
+        Ok(())
+    }
+
+    /// The human said or typed something, whatever it was.
+    pub fn human_spoke(&mut self) {
+        self.tasks = 0;
+    }
+}
+
 /// What becomes of the doer between tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Between {
@@ -298,6 +332,20 @@ mod tests {
         assert_eq!(s.may(t0, Why::Task), Ok(()));
         s.came_up();
         assert_eq!(s.may(t0, Why::Warm), Ok(()));
+    }
+
+    #[test]
+    fn a_chain_of_tasks_ends_until_the_human_says_a_word() {
+        let mut c = Chain::default();
+        for _ in 0..MOST_TASKS {
+            assert_eq!(c.take(), Ok(()));
+        }
+        assert_eq!(c.take(), Err(CHAIN_FULL));
+        // Asking again changes nothing, only the human does.
+        assert_eq!(c.take(), Err(CHAIN_FULL));
+        assert!(CHAIN_FULL.contains(&MOST_TASKS.to_string()));
+        c.human_spoke();
+        assert_eq!(c.take(), Ok(()));
     }
 
     #[test]

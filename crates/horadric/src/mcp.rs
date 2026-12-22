@@ -1825,8 +1825,8 @@ const FOR_HIRELING: &[(&str, &str, &str)] = &[
          actions are still asked). It is never started as administrator: one that only runs so \
          is refused, so ask the user to start it.",
         "Otherwise the answer names its window. path also opens a document, a folder or a web \
-         address, as Explorer does. It is never started as administrator: tell the user when \
-         one only runs so.",
+         address, as Explorer does. One that only runs as administrator is started by way of \
+         Windows' own question, which only the user can answer.",
     ),
     (
         "takeover_do",

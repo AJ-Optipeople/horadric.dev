@@ -298,6 +298,7 @@ impl App {
         let Some(a) = with(|s| s.ahead.take()) else {
             return false;
         };
+        super::doer::human_spoke();
         let turn = with(|s| {
             // What `say` sets for a sentence of the human's.
             s.sentence = text.to_string();

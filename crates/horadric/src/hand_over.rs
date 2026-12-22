@@ -1,8 +1,8 @@
 //! The Hireling's hand over in `horadric mcp`: the talker, on a fast model,
 //! gives a task it should not try alone to the doer, a session on a
 //! stronger model (docs/plan/skydive.md, step 6). The app starts the doer,
-//! lends it the talker's grants and tells the talker the result when it
-//! is done; nothing is decided here.
+//! tells it which programs the task is about and tells the talker the
+//! result when it is done; nothing is decided here.
 
 use serde_json::{json, Value};
 
@@ -37,10 +37,9 @@ fn tools_for(hireling: bool) -> Vec<Value> {
         NAME,
         "Hands a task you should not try alone to the doer, a session on a stronger model that \
          works on it while you stay with the user. Use it for work of many steps, or anything \
-         you are unsure how to do. Name the programs it is about: the doer may operate them as \
-         you may, without the user being asked again, and you may only look at them until it is \
-         done. It answers at once; when the doer is done you are told what it did, and then \
-         tell the user in a line. One task at a time.",
+         you are unsure how to do. Name the programs it is about, so it knows where to work: you \
+         may both use them meanwhile. It answers at once; when the doer is done you are told \
+         what it did, and then tell the user in a line. One task at a time: one more goes next.",
         json!({
             "task": { "type": "string",
                 "description": "The task in a sentence or two, with what the user said that matters" },

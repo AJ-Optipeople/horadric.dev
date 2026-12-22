@@ -72,6 +72,7 @@
 //! helper is stopped when it goes silent past any call's length, and it
 //! ends by itself when the session that started it does.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -1544,8 +1545,6 @@ impl Gate {
             .filter(|w| !w.is_empty())
             .unwrap_or("act in it")
             .to_string();
-        // The question shows every character typed, the log the short line.
-        let shown = format!("{what}{}", listed::typed_block(&act.typed));
         let said = body.get("risky").and_then(Value::as_bool) == Some(true);
         let risk = own_risk(said, &act, file_dialog_open(pid));
         let list = self.admin_list();
@@ -1558,8 +1557,10 @@ impl Gate {
             if level == Some(Level::Operate) {
                 self.log(Source::List(Level::Operate), &what);
             } else {
-                let text = first_question(&self.program, &shown, within);
-                self.ask(Question::Approve, &text, &what, within, since, hwnd)?;
+                let program = self.program.clone();
+                let asks = |shown: &str| first_question(&program, shown, within);
+                let q = Question::Approve;
+                self.ask_whole(peer, q, asks, &what, &act.typed, within, since, hwnd)?;
             }
             self.operate = true;
         }
@@ -1577,8 +1578,54 @@ impl Gate {
             "" => title_of(hwnd),
             w => w.to_string(),
         };
-        let text = risky_question(&self.program, &window, &shown, why, within);
-        self.ask(Question::Risky, &text, &what, within, since, hwnd)
+        let program = self.program.clone();
+        let asks = |shown: &str| risky_question(&program, &window, shown, why, within);
+        let q = Question::Risky;
+        self.ask_whole(peer, q, asks, &what, &act.typed, within, since, hwnd)
+    }
+
+    /// Asks `question` with every character of `typed` shown, `text` the
+    /// question's words round what is done. A text too long for one
+    /// question, or for the screen, is asked about in parts, and only a yes
+    /// to every part is a yes. Only the Hireling's: any other session is
+    /// told to type in smaller parts, as ever.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_whole<P: FnMut(Value) -> Result<Value, String>>(
+        &mut self,
+        peer: &mut P,
+        question: Question,
+        text: impl Fn(&str) -> String,
+        what: &str,
+        typed: &str,
+        within: u64,
+        since: Instant,
+        near: isize,
+    ) -> Result<(), String> {
+        let mut left = VecDeque::from(listed::typed_parts(typed));
+        let mut since = since;
+        while let Some(part) = left.pop_front() {
+            let shown = format!("{what}{}", listed::typed_part_block(typed, &part));
+            match self.ask(question, &text(&shown), what, within, since, near) {
+                Ok(()) => {}
+                Err(why)
+                    if why == TOO_TALL
+                        && part.len() > 1
+                        && crate::takeover::serves_hireling() =>
+                {
+                    let half = part.start + part.len() / 2;
+                    left.push_front(half..part.end);
+                    left.push_front(part.start..half);
+                }
+                Err(why) => return Err(why),
+            }
+            if !left.is_empty() {
+                // A word to the session, which takes a helper silent for
+                // [`SILENCE`] for hung: each part has the whole time.
+                bypass_claim(peer);
+                since = Instant::now();
+            }
+        }
+        Ok(())
     }
 
     /// Passes a body of the engine's on to the session, an `allow` only

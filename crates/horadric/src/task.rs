@@ -825,7 +825,13 @@ fn remove(cwd: &Path, title: &str, elsewhere: bool) -> Result<(), String> {
     let mut gone = String::new();
     write(&project, |log| {
         let list = tasks::parse(log);
-        let t = &list[tasks::removable(&list, title)?];
+        // Outside a session it is the human, or the app at the Hireling's
+        // word, and the log's own menu is the rule.
+        let at = match session().is_none() || crate::mcp::serves_hireling() {
+            true => tasks::removable_by_hand(&list, title)?,
+            false => tasks::removable(&list, title)?,
+        };
+        let t = &list[at];
         gone = t.title.clone();
         tasks::remove(log, t.line, &t.title).ok_or_else(|| "the log changed".to_string())
     })?;

@@ -470,7 +470,7 @@ fn session_risk(doing: Doing, scene: &Scene) -> Option<String> {
 /// `HORADRIC_HIRELING=1` when it starts the session, which has no shell
 /// to unset it, and a reflex's thread is the Hireling's too. Read as the
 /// stops read it.
-fn serves_hireling() -> bool {
+pub(crate) fn serves_hireling() -> bool {
     touch::hireling()
 }
 
@@ -3766,15 +3766,12 @@ impl Takeover {
                 // Before the human is asked about a text that will not be
                 // typed anyway.
                 // For the Hireling a line break in a field is typed as
-                // Shift+Enter, and only the helper's question, which shows
-                // the human the whole text, is held to a length.
+                // Shift+Enter, and a long text is no matter: the helper,
+                // whose question shows all of it, asks about it in parts.
                 let hireling = serves_hireling();
                 let no = typed_refusal(typed, !aim.writable, aim.control)
-                    .filter(|_| !hireling)
-                    .or_else(|| {
-                        horadric_core::takeover_programs::typed_too_long(typed)
-                            .filter(|_| !hireling || self.part)
-                    });
+                    .or_else(|| horadric_core::takeover_programs::typed_too_long(typed))
+                    .filter(|_| !hireling);
                 if let Some(no) = no {
                     return Err(no);
                 }
