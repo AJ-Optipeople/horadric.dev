@@ -154,6 +154,19 @@ The release carries nothing new: the DLLs already ship for Parakeet,
 and without them, or until the model is here, the Hireling speaks with
 Windows' voice.
 
+## Smart Turn, the end of a turn
+
+No crate: it runs on Parakeet's `ort` and DLLs, on the CPU. Pipecat's
+Smart Turn v3.2 (BSD 2, the repository and the model card both say so)
+hears whether the human is done speaking to the Hireling's open
+microphone (`horadric_memory::turn`, `dictate/turn.rs`), and
+`hireling_hush::sounded` has what that does to the pause. One file of
+9 MB, `smart-turn-v3.2-cpu.onnx` from pipecat-ai/smart-turn-v3 at commit
+`f766f81d`, pinned by SHA-256 and fetched in the background when the
+microphone first opens. Its features are Whisper's as Hugging Face makes
+them, written here (`turn/mel.rs`) and held to that reference by a test.
+Without the DLLs or the model the words alone set the pause.
+
 ## The Forge's artefact runtime
 
 Not crates: JavaScript bundled into `crates/horadric-ui/assets/forge/runtime/`

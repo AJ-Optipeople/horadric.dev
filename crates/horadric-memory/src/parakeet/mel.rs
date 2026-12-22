@@ -141,14 +141,14 @@ fn normalize(data: &mut [f32], frames: usize, length: usize) {
 }
 
 /// A radix 2 FFT of one size, its twiddles made once.
-struct Fft {
+pub(crate) struct Fft {
     n: usize,
     cos: Vec<f64>,
     sin: Vec<f64>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Fft {
+    pub(crate) fn new(n: usize) -> Fft {
         assert!(n.is_power_of_two());
         let (cos, sin) = (0..n / 2)
             .map(|k| {
@@ -160,7 +160,7 @@ impl Fft {
     }
 
     /// In place, forward, unscaled.
-    fn run(&self, re: &mut [f64], im: &mut [f64]) {
+    pub(crate) fn run(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.n;
         let bits = n.trailing_zeros();
         for i in 0..n {

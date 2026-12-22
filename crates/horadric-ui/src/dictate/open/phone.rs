@@ -25,7 +25,7 @@ use std::time::Duration;
 use horadric_core::hireling_said::Sample;
 
 use super::super::{draft_every, listening_with, models, ms};
-use super::{act, pace, OpenEar, Turns, Written, ACTING, ASKED};
+use super::{act, pace, take_turns, OpenEar, Turns, Written, ACTING, ASKED};
 
 /// The bit that marks a listening as the phone's.
 const PHONE: u64 = 1 << 63;
@@ -136,6 +136,7 @@ pub(super) fn draft(text: String) {
 fn listen(gen: u64, rx: Receiver<Vec<i16>>) {
     let mut ear = OpenEar::new();
     let mut turns = Turns::default();
+    super::turn::prepare();
     let quiet = vec![0.0f32; ms(LULL.as_millis() as usize)];
     loop {
         let sound: Vec<f32> = match rx.recv_timeout(LULL) {
@@ -152,6 +153,7 @@ fn listen(gen: u64, rx: Receiver<Vec<i16>>) {
         for w in written.into_iter().filter(|w| w.gen == gen) {
             outs.extend(ear.written(w.seq, w.text, ms(w.took.as_millis() as usize)));
         }
+        take_turns(gen, &mut ear, &mut turns);
         ear.set_turn(
             pace(),
             ASKED.load(Ordering::Relaxed),

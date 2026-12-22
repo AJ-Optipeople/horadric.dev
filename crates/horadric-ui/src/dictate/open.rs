@@ -49,6 +49,11 @@
 //! the Hireling's answer so the two go as one. While the human speaks,
 //! drafts of the words go to the orb, so they see it hearing them.
 //!
+//! How the voice sounded has a say too: a small model hears the end of the
+//! turn a breath after its last word ([`TURN_QUIET`], [`super::turn`]), and
+//! where it is sure, a sentence the words leave open waits less or longer
+//! ([`horadric_core::hireling_hush::sounded`]). It is never waited for.
+//!
 //! The pause is not waited out idle (decided 2026-12-20: speed is the
 //! feature). A whole harmless command ends after a breath
 //! ([`horadric_core::reflex::early`]), since no model is asked about it.
@@ -68,14 +73,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use horadric_core::hireling_ahead as ahead;
-use horadric_core::hireling_hush::{faded, hush, Hush, Pace};
+use horadric_core::hireling_hush::{hush, sounded, Hush, Pace};
 use horadric_core::hireling_said::{self as said, Over, Said, Sample};
 use horadric_core::hireling_trace as trace;
 use horadric_core::reflex::early;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use super::output::{Kind, Output};
-use super::{ms, Ear, Job, LONGEST_PHRASE, TAIL};
+use super::{ms, turn, Ear, Job, LONGEST_PHRASE, TAIL};
 
 pub mod phone;
 
@@ -93,6 +98,11 @@ const FADE_TAIL: usize = 10;
 /// while the pause may still end it. As long as [`TAIL`], so the writing
 /// holds the same sound the sentence would be cut with.
 const EARLY_QUIET: usize = ms(250);
+
+/// This much quiet after speech and the model hears whether the turn is
+/// over: what it was trained to hear after the last word, and soon enough
+/// that its answer is here before any pause ends.
+const TURN_QUIET: usize = ms(200);
 
 /// The quiet after which a sentence is told to the app ahead of its pause.
 const AHEAD_QUIET: usize = ms(ahead::QUIET_MS as usize);
@@ -426,6 +436,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
     let mut fed = Fed::default();
     let mut turns = Turns::default();
     let mut failed = false;
+    turn::prepare();
     super::tick(true);
     while !stop.load(Ordering::Acquire) {
         let opened = Instant::now();
@@ -442,6 +453,7 @@ fn listen(gen: u64, stop: &AtomicBool) {
                 for w in written.into_iter().filter(|w| w.gen == gen) {
                     outs.extend(ear.written(w.seq, w.text, ms(w.took.as_millis() as usize)));
                 }
+                take_turns(gen, &mut ear, &mut turns);
                 ear.set_turn(
                     pace(),
                     ASKED.load(Ordering::Relaxed),
@@ -528,6 +540,18 @@ fn listen(gen: u64, stop: &AtomicBool) {
     }
 }
 
+/// Takes up what the model made of how the turns listening `gen` hears
+/// ended, traced so a pause too short or too long can be told from the
+/// words'.
+fn take_turns(gen: u64, ear: &mut OpenEar, turns: &mut Turns) {
+    for (seq, over) in turn::take(gen) {
+        if let Some(phrase) = ear.judged(seq, over) {
+            let percent = (over * 100.0).round() as u64;
+            trace::mark(&turns.of(phrase), "speech.turn", Some(percent), "% over");
+        }
+    }
+}
+
 /// Marks where the sentence traced in `turn` came from, and keeps it for
 /// when its words are said. `kind` is where the PC's sound goes, and
 /// `through` whether the microphone heard through the echo canceller.
@@ -606,6 +630,7 @@ fn act(gen: u64, out: Out, turns: &mut Turns, kind: Option<Kind>, through: bool)
                 turn: early.then_some(turn),
             });
         }
+        Out::Judge { seq, pcm } => turn::ask(gen, seq, pcm),
         Out::Draft { text, .. } if phone::owns(gen) => phone::draft(text),
         Out::Draft { phrase, text } => {
             let first = turns.shown.replace(phrase) != Some(phrase);
@@ -680,6 +705,9 @@ enum Out {
         pcm: Vec<f32>,
         early: bool,
     },
+    /// Judge by its sound whether the turn in `pcm` is over: the answer
+    /// comes back to [`OpenEar::judged`] as `seq`, or never.
+    Judge { seq: u64, pcm: Vec<f32> },
     /// Show this of what is being said.
     Draft { phrase: u64, text: String },
     /// The sentence ended with its words written: said now. `quiet` is
@@ -781,6 +809,10 @@ struct OpenEar {
     /// This phrase had an early writing already.
     early: bool,
     ended: Option<Ended>,
+    /// The last speech the turn model was asked about, as which number,
+    /// and how likely it said the turn was over there.
+    turn: Option<(usize, u64)>,
+    over_at: Option<(usize, f32)>,
     /// The pause setting, and what the Hireling is doing (see
     /// [`set_turn`]), as of this chunk.
     pace: Pace,
@@ -1093,6 +1125,8 @@ impl OpenEar {
             got: None,
             early: false,
             ended: None,
+            turn: None,
+            over_at: None,
             pace: Pace::default(),
             question: false,
             acting: false,
@@ -1156,7 +1190,11 @@ impl OpenEar {
     fn wait(&self, text: &str) -> (usize, bool) {
         let judged = match hush(text, self.question) {
             Hush::Hold if self.acting => Hush::Done(1.0),
-            Hush::Done(done) => Hush::Done(faded(done, self.level.fade())),
+            Hush::Done(done) => {
+                // Only of the last word: speech since, and it is not known.
+                let over = self.over_at.filter(|(v, _)| *v == self.ear.last_voice);
+                Hush::Done(sounded(done, over.map(|o| o.1), self.level.fade()))
+            }
             h => h,
         };
         let mut wait = ms(self.pace.wait_ms(judged) as usize);
@@ -1328,6 +1366,35 @@ impl OpenEar {
         }
     }
 
+    /// Asks the turn model about the phrase so far, once after each last
+    /// word.
+    fn ask_turn(&mut self, out: &mut Vec<Out>) {
+        let voice = self.ear.last_voice;
+        if self.end - voice < TURN_QUIET || self.turn.is_some_and(|(v, _)| v == voice) {
+            return;
+        }
+        self.seq += 1;
+        self.turn = Some((voice, self.seq));
+        let from = self.ear.start.clamp(self.base, self.end) - self.base;
+        let from = from.max(self.pcm.len().saturating_sub(horadric_memory::turn::LONGEST));
+        out.push(Out::Judge {
+            seq: self.seq,
+            pcm: self.pcm[from..].to_vec(),
+        });
+    }
+
+    /// The turn model answered `seq`: how likely the turn was `over`. The
+    /// phrase it is of, None when the human has spoken on or the phrase
+    /// ended.
+    fn judged(&mut self, seq: u64, over: f32) -> Option<u64> {
+        let voice = self.ear.last_voice;
+        if !self.ear.voiced || self.turn != Some((voice, seq)) {
+            return None;
+        }
+        self.over_at = Some((voice, over));
+        Some(self.phrase)
+    }
+
     /// In a phrase, speech or the quiet after it: ends the sentence if its
     /// words say the quiet is long enough, else asks for a writing if one
     /// is due.
@@ -1343,6 +1410,9 @@ impl OpenEar {
         if soon && !self.resumed && speech >= DRAFT_SPEECH && dense(speech, span) {
             self.resumed = true;
             out.push(Out::Resumed);
+        }
+        if sounds_like_speech(speech, span) {
+            self.ask_turn(out);
         }
         let held = self
             .got
@@ -1606,6 +1676,11 @@ mod tests {
         /// The voice speaks through speakers the whole time, heard
         /// through the echo canceller, the PC playing this besides it.
         voice: Option<Sample>,
+        /// What the turn model answers, as late as the writer, if it is
+        /// there to; and how long each sound it was asked about was.
+        turn: Option<f32>,
+        turns_due: Vec<(usize, u64)>,
+        judged: Vec<usize>,
     }
 
     impl<'a> Writer<'a> {
@@ -1624,6 +1699,9 @@ mod tests {
                 barges: Vec::new(),
                 from: Vec::new(),
                 voice: None,
+                turn: None,
+                turns_due: Vec::new(),
+                judged: Vec::new(),
             }
         }
 
@@ -1640,6 +1718,13 @@ mod tests {
                     for (_, seq, text) in now {
                         outs.extend(ear.written(seq, Ok(text), self.late * ms(20)));
                     }
+                    if let Some(over) = self.turn {
+                        let late = |(at, _): &(usize, u64)| *at > tick;
+                        for (_, seq) in self.turns_due.iter().filter(|d| !late(d)) {
+                            ear.judged(*seq, over);
+                        }
+                        self.turns_due.retain(late);
+                    }
                     if let Some(besides) = self.voice {
                         ear.set_output(besides, true, true);
                     }
@@ -1653,6 +1738,10 @@ mod tests {
                                 self.early += usize::from(early);
                                 self.due
                                     .push((tick + self.late, seq, (self.says)(pcm.len())));
+                            }
+                            Out::Judge { seq, pcm } => {
+                                self.judged.push(pcm.len());
+                                self.turns_due.push((tick + self.late, seq));
                             }
                             Out::Draft { text, .. } => self.drafts.push(text),
                             Out::Said { text, over, .. } => {
@@ -1871,6 +1960,83 @@ mod tests {
         // Short is the pause before the feedback, about 0.9 s.
         assert!(on_time(after[0], ms(890)), "{after:?}");
         assert!(after[0] < after[1] && after[1] < after[2], "{after:?}");
+    }
+
+    /// How long after its last word `text` is said, the turn model
+    /// answering `turn` as late as `late` chunks.
+    fn said_after(text: &'static str, turn: Option<f32>, late: usize) -> usize {
+        let parts = [(0.001, 1.0), (0.1, 1.2), (0.001, 3.5)];
+        let says = said(text);
+        let mut w = Writer::new(late, &says);
+        w.turn = turn;
+        let came = w.hear(&mut OpenEar::new(), &parts);
+        let [Came::Said(at, _)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        at - last_word(&parts)
+    }
+
+    #[test]
+    fn a_voice_sure_of_its_end_shortens_the_pause_and_one_going_on_lengthens_it() {
+        let text = "I don't see LinkedIn up.";
+        let after = |turn| said_after(text, turn, 5);
+        assert!(on_time(after(None), ms(1505)), "{}", after(None));
+        assert!(on_time(after(Some(0.5)), ms(1505)), "{}", after(Some(0.5)));
+        assert!(on_time(after(Some(0.98)), ms(1160)), "{}", after(Some(0.98)));
+        assert!(on_time(after(Some(0.01)), ms(2253)), "{}", after(Some(0.01)));
+        // A command goes as soon as ever, whatever the voice.
+        for turn in [None, Some(0.98), Some(0.01)] {
+            let after = said_after("Open LinkedIn in a new browser window.", turn, 5);
+            assert!(on_time(after, ms(700)), "{after}");
+        }
+    }
+
+    #[test]
+    fn the_turn_model_hears_each_breath_once_and_only_its_last_word_counts() {
+        // A breath in the middle, where it hears the human going on, and
+        // an end it is sure of.
+        let mut ear = OpenEar::new();
+        let says = said("I don't see LinkedIn up.");
+        let mut w = Writer::new(5, &says);
+        w.turn = Some(0.01);
+        w.hear(&mut ear, &[(0.001, 1.0), (0.1, 1.0), (0.001, 0.4)]);
+        assert_eq!(w.judged.len(), 1);
+        // Speech goes on: what it said of the breath is no longer so.
+        w.turn = None;
+        let came = w.hear(&mut ear, &[(0.1, 1.0), (0.001, 3.0)]);
+        assert_eq!(w.judged.len(), 2);
+        let [Came::Said(at, _)] = came.as_slice() else {
+            panic!("{came:?}")
+        };
+        assert!(on_time(at - ms(3400), ms(1505)), "{at}");
+        // It hears the turn from its lead on, with the breath after it.
+        assert!(w.judged[1] >= ms(2400 + 400 + 200), "{:?}", w.judged);
+    }
+
+    #[test]
+    fn the_turn_model_hears_no_more_than_the_end_of_a_long_turn() {
+        let says = said("I don't see LinkedIn up.");
+        let mut w = Writer::new(5, &says);
+        // Words with gaps between: a steady sound is the room's.
+        let mut parts = vec![(0.001, 1.0)];
+        for _ in 0..12 {
+            parts.extend([(0.1, 0.9), (0.001, 0.1)]);
+        }
+        parts.push((0.001, 0.3));
+        w.hear(&mut OpenEar::new(), &parts);
+        assert_eq!(w.judged, [horadric_memory::turn::LONGEST]);
+    }
+
+    #[test]
+    fn an_answer_for_a_sentence_gone_is_not_taken() {
+        let mut ear = OpenEar::new();
+        assert_eq!(ear.judged(1, 0.9), None);
+        let says = said("I don't see LinkedIn up.");
+        let mut w = Writer::new(5, &says);
+        let came = w.hear(&mut ear, &[(0.001, 1.0), (0.1, 1.2), (0.001, 3.5)]);
+        assert_eq!(came.len(), 1);
+        let (_, seq) = ear.turn.unwrap();
+        assert_eq!(ear.judged(seq, 0.01), None);
     }
 
     #[test]

@@ -19,6 +19,10 @@
 //! beyond doubt, a whole sentence that may still get a second one waits
 //! past the breaths into the thinking pauses (about 1.5 s), and a sentence
 //! cut on "and" or "um" waits out nearly all of them (3 s).
+//!
+//! The words are not all there is: a model that hears the voice itself
+//! says how likely the turn is over ([`sounded`]). Where it is sure, it
+//! moves the score of words that leave it open, and the pause with it.
 
 use serde::{Deserialize, Serialize};
 
@@ -360,6 +364,42 @@ pub fn faded(done: f32, fade: Option<f32>) -> f32 {
     }
 }
 
+/// As likely as this that the turn is over, and the voice says so. On
+/// Smart Turn's own test clips, cut 200 ms after the last word (2026-12-22),
+/// three in four finished English turns reach it and one unfinished in
+/// eighty; of 63 unfinished Danish ones, four did.
+const FINISHED: f32 = 0.95;
+
+/// As unlikely as this, and the voice says the human goes on: four in five
+/// unfinished turns fall under it and one finished in 250.
+const GOING_ON: f32 = 0.05;
+
+/// `done` moved by how the voice ended. `turn` is how likely the model
+/// that hears the voice says the turn is over, None when it is not here,
+/// was too slow or failed: then, and when it is not sure, the fall of the
+/// voice alone nudges it ([`faded`]), as before there was a model.
+///
+/// Sure of the end, it takes half the way to an answer's score and no
+/// more: it hears that a sentence is whole, not that no second one comes,
+/// and that second is what the human asked for on 2026-12-15. Sure that
+/// it goes on, it halves the score. What the words settle stays settled:
+/// a command or an answer keeps the floor, and a sentence cut on "and" is
+/// never ended sooner for how it sounded.
+pub fn sounded(done: f32, turn: Option<f32>, fade: Option<f32>) -> f32 {
+    if done >= ANSWERED {
+        return done;
+    }
+    match turn {
+        Some(p) if p <= GOING_ON => done / 2.0,
+        Some(p) if p >= FINISHED && done > PLAINLY_OPEN => done + (ANSWERED - done) / 2.0,
+        _ => faded(done, fade),
+    }
+}
+
+/// The most a sentence scores whose last word plainly wants another
+/// ([`open_end`], [`hanging`]).
+const PLAINLY_OPEN: f32 = 0.2;
+
 /// `word` with any letter said long squeezed to one ("ummm", "sooo",
 /// "øhhh"). Real words keep their double letters ("all", "see"): only a
 /// run of three or more, or a filler's own double, is squeezed.
@@ -515,6 +555,60 @@ mod tests {
         assert_eq!(wait("Yes."), 700);
         assert_eq!(wait("Open LinkedIn in a new browser window."), 700);
         assert_eq!(wait("I need you to go to LinkedIn.com now."), 700);
+    }
+
+    /// The pause for `said` at `pace`, the voice judged `turn`.
+    fn heard(pace: Pace, said: &str, turn: Option<f32>) -> u32 {
+        pace.wait_ms(Hush::Done(sounded(done(said), turn, None)))
+    }
+
+    #[test]
+    fn a_sure_voice_moves_the_pause_and_the_setting_still_counts() {
+        let said = "Can you check why the page did not load?";
+        for (pace, over, words, on) in [
+            (Pace::Short, 680, 890, 1345),
+            (Pace::Normal, 1160, 1505, 2253),
+            (Pace::Long, 1700, 2225, 3363),
+        ] {
+            assert_eq!(heard(pace, said, Some(0.98)), over, "{pace:?}");
+            assert_eq!(heard(pace, said, None), words, "{pace:?}");
+            assert_eq!(heard(pace, said, Some(0.01)), on, "{pace:?}");
+        }
+        // Written with no end mark it stays the longer of the two.
+        let bare = "can you check why the page did not load";
+        assert_eq!(heard(Pace::Normal, bare, None), 2080);
+        assert_eq!(heard(Pace::Normal, bare, Some(0.98)), 1448);
+        assert_eq!(heard(Pace::Normal, bare, Some(0.01)), 2540);
+    }
+
+    #[test]
+    fn a_voice_unsure_or_unheard_changes_nothing() {
+        for done in [0.0, 0.1, 0.2, 0.4, 0.5, 0.65, 0.9, 0.95, 1.0] {
+            for fade in [None, Some(0.4), Some(1.0), Some(1.5)] {
+                for turn in [None, Some(0.06), Some(0.5), Some(0.94), Some(f32::NAN)] {
+                    assert_eq!(sounded(done, turn, fade), faded(done, fade), "{done} {turn:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_words_settle_the_voice_does_not_unsettle() {
+        for turn in [Some(0.0), Some(1.0)] {
+            assert_eq!(heard(Pace::Normal, "Scroll down.", turn), 700);
+            assert_eq!(heard(Pace::Normal, "Yes.", turn), 700);
+        }
+        for said in ["Open the mail from", "Can you find", "I want the, um"] {
+            let words = heard(Pace::Normal, said, None);
+            assert_eq!(heard(Pace::Normal, said, Some(1.0)), words, "{said}");
+            assert!(heard(Pace::Normal, said, Some(0.0)) >= words, "{said}");
+        }
+        // Nothing the voice says leaves the pace's floor and ceiling.
+        for turn in [Some(0.0), Some(1.0)] {
+            for done in [0.0, 0.3, 0.9] {
+                assert!((0.0..=1.0).contains(&sounded(done, turn, None)));
+            }
+        }
     }
 
     #[test]
