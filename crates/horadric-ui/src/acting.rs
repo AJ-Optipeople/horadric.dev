@@ -32,6 +32,8 @@ pub(crate) struct Script {
     /// The first menu's line, a path such as "Other PCs > Sign out". None
     /// when the act opens no menu, or only ones `answers` names lines for.
     pub action: Option<String>,
+    /// That line, already found in the same menu.
+    pub line: Option<act::Found>,
     /// What the first question or folder picker is answered with. Some
     /// and empty is an answer too: it gives a session's naming back.
     pub text: Option<String>,
@@ -47,6 +49,7 @@ struct Live {
     listing: bool,
     lines: Option<Vec<Choice>>,
     action: Option<String>,
+    line: Option<act::Found>,
     text: Option<String>,
     notes: Option<String>,
     answers: VecDeque<String>,
@@ -89,6 +92,7 @@ pub(crate) fn run(script: Script, click: impl FnOnce()) -> Vec<Step> {
         listing: false,
         lines: None,
         action: script.action,
+        line: script.line,
         text: script.text,
         notes: script.notes,
         answers: script.answers.into(),
@@ -111,6 +115,7 @@ pub(crate) fn list(click: impl FnOnce()) -> Vec<Choice> {
         listing: true,
         lines: None,
         action: None,
+        line: None,
         text: None,
         notes: None,
         answers: VecDeque::new(),
@@ -232,8 +237,14 @@ pub(crate) fn menu(items: &[Item]) -> Option<Option<usize>> {
     if !go_on() {
         return Some(None);
     }
-    let found = match live(|l| l.action.take()).flatten() {
-        Some(wanted) => match act::pick_line(&choices, &wanted) {
+    let first = live(|l| (l.line.take(), l.action.take())).unwrap_or_default();
+    let named = match first {
+        (Some(found), _) => Some(act::again(&choices, &found)),
+        (None, Some(wanted)) => Some(act::pick_line(&choices, &wanted)),
+        (None, None) => None,
+    };
+    let found = match named {
+        Some(named) => match named {
             Ok(found) => Some(found),
             Err(why) => {
                 step(Step::Missed(why));
@@ -271,7 +282,8 @@ pub(crate) fn menu(items: &[Item]) -> Option<Option<usize>> {
 }
 
 /// The script's button for a dialog, None with no script armed: the one
-/// an answer names, else the one that goes ahead.
+/// an answer names, or with none given the one that goes ahead. An answer
+/// that fits no button leaves the dialog open: it may have been a no.
 pub(crate) fn dialog(d: &Dialog) -> Option<Option<usize>> {
     if !armed() {
         return None;
@@ -279,14 +291,26 @@ pub(crate) fn dialog(d: &Dialog) -> Option<Option<usize>> {
     if !go_on() {
         return Some(None);
     }
-    let pressed =
-        answer(|a| act::find_button(d.buttons, a)).or_else(|| act::yes_button(d.buttons));
+    let named = answer(|a| act::find_button(d.buttons, a)).or_else(|| {
+        // What was meant for a question may be the answer here.
+        live(|l| {
+            let at = act::find_button(d.buttons, l.text.as_ref()?)?;
+            l.text = None;
+            Some(at)
+        })
+        .flatten()
+    });
+    let yes = act::yes_button(d.buttons);
+    let ends = yes.is_some_and(|i| act::ends(d.buttons[i]));
+    let unread =
+        live(|l| !l.answers.is_empty() || ends && l.text.is_some()).unwrap_or(false);
+    let pressed = named.or(yes.filter(|_| !unread));
     let Some(at) = pressed else {
         step(Step::Unanswered {
             title: d.title.into(),
             prompt: d.text.into(),
             offers: d.buttons.iter().map(|b| b.to_string()).collect(),
-            why: None,
+            why: unread.then(|| "The answer given is none of its buttons.".into()),
         });
         return Some(None);
     };
@@ -365,11 +389,26 @@ pub(crate) fn ask(a: &Ask, notes: &str) -> Option<Reply> {
     }))
 }
 
+/// The secret `text` stands for: what is on the clipboard when it says so,
+/// so that a secret need not be said, nor pass through the model. Err says
+/// why it can not be one, never with any of it.
+pub(crate) fn secret(text: &str) -> Result<String, String> {
+    if !matches!(act::plain(text).as_str(), "clipboard" | "the clipboard" | "from the clipboard") {
+        return ask::secret_paste(text, ask::MAX_SECRET);
+    }
+    let mut copied = (crate::clipboard::get_text())
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("The clipboard is empty or holds no text, so nothing was taken from it.")?;
+    let taken = ask::secret_paste(&copied, ask::MAX_SECRET);
+    crate::field::zero(&mut copied);
+    taken
+}
+
 /// `text` as the question's field would hold it and Enter would take it.
 /// Err says why not, and for a secret never with any of it.
 pub(crate) fn settle(a: &Ask, text: &str) -> Result<String, Option<String>> {
     if a.secret {
-        return ask::secret_paste(text, ask::MAX_SECRET).map_err(Some);
+        return secret(text).map_err(Some);
     }
     if text.chars().count() > ask::MAX_LEN {
         let more = if a.notes { " Put the rest in notes." } else { "" };
@@ -512,6 +551,7 @@ mod tests {
     fn script(action: &str, text: Option<&str>, answers: &[&str]) -> Script {
         Script {
             action: (!action.is_empty()).then(|| action.to_string()),
+            line: None,
             text: text.map(str::to_string),
             notes: None,
             answers: answers.iter().map(|a| a.to_string()).collect(),
@@ -578,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_script_answers_each_menu_and_question_in_turn() {
-        let steps = run(script("rename", Some("Fixer"), &["Remove", "again"]), || {
+        let steps = run(script("rename", Some("Fixer"), &["Remove", "Cast", "again"]), || {
             assert_eq!(popup(&items()), Some(1));
             assert_eq!(text(&question("Name", false, None)).as_deref(), Some("Fixer"));
             assert_eq!(press(&["Rename", "Remove", "Keep"]), Some(1));
@@ -602,6 +642,23 @@ mod tests {
             assert_eq!(popup(&items()), None);
         });
         assert!(matches!(steps.last(), Some(Step::Unanswered { .. })));
+    }
+
+    #[test]
+    fn an_answer_no_button_has_leaves_the_dialog_open() {
+        for (answers, pressed) in [
+            (&["cancel"][..], Some(1)),
+            (&["nej tak"], Some(1)),
+            (&["what does it delete"], None),
+            (&[], Some(0)),
+        ] {
+            run(script("", None, answers), || {
+                assert_eq!(press(&["Delete", "Keep it"]), pressed, "{answers:?}");
+            });
+        }
+        // A no in the wrong place is a no all the same.
+        run(script("", Some("no"), &[]), || assert_eq!(press(&["Delete", "Keep it"]), Some(1)));
+        run(script("", Some("hmm"), &[]), || assert_eq!(press(&["Delete", "Keep it"]), None));
     }
 
     #[test]

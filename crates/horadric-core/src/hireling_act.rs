@@ -152,6 +152,32 @@ pub struct Found {
     /// What the name went on with past this line, for the next menu or
     /// question: "Cast > Fix the clock" picks Cast, which asks where.
     pub rest: Option<String>,
+    /// What tells it from another line of the same path.
+    pub detail: String,
+}
+
+/// The line `found` was, in the same menu opened again to pick it: its
+/// name may stand there twice, told apart by its detail alone, and the
+/// detail may be an age that went on meanwhile.
+pub fn again(choices: &[Choice], found: &Found) -> Result<Found, String> {
+    let same: Vec<&Choice> =
+        choices.iter().filter(|c| c.id.is_some() && c.path == found.path).collect();
+    let one = |fits: &dyn Fn(&Choice) -> bool| {
+        let mut all = same.iter().filter(|c| fits(c));
+        all.next().filter(|_| all.next().is_none())
+    };
+    let hit = one(&|c| c.detail == found.detail)
+        .or_else(|| one(&|c| c.id == Some(found.id)))
+        .or_else(|| one(&|_| true));
+    match hit {
+        Some(c) => Ok(Found {
+            id: c.id.unwrap_or_default(),
+            checked: c.checked,
+            detail: c.detail.clone(),
+            ..found.clone()
+        }),
+        None => pick_line(choices, &found.path),
+    }
 }
 
 /// How a name may fit a line, surest first.
@@ -227,7 +253,7 @@ pub fn ends(path: &str) -> bool {
         matches!(
             first,
             "end" | "close" | "delete" | "remove" | "forget" | "quit" | "exit" | "stop" | "clear"
-                | "discard" | "kill" | "leave" | "disarm"
+                | "discard" | "kill" | "leave" | "disarm" | "merge" | "ship"
         ) || ["cast out", "sign out", "log out", "start over", "switch off", "take it back"]
             .iter()
             .any(|w| part.starts_with(w))
@@ -379,6 +405,7 @@ fn fit(
                     path: c.path.clone(),
                     checked: c.checked,
                     rest: None,
+                    detail: c.detail.clone(),
                 }))
             }
             several => {
@@ -436,34 +463,63 @@ pub fn yes_button<S: AsRef<str>>(buttons: &[S]) -> Option<usize> {
         .position(|b| !BACK.contains(&plain(b.as_ref()).as_str()))
 }
 
-/// The button `said` names, or for a bare yes or no the one that goes
-/// ahead or back. None when it names none, or several.
+/// Words that back out of a question, beside a plain no.
+const NOES: [&str; 22] = [
+    "cancel", "stop", "abort", "leave it", "never mind", "nevermind", "forget it", "skip",
+    "not now", "keep it", "do not", "do not do it", "annuller", "fortryd", "afbryd",
+    "lad det være", "lad den være", "glem det", "ikke nu", "behold", "behold det", "behold den",
+];
+
+/// The button `said` names, or for a yes or a no the one that goes ahead
+/// or back. None when it names none, or several: the question then stays
+/// open, as an answer it does not understand must not press one.
 pub fn find_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
+    if let Some(i) = one_button(buttons, said) {
+        return Some(i);
+    }
+    // "No, keep it" says one thing twice, "yes, but later" does not.
+    let mut parts: Vec<&str> =
+        said.split([',', '.', ';', '!', '\n']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    if let [one] = parts.as_slice() {
+        let (first, rest) = one.split_once(' ')?;
+        crate::ask::sense(first)?;
+        parts = vec![first, rest];
+    }
+    let mut found = parts.iter().map(|p| one_button(buttons, p));
+    let first = found.next()??;
+    found.all(|b| b == Some(first)).then_some(first)
+}
+
+fn one_button<S: AsRef<str>>(buttons: &[S], said: &str) -> Option<usize> {
     let w = plain(said);
     if w.is_empty() {
         return None;
     }
-    let ways: [fn(&str, &str) -> bool; 3] = [
-        |b, w| b == w,
-        |b, w| b.starts_with(&format!("{w} ")),
-        holds_words,
+    let told = |s: &str| -> String {
+        let words: Vec<&str> = s.split(' ').filter(|w| !FILL.contains(w)).collect();
+        words.join(" ")
+    };
+    let ways: [&dyn Fn(&str) -> bool; 4] = [
+        &|b| b == w,
+        &|b| !told(b).is_empty() && told(b) == told(&w),
+        &|b| b.starts_with(&format!("{w} ")),
+        &|b| holds_words(b, &w),
     ];
     for way in ways {
-        let hits: Vec<usize> = (0..buttons.len())
-            .filter(|&i| way(&plain(buttons[i].as_ref()), &w))
-            .collect();
+        let hits: Vec<usize> =
+            (0..buttons.len()).filter(|&i| way(&plain(buttons[i].as_ref()))).collect();
         match hits.as_slice() {
             [] => {}
             [one] => return Some(*one),
             _ => return None,
         }
     }
-    match w.as_str() {
-        "yes" | "ja" | "ok" => yes_button(buttons),
-        "no" | "nej" => buttons
-            .iter()
-            .position(|b| BACK.contains(&plain(b.as_ref()).as_str())),
-        _ => None,
+    use crate::ask::Sense;
+    match crate::ask::sense(said) {
+        Some(Sense::Yes) => yes_button(buttons),
+        None if !NOES.contains(&w.as_str()) => None,
+        Some(Sense::Always) => None,
+        _ => buttons.iter().position(|b| BACK.contains(&plain(b.as_ref()).as_str())),
     }
 }
 
@@ -1160,6 +1216,46 @@ mod tests {
         assert_eq!(find_button(&close, "no"), Some(2));
         assert_eq!(find_button(&["Not now", "Arm"], "yes"), Some(1));
         assert_eq!(find_button(&close, "Fix the clock"), None);
+    }
+
+    #[test]
+    fn a_no_backs_out_and_an_answer_not_understood_presses_nothing() {
+        let delete = ["Delete", "Keep it"];
+        let end = ["Cancel", "End"];
+        for no in [
+            "no", "nej", "nej tak", "cancel", "annuller", "fortryd", "No, keep it", "lad være",
+            "nej, lad det være", "never mind", "don't", "don't do it", "keep it", "no thanks",
+            "ikke nu", "nej behold den",
+        ] {
+            assert_eq!(find_button(&delete, no), Some(1), "{no}");
+        }
+        for no in ["nej tak", "keep it", "no", "stop"] {
+            assert_eq!(find_button(&end, no), Some(0), "{no}");
+        }
+        for yes in ["yes", "ja tak", "yes, delete it", "delete", "ok", "yes delete it"] {
+            assert_eq!(find_button(&delete, yes), Some(0), "{yes}");
+        }
+        for odd in ["yes, but later", "no, delete it", "do not delete it", "maybe", "always", ""] {
+            assert_eq!(find_button(&delete, odd), None, "{odd}");
+        }
+        // Nothing here backs out, so a no presses nothing.
+        assert_eq!(find_button(&["OK"], "no"), None);
+    }
+
+    #[test]
+    fn a_line_picked_by_its_detail_is_picked_again() {
+        let menu = |age: &str| {
+            let (one, two) = (format!("Fix it\t{age} ago"), "Fix it\t3 days ago");
+            flatten(&[act(7, &one), act(8, two)])
+        };
+        let all = menu("2 min");
+        assert!(pick_line(&all, "Fix it").unwrap_err().contains("3 days ago"));
+        for (said, id) in [("Fix it (3 days ago)", 8), ("Fix it 2 min ago", 7)] {
+            let found = pick_line(&all, said).unwrap();
+            assert_eq!(found.id, id);
+            assert_eq!(again(&all, &found).unwrap().id, id);
+            assert_eq!(again(&menu("3 min"), &found).unwrap().id, id, "{said}");
+        }
     }
 
     #[test]

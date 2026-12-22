@@ -301,6 +301,12 @@ fn takes(app: &App, e: &Entry) -> String {
         Way::Switch(_) => "on or off".into(),
         Way::Shortcut(_) => "a shortcut such as Ctrl+Alt+K, or default".into(),
         Way::TalkKey(_) => "a key, a mouse button or a combo, such as Mouse 5, or none".into(),
+        Way::Press if matches!(field, Field::BackupPassphrase) => {
+            "value: the passphrase, or clipboard to take it from there".into()
+        }
+        Way::Press if matches!(field, Field::BackupRestore) => {
+            "value: the machine; answers: its passphrase, or clipboard".into()
+        }
         Way::Press => "nothing, or what it asks for: the first in value, more in answers".into(),
         Way::Says(why) => why.into(),
     }
@@ -593,6 +599,23 @@ fn button(
     }
     answers.extend(w.answers.iter().cloned());
     match field {
+        // They ask nothing, so a value is for something they do not do:
+        // "updates off" must not install one.
+        Field::Updates | Field::DictationWords | Field::Hidden | Field::BackupNow
+            if !goes(&w.value) =>
+        {
+            return Err(format!(
+                "\"{}\" was not set and nothing was pressed: this row only does something when \
+                 it is pressed with no value. {}.",
+                w.value,
+                match field {
+                    Field::Updates => "It looks for an update, and installs one it found",
+                    Field::DictationWords => "It opens dictation's word list in an editor",
+                    Field::Hidden => "It brings the stones put away back",
+                    _ => "It backs up now",
+                }
+            ));
+        }
         Field::BackupRestore => return restore(answers, reply).map(|()| None),
         Field::BackupNow => {
             if let Some(why) = app(|a| a.backup_missing())? {
@@ -636,13 +659,24 @@ fn button(
     press(field, key, answers).map(Some)
 }
 
+/// Whether `value`, said to a button that takes none, only says to press.
+fn goes(value: &str) -> bool {
+    matches!(
+        plain(value).as_str(),
+        "" | "press" | "now" | "go" | "yes" | "ja" | "run" | "run it" | "do it" | "check"
+            | "check now" | "update" | "update now" | "install" | "install it" | "open"
+            | "bring back" | "back up" | "back up now" | "backup now"
+    )
+}
+
 /// Puts a backup back, on a thread: which machine's, and its passphrase
 /// when it is not this PC's, come from `answers`. In place of the click,
 /// whose questions come long after it.
 fn restore(answers: Vec<String>, reply: &Reply) -> Result<(), String> {
     use crate::backup::run::{self, Done};
     let mut answers = answers.into_iter();
-    let (machine, passphrase) = (answers.next().unwrap_or_default(), answers.next());
+    let machine = answers.next().unwrap_or_default();
+    let passphrase = answers.next().map(|p| crate::acting::secret(&p)).transpose()?;
     let reply = reply.clone();
     super::cli::answer_in_time(&reply, "Still restoring. Horadric says when it is ready.");
     app(|a| {
@@ -719,6 +753,14 @@ mod tests {
             p.key = "c:/dev/site".into();
         }
         v
+    }
+
+    #[test]
+    fn a_button_with_no_value_is_not_pressed_by_one() {
+        for off in ["off", "never", "weekly", "no"] {
+            assert!(!goes(off), "{off}");
+        }
+        assert!(goes("") && goes("Check now"));
     }
 
     #[test]

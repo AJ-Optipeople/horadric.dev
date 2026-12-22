@@ -216,8 +216,8 @@ impl Ask {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Sense {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Sense {
     Yes,
     No,
     Always,
@@ -243,7 +243,7 @@ fn number(said: &str) -> Option<usize> {
 
 /// Whether `text` says yes, no or always and nothing else: every part of
 /// it does, and they agree. "No, use port 80" is more than a no.
-fn sense(text: &str) -> Option<Sense> {
+pub(crate) fn sense(text: &str) -> Option<Sense> {
     let mut parts = (text.split([',', '.', '!', ';', '\n']))
         .map(bare)
         .filter(|p| !p.is_empty())

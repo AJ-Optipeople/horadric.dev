@@ -73,16 +73,29 @@ struct Target {
     /// slip. Why, for when nothing else fits.
     no_quest: Option<String>,
     stone: Option<String>,
-    /// Whether the call named the session, or a project and no session.
     named: Named,
 }
 
+/// What the call itself named, against what the stage shows. An action is
+/// looked for in what that has alone, so that "stop" said of a runestone
+/// stops no session.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Named {
-    #[default]
-    Nothing,
-    Session,
-    Project,
+struct Named {
+    project: bool,
+    session: bool,
+    quest: bool,
+    stone: bool,
+}
+
+impl Named {
+    fn any(self) -> bool {
+        self.project || self.session || self.quest || self.stone
+    }
+
+    /// A project named beside something in it only says where that is.
+    fn only_project(self) -> bool {
+        self.project && !self.session && !self.quest && !self.stone
+    }
 }
 
 impl Target {
@@ -173,18 +186,54 @@ impl Group {
     }
 }
 
-/// The groups there are for `t`, in the order a name is looked for.
-fn groups(t: &Target) -> Vec<Group> {
-    let mut all = Group::ALL.to_vec();
-    if t.named == Named::Project {
-        // "Close" said of a project is not said of a session in it.
-        let about = |g: &Group| matches!(g, Group::Session | Group::Chat);
-        let last: Vec<Group> = all.iter().copied().filter(about).collect();
-        all.retain(|g| !about(g));
-        let at = all.iter().position(|g| *g == Group::Project).unwrap_or(0) + 1;
-        all.splice(at..at, last);
+/// The groups there are for `t`, in the order a name is looked for, each
+/// with how near it is to what was named: what ends something is looked
+/// for in the nearest first and to the end.
+fn groups(t: &Target) -> Vec<(u8, Group)> {
+    let n = t.named;
+    let mut all = Vec::new();
+    if n.quest {
+        all.push((0, Group::Quest));
     }
+    if n.stone {
+        all.push((0, Group::Stone));
+    }
+    if n.session {
+        all.extend([(1, Group::Session), (1, Group::Chat)]);
+    }
+    if n.only_project() {
+        all.push((0, Group::Project));
+        for g in Group::ALL {
+            match g {
+                Group::QuestLog
+                | Group::Stones
+                | Group::Browser
+                | Group::Tab
+                | Group::Forge
+                | Group::Export => all.push((1, g)),
+                // "Close" said of a project is not said of a session in it.
+                Group::Session | Group::Chat => all.push((2, g)),
+                _ => {}
+            }
+        }
+    }
+    if !n.any() {
+        return Group::ALL.into_iter().map(|g| (0, g)).collect();
+    }
+    let at = all.iter().position(|(tier, _)| *tier > 0).unwrap_or(all.len());
+    all.insert(at, (0, Group::Deeds));
     all
+}
+
+/// Whether the deed at `id` of [`act::ACTS`] is about what was named.
+fn deed_for(id: usize, n: Named) -> bool {
+    let needs = act::plain(act::ACTS[id].needs);
+    let about = |what: &str| needs.split(' ').any(|w| w == what);
+    !n.any()
+        || n.quest && about("quest")
+        || n.stone && about("stone")
+        || (n.session || n.only_project()) && about("session")
+        || n.only_project() && about("project")
 }
 
 /// Whether the portal is open: closed, its key opens it and has no menu.
@@ -276,7 +325,10 @@ fn lines(g: Group, t: &Target) -> Vec<Choice> {
     let key = t.project.as_ref().map(|(k, ..)| k.as_str());
     match g {
         Group::Chat => (t.session.as_ref()).map_or(Vec::new(), |(id, _)| folio::lines(id)),
-        Group::Deeds => act::act_lines(),
+        Group::Deeds => {
+            let of = |c: &Choice| c.id.is_some_and(|id| deed_for(id, t.named));
+            act::act_lines().into_iter().filter(of).collect()
+        }
         Group::Forge => (key.map_or(Vec::new(), forge_buttons).iter().enumerate())
             .map(|(i, (_, tip, lit))| line(i, tip, "", *lit))
             .collect(),
@@ -294,13 +346,13 @@ fn lines(g: Group, t: &Target) -> Vec<Choice> {
 
 /// Runs the line `found` of `g`, and gives what came of it. Err when it
 /// did not come to be.
-fn run_line(g: Group, found: act::Found, t: &Target, w: &mut Wanted) -> Result<String, String> {
-    if let Some(rest) = found.rest {
+fn run_line(g: Group, mut found: act::Found, t: &Target, w: &mut Wanted) -> Result<String, String> {
+    if let Some(rest) = found.rest.take() {
         w.answers.insert(0, rest);
     }
     let key = t.project.as_ref().map(|(k, ..)| k.clone());
     match g {
-        Group::Chat => return folio::pick_named(t.session()?, &found.path),
+        Group::Chat => return folio::pick_named(t.session()?, &found),
         Group::Deeds => return do_deed(act::ACTS[found.id].deed, t, w),
         Group::Forge => {
             let key = key.ok_or("Say which project.")?;
@@ -316,7 +368,8 @@ fn run_line(g: Group, found: act::Found, t: &Target, w: &mut Wanted) -> Result<S
         Group::Portal if !portal_open() => return ran(w, None, &found.path, portal_key),
         _ => {}
     }
-    ran(w, Some(found.path.clone()), &found.path, || {
+    let name = found.path.clone();
+    ran(w, Some(found), &name, || {
         click(g, t);
     })
 }
@@ -325,13 +378,14 @@ fn run_line(g: Group, found: act::Found, t: &Target, w: &mut Wanted) -> Result<S
 /// what became of it. `line` is the first menu's.
 fn ran(
     w: &mut Wanted,
-    line: Option<String>,
+    line: Option<act::Found>,
     name: &str,
     f: impl FnOnce(),
 ) -> Result<String, String> {
     let menu = line.is_some();
     let script = Script {
-        action: line,
+        action: None,
+        line,
         text: w.text.take(),
         notes: w.notes.take(),
         answers: std::mem::take(&mut w.answers),
@@ -373,7 +427,7 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
     let done = |s: &str| Ok(s.to_string());
     match deed {
         Deed::Show => {
-            if let (Some((id, called)), false) = (&t.session, t.named == Named::Project) {
+            if let (Some((id, called)), false) = (&t.session, t.named.only_project()) {
                 return ran(w, None, &format!("showed {called}"), || {
                     with_app(|a| a.reveal(id, false));
                 });
@@ -549,10 +603,9 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             if chat(id) {
                 return folio::command(id, &command);
             }
-            match app(|a| a.send_command(id, &command))? {
-                true => Ok(format!("Typed {command} in {}.", name(id))),
-                false => Err(format!("{} is not running.", name(id))),
-            }
+            // As any message goes: behind a prompt it shows, not into it.
+            let place = t.project.as_ref().map(|(_, n, _)| n.as_str()).unwrap_or_default();
+            app(|a| a.hireling_send_now(id, (&a.name_of(id), place), &command))?
         }
         Deed::StopTurn => {
             let id = t.session()?;
@@ -760,42 +813,131 @@ fn ends_us(g: Group, path: &str) -> Option<&'static str> {
     }
 }
 
-/// The line `action` names: in the first group that has it whole, else
-/// that has it but for words that say nothing, else by some of its words.
+/// The group an action is headed by, as "The tray > Quit" is, and the rest.
+fn headed(action: &str) -> Option<(Group, &str)> {
+    let (head, rest) = action.split_once(['>', ':'])?;
+    let bare = |s: &str| act::plain(s).trim_start_matches("the ").to_string();
+    let g = Group::ALL.into_iter().find(|g| bare(g.label()) == bare(head))?;
+    Some((g, rest.trim())).filter(|(_, rest)| !rest.is_empty())
+}
+
+/// The line `action` names among `all`, each group's lines with how near
+/// it is to what was named: whole, else but for words that say nothing,
+/// else by some of its words. One that ends something is looked for in
+/// all three ways in the nearest groups before any other is asked, and is
+/// not picked for the Hireling where two places have it. None when there
+/// is none.
+fn settle(
+    all: &[(u8, Group, Vec<Choice>)],
+    action: &str,
+    named: bool,
+) -> Result<Option<(Group, act::Found)>, String> {
+    let whole = |g: Group, choices: &[Choice]| -> Result<Option<act::Found>, String> {
+        let found = act::named_line(choices, action)?;
+        if found.is_some() || g != Group::Deeds {
+            return Ok(found);
+        }
+        let id = act::sure_act(action).and_then(|d| act::ACTS.iter().position(|a| a.deed == d));
+        let line = choices.iter().find(|c| c.id.is_some() && c.id == id);
+        Ok(line.and_then(|c| {
+            Some(act::Found {
+                id: c.id?,
+                path: c.path.clone(),
+                checked: false,
+                rest: None,
+                detail: c.detail.clone(),
+            })
+        }))
+    };
+    let ends = act::ends(action);
+    let last = all.iter().map(|(tier, ..)| *tier).max().unwrap_or(0);
+    let tiers: Vec<Vec<&(u8, Group, Vec<Choice>)>> = match named && ends {
+        true => (0..=last).map(|n| all.iter().filter(|a| a.0 == n).collect()).collect(),
+        false => vec![all.iter().collect()],
+    };
+    for tier in tiers {
+        let mut dead = None;
+        let mut hits = Vec::new();
+        for (_, g, choices) in &tier {
+            match whole(*g, choices) {
+                Ok(Some(found)) => hits.push((*g, found)),
+                Ok(None) => {}
+                // There, but not to be picked now: another may have it.
+                Err(why) => {
+                    dead.get_or_insert(why);
+                }
+            }
+        }
+        // A shortcut or a deed of the same name does it to what is in
+        // front, as the first of these does.
+        let places: Vec<String> = (hits.iter())
+            .filter(|(g, f)| {
+                act::ends(&f.path) && !matches!(g, Group::Deeds | Group::Shortcuts)
+            })
+            .map(|(g, f)| format!("\"{} > {}\"", g.label(), f.path))
+            .collect();
+        if !named && places.len() > 1 && act::ends(&hits[0].1.path) {
+            return Err(format!(
+                "Nothing was done: \"{action}\" is in several places. Ask which is meant and call \
+                 again with one of {}.",
+                places.join(", ")
+            ));
+        }
+        if let Some(hit) = hits.into_iter().next() {
+            return Ok(Some(hit));
+        }
+        if let Some(why) = dead {
+            return Err(why);
+        }
+        for way in [act::same_line, act::near_line] {
+            for (_, g, choices) in &tier {
+                if let Some(found) = way(choices, action)? {
+                    return Ok(Some((*g, found)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The line `action` names, in the groups of what the call named.
 fn find(action: &str, t: &Target) -> Result<(Group, act::Found), String> {
-    let mut all: Vec<(Group, Vec<Choice>)> = Vec::new();
-    let mut dead = None;
-    for g in groups(t) {
-        let choices = lines(g, t);
-        match act::named_line(&choices, action) {
-            Ok(Some(found)) => return Ok((g, found)),
-            Ok(None) => {}
-            // There, but not to be picked now: another may have it.
-            Err(why) => {
-                dead.get_or_insert(why);
-            }
+    let every = |g: Group| match g {
+        Group::Deeds => act::act_lines(),
+        g => lines(g, t),
+    };
+    if let Some((g, rest)) = headed(action) {
+        if let Some(found) = settle(&[(0, g, every(g))], rest, false)? {
+            return Ok(found);
         }
-        if g == Group::Deeds {
-            if let Some(deed) = act::sure_act(action) {
-                let id = act::ACTS.iter().position(|a| a.deed == deed).unwrap_or_default();
-                let path = act::ACTS[id].name.to_string();
-                return Ok((g, act::Found { id, path, checked: false, rest: None }));
-            }
-        }
-        all.push((g, choices));
     }
-    if let Some(why) = dead {
-        return Err(why);
-    }
-    for way in [act::same_line, act::near_line] {
-        for (g, choices) in &all {
-            if let Some(found) = way(choices, action)? {
-                return Ok((*g, found));
-            }
+    if let (true, None, Some(why)) = (t.named.quest, &t.quest, &t.no_quest) {
+        // One that left the list may still be read or carried on.
+        let past = act::sure_act(action)
+            .is_some_and(|d| matches!(d, Deed::ReadQuest | Deed::CarryOnQuest));
+        if !past {
+            return Err(format!("Nothing was done: {why}"));
         }
+    }
+    let all: Vec<(u8, Group, Vec<Choice>)> =
+        groups(t).into_iter().map(|(tier, g)| (tier, g, lines(g, t))).collect();
+    if let Some(found) = settle(&all, action, t.named.any())? {
+        return Ok(found);
+    }
+    // Said beside something it is not about.
+    let others = Group::ALL.into_iter().filter(|g| *g == Group::Deeds || !all.iter().any(|a| a.1 == *g));
+    let other = (others.filter(|_| t.named.any()))
+        .find_map(|g| Some((g, act::named_line(&every(g), action).ok()??)));
+    if let Some((g, found)) = other {
+        return Err(format!(
+            "Nothing was done: what was named has no \"{action}\". If this is meant, call again \
+             with the action \"{} > {}\".",
+            g.label(),
+            found.path
+        ));
     }
     let mut like: Vec<String> = Vec::new();
-    for (g, choices) in &all {
+    for (_, g, choices) in &all {
         let some = act::found_lines(choices, action);
         like.extend(some.into_iter().map(|c| format!("{}: {}", g.label(), act::shown(c))));
     }
@@ -893,7 +1035,7 @@ fn told(t: &Target, find: &str) -> String {
     let wanted = act::plain(find);
     let mut out = Vec::new();
     let mut left = LISTED;
-    for g in groups(t) {
+    for (_, g) in groups(t) {
         let choices = lines(g, t);
         if choices.is_empty() {
             continue;
@@ -921,7 +1063,7 @@ fn told(t: &Target, find: &str) -> String {
 }
 
 fn sections(t: &Target) -> String {
-    let names: Vec<&str> = (groups(t).into_iter())
+    let names: Vec<&str> = (groups(t).into_iter().map(|(_, g)| g))
         .filter(|g| match g {
             Group::Quest => t.quest.is_some(),
             Group::Stone => t.stone.is_some(),
@@ -989,7 +1131,7 @@ impl App {
         if !w.project.is_empty() {
             let (name, dir, key) = self.hireling_project(&w.project)?;
             t.project = Some((key, name, dir));
-            t.named = Named::Project;
+            t.named.project = true;
         }
         if !w.session.is_empty() {
             let project = t.project.as_ref().map(|(_, n, _)| n.as_str());
@@ -998,13 +1140,18 @@ impl App {
                 t.project = self.project_of(&c.id).map(|k| self.hireling_place(k));
             }
             t.session = Some((c.id, c.name));
-            t.named = Named::Session;
+            t.named.session = true;
         }
         let shown = self.stage.as_ref().filter(|_| staged.is_some()).map(|s| s.project());
         if t.project.is_none() {
             t.project = shown.clone().map(|k| self.hireling_place(k));
         }
+        t.named.quest = !w.quest.is_empty();
+        t.named.stone = !w.stone.is_empty();
         let key = t.project.as_ref().map(|(k, ..)| k.clone());
+        if (t.named.quest || t.named.stone) && key.is_none() {
+            return Err("Say whose it is in project: the stage shows none.".into());
+        }
         if t.session.is_none() {
             let front = (staged.and_then(|s| s.session)).filter(|_| shown == key);
             let front = front.map(|(name, id)| (id, name));
@@ -1237,12 +1384,81 @@ mod tests {
 
     #[test]
     fn a_named_projects_menu_comes_before_a_session_of_it() {
-        let at = |t: &Target, g: Group| groups(t).iter().position(|x| *x == g).unwrap();
+        let at = |t: &Target, g: Group| groups(t).iter().position(|x| x.1 == g).unwrap();
         let mut t = Target::default();
         assert!(at(&t, Group::Session) < at(&t, Group::Project));
-        t.named = Named::Project;
+        t.named.project = true;
         assert!(at(&t, Group::Project) < at(&t, Group::Session));
-        assert_eq!(groups(&t).len(), Group::ALL.len());
+        t.named.session = true;
+        assert!(!groups(&t).iter().any(|(_, g)| *g == Group::Project));
+    }
+
+    /// The groups of `t` with some of the lines each has in the app.
+    fn all_of(t: &Target) -> Vec<(u8, Group, Vec<Choice>)> {
+        let of = |names: &[&str]| -> Vec<Choice> {
+            names.iter().enumerate().map(|(i, n)| line(i, n, "", false)).collect()
+        };
+        (groups(t).into_iter())
+            .map(|(tier, g)| {
+                let lines = match g {
+                    Group::Quest if t.quest.is_some() => {
+                        of(&["Start now", "Merge fix-clock into main", "Remove quest"])
+                    }
+                    Group::Stone => of(&["Cast", "Edit the stone", "Hide it"]),
+                    Group::Session => of(&["Rename\u{2026}", "End session"]),
+                    Group::Project => of(&["New session", "End all sessions", "Close project"]),
+                    Group::Browser => of(&["Close", "Back"]),
+                    Group::Tray => of(&["Settings\u{2026}", "End all sessions"]),
+                    Group::Deeds => lines(Group::Deeds, t),
+                    _ => Vec::new(),
+                };
+                (tier, g, lines)
+            })
+            .collect()
+    }
+
+    fn found(action: &str, named: Named) -> Result<Option<(Group, String)>, String> {
+        let t = Target {
+            quest: named.quest.then(|| ("k".into(), 1, "Fix the clock".into())),
+            stone: named.stone.then(|| "Backup".into()),
+            named,
+            ..Target::default()
+        };
+        settle(&all_of(&t), action, named.any()).map(|f| f.map(|(g, f)| (g, f.path)))
+    }
+
+    #[test]
+    fn an_action_stays_with_what_was_named() {
+        let session = Named { session: true, ..Named::default() };
+        let project = Named { project: true, ..Named::default() };
+        let quest = Named { quest: true, project: true, ..Named::default() };
+        let stone = Named { stone: true, ..Named::default() };
+        // Said of a runestone, it stops no session and closes no browser.
+        assert_eq!(found("stop", stone), Ok(None));
+        assert_eq!(found("close", stone), Ok(None));
+        assert_eq!(found("approve", quest), Ok(None));
+        let is = |g: Group, line: &str| Ok(Some((g, line.to_string())));
+        assert_eq!(found("close", session), is(Group::Session, "End session"));
+        assert_eq!(found("stop", session), is(Group::Deeds, "Stop the turn"));
+        assert_eq!(found("settings", session), Ok(None));
+        assert_eq!(found("close", project), is(Group::Project, "Close project"));
+        assert_eq!(found("end all sessions", project), is(Group::Project, "End all sessions"));
+        assert_eq!(found("back", project), is(Group::Browser, "Back"));
+        assert_eq!(found("remove", quest), is(Group::Quest, "Remove quest"));
+        // It lands code, so a part of its name is asked about first.
+        assert!(found("merge", quest).unwrap_err().contains("fix-clock"));
+        assert_eq!(found("cast", stone), is(Group::Stone, "Cast"));
+        assert_eq!(found("move stone", stone), is(Group::Deeds, "Move the stone"));
+    }
+
+    #[test]
+    fn what_two_places_would_end_is_asked_about() {
+        let none = Named::default();
+        let why = found("end all sessions", none).unwrap_err();
+        assert!(why.contains("The tray > End all sessions"), "{why}");
+        assert_eq!(headed("The tray > End all sessions"), Some((Group::Tray, "End all sessions")));
+        assert_eq!(headed("tray: Quit"), Some((Group::Tray, "Quit")));
+        assert_eq!(headed("Cast > Fix the clock"), None);
     }
 
     #[test]

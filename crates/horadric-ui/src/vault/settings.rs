@@ -1312,10 +1312,7 @@ fn fill(form: &mut Form, slot: Slot, text: &str) -> Result<(), String> {
         form.edited(slot);
         return Ok(());
     }
-    let mut copied = match text.trim().eq_ignore_ascii_case("clipboard") {
-        true => crate::clipboard::get_text().ok_or("There is no text on the clipboard.")?,
-        false => text.to_string(),
-    };
+    let mut copied = crate::acting::secret(text)?;
     let taken = ask::secret_paste(&copied, t.room());
     field::zero(&mut copied);
     let mut taken = taken.map_err(|why| format!("Nothing was kept. {}: {why}", slot.label()))?;

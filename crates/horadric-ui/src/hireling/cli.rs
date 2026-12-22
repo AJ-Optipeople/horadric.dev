@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use horadric_hooks::listener::Reply;
 use serde_json::json;
 
-use super::super::App;
+use super::super::{outside_from, with_app, App};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -63,7 +63,7 @@ impl App {
             true => Ok((self.hireling_staged()).map(|s| (s.project, PathBuf::from(s.dir)))),
         };
         match place {
-            Ok(place) => run(args, place, reply),
+            Ok(place) => run(args, place, self.notify.0 as isize, reply),
             Err(e) => reply.send(json!({ "error": e })),
         }
     }
@@ -72,10 +72,13 @@ impl App {
 /// `horadric reload`, answered before it runs as any command that ends
 /// the Hireling is.
 pub(super) fn reload(reply: Reply) {
-    run(vec!["reload".into()], None, reply);
+    let Some(notify) = with_app(|a| a.notify.0 as isize) else {
+        return reply.send(json!({ "error": "Horadric is busy, try again." }));
+    };
+    run(vec!["reload".into()], None, notify, reply);
 }
 
-fn run(mut args: Vec<String>, place: Option<(String, PathBuf)>, reply: Reply) {
+fn run(mut args: Vec<String>, place: Option<(String, PathBuf)>, notify: isize, reply: Reply) {
     // The command as it is typed holds the program too.
     if args.first().is_some_and(|a| a.eq_ignore_ascii_case("horadric")) {
         args.remove(0);
@@ -110,9 +113,16 @@ fn run(mut args: Vec<String>, place: Option<(String, PathBuf)>, reply: Reply) {
                 LAST_WORDS.as_secs()
             ) }));
             std::thread::sleep(LAST_WORDS);
-            if let Err(e) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                eprintln!("horadric: the Hireling's command did not start: {e}");
-            }
+            // Started from the app's thread, which knows whether the human
+            // stopped it in those seconds.
+            outside_from(notify, move || {
+                if super::paused() {
+                    return;
+                }
+                if let Err(e) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                    eprintln!("horadric: the Hireling's command did not start: {e}");
+                }
+            });
             return;
         }
         reply.send(match finish(command, ANSWER_WITHIN) {

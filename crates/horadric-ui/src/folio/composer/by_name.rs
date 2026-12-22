@@ -5,7 +5,7 @@
 
 use horadric_core::folio::wire::Act;
 use horadric_core::folio::AskState;
-use horadric_core::hireling_act::{pick_line, pick_title, titled, Choice};
+use horadric_core::hireling_act::{again, pick_title, titled, Choice, Found};
 
 use super::*;
 
@@ -73,13 +73,13 @@ pub fn lines(id: &str) -> Vec<Choice> {
     .unwrap_or_default()
 }
 
-/// Picks the line `path` of [`lines`], and says what came of it.
-pub fn pick_named(id: &str, path: &str) -> Result<String, String> {
+/// Picks the line `found` of [`lines`], and says what came of it.
+pub fn pick_named(id: &str, found: &Found) -> Result<String, String> {
     let done = with(id, |chat| {
         chat.input.ensure(id);
         let all = entries(chat);
         let choices: Vec<Choice> = all.iter().map(|(c, ..)| c.clone()).collect();
-        let found = pick_line(&choices, path)?;
+        let found = again(&choices, found)?;
         let (_, kind, item) = &all[found.id];
         if *kind == MenuKind::Slash {
             let name = item.value.clone();

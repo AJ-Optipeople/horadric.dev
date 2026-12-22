@@ -279,14 +279,16 @@ fn every_tool() -> Vec<Value> {
         tool(
             "hireling_do",
             "Does one of them at once, such as end session, fold project, accept quest or \
-             settings, and says what was done or what it needs.",
+             settings, and says what was done or what it needs. A project, session, quest or \
+             stone named here keeps the action to that, so name only what it is about.",
             json!({
                 "action": s("Its name, near enough"),
                 "project": s("Left out, the one on the stage"),
                 "session": s("Left out, the one in front"),
                 "quest": s("A quest's title"),
                 "stone": s("A runestone's name"),
-                "text": s("What it asks for: a new name, an address, a path, words"),
+                "text": s("What it asks for: a new name, an address, a path, words; clipboard for \
+                 a secret the human copied"),
                 "notes": s("A quest's notes"),
                 "answers": list("What it asks after that, in order: a line, a button, words"),
             }),

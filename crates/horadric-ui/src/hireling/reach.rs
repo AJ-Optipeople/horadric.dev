@@ -629,7 +629,7 @@ impl App {
     /// Any other is held until the prompt is gone: typed there, its Enter
     /// would take the choice marked, which the human never made. A Folio
     /// takes it behind its card, and only one not started is held for.
-    fn hireling_send_now(
+    pub(super) fn hireling_send_now(
         &mut self,
         id: &str,
         (name, project): (&str, &str),
