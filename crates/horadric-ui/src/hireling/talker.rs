@@ -128,6 +128,7 @@ impl App {
     pub(super) fn hireling_end(&mut self, id: &str) {
         self.hireling_keep(id);
         self.end(id);
+        super::owned::disown(id);
         if is_talker(id) && !super::doer::is_doer(id) {
             super::talker_ended();
         }
@@ -183,6 +184,7 @@ impl App {
             }
         }
         let id = self.unique_id(NAME);
+        super::own(&id);
         self.start_session(SessionSpec {
             id: Some(id),
             name: Some(NAME.into()),

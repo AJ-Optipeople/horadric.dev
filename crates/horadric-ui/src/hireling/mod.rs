@@ -45,6 +45,7 @@ pub(crate) mod doer;
 pub(crate) mod goals;
 mod guard;
 pub(crate) mod held_key;
+mod owned;
 pub(crate) mod phone;
 pub(super) mod reach;
 pub(crate) mod reflex;
@@ -52,6 +53,7 @@ mod settings;
 mod talker;
 
 pub(crate) use ahead::{early_unsaid, heard_early, unconfirmed};
+pub(crate) use owned::own;
 pub(crate) use talker::{env_for, forget_saved, is_folder};
 
 use std::cell::RefCell;
@@ -506,6 +508,7 @@ fn say_from(app: &mut App, text: String, from: Said) {
     {
         trace::mark(&turn, "reflex.taken", None, &done.what);
         with(|s| reflex_took(&mut s.reflexed, &text, from));
+        goals::reflex_took();
         return;
     }
     app.hireling_rotate();
@@ -686,6 +689,7 @@ fn show(h: Heard, failed: Option<String>, paused: bool) {
             crate::voice::feed_end();
             let turn = with(|st| {
                 if let Some(command) = st.current.take() {
+                    goals::turn_ended(ok, st.waiting.is_empty());
                     let outcome = if ok {
                         said.as_str()
                     } else {
@@ -1323,9 +1327,10 @@ impl App {
             if let Some(t) = &turn {
                 trace::mark(t, "heard", Some(text.len() as u64), "open");
             }
+            // Before the end of a turn that went ahead is shown.
+            goals::human_spoke();
             // The pause ended on the words the talker already has.
             if from != Said::Typed && self.hireling_ahead_confirm(&text, from) {
-                goals::human_spoke();
                 continue;
             }
             with(|s| s.chord_turn = turn);

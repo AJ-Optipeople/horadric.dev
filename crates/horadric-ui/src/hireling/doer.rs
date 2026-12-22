@@ -382,6 +382,7 @@ impl App {
             talker::folder().ok_or("The Hireling has no folder to work in. Tell the user.")?;
         watch(|w| w.starts.started(now));
         let id = self.unique_id(DOER_ID);
+        super::own(&id);
         // No prompt: the CLI comes up and waits, and no model is called
         // until a task is sent.
         let started = self.start_session(SessionSpec {
