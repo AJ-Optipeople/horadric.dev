@@ -137,6 +137,12 @@ impl Feed {
                 // The first is always heard: silence is no answer.
                 self.full = self.said > 0 && self.said + words > MOST;
                 if self.full && !self.aloud {
+                    // So little said that this one is overlong by itself:
+                    // "Sure." and then silence is no answer either.
+                    if self.said < MOST / 2 {
+                        out.push(shortened(&s, MOST - self.said));
+                        self.said = MOST;
+                    }
                     continue;
                 }
                 self.said += words;
@@ -311,6 +317,29 @@ fn abbreviation(word: &str) -> bool {
     let w = word.to_lowercase();
     ABBREVIATIONS.contains(&w.as_str())
         || (word.chars().count() == 1 && word.chars().all(|c| c.is_uppercase()))
+}
+
+/// Words a clause begins with, so a sentence can stop before one.
+const CLAUSES: &[&str] = &[
+    "and", "but", "or", "because", "so", "which", "while", "og", "men", "eller", "fordi", "så",
+    "mens",
+];
+
+/// `s` cut to at most `most` words, at the last comma or clause that
+/// leaves at least half of them, else at the last word there is room for.
+/// Ended with a full stop, so the voice lands rather than hangs.
+fn shortened(s: &str, most: usize) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let most = most.min(words.len());
+    let at = (most.div_ceil(2).max(1)..=most)
+        .rev()
+        .find(|&n| {
+            words[n - 1].ends_with([',', ';', ':'])
+                || (words.get(n)).is_some_and(|w| CLAUSES.contains(&w.to_lowercase().as_str()))
+        })
+        .unwrap_or(most);
+    let cut = words[..at].join(" ");
+    format!("{}.", cut.trim_end_matches([',', ';', ':', '.']))
 }
 
 /// Where to cut a sentence that runs on past [`LONG`]: its last comma
@@ -787,6 +816,24 @@ mod tests {
         assert_eq!(whole(&late).len(), 9);
         // One endless first sentence is still an answer.
         assert_eq!(whole(&format!("Go{}.", " on".repeat(150))).len(), 1);
+    }
+
+    #[test]
+    fn an_overlong_sentence_after_a_short_one_is_cut_not_dropped() {
+        let on = |n: usize| "on ".repeat(n);
+        // At the last comma there is room for, and nothing after it.
+        let text = format!("Sure. Go {}far, then {}more. Bye.\n", on(68), on(60));
+        let out = whole(&text);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].ends_with("on far."), "{}", out[1]);
+        // Before a clause when there is no comma.
+        let out = whole(&format!("Sure. Go {}far and {}more. Bye.\n", on(68), on(60)));
+        assert_eq!(out.len(), 2);
+        assert!(out[1].ends_with("on far."));
+        // An early comma alone would leave next to nothing: at the limit.
+        let out = whole(&format!("Sure. Well, {}more. Bye.\n", on(150)));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].split_whitespace().count(), MOST - 1);
     }
 
     #[test]

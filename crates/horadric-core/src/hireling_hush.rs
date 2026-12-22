@@ -342,7 +342,9 @@ pub fn hush(text: &str, asked: bool) -> Hush {
     if n > LONG_WORDS {
         done -= 0.1;
     }
-    Hush::Done(done)
+    // Length alone never makes a sentence plainly open, or a voice sure
+    // of its end would go unheard ([`sounded`]).
+    Hush::Done(done.max(PLAINLY_OPEN + 0.01))
 }
 
 /// `done` nudged by how the voice ended, `fade` the loudness of its last
@@ -560,6 +562,17 @@ mod tests {
     /// The pause for `said` at `pace`, the voice judged `turn`.
     fn heard(pace: Pace, said: &str, turn: Option<f32>) -> u32 {
         pace.wait_ms(Hush::Done(sounded(done(said), turn, None)))
+    }
+
+    #[test]
+    fn a_long_sentence_with_no_end_mark_still_hears_a_sure_voice() {
+        let long = format!("I was looking at the{} page", " old".repeat(30));
+        assert!(done(&long) > PLAINLY_OPEN);
+        let sure = heard(Pace::Normal, &long, Some(0.99));
+        assert!(sure + 500 < wait(&long), "{sure}");
+        // One left hanging waits on, however sure the voice.
+        let hanging = format!("{long} and");
+        assert_eq!(heard(Pace::Normal, &hanging, Some(0.99)), wait(&hanging));
     }
 
     #[test]

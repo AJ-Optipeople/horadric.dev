@@ -112,9 +112,10 @@ pub const TALKER_TOOLS: &[&str] = &[
 const SETTINGS: &str = r#"{"disableClaudeAiConnectors":true}"#;
 
 /// What the talker writes before a text the human asked to hear read out.
-/// Only it knows that a "yes" was to "want me to read them?". Never shown
-/// or said: [`Reply`] turns it into [`ALOUD`].
-const READING: &str = "[aloud]";
+/// Only it knows that a "yes" was to "want me to read them?". Written in
+/// square brackets, see [`unmarked`]. Never shown or said: [`Reply`] turns
+/// it into [`ALOUD`].
+const READING: &str = "aloud";
 
 /// What the talker is, in place of Claude Code's own long system prompt,
 /// which is for writing code and costs every turn. It has a character since
@@ -156,7 +157,8 @@ pub const SYSTEM: &str = "You are the Hireling, the human's own hands on their W
     list or the text of a page, say one line that sums it up and ask whether to read it, as in \
     \"Three new mails, two from Ann. Want me to read them?\", unless they already asked you to \
     read it, list it or tell them all of it; then read it, with [aloud] written before the \
-    first word of it. Without that mark the voice stops after some hundred words. The human \
+    first word of it, the one exception to no symbols. Without that mark the \
+    voice stops after some hundred words. The human \
     can cut you off at any moment. A command that comes \
     while you were still on the last one stopped that work: when it reads as a correction \
     (no, the other one; actually make it blue), redo the last one as corrected, else do the \
@@ -548,13 +550,11 @@ impl Reply {
     }
 
     fn keep(&mut self, sentence: &str, out: &mut Vec<String>) {
-        let unmarked;
-        let mut s = sentence.trim();
-        if s.contains(READING) {
-            self.aloud = true;
-            unmarked = s.replace(READING, "");
-            s = unmarked.trim();
-        }
+        let (text, marked) = unmarked(sentence);
+        let s = text.trim();
+        // A closing mark ends nothing: the text read out may hold one of
+        // its own, and what follows would pass for the talker's words.
+        self.aloud |= marked;
         if s.is_empty() {
             return;
         }
@@ -569,6 +569,37 @@ impl Reply {
             false => s.to_string(),
         });
     }
+}
+
+/// `text` without its [`READING`] marks, opening and closing, and whether
+/// it had any. A small model writes them in any case and with spaces.
+fn unmarked(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut marked = false;
+    while let Some(open) = rest.find('[') {
+        let inside = &rest[open + 1..];
+        let close = inside.find(']').filter(|&i| {
+            let word = inside[..i].trim();
+            let word = word.strip_prefix('/').unwrap_or(word).trim_start();
+            word.eq_ignore_ascii_case(READING)
+        });
+        let Some(close) = close else {
+            out.push_str(&rest[..=open]);
+            rest = inside;
+            continue;
+        };
+        marked = true;
+        out.push_str(&rest[..open]);
+        rest = &inside[close + 1..];
+        if out.is_empty() || out.ends_with(char::is_whitespace) {
+            rest = rest.trim_start();
+        } else if rest.starts_with(char::is_alphanumeric) {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    (out, marked)
 }
 
 /// Where the first sentence in `text` ends, after its stop and the space
@@ -697,7 +728,8 @@ mod tests {
         // and read out at once when it was asked for.
         assert!(SYSTEM.contains("ask whether to read it"));
         assert!(SYSTEM.contains("unless they already asked you to read it"));
-        assert!(SYSTEM.contains(READING));
+        assert!(SYSTEM.contains(&format!("[{READING}] written before")));
+        assert!(SYSTEM.contains("the one exception to no symbols"));
         // A command over the last one is a correction when it reads as one.
         assert!(SYSTEM.contains("reads as a correction"));
     }
@@ -715,6 +747,36 @@ mod tests {
             // The next turn is ordinary talk again.
             assert_eq!(r.see(&delta("Hi.\n")), vec![Heard::Sentence("Hi.".into())]);
         }
+    }
+
+    #[test]
+    fn a_sloppy_mark_is_neither_shown_nor_said() {
+        let end = json!({"type": "result", "subtype": "success"});
+        for text in [
+            "Sure. [Aloud] Dear Ann. See you. [/aloud]",
+            "Sure. [ ALOUD ] Dear Ann. See you.\n[ / Aloud ]",
+            "Sure. [aloud]Dear Ann. See you.[/ALOUD]",
+        ] {
+            let whole = vec![text.to_string()];
+            let by_char = text.chars().map(String::from).collect();
+            for pieces in [whole, by_char] {
+                let mut r = Reply::default();
+                let mut got: Vec<Heard> = pieces.iter().flat_map(|p| r.see(&delta(p))).collect();
+                got.extend(r.see(&end));
+                let said = "Sure. Dear Ann. See you.".to_string();
+                let want = [
+                    Heard::Sentence("Sure.".into()),
+                    Heard::Sentence(format!("{ALOUD}Dear Ann.")),
+                    Heard::Sentence(format!("{ALOUD}See you.")),
+                    Heard::End { said, ok: true },
+                ];
+                assert_eq!(got, want, "{text}");
+            }
+        }
+        // Other brackets are text.
+        let other = "See [the note] and [ this";
+        assert_eq!(unmarked(other), (other.to_string(), false));
+        assert_eq!(unmarked("Sure:[aloud]Hi"), ("Sure: Hi".to_string(), true));
     }
 
     #[test]
